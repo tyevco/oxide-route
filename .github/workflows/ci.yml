@@ -23,7 +23,13 @@ jobs:
         run: |
           cargo run -p router-cli --release -- fixture bga --out-dir out
           cargo run -p router-cli --release -- fixture primitives --out-dir out
+          cargo run -p router-cli --release -- load tests/fixtures/bga_ddr_fixture.dsn \
+            --constraints tests/fixtures/constraints.toml \
+            --import-ses tests/fixtures/bga_ddr_fixture_sample.ses \
+            --ses out/bga_ddr_fixture.ses --zoom U1,U2 --out-dir out
       - uses: actions/upload-artifact@v4
         with:
-          name: fixture-svgs
-          path: out/*.svg
+          name: fixture-renders
+          path: |
+            out/*.svg
+            out/*.ses

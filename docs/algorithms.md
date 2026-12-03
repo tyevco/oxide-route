@@ -35,9 +35,13 @@ directions greedily.
 | F.Cu DEFAULT (120 / 120), 0.4 mm balls   | 400 µm           | 1   |
 | F.Cu DDR_SE_50OHM (135 / 150)            | 400 µm           | **0** |
 | F.Cu DDR_DIFF_85OHM (110 / 200)          | 400 µm           | **0** |
-| F.Cu neck-down (65 / 65)                 | 400 µm           | 2   |
+| F.Cu neck-down, effective (75 / 75)\*    | 400 µm           | 2   |
 | In2 DDR_SE (95 / 140), between 0.3 mm vias | 500 µm         | 1   |
-| In2 neck-down (65 / 65), between vias    | 500 µm           | 3   |
+| In2 neck-down, effective (75 / 75)\*, between vias | 500 µm | 2   |
+
+\* The sidecar asks for 65 / 65 µm neck-down, but that is below its own 75 µm fabrication
+minimum; the DRC (and therefore the solver) floors neck-down at the fab minimum, so 75 / 75 µm
+is what actually applies. At 65 / 65 µm the In2 capacity would be 3.
 
 The DDR classes cannot escape between balls at all without the neck-down rule, so the escape
 solver **must** evaluate capacities with `Rules::neckdown` inside neck-down courtyards
@@ -46,7 +50,7 @@ solver **must** evaluate capacities with `Rules::neckdown` inside neck-down cour
 A coupled DDR_DIFF pair on In2 occupies `2·85 + 100 = 270 µm` and needs 180 µm clearance per
 side (630 µm total), which is more than the 500 µm between two vias. Pairs therefore have to
 break out uncoupled inside the BGA (bounded by `max_uncoupled_length = 1.2 mm`) unless neck-down
-clearance applies (`270 + 2·65 = 400 µm ≤ 500 µm`).
+clearance applies (`270 + 2·75 = 420 µm ≤ 500 µm`).
 
 ## B. Coupled differential-pair ribbon A* (`router-engine`)
 

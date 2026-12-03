@@ -10,8 +10,8 @@ are core primitives, not add-ons. See [`CLAUDE.md`](CLAUDE.md) for the full arch
 | Milestone | Scope | State |
 |-----------|-------|-------|
 | 1 | Workspace, `i64` nm geometry, R*-tree index, DRC, synthetic BGA fixture, SVG renderer | **done** |
-| 2 | Specctra `.dsn` parser, `constraints.toml` loader, `.ses` round-trip | next |
-| 3 | BGA detector, power-via drop, ring/quadrant dog-bone fanout, MCMF escape | — |
+| 2 | Specctra `.dsn` parser, `constraints.toml` loader, `.ses` round-trip | **done** |
+| 3 | BGA detector, power-via drop, ring/quadrant dog-bone fanout, MCMF escape | next |
 | 4 | Coupled diff-pair ribbon router, PathFinder negotiated congestion | — |
 | 5 | Octilinear push-and-shove, ps-delay serpentine tuner | — |
 
@@ -20,7 +20,7 @@ are core primitives, not add-ons. See [`CLAUDE.md`](CLAUDE.md) for the full arch
 | Crate | Contents |
 |-------|----------|
 | `router-core` | `i64` nanometer units, exact geometry (`Shape = core ⊕ radius` for circles, capsules, ovals, (rounded) rects, polygons), transforms, per-layer `rstar` index, stackup with Dk_eff / ps-per-mm, layer-aware net classes, `slotmap` board arenas, parallel DRC, connectivity / ratsnest, synthetic fixtures. `#![forbid(unsafe_code)]`. |
-| `router-dsn` | Specctra DSN / SES and sidecar constraints (Milestone 2). |
+| `router-dsn` | `winnow` s-expression reader, Specctra `.dsn` → `Board` loader (exact decimal → nm, KiCad quirks, strict netlist checks with `line:col` errors), `.ses` writer / reader / importer (input resolution preserved, `library_out` via declarations, blind-via padstack synthesis), `constraints.toml` sidecar (`deny_unknown_fields`, layer-aware classes, glob net membership, pairs, match groups, BGA neck-down). |
 | `router-bga` | BGA topology and escape routing (Milestone 3). |
 | `router-engine` | Diff-pair, PathFinder, push-and-shove, length tuning (Milestones 4–5). |
 | `router-cli` | `oxide-route` binary (`clap`, `tracing` JSON logs) and the SVG board renderer. |
@@ -41,6 +41,14 @@ cargo run -p router-cli --release -- fixture bga --rows 20 --cols 20 --pitch-mm 
 cargo run -p router-cli --release -- fixture bga --window -7,-7,7,7 --layers F.Cu --color-by layer --pin-names
 # Machine-readable output: JSON log lines on stderr, run summary on stdout
 cargo run -p router-cli --release -- --log-format json --json fixture bga
+
+# Load a KiCad DSN with the high-speed sidecar, import a session, render, write a .ses
+cargo run -p router-cli --release -- load tests/fixtures/bga_ddr_fixture.dsn \
+    --constraints tests/fixtures/constraints.toml \
+    --import-ses tests/fixtures/bga_ddr_fixture_sample.ses \
+    --ses out/bga_ddr_fixture.ses --zoom U1,U2
+# Netlist problems are errors by default; --lenient downgrades them to warnings
+cargo run -p router-cli --release -- load tests/fixtures/quirks/netlist_short.dsn --lenient
 ```
 
 The SVGs use millimetres with y pointing up like the board. Each layer is its own `<g id="layer-…">`

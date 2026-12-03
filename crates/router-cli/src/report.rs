@@ -129,6 +129,12 @@ pub struct RunSummary {
     /// BGA ground truth, for BGA fixtures.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bga: Option<BgaSummary>,
+    /// Input files, for `load`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input: Option<InputSummary>,
+    /// Written session, when `--ses` was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ses: Option<SesSummary>,
     /// Files written.
     pub outputs: Vec<String>,
     /// Total wall time (ms).
@@ -145,8 +151,52 @@ impl RunSummary {
             drc,
             ratsnest,
             bga: None,
+            input: None,
+            ses: None,
             outputs: Vec::new(),
             elapsed_ms: 0.0,
         }
     }
+}
+
+/// What was read by `load`.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct InputSummary {
+    /// Design file.
+    pub dsn: String,
+    /// `(resolution …)` of the design (reused for `.ses` output).
+    pub resolution: String,
+    /// `(unit …)` of the design.
+    pub unit: String,
+    /// DSN parse / load warnings.
+    pub warnings: Vec<String>,
+    /// Constraints sidecar, when given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub constraints: Option<String>,
+    /// Warnings from applying the sidecar.
+    pub constraint_warnings: Vec<String>,
+    /// Net count per class after applying the sidecar.
+    pub class_members: BTreeMap<String, usize>,
+    /// Differential pairs inferred from net names.
+    pub inferred_pairs: usize,
+    /// Session imported with `--import-ses`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub imported_ses: Option<String>,
+}
+
+/// A written `.ses` file.
+#[derive(Clone, Debug, Serialize)]
+pub struct SesSummary {
+    /// Path.
+    pub path: String,
+    /// Wire polylines.
+    pub wires: usize,
+    /// Track segments in them.
+    pub segments: usize,
+    /// Vias.
+    pub vias: usize,
+    /// Padstacks declared in `library_out`.
+    pub declared_padstacks: Vec<String>,
+    /// Coordinates rounded onto the resolution grid.
+    pub off_grid: usize,
 }

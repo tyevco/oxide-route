@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use tracing::{info, warn};
 
-use router_cli::report::{BgaSummary, DrcSummary, RatsnestSummary, RunSummary};
+use router_cli::report::{BgaSummary, DrcSummary, InputSummary, RatsnestSummary, RunSummary, SesSummary};
 use router_cli::svg::{self, PadColoring, SvgOptions};
 use router_core::connectivity::ratsnest;
 use router_core::fixtures::{self, BgaFixtureSpec};
@@ -17,6 +17,7 @@ use router_core::geom::{Point, Rect};
 use router_core::layer::LayerSet;
 use router_core::units::{MM, mm};
 use router_core::{Board, drc};
+use router_dsn::{ApplyOptions, Constraints, LoadOptions, SesOptions};
 
 #[derive(Parser, Debug)]
 #[command(name = "oxide-route", version, about = "BGA-first, high-speed PCB autorouter (headless)")]
@@ -47,6 +48,35 @@ enum Command {
         #[command(subcommand)]
         kind: FixtureKind,
     },
+    /// Load a Specctra `.dsn` (plus an optional `constraints.toml`), run DRC, render SVG
+    /// and optionally write the routing as a `.ses` session.
+    Load(LoadArgs),
+}
+
+#[derive(Args, Debug)]
+struct LoadArgs {
+    /// Specctra design file.
+    dsn: PathBuf,
+    /// Sidecar `constraints.toml` with layer-aware rules, stackup, pairs and match groups.
+    #[arg(long)]
+    constraints: Option<PathBuf>,
+    /// Downgrade netlist errors (a pad in two nets, unknown pins) to warnings.
+    #[arg(long)]
+    lenient: bool,
+    /// Import routing from a `.ses` session before analysis.
+    #[arg(long)]
+    import_ses: Option<PathBuf>,
+    /// Write the board's routing as a `.ses` session.
+    #[arg(long)]
+    ses: Option<PathBuf>,
+    /// Do not infer differential pairs from net names (`_P`/`_N`, `+`/`-`, …).
+    #[arg(long)]
+    no_infer_pairs: bool,
+    /// Also render a zoomed view of these components (`<name>_<REFDES>.svg`).
+    #[arg(long, value_delimiter = ',')]
+    zoom: Vec<String>,
+    #[command(flatten)]
+    render: RenderArgs,
 }
 
 #[derive(Subcommand, Debug)]
@@ -243,8 +273,111 @@ fn analyze_and_render(
     Ok(summary)
 }
 
+fn load(a: &LoadArgs) -> Result<RunSummary> {
+    let t = Instant::now();
+    let opts = LoadOptions { lenient: a.lenient };
+    let mut lb = router_dsn::read_dsn_file(&a.dsn, &opts).with_context(|| format!("loading {}", a.dsn.display()))?;
+    info!(
+        phase = "dsn",
+        file = %a.dsn.display(),
+        resolution = %lb.context.resolution,
+        unit = %lb.context.unit,
+        warnings = lb.warnings.len(),
+        elapsed_ms = t.elapsed().as_secs_f64() * 1e3,
+        "design loaded"
+    );
+    for w in lb.warnings.iter().take(50) {
+        warn!(phase = "dsn", "{w}");
+    }
+    let mut input = InputSummary {
+        dsn: a.dsn.display().to_string(),
+        resolution: lb.context.resolution.to_string(),
+        unit: lb.context.unit.to_string(),
+        warnings: lb.warnings.iter().map(ToString::to_string).collect(),
+        ..InputSummary::default()
+    };
+    if let Some(path) = &a.constraints {
+        let c = Constraints::from_file(path)?;
+        let applied = c.apply(&mut lb.board);
+        info!(
+            phase = "constraints",
+            file = %path.display(),
+            classes = applied.class_members.len(),
+            pairs = lb.board.diff_pairs().count(),
+            match_groups = lb.board.match_groups.len(),
+            warnings = applied.warnings.len(),
+            "constraints applied"
+        );
+        for w in &applied.warnings {
+            warn!(phase = "constraints", "{w}");
+        }
+        input.constraints = Some(path.display().to_string());
+        input.constraint_warnings = applied.warnings.iter().map(ToString::to_string).collect();
+        input.class_members = applied.class_members;
+    }
+    if !a.no_infer_pairs {
+        input.inferred_pairs = lb.board.infer_diff_pairs().len();
+    }
+    if let Some(path) = &a.import_ses {
+        let session = router_dsn::read_ses_file(path).with_context(|| format!("reading {}", path.display()))?;
+        let stats = router_dsn::apply_session(
+            &mut lb.board,
+            &session,
+            &ApplyOptions { lenient: a.lenient, ..ApplyOptions::default() },
+        )
+        .with_context(|| format!("applying {}", path.display()))?;
+        info!(phase = "ses", file = %path.display(), tracks = stats.tracks, vias = stats.vias, "session imported");
+        for w in &stats.warnings {
+            warn!(phase = "ses", "{w}");
+        }
+        input.imported_ses = Some(path.display().to_string());
+    }
+
+    let mut windows = Vec::new();
+    for refdes in &a.zoom {
+        let cid = lb.board.component_by_refdes(refdes).with_context(|| format!("--zoom: no component {refdes:?}"))?;
+        let c = lb.board.component(cid);
+        let bbox = c
+            .courtyard
+            .as_ref()
+            .map(|p| p.bbox())
+            .unwrap_or_else(|| Rect::from_center(c.placement.position, 5 * MM, 5 * MM));
+        windows.push((refdes.as_str(), bbox.inflate(MM / 2)));
+    }
+    let mut summary = analyze_and_render("load", &lb.board, &a.render, &windows)?;
+    if let Some(path) = &a.ses {
+        let out = router_dsn::write_ses(&lb.board, &lb.context, &SesOptions::default());
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
+        std::fs::write(path, &out.text).with_context(|| format!("writing {}", path.display()))?;
+        info!(
+            phase = "ses",
+            file = %path.display(),
+            wires = out.wires,
+            vias = out.vias,
+            padstacks = out.declared_padstacks.len(),
+            off_grid = out.off_grid,
+            "session written"
+        );
+        summary.outputs.push(path.display().to_string());
+        summary.ses = Some(SesSummary {
+            path: path.display().to_string(),
+            wires: out.wires,
+            segments: out.segments,
+            vias: out.vias,
+            declared_padstacks: out.declared_padstacks,
+            off_grid: out.off_grid,
+        });
+    }
+    summary.input = Some(input);
+    summary.elapsed_ms = t.elapsed().as_secs_f64() * 1e3;
+    Ok(summary)
+}
+
 fn run(cli: &Cli) -> Result<RunSummary> {
     match &cli.command {
+        Command::Load(a) => load(a),
         Command::Fixture { kind } => match kind {
             FixtureKind::Bga(a) => {
                 if a.rows < 6 || a.cols < 6 || a.center_depop + 6 > a.rows.min(a.cols) {
@@ -283,16 +416,29 @@ fn run(cli: &Cli) -> Result<RunSummary> {
     }
 }
 
-fn main() -> Result<()> {
+fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
     init_logging(&cli);
-    let summary = run(&cli)?;
-    if cli.json {
-        println!("{}", serde_json::to_string_pretty(&summary)?);
-    } else {
-        for o in &summary.outputs {
-            info!("output: {o}");
+    let result = run(&cli).and_then(|summary| {
+        if cli.json {
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+        } else {
+            for o in &summary.outputs {
+                info!("output: {o}");
+            }
+        }
+        Ok(())
+    });
+    match result {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            // `{:#}` prints the context chain on one line, without a backtrace.
+            if cli.log_format == LogFormat::Json {
+                tracing::error!("{e:#}");
+            } else {
+                eprintln!("error: {e:#}");
+            }
+            std::process::ExitCode::FAILURE
         }
     }
-    Ok(())
 }

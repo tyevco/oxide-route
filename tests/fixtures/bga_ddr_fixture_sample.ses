@@ -1,0 +1,98 @@
+(session bga_ddr_fixture.ses
+  (base_design bga_ddr_fixture.dsn)
+  (placement
+    (resolution um 10)
+    (component "BGA256_0.8mm"
+      (place U1 150000 -250000 front 0)
+    )
+    (component "DDR4_X16_FBGA96"
+      (place U2 420000 -250000 front 0)
+    )
+  )
+  (was_is
+  )
+  (routes
+    (resolution um 10)
+    (parser
+      (host_cad "KiCad's Pcbnew")
+      (host_version "8.0.0")
+    )
+    (library_out
+      (padstack "Via[0-5]_300:150_um"
+        (shape
+          (circle F.Cu 3000 0 0)
+        )
+        (shape
+          (circle In1.Cu 3000 0 0)
+        )
+        (shape
+          (circle In2.Cu 3000 0 0)
+        )
+        (shape
+          (circle In3.Cu 3000 0 0)
+        )
+        (shape
+          (circle In4.Cu 3000 0 0)
+        )
+        (shape
+          (circle B.Cu 3000 0 0)
+        )
+        (attach off)
+      )
+    )
+    (network_out
+      (net DDR_DQ0
+        (wire
+          (path F.Cu 1350
+            194000 -230000
+            198000 -226000
+          )
+        )
+        (via "Via[0-5]_300:150_um" 198000 -226000
+        )
+        (wire
+          (path In2.Cu 950
+            198000 -226000
+            360000 -226000
+          )
+        )
+        (via "Via[0-5]_300:150_um" 360000 -226000
+        )
+        (wire
+          (path F.Cu 1350
+            360000 -226000
+            368000 -234000
+            388000 -234000
+          )
+        )
+      )
+      (net DDR_DQ1
+        (wire
+          (path F.Cu 1350
+            202000 -230000
+            206000 -234000
+          )
+        )
+        (via "Via[0-5]_300:150_um" 206000 -234000
+        )
+        (wire
+          (path In3.Cu 950
+            206000 -234000
+            350000 -234000
+            366000 -250000
+            388000 -250000
+            392000 -254000
+          )
+        )
+        (via "Via[0-5]_300:150_um" 392000 -254000
+        )
+        (wire
+          (path F.Cu 1350
+            392000 -254000
+            396000 -250000
+          )
+        )
+      )
+    )
+  )
+)

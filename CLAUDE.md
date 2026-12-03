@@ -77,6 +77,11 @@ cargo fmt --all
 # Visual check of the synthetic BGA/DDR fixture (writes SVGs into out/):
 cargo run -p router-cli --release -- fixture bga --out-dir out
 cargo run -p router-cli --release -- fixture primitives --out-dir out
+# Load a DSN + sidecar, import a session, render and write a .ses (strict; add --lenient to
+# downgrade netlist errors to warnings):
+cargo run -p router-cli --release -- load tests/fixtures/bga_ddr_fixture.dsn \
+    --constraints tests/fixtures/constraints.toml --import-ses tests/fixtures/bga_ddr_fixture_sample.ses \
+    --ses out/bga_ddr_fixture.ses --zoom U1,U2 --out-dir out
 ```
 
 ### Modelling invariants (do not break)
@@ -92,11 +97,21 @@ cargo run -p router-cli --release -- fixture primitives --out-dir out
 - Design rules are looked up per `(NetClass, LayerId)` via `NetClass::rule(layer)`; never cache a
   single width per net.
 - Routing code may only move items whose `FixedState` is `Unfixed`.
+- DSN/SES numbers are converted with exact rational arithmetic (`router_dsn::units`), never
+  `f64`. `.ses` output must use the input DSN's `(resolution …)` (`DsnContext`) and declare
+  every via padstack it references in `(library_out …)`.
+- The DSN loader is strict by default: netlist shorts, unknown pins and duplicate nets are
+  errors with `line:col`. Only `LoadOptions { lenient: true }` turns them into warnings.
+- `constraints.toml` is parsed with `deny_unknown_fields`; applying it never fails (unknown
+  nets/layers become warnings).
 
 ### Fixtures
-- `tests/fixtures/bga_ddr_fixture.dsn` — hand-written KiCad-style DSN (Milestone 2 integration
-  input). See `tests/fixtures/README.md` for known quirks in it.
+- `tests/fixtures/bga_ddr_fixture.dsn` — hand-written KiCad-style DSN (240-ball BGA + partial
+  DDR4 DRAM); loads strictly and is DRC-clean. See `tests/fixtures/README.md`.
 - `tests/fixtures/constraints.toml` — sidecar high-speed constraints for the DDR fixture.
+- `tests/fixtures/bga_ddr_fixture_sample.ses` — FreeRouting-style session routing DQ0/DQ1.
+- `tests/fixtures/quirks/*.dsn` — negative fixtures (netlist short, misplaced ball, sparse BGA)
+  preserving the original fixture's defects.
 - `router_core::fixtures::bga_ddr_board()` — synthetic 16×16 0.8 mm BGA + DDR4 DRAM + headers,
   built in code (deterministic) for Milestone 1/3/4 testing.
 - `docs/algorithms.md` — solver blueprints (MCMF escape, coupled diff-pair A*).
