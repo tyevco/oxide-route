@@ -72,6 +72,10 @@ does the routing.
 
 ## Known gaps, ranked
 
+The long-term KiCad plan (a lossless project parser: `.kicad_pcb`, `.kicad_pro`,
+`.kicad_dru` custom rules, `.kicad_sch`, library tables, in a `router-kicad` crate) is
+tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
+
 1. **Differential pairs cannot change layers.** The coupled ribbon search runs on one layer
    from breakout to breakout. When a pair must drop through vias (card-edge fingers to an
    inner layer on the KVM boards), every layer's ribbon fails and the pair routes
