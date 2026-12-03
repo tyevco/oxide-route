@@ -135,3 +135,37 @@ fn strip_routing_drops_tracks_and_vias() {
     assert_eq!((kb.board.tracks().count(), kb.board.vias().count()), (0, 0));
     assert_eq!((kb.original_tracks, kb.original_vias), (2, 1));
 }
+
+#[test]
+fn written_board_reads_back_identically() {
+    use router_dsn::write_kicad;
+    for name in ["mini.kicad_pcb", "mini_v9.kicad_pcb"] {
+        let path = fixture(name);
+        let src = std::fs::read_to_string(&path).unwrap();
+        let kb = load(name);
+        let w = write_kicad(&kb.board, &kb.context, &src).unwrap();
+        assert_eq!(w.replaced, kb.original_tracks + kb.original_vias);
+        assert_eq!((w.segments, w.vias), (kb.board.tracks().count(), kb.board.vias().count()));
+        // Everything but the routing is untouched; the routing is in the file's net syntax.
+        assert!(w.text.contains("(footprint \"Resistor_SMD:R_0402\""));
+        if name.contains("v9") {
+            assert!(w.text.contains("(net 1)") && !w.text.contains("(net \"SIG\")\n\t\t(uuid"));
+        } else {
+            assert!(w.text.contains("(net \"SIG\")"));
+        }
+        let back = router_dsn::read_kicad(
+            &w.text,
+            Some(&std::fs::read_to_string(path.with_extension("kicad_pro")).unwrap()),
+            &KicadOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(back.board.stats(), kb.board.stats(), "{name}");
+        let pos = |b: &router_core::Board| {
+            let mut v: Vec<_> = b.tracks().map(|(_, t)| (t.seg.a, t.seg.b, t.width, t.layer, t.fixed)).collect();
+            v.sort_by_key(|x| (x.0.x, x.0.y, x.1.x, x.1.y));
+            v
+        };
+        assert_eq!(pos(&back.board), pos(&kb.board), "geometry, widths, layers and locks survive");
+        assert!(drc::check(&back.board).is_clean());
+    }
+}

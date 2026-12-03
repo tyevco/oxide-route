@@ -417,6 +417,10 @@ pub(crate) fn route_pair(env: &Env<'_>, pj: &PairJob) -> Result<PairRoute, Strin
     let mut layers: Vec<LayerId> = env.layers.clone();
     layers.sort_by_key(|l| (!both.contains(*l), l.0));
     let mut reasons = Vec::new();
+    if !env.ribbons {
+        layers.clear();
+        reasons.push("coupled routing failed in an earlier pass".to_owned());
+    }
     for l in layers {
         match ribbon_on(env, pj, l) {
             Ok(r) => return Ok(r),

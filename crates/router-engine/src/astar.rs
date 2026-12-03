@@ -129,6 +129,10 @@ pub(crate) struct Env<'a> {
     /// Heading the route arrives with at a start point lying on a lattice node, so the first
     /// move turns by at most 90° from it (a detour leg continuing the previous one).
     pub start_dir: Option<usize>,
+    /// Pin-entry neck-down zones (centre, radius, width): see `access::pin_necks`.
+    pub pin_necks: Vec<(Point, Coord, Coord)>,
+    /// Whether pair jobs try coupled ribbons (false: straight to the uncoupled fallback).
+    pub ribbons: bool,
 }
 
 impl<'a> Env<'a> {
@@ -172,6 +176,8 @@ impl<'a> Env<'a> {
             avoid: Vec::new(),
             avoid_gap: 0,
             start_dir: None,
+            pin_necks: Vec::new(),
+            ribbons: true,
         }
     }
 
@@ -193,6 +199,8 @@ impl<'a> Env<'a> {
             avoid: self.avoid.clone(),
             avoid_gap: self.avoid_gap,
             start_dir: self.start_dir,
+            pin_necks: self.pin_necks.clone(),
+            ribbons: self.ribbons,
         }
     }
 
@@ -229,6 +237,9 @@ impl<'a> Env<'a> {
         let rules = &self.board.rules;
         let lim = rules.limits;
         let class = rules.class(self.board.net(net).class).rule(layer).trace_width.max(lim.min_trace_width);
+        let near = |p: Point, c: Point, r: Coord| (p - c).norm2() <= r as i128 * r as i128;
+        let pin = self.pin_necks.iter().filter(|&&(c, r, _)| near(a, c, r) && near(b, c, r)).map(|n| n.2).min();
+        let class = pin.map_or(class, |w| w.min(class));
         match rules.neckdown {
             Some(nd) if self.in_neck(a) && self.in_neck(b) => nd.trace_width.max(lim.min_trace_width).min(class),
             _ => class,

@@ -1062,3 +1062,115 @@ pub(crate) fn convex_hull(pts: &[Point]) -> Vec<Point> {
     lower.extend(upper);
     lower
 }
+
+/// Result of [`write_kicad`].
+#[derive(Clone, Debug)]
+pub struct KicadWrite {
+    /// The new board file.
+    pub text: String,
+    /// Track segments written.
+    pub segments: usize,
+    /// Vias written.
+    pub vias: usize,
+    /// Routing items of the source file that were replaced.
+    pub replaced: usize,
+}
+
+/// Writes `board`'s routing into a copy of the KiCad source it was read from: every
+/// top-level `segment`, `arc` and `via` of `src` is replaced by the board's tracks and vias
+/// (in the file's own net syntax); everything else is kept byte for byte. Imported arcs come
+/// back as the segments they were approximated by. Zones keep their old fill: refill them in
+/// KiCad (`B`) after opening.
+pub fn write_kicad(board: &Board, ctx: &KicadContext, src: &str) -> Result<KicadWrite, DsnError> {
+    let root = sexpr::parse(src)?;
+    // Spans of the routing to drop (with the indentation before them).
+    let mut cut: Vec<(usize, usize)> = root
+        .lists()
+        .filter(|l| matches!(l.head(), "segment" | "arc" | "via"))
+        .map(|l| {
+            let start = src[..l.span.start].rfind(|c: char| !c.is_whitespace()).map_or(0, |i| i + 1);
+            (start, l.span.end)
+        })
+        .collect();
+    cut.sort_unstable();
+    let replaced = cut.len();
+    let end = root.span.end - 1; // the root's closing parenthesis
+    let mut out = String::with_capacity(src.len());
+    let mut at = 0;
+    for (s, e) in cut {
+        out.push_str(&src[at..s]);
+        at = e;
+    }
+    out.push_str(&src[at..end]);
+    while out.ends_with(char::is_whitespace) {
+        out.pop();
+    }
+    let mm = |v: Coord| {
+        let s = format!("{:.6}", v as f64 / MM as f64);
+        let s = s.trim_end_matches('0').trim_end_matches('.');
+        if s == "-0" { "0".to_owned() } else { s.to_owned() }
+    };
+    let pt = |p: Point| format!("{} {}", mm(p.x), mm(-p.y));
+    let net = |id: NetId| {
+        let name = &board.net(id).name;
+        match ctx.net_codes.get(name) {
+            Some(code) => format!("(net {code})"),
+            None => format!("(net \"{}\")", name.replace('"', "\\\"")),
+        }
+    };
+    let layer_name = |l: LayerId| ctx.layer_names.get(l.idx()).cloned().unwrap_or_else(|| "F.Cu".into());
+    let mut serial = 0u64;
+    let mut uuid = || {
+        serial += 1;
+        // Deterministic, unique per file: "0e000000-…" namespace plus a counter.
+        format!("0e000000-0000-4000-8000-{serial:012x}")
+    };
+    let locked = |f: FixedState| if f == FixedState::Unfixed { "" } else { "\n\t\t(locked yes)" };
+    let mut segments = 0;
+    let mut tracks: Vec<_> = board.tracks().map(|(_, t)| t.clone()).collect();
+    tracks.sort_by_key(|t| (board.net(t.net).name.clone(), t.layer.0, t.seg.a.x, t.seg.a.y, t.seg.b.x, t.seg.b.y));
+    for t in &tracks {
+        segments += 1;
+        out.push_str(&format!(
+            "\n\t(segment\n\t\t(start {})\n\t\t(end {})\n\t\t(width {})\n\t\t(layer \"{}\"){}\n\t\t{}\n\t\t(uuid \"{}\")\n\t)",
+            pt(t.seg.a),
+            pt(t.seg.b),
+            mm(t.width),
+            layer_name(t.layer),
+            locked(t.fixed),
+            net(t.net),
+            uuid()
+        ));
+    }
+    let n_layers = board.stackup().len();
+    let mut vias = 0;
+    let mut list: Vec<_> = board.vias().map(|(_, v)| v.clone()).collect();
+    list.sort_by_key(|v| (board.net(v.net).name.clone(), v.position.x, v.position.y));
+    for v in &list {
+        vias += 1;
+        let span: Vec<LayerId> = v.layers.iter().collect();
+        let (Some(&lo), Some(&hi)) = (span.first(), span.last()) else { continue };
+        let kind = if lo.idx() == 0 && hi.idx() + 1 == n_layers {
+            ""
+        } else if hi.idx() == lo.idx() + 1 {
+            " micro"
+        } else {
+            " blind"
+        };
+        let size = v.shapes.iter().map(|(_, s)| s.bbox().width()).max().unwrap_or(0);
+        let drill = v.drill.or(board.padstack(v.padstack).drill).unwrap_or(size / 2);
+        out.push_str(&format!(
+            "\n\t(via{kind}\n\t\t(at {})\n\t\t(size {})\n\t\t(drill {})\n\t\t(layers \"{}\" \"{}\"){}\n\t\t{}\n\t\t(uuid \"{}\")\n\t)",
+            pt(v.position),
+            mm(size),
+            mm(drill),
+            layer_name(lo),
+            layer_name(hi),
+            locked(v.fixed),
+            net(v.net),
+            uuid()
+        ));
+    }
+    out.push_str("\n)\n");
+    Ok(KicadWrite { text: out, segments, vias, replaced })
+}

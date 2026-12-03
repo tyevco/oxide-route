@@ -148,6 +148,9 @@ pub struct RunSummary {
     /// Length matching, when `--tune` was given.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tune: Option<TuneSummary>,
+    /// Routed KiCad board, when `--kicad-out` was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kicad: Option<KicadSummary>,
     /// Files written.
     pub outputs: Vec<String>,
     /// Total wall time (ms).
@@ -170,6 +173,7 @@ impl RunSummary {
             route: None,
             optimize: None,
             tune: None,
+            kicad: None,
             outputs: Vec::new(),
             elapsed_ms: 0.0,
         }
@@ -530,4 +534,17 @@ impl TuneSummary {
             elapsed_ms,
         }
     }
+}
+
+/// A routed KiCad board written with `--kicad-out`.
+#[derive(Clone, Debug, Serialize)]
+pub struct KicadSummary {
+    /// Output path.
+    pub path: String,
+    /// Track segments written.
+    pub segments: usize,
+    /// Vias written.
+    pub vias: usize,
+    /// Routing items of the input that were replaced.
+    pub replaced: usize,
 }

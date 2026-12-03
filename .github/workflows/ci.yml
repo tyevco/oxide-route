@@ -44,6 +44,11 @@ jobs:
           cargo run -p router-cli --release -- load tests/fixtures/bga_ddr_fixture.dsn \
             --constraints tests/fixtures/constraints.toml --fanout --route --optimize --tune \
             --name bga_ddr_fixture_tuned --ses out/bga_ddr_fixture_tuned.ses --out-dir out
+      - name: KiCad board round trip
+        run: |
+          cargo run -p router-cli --release -- load tests/fixtures/kicad/mini.kicad_pcb \
+            --strip-routing --route --optimize --kicad-out out/mini_routed.kicad_pcb \
+            --name kicad_mini_routed --out-dir out
       - name: Whole-board routing benchmark
         run: cargo test --release -p router-engine --test fixture -- --ignored
       - uses: actions/upload-artifact@v4
@@ -52,3 +57,4 @@ jobs:
           path: |
             out/*.svg
             out/*.ses
+            out/*.kicad_pcb

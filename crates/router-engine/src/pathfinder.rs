@@ -337,6 +337,8 @@ pub(crate) struct Negotiation<'b> {
     /// their group's target, during the delay stage): conflicts are resolved by moving the
     /// other side.
     pub frozen: Vec<bool>,
+    /// Pair jobs that fell back to uncoupled routing (ribbons are not retried).
+    pub uncoupled: Vec<bool>,
 }
 
 const MAX_BOOST: usize = 16;
@@ -384,7 +386,14 @@ impl Negotiation<'_> {
                     if matches!(self.jobs[k], Job::Pair(_)) {
                         tn.pf_scale = PAIR_PRIORITY;
                     }
-                    let env = Env::new(board, &self.grid, &self.soft, &self.cong, tn);
+                    let mut env = Env::new(board, &self.grid, &self.soft, &self.cong, tn);
+                    if let Job::Single(c) = &self.jobs[k] {
+                        let ends: Vec<&crate::access::Access> = c.src.iter().chain(&c.dst).collect();
+                        env.pin_necks = crate::access::pin_necks(board, c.net, &ends);
+                    }
+                    // A pair that already fell back to uncoupled routing does not retry the
+                    // (single-layer) ribbon search every pass.
+                    env.ribbons = !self.uncoupled[k];
                     match &self.jobs[k] {
                         Job::Single(c) => {
                             let (from, to) = if self.reverse[k] { (&c.dst, &c.src) } else { (&c.src, &c.dst) };
@@ -397,6 +406,9 @@ impl Negotiation<'_> {
                 };
                 if self.goals[k].is_some() {
                     self.shapes[k] = shape;
+                }
+                if let Ok(JobRoute::Pair(pr)) = &result {
+                    self.uncoupled[k] |= !pr.coupled;
                 }
                 match result {
                     Ok(r) => {
@@ -510,6 +522,7 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         goals: vec![None; jobs.len()],
         shapes: vec![None; jobs.len()],
         frozen: vec![false; jobs.len()],
+        uncoupled: vec![false; jobs.len()],
     };
     report.converged = neg.run((0..jobs.len()).collect(), opts.max_iterations.max(1), opts, &mut report);
 

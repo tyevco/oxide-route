@@ -95,6 +95,11 @@ cargo run -p router-cli --release -- fixture bga --fanout --route --optimize --t
     --tune-groups DDR_BYTE_LANE_0 --out-dir out
 # Whole-board routing benchmark (slow in debug):
 cargo test --release -p router-engine --test fixture -- --ignored
+# KiCad boards: load, route from scratch, write a routed .kicad_pcb:
+cargo run -p router-cli --release -- load board.kicad_pcb --strip-routing --route --optimize \
+    --kicad-out out/board_routed.kicad_pcb --out-dir out
+# Reader check on real KiCad boards outside the repo (connected + DRC-clean as designed):
+OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kicad_external -- --ignored --nocapture
 ```
 
 ### Modelling invariants (do not break)
@@ -136,6 +141,15 @@ cargo test --release -p router-engine --test fixture -- --ignored
 - Meanders keep ≥ `meander_gap_multiplier` widths between parallel legs, never enter
   neck-down courtyards, and a shove made for a meander may not push another group member
   past `target + tolerance/2`.
+- Front ends (DSN, KiCad) only build a `Board`; stages and back ends never depend on the
+  source format. KiCad input: y negated, copper layers in physical order, `power` layers
+  are planes, pad angles absolute, class widths are defaults (`class_width_is_minimum =
+  false`), holed rule areas hugging the edge become edge clearance.
+- Zones are copper areas (connectivity, never obstacles); plane layers are whole-board
+  areas. Nets with areas are routed: islands not touching an area connect to it (via drop
+  on plane layers). Pads linked inside a part (`Board::link_pads`) need no copper.
+- See `docs/architecture.md` for the layering and the ranked list of known gaps; update it
+  when one closes.
 - Delay detours (`router_engine::elongate`) only lengthen single-ended members that are
   short of their group's target, never past `target − tolerance/10`; members that set or
   meet a target stay frozen during the delay stage, so targets never move. Candidate delays
@@ -150,5 +164,9 @@ cargo test --release -p router-engine --test fixture -- --ignored
   preserving the original fixture's defects.
 - `router_core::fixtures::bga_ddr_board()` — synthetic 16×16 0.8 mm BGA + DDR4 DRAM + headers,
   built in code (deterministic) for Milestone 1/3/4 testing.
+- `tests/fixtures/kicad/mini.kicad_pcb` (+ `mini_v9`, `.kicad_pro`) — hand-written KiCad 10 /
+  KiCad 9 board covering rotations, every pad kind, holes, zones, rule areas, arcs, vias,
+  jumper pad groups and net classes.
+- `docs/architecture.md` — layering, generality concepts, real-board scorecard, known gaps.
 - `docs/algorithms.md` — solver blueprints (MCMF escape, coupled diff-pair A*, delay model,
   push-and-shove, serpentine tuner, delay-aware detours).

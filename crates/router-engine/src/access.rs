@@ -25,12 +25,37 @@ pub(crate) struct Access {
     pub escape: bool,
     /// A zone / plane fill target; `point` is then only a representative point.
     pub area: Option<Arc<AreaTarget>>,
+    /// For a pad: its smaller dimension (tracks may neck down to it near the pin).
+    pub pad_width: Option<Coord>,
 }
 
 impl Access {
     pub fn at(point: Point, layers: LayerSet, escape: bool) -> Self {
-        Access { point, layers, escape, area: None }
+        Access { point, layers, escape, area: None, pad_width: None }
     }
+}
+
+/// Pin-entry neck-down zones for a connection's pads: where a pad is narrower than the
+/// net's class width, tracks within a short radius of it use the pad width (never below
+/// the fabrication minimum). Only for rule sets whose class widths are defaults rather than
+/// enforced minimums (KiCad semantics); impedance-controlled designs keep full width.
+pub(crate) fn pin_necks(board: &Board, net: NetId, accesses: &[&Access]) -> Vec<(Point, Coord, Coord)> {
+    let rules = &board.rules;
+    if rules.class_width_is_minimum {
+        return Vec::new();
+    }
+    let class = rules.class(board.net(net).class);
+    let widest = board.stackup().ids().map(|l| class.rule(l).trace_width).max().unwrap_or(0);
+    accesses
+        .iter()
+        .filter_map(|a| {
+            let pw = a.pad_width?;
+            (pw < widest).then(|| {
+                let w = pw.max(rules.limits.min_trace_width);
+                (a.point, (2 * pw + 300_000).min(1_500_000), w)
+            })
+        })
+        .collect()
 }
 
 /// A copper area a route may end in: on a routable layer by reaching any lattice node
@@ -98,7 +123,9 @@ pub(crate) fn island_access(board: &Board, items: &[ItemRef]) -> Vec<Access> {
         match it {
             ItemRef::Pad(id) => {
                 let p = board.pad(id);
-                out.push(Access::at(p.position, p.layers, false));
+                let mut a = Access::at(p.position, p.layers, false);
+                a.pad_width = p.shapes.iter().map(|(_, s)| s.bbox().width().min(s.bbox().height())).min();
+                out.push(a);
             }
             ItemRef::Via(id) => {
                 let v = board.via(id);
@@ -145,6 +172,7 @@ fn access_of(board: &Board, island: &Island) -> Vec<Access> {
             point: a.outline.bbox().center(),
             layers: LayerSet::single(a.layer),
             escape: false,
+            pad_width: None,
             area: Some(Arc::new(AreaTarget {
                 layer: a.layer,
                 outline: a.outline.clone(),

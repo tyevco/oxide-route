@@ -67,6 +67,10 @@ struct LoadArgs {
     /// Remove existing unlocked tracks and vias before anything else (route from scratch).
     #[arg(long)]
     strip_routing: bool,
+    /// Write the routed board as a KiCad `.kicad_pcb` (a copy of the input with its tracks
+    /// and vias replaced by the board's; refill zones in KiCad after opening).
+    #[arg(long)]
+    kicad_out: Option<PathBuf>,
     /// Sidecar `constraints.toml` with layer-aware rules, stackup, pairs and match groups.
     #[arg(long)]
     constraints: Option<PathBuf>,
@@ -622,7 +626,10 @@ fn run_post(
 
 /// Reads a `.kicad_pcb` (with its `.kicad_pro`) into the same shape as a loaded DSN. The
 /// synthetic DSN context uses KiCad's own export resolution (`um 10`).
-fn read_kicad_as_loaded(path: &std::path::Path, strip: bool) -> Result<router_dsn::LoadedBoard> {
+fn read_kicad_as_loaded(
+    path: &std::path::Path,
+    strip: bool,
+) -> Result<(router_dsn::LoadedBoard, router_dsn::KicadContext)> {
     let kb = router_dsn::read_kicad_file(path, &router_dsn::KicadOptions { strip_routing: strip })
         .with_context(|| format!("loading {}", path.display()))?;
     info!(
@@ -633,7 +640,7 @@ fn read_kicad_as_loaded(path: &std::path::Path, strip: bool) -> Result<router_ds
         stripped = strip,
         "KiCad board read"
     );
-    Ok(router_dsn::LoadedBoard {
+    let loaded = router_dsn::LoadedBoard {
         board: kb.board,
         context: router_dsn::DsnContext {
             design_name: path.file_stem().map_or_else(|| "board".into(), |s| s.to_string_lossy().into_owned()),
@@ -642,18 +649,25 @@ fn read_kicad_as_loaded(path: &std::path::Path, strip: bool) -> Result<router_ds
             parser: Default::default(),
         },
         warnings: kb.warnings,
-    })
+    };
+    Ok((loaded, kb.context))
 }
 
 fn load(a: &LoadArgs) -> Result<RunSummary> {
     let t = Instant::now();
     let opts = LoadOptions { lenient: a.lenient };
     let kicad = a.dsn.extension().is_some_and(|e| e == "kicad_pcb");
+    let mut kicad_ctx = None;
     let mut lb = if kicad {
-        read_kicad_as_loaded(&a.dsn, a.strip_routing)?
+        let (lb, ctx) = read_kicad_as_loaded(&a.dsn, a.strip_routing)?;
+        kicad_ctx = Some(ctx);
+        lb
     } else {
         router_dsn::read_dsn_file(&a.dsn, &opts).with_context(|| format!("loading {}", a.dsn.display()))?
     };
+    if a.kicad_out.is_some() && !kicad {
+        bail!("--kicad-out needs a .kicad_pcb input");
+    }
     if a.strip_routing && !kicad {
         let tracks: Vec<_> =
             lb.board.tracks().filter(|(_, t)| t.fixed == router_core::FixedState::Unfixed).map(|(id, _)| id).collect();
@@ -773,6 +787,29 @@ fn load(a: &LoadArgs) -> Result<RunSummary> {
             vias: out.vias,
             declared_padstacks: out.declared_padstacks,
             off_grid: out.off_grid,
+        });
+    }
+    if let (Some(out), Some(ctx)) = (&a.kicad_out, &kicad_ctx) {
+        let src = std::fs::read_to_string(&a.dsn).with_context(|| format!("reading {}", a.dsn.display()))?;
+        let w = router_dsn::write_kicad(&lb.board, ctx, &src)?;
+        if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
+        std::fs::write(out, &w.text).with_context(|| format!("writing {}", out.display()))?;
+        info!(
+            phase = "kicad",
+            file = %out.display(),
+            segments = w.segments,
+            vias = w.vias,
+            replaced = w.replaced,
+            "routed KiCad board written"
+        );
+        summary.outputs.push(out.display().to_string());
+        summary.kicad = Some(router_cli::report::KicadSummary {
+            path: out.display().to_string(),
+            segments: w.segments,
+            vias: w.vias,
+            replaced: w.replaced,
         });
     }
     summary.input = Some(input);
