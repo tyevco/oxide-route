@@ -313,6 +313,25 @@ pub fn render(board: &Board, opts: &SvgOptions) -> String {
         points_attr(board.outline().points())
     );
 
+    // Copper zones (pours / plane areas): faint fill and dashed outline in the layer colour,
+    // under everything else.
+    let _ = writeln!(s, r#"<g id="zones">"#);
+    for (_, z) in board.zones() {
+        if !visible.contains(z.layer) {
+            continue;
+        }
+        let color = layer_color(board, z.layer);
+        let _ = writeln!(
+            s,
+            r#"<polygon points="{}" fill="{color}" fill-opacity="0.12" stroke="{color}" stroke-opacity="0.7" stroke-width="1" stroke-dasharray="6 3" vector-effect="non-scaling-stroke"><title>zone {} ({}) on {}</title></polygon>"#,
+            points_attr(z.outline.points()),
+            esc(z.name.as_deref().unwrap_or("")),
+            esc(&board.net(z.net).name),
+            esc(&board.stackup().layer(z.layer).name)
+        );
+    }
+    let _ = writeln!(s, "</g>");
+
     // Keepouts.
     let _ = writeln!(s, r#"<g id="keepouts">"#);
     for (_, k) in board.keepouts() {

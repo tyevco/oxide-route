@@ -61,8 +61,12 @@ enum Command {
 
 #[derive(Args, Debug)]
 struct LoadArgs {
-    /// Specctra design file.
+    /// Board to load: a Specctra design (`.dsn`) or a KiCad board (`.kicad_pcb`, KiCad 8–10;
+    /// net classes and rules come from the `.kicad_pro` next to it).
     dsn: PathBuf,
+    /// Remove existing unlocked tracks and vias before anything else (route from scratch).
+    #[arg(long)]
+    strip_routing: bool,
     /// Sidecar `constraints.toml` with layer-aware rules, stackup, pairs and match groups.
     #[arg(long)]
     constraints: Option<PathBuf>,
@@ -616,10 +620,52 @@ fn run_post(
     Ok((optimize, tune))
 }
 
+/// Reads a `.kicad_pcb` (with its `.kicad_pro`) into the same shape as a loaded DSN. The
+/// synthetic DSN context uses KiCad's own export resolution (`um 10`).
+fn read_kicad_as_loaded(path: &std::path::Path, strip: bool) -> Result<router_dsn::LoadedBoard> {
+    let kb = router_dsn::read_kicad_file(path, &router_dsn::KicadOptions { strip_routing: strip })
+        .with_context(|| format!("loading {}", path.display()))?;
+    info!(
+        phase = "kicad",
+        version = kb.context.version,
+        tracks = kb.original_tracks,
+        vias = kb.original_vias,
+        stripped = strip,
+        "KiCad board read"
+    );
+    Ok(router_dsn::LoadedBoard {
+        board: kb.board,
+        context: router_dsn::DsnContext {
+            design_name: path.file_stem().map_or_else(|| "board".into(), |s| s.to_string_lossy().into_owned()),
+            resolution: router_dsn::Resolution::KICAD,
+            unit: router_dsn::DsnUnit::Um,
+            parser: Default::default(),
+        },
+        warnings: kb.warnings,
+    })
+}
+
 fn load(a: &LoadArgs) -> Result<RunSummary> {
     let t = Instant::now();
     let opts = LoadOptions { lenient: a.lenient };
-    let mut lb = router_dsn::read_dsn_file(&a.dsn, &opts).with_context(|| format!("loading {}", a.dsn.display()))?;
+    let kicad = a.dsn.extension().is_some_and(|e| e == "kicad_pcb");
+    let mut lb = if kicad {
+        read_kicad_as_loaded(&a.dsn, a.strip_routing)?
+    } else {
+        router_dsn::read_dsn_file(&a.dsn, &opts).with_context(|| format!("loading {}", a.dsn.display()))?
+    };
+    if a.strip_routing && !kicad {
+        let tracks: Vec<_> =
+            lb.board.tracks().filter(|(_, t)| t.fixed == router_core::FixedState::Unfixed).map(|(id, _)| id).collect();
+        let vias: Vec<_> =
+            lb.board.vias().filter(|(_, v)| v.fixed == router_core::FixedState::Unfixed).map(|(id, _)| id).collect();
+        tracks.into_iter().for_each(|id| {
+            lb.board.remove_track(id);
+        });
+        vias.into_iter().for_each(|id| {
+            lb.board.remove_via(id);
+        });
+    }
     info!(
         phase = "dsn",
         file = %a.dsn.display(),

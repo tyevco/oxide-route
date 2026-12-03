@@ -478,6 +478,8 @@ pub struct Board {
     vias: SlotMap<ViaId, Via>,
     keepouts: SlotMap<KeepoutId, Keepout>,
     zones: SlotMap<ZoneId, Zone>,
+    /// Pads connected inside their component (jumpers, flow-through parts, net ties).
+    pad_links: Vec<(PadId, PadId)>,
     diff_pairs: SlotMap<DiffPairId, DiffPair>,
     pair_of_net: HashMap<NetId, DiffPairId>,
     index: SpatialIndex,
@@ -508,6 +510,7 @@ impl Board {
             vias: SlotMap::with_key(),
             keepouts: SlotMap::with_key(),
             zones: SlotMap::with_key(),
+            pad_links: Vec::new(),
             diff_pairs: SlotMap::with_key(),
             pair_of_net: HashMap::new(),
             index,
@@ -953,6 +956,19 @@ impl Board {
             return Err(BoardError::UnknownNet);
         }
         Ok(self.zones.insert(z))
+    }
+
+    /// Records that two pads are connected inside their component (a jumper pad group, a
+    /// flow-through part, a net tie): connectivity treats them as one island.
+    pub fn link_pads(&mut self, a: PadId, b: PadId) {
+        if a != b && !self.pad_links.contains(&(a, b)) && !self.pad_links.contains(&(b, a)) {
+            self.pad_links.push((a, b));
+        }
+    }
+
+    /// Internally connected pad pairs.
+    pub fn pad_links(&self) -> &[(PadId, PadId)] {
+        &self.pad_links
     }
 
     /// Removes a zone.

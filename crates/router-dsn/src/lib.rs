@@ -42,6 +42,7 @@
 pub mod constraints;
 mod dsn;
 pub mod error;
+pub mod kicad;
 mod load;
 pub mod model;
 mod reader;
@@ -52,6 +53,7 @@ pub mod units;
 pub use constraints::{AppliedConstraints, Constraints};
 pub use dsn::parse_dsn;
 pub use error::{Diagnostic, DsnError, Loc};
+pub use kicad::{KicadBoard, KicadContext, KicadOptions, read_kicad, read_kicad_file};
 pub use load::{
     COURTYARD_MARGIN, DsnContext, LoadOptions, LoadedBoard, kicad_via_drill, layer_set, load_board, read_dsn,
     read_dsn_file,

@@ -166,6 +166,10 @@ pub struct Rules {
     pub allow_via_in_pad: bool,
     /// Copper-to-board-edge clearance (nm).
     pub edge_clearance: Coord,
+    /// Whether a net class's trace width is a minimum that DRC enforces (impedance-controlled
+    /// designs, the default) or only the width new tracks get (KiCad semantics: only the
+    /// fabrication minimum is enforced).
+    pub class_width_is_minimum: bool,
 }
 
 impl Rules {
@@ -182,6 +186,7 @@ impl Rules {
             neckdown: None,
             allow_via_in_pad: false,
             edge_clearance: 250_000,
+            class_width_is_minimum: true,
         }
     }
 

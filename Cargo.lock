@@ -397,6 +397,7 @@ version = "0.1.0"
 dependencies = [
  "router-core",
  "serde",
+ "serde_json",
  "thiserror",
  "toml",
  "winnow 1.0.5",

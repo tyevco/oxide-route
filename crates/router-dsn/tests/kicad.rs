@@ -1,0 +1,137 @@
+//! The KiCad reader on a small hand-written board (`tests/fixtures/kicad/mini.kicad_pcb`,
+//! KiCad 10 syntax, and `mini_v9.kicad_pcb`, the same board in KiCad 9 syntax).
+
+use std::path::PathBuf;
+
+use router_core::board::KeepoutKind;
+use router_core::connectivity::ratsnest;
+use router_core::layer::LayerKind;
+use router_core::units::{MM, UM};
+use router_core::{FixedState, LayerId, Point, drc};
+use router_dsn::{KicadBoard, KicadOptions, read_kicad_file};
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/kicad").join(name)
+}
+
+fn load(name: &str) -> KicadBoard {
+    read_kicad_file(fixture(name), &KicadOptions::default()).unwrap()
+}
+
+/// KiCad millimetres (y down) to board nanometres (y up).
+fn kc(x: f64, y: f64) -> Point {
+    Point::new((x * 1e6).round() as i64, -(y * 1e6).round() as i64)
+}
+
+#[test]
+fn layers_stackup_and_rules() {
+    let kb = load("mini.kicad_pcb");
+    let b = &kb.board;
+    let st = b.stackup();
+    let names: Vec<_> = st.ids().map(|l| st.layer(l).name.clone()).collect();
+    assert_eq!(names, ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"], "physical order, not KiCad layer ids");
+    assert_eq!(st.layer(LayerId(1)).kind, LayerKind::Plane, "KiCad `power` layers are planes");
+    assert_eq!(st.board_thickness(), 1_600_000);
+    assert_eq!(st.layer(LayerId(0)).thickness_below, Some(200 * UM));
+    assert_eq!(st.layer(LayerId(1)).thickness_below, Some(MM));
+    assert_eq!(st.layer(LayerId(1)).dk_eff, Some(4.5));
+    assert!((st.layer(LayerId(0)).dk_eff.unwrap() - 3.23).abs() < 0.01);
+
+    let r = &b.rules;
+    assert!(!r.class_width_is_minimum, "KiCad class widths are defaults");
+    let def = r.class(r.default_class()).rule(LayerId(0));
+    assert_eq!((def.trace_width, def.clearance, def.diff_pair_gap), (200 * UM, 150 * UM, Some(200 * UM)));
+    assert_eq!((r.limits.min_clearance, r.limits.min_trace_width), (120 * UM, 100 * UM));
+    // The edge-hugging ring rule area becomes a 0.5 mm edge clearance (more than the 0.3 mm rule).
+    assert_eq!(r.edge_clearance, 500 * UM);
+    let class_of = |n: &str| r.class(b.net(b.net_by_name(n).unwrap()).class).name.clone();
+    assert_eq!(class_of("GND"), "Ground", "pattern GND*");
+    assert_eq!(class_of("USB"), "Ground", "explicit assignment");
+    assert_eq!(class_of("SIG"), "Default");
+    assert_eq!(b.net(b.net_by_name("GND").unwrap()).kind, router_core::NetKind::Ground);
+    // Per-class via padstacks with KiCad-style names.
+    let via = r.class(r.class_by_name("Ground").unwrap()).via_padstack.unwrap();
+    assert_eq!(b.padstack(via).name, "Via[0-3]_800:400_um");
+}
+
+#[test]
+fn footprints_pads_and_holes() {
+    let kb = load("mini.kicad_pcb");
+    let b = &kb.board;
+    let pad = |refdes: &str, pin: &str| b.pad(b.pad_by_pin(refdes, pin).unwrap());
+    // R1 at (110, 105) rotated 90°: pad 1 (local −0.5, 0) lands below the origin in KiCad's
+    // frame, pad 2 above it.
+    assert_eq!(pad("R1", "1").position, kc(110.0, 105.5));
+    assert_eq!(pad("R1", "2").position, kc(110.0, 104.5));
+    // The 0.6 × 0.5 pad, absolute angle 90°, is taller than wide.
+    let bb = pad("R1", "1").shapes[0].1.bbox();
+    assert_eq!((bb.width(), bb.height()), (500 * UM, 600 * UM));
+    // J1 at (120, 110) rotated −30°: pad 2 (local 0, 2.54) swings down and left.
+    let p2 = pad("J1", "2").position;
+    assert!((p2.x - kc(118.73, 0.0).x).abs() <= 1 && (p2.y - kc(0.0, 112.199_704).y).abs() <= 1, "{p2:?}");
+    // Through-hole pads are on every copper layer, with their drill.
+    assert_eq!(pad("J1", "1").layers.count(), 4);
+    assert_eq!(pad("J1", "1").drill, Some(MM));
+    // The NPTH hole, the board cutout and the rule area are keepouts; the edge ring is not.
+    let kinds: Vec<_> = b.keepouts().map(|(_, k)| (k.name.clone().unwrap_or_default(), k.kind)).collect();
+    assert_eq!(kinds.len(), 3, "{kinds:?}");
+    assert!(kinds.contains(&("NO_TRACKS".into(), KeepoutKind::Track)));
+    assert!(kinds.iter().any(|(n, _)| n.contains("hole")));
+    assert!(kinds.iter().any(|(n, _)| n.contains("cutout")));
+    // The custom pad is the convex hull of its anchor and primitives (0.8 mm wide).
+    let custom = pad("U1", "2").shapes[0].1.bbox();
+    assert_eq!(custom.width(), 800 * UM);
+    // Courtyard from F.CrtYd.
+    let r1 = b.component(b.component_by_refdes("R1").unwrap());
+    assert!(r1.courtyard.is_some());
+}
+
+#[test]
+fn outline_routing_zones_and_links() {
+    let kb = load("mini.kicad_pcb");
+    let b = &kb.board;
+    // Outline: lines plus a rounded corner (arc), y flipped.
+    let bb = b.outline().bbox();
+    assert_eq!((bb.min, bb.max), (kc(100.0, 125.0), kc(130.0, 100.0)));
+    assert!(b.outline().len() > 6, "the arc is a polyline");
+    // Existing routing: the segment, the arc as a polyline (locked), the via.
+    assert_eq!((kb.original_tracks, kb.original_vias), (2, 1));
+    let sig = b.net_by_name("SIG").unwrap();
+    let tracks: Vec<_> = b.tracks().filter(|(_, t)| t.net == sig).map(|(_, t)| t.clone()).collect();
+    assert!(tracks.len() > 3);
+    assert!(tracks.iter().any(|t| t.fixed == FixedState::UserFixed), "the arc was locked");
+    assert_eq!(b.vias().count(), 1);
+    // Zones: the In1 plane and the pour on both outer layers.
+    let zones: Vec<_> = b.zones().map(|(_, z)| (z.name.clone().unwrap(), z.layer)).collect();
+    assert_eq!(zones.len(), 3, "{zones:?}");
+    assert!(zones.contains(&("GND_PLANE".into(), LayerId(1))));
+    // U1's pads 1 and 6 are linked inside the part: USB is complete without copper.
+    let rn = ratsnest(b);
+    let open: Vec<_> = rn.airwires.iter().map(|a| b.net(a.net).name.clone()).collect();
+    assert!(!open.contains(&"USB".to_owned()), "{open:?}");
+    // Nothing the file placed violates the rules.
+    let report = drc::check(b);
+    assert!(report.is_clean(), "{:#?}", report.violations);
+}
+
+#[test]
+fn kicad9_syntax_reads_the_same_board() {
+    let a = load("mini.kicad_pcb");
+    let b = load("mini_v9.kicad_pcb");
+    assert_eq!(a.board.stats(), b.board.stats());
+    assert_eq!(b.context.net_codes.get("GND"), Some(&2));
+    assert!(a.context.net_codes.is_empty(), "KiCad 10 references nets by name");
+    let nets = |k: &KicadBoard| {
+        let mut v: Vec<_> = k.board.nets().map(|(_, n)| (n.name.clone(), n.pads.len())).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(nets(&a), nets(&b));
+}
+
+#[test]
+fn strip_routing_drops_tracks_and_vias() {
+    let kb = read_kicad_file(fixture("mini.kicad_pcb"), &KicadOptions { strip_routing: true }).unwrap();
+    assert_eq!((kb.board.tracks().count(), kb.board.vias().count()), (0, 0));
+    assert_eq!((kb.original_tracks, kb.original_vias), (2, 1));
+}

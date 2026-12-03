@@ -240,6 +240,7 @@ fn check_items(board: &Board) -> Vec<Violation> {
         let in_neck = board.in_neckdown_region(t.seg.a) && board.in_neckdown_region(t.seg.b);
         let class_min = match (in_neck, board.rules.neckdown) {
             (true, Some(nd)) => nd.trace_width,
+            _ if !board.rules.class_width_is_minimum => 0,
             _ => class.rule(t.layer).trace_width,
         };
         let required = class_min.max(limits.min_trace_width);

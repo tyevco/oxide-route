@@ -99,6 +99,12 @@ pub fn islands(board: &Board, items: &[ItemRef]) -> Vec<Vec<ItemRef>> {
 pub fn net_islands(board: &Board, items: &[ItemRef]) -> Vec<Island> {
     let local: HashMap<ItemRef, usize> = items.iter().enumerate().map(|(i, &it)| (it, i)).collect();
     let mut uf = UnionFind::new(items.len());
+    // Pads connected inside their component.
+    for &(a, b) in board.pad_links() {
+        if let (Some(&i), Some(&j)) = (local.get(&ItemRef::Pad(a)), local.get(&ItemRef::Pad(b))) {
+            uf.union(i, j);
+        }
+    }
     let areas = items.first().and_then(|&it| board.item_net(it)).map(|n| board.areas_of(n)).unwrap_or_default();
     // Item each area attaches to (all items touching an area join one island).
     let mut area_item: Vec<Option<usize>> = vec![None; areas.len()];
