@@ -25,7 +25,7 @@ use crate::access::{Access, Conn};
 use crate::astar::{Env, F, Path, Seg, route};
 use crate::fx::{FxMap, FxSet};
 use crate::grid::{DIRS, dir_of, octile, turn};
-use crate::pathfinder::{JobRoute, PairReport, RouteOptions, path_metrics};
+use crate::pathfinder::{JobRoute, PairReport, RouteOptions};
 use crate::soft::SoftItem;
 
 /// A differential pair to route as one job.
@@ -578,18 +578,30 @@ pub(crate) fn finish_pair(
             note: Some(err.unwrap_or("not routed").to_owned()),
         };
     };
-    let (_, tp) = path_metrics(board, &r.p);
-    let (_, tn) = path_metrics(board, &r.n);
-    let before = tp - tn;
+    // Pin-to-pin skew: whole nets, so the BGA escapes and via barrels on either side of the
+    // routed section count too.
+    let d = crate::delay::net_delays(board, &[r.p_net, r.n_net]);
+    let before = d[&r.p_net].total_ps() - d[&r.n_net].total_ps();
     let mut skew = before;
     let mut bumps = 0;
-    if opts.phase_match && r.coupled && skew.abs() > tol {
-        if let Some((lp, ln)) = &r.legs {
-            let (net, leg, partner) = if skew < 0.0 { (r.p_net, lp, ln) } else { (r.n_net, ln, lp) };
-            let (b, added) = phase_match(board, net, leg, partner, skew.abs(), opts.snap.max(1));
-            bumps = b;
-            skew = if skew < 0.0 { skew + added } else { skew - added };
-        }
+    if opts.phase_match && skew.abs() > tol {
+        let added = match &r.legs {
+            // Coupled: bumps on the shorter leg right where the ribbon meets its breakouts.
+            Some((lp, ln)) if r.coupled => {
+                let (net, leg, partner) = if skew < 0.0 { (r.p_net, lp, ln) } else { (r.n_net, ln, lp) };
+                let (b, added) = phase_match(board, net, leg, partner, skew.abs(), opts.snap.max(1));
+                bumps = b;
+                added
+            }
+            // Routed uncoupled: serpentines on the shorter net.
+            _ => {
+                let net = if skew < 0.0 { r.p_net } else { r.n_net };
+                let (added, cycles) = crate::tune::lengthen(board, net, skew.abs(), opts.snap.max(1));
+                bumps = cycles;
+                added
+            }
+        };
+        skew = if skew < 0.0 { skew + added } else { skew - added };
     }
     PairReport {
         name,

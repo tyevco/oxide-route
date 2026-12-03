@@ -154,9 +154,11 @@ at least half a pitch beyond the outer balls for neck-down to cover the terminal
   wandering. Leg offsets carry one output-grid step of cushion so rounding mitred diagonal
   vertices to the grid never eats the gap. DRC treats the two nets of a pair as needing
   only the pair gap (`Board::required_clearance`).
-* **Phase matching** happens after commit, on the shorter leg: octilinear trapezoid bumps
-  (`u`, `u + o`, `u`, `u − o` steps) adding `2q(|u+o| − |u|)` each, tallest on the longest
-  segments, retried at half / quarter height where space is tight.
+* **Phase matching** happens after commit, on the shorter leg, against the *pin-to-pin*
+  skew of the two nets (BGA escapes and via barrels included, see §C): octilinear trapezoid
+  bumps (`u`, `u + o`, `u`, `u − o` steps) adding `2q(|u+o| − |u|)` each, tallest on the
+  longest segments, retried at half / quarter height where space is tight. A pair that
+  had to route uncoupled is matched with single-ended serpentines (§D) on its shorter net.
 * **Stitching.** Every router via of a class with `require_stitching_via_radius` gets a GND
   via within that radius at the nearest clear lattice node, when none is there.
 
@@ -167,8 +169,7 @@ exactly (routes are snapped to the design's 0.1 µm resolution).
 
 Known limits: one breakout (DQS1, 1.40 mm) exceeds the 1.2 mm `max_uncoupled_length` and is
 reported; pairs without a `diff_pair_gap` (USB in the fixture's default class) route
-uncoupled; reference-plane splits are not modelled (planes are whole layers); no
-push-and-shove yet (Milestone 5).
+uncoupled; reference-plane splits are not modelled (planes are whole layers).
 
 ## C. Propagation delay
 
@@ -179,5 +180,109 @@ push-and-shove yet (Milestone 5).
 | F.Cu / B.Cu  | 3.15   | 5.92    |
 | In2 / In3    | 4.20   | 6.84    |
 
-`Stackup::trace_delay_ps` and `Stackup::length_for_delay` implement this. Via barrel delay
-needs dielectric thicknesses, which are not modelled yet (planned for Milestone 5).
+`Stackup::trace_delay_ps` and `Stackup::length_for_delay` implement this.
+
+**Via barrels.** `Stackup::layer_z` gives each copper layer's depth: dielectric gaps with a
+known `thickness_below` (`thickness_nm` in the sidecar) keep it, and the rest share what is
+left of `board_thickness` (default 1.6 mm) equally. A barrel between layers `a` and `b`
+costs `|z(a) − z(b)| · sqrt(Dk_via) / c` (`via_dk`, default the stackup's largest Dk_eff).
+On the fixture stackup (0.1 mm under F.Cu, 0.375 mm per remaining gap, Dk 4.2) a through
+via is 10.9 ps, an F.Cu→In2.Cu transition 3.2 ps — as much as 0.5 mm of stripline.
+
+**Net delay** (`router_engine::net_delays`) sums every track of the net at its layer's
+`ps/mm`, plus, per via, only the barrel between the outermost layers the net actually uses
+at that via (tracks ending there, pads covering it). The stub below the last used layer is
+not on the signal path. Matching and phase matching always compare these delays, never
+raw length, so a stripline millimetre and a microstrip millimetre are not confused.
+
+## D. Phase 4: push-and-shove, length matching, clean-up (Milestone 5)
+
+### Octilinear push-and-shove (`router-engine/src/shove.rs`)
+
+`shove(track, side, need)` moves one `Unfixed` segment perpendicular to itself by at least
+`need`, keeping everything octilinear and on the output grid:
+
+* **Exact shift.** Axis tracks move along their normal by `⌈need⌉` (grid steps). A 45°
+  track moves *horizontally* by `⌈need·√2⌉`, which moves its line `need` perpendicular
+  and keeps every vertex integral.
+* **Corners slide.** At an end shared with exactly one non-parallel segment of the net, the
+  new corner is the exact integer intersection of the shifted line with the neighbour's
+  line, so the neighbour keeps its direction and 45°/90° corners stay 45°/90°. Two
+  perpendicular diagonals can meet half a step off grid; then, as at vias, pads, junctions
+  and collinear continuations, a 45° **jog** is inserted from the fixed end instead.
+* **Push ahead.** Copper in the quadrilateral the segment sweeps through (inflated by
+  clearance) must not be jumped over: parallel unfixed tracks ahead are shoved first, past
+  the new position plus clearance, recursively (depth-limited), and the area is rescanned;
+  copper behind the old position is ignored; anything else ahead fails the shove. What the
+  moved copper still violates is shoved the same way.
+* **Never moved.** Pads, vias, keepouts, locked copper (`EscapeLocked`, `UserFixed`) and
+  differential-pair legs (moving one leg alone breaks coupling and skew). A shove that would
+  carry a necked-down width out of its BGA courtyard fails too.
+* **Transactional.** Attempts run on a `Board` clone and are kept only if they succeed.
+
+Uses: (1) after PathFinder's last pass, residual clearance conflicts between unfixed tracks
+are repaired by shoving the shorter track away (`RouteReport::shoves`) before anything is
+reported unconverged; (2) the tuner shoves neighbours aside to make room for a meander
+(`make_room`), with an acceptance check run on the shoved board before it is committed.
+
+### Serpentine length matching (`router-engine/src/tune.rs`)
+
+For each match group the target is the slowest member's delay (pairs count as their slower
+leg). Every faster member is lengthened with **accordions** inserted into its own straight
+segments:
+
+* **Shape.** One-sided trombones with a 45° chamfer `c ≈ w` on every corner (no 90°
+  corners, no acid traps). Parallel legs are `s = (meander_gap_multiplier + 1) · w` apart
+  centre to centre, i.e. ≥ 3 widths of gap against self-coupling; the polyline is also
+  checked against the net's other copper with that gap. Each cycle gains
+  `2h − 4c(2 − √2)`, so the amplitude that lands exactly on the remaining need with `n`
+  cycles is `h = (need/n + 4c(2 − √2)) / 2`.
+* **Search.** Segments are tried longest free run first, where the free run is the part
+  outside every neck-down courtyard (BGA fields are never meandered; necked-down tracks
+  are skipped). Amplitude caps go from `max_amplitude` (1.2 mm) down by 3/5; under each
+  cap the fewest cycles that fit are used, so lower amplitude trades for more cycles at
+  the same gain. Positions: centred in the free run first, then hugging either end; both
+  sides. Bumps as low as `2c` are allowed, so small residuals are trimmed instead of
+  overshot.
+* **Shove for room.** If only other nets' unfixed tracks block a meander, they are shoved
+  aside; the shove is kept only if the meander then fits and every other group member stays
+  at most `target + tolerance/2` (shoved tracks get longer). Members matched earlier
+  therefore stay matched and the target never moves. Up to three passes let a member left
+  short retry after its neighbours have moved.
+* **Coupled pairs.** A pair is tuned as one ribbon. The accordion is built on the
+  centre-line (on the grid, `⌊k/2⌋` steps from P) and offset to both legs with
+  `offset_exact`: each segment's offset line is shifted by whole grid steps along its
+  normal, rounded away from the centre-line, and consecutive lines are intersected in
+  integers (exact, since an accordion only turns by 45°). The legs therefore stay
+  octilinear, on the grid and never closer than the pair gap. Each cycle turns left and
+  right equally, so both legs gain the same delay and the pair's own skew is unchanged.
+
+### Post-route optimisation (`router-engine/src/optimize.rs`)
+
+* Unfixed vias that connect copper on at most one layer are removed (never ground or plane
+  nets, whose lone vias are deliberate stitching / plane drops).
+* 90° corners between two unfixed tracks of the same width with no via or pad at the corner
+  are mitred: a 45° chamfer of up to 3 widths and under 45 % of either track, halved down to
+  `w/2` until it clears.
+
+DRC runs afterwards in the CLI as always; every placement was probed with
+`Board::clearance_conflicts`, so tuned and optimised boards stay DRC-clean.
+
+### Results and known limits
+
+* Byte lane 0 of the synthetic board routed on its own: spread 53.7 ps → 0.4 ps
+  (tolerance 5 ps), 9 members meandered, DQS0 still at 0.00 ps pin-to-pin skew, DRC-clean.
+  On the DSN fixture lane 0 goes from 38.4 ps to 1.3 ps (tolerance 5 ps), and the `.ses`
+  stays on the design's 0.1 µm grid.
+* Measuring skew pin to pin exposed 24 ps between the legs of the synthetic board's USB
+  pair, which routes uncoupled. It is now serpentined to 0.00 ps; the DDR pairs stay at
+  0.00 ps after their phase bumps.
+* On the fully routed synthetic board the U1–U2 corridor is a bundle at about 0.4 mm pitch
+  whose neighbours are members of the same groups. They cannot be pushed past the target,
+  and the bundle edges are locked or boxed in. Tuning shrinks lane 0 from 55 to 40 ps and
+  lane 1 from 124 to 117 ps, and leaves the address group at about 106 ps. Lane 1's target
+  is also set high by the DQS1 pair's detour. Closing these needs delay budgets inside the
+  router (route long members first, or reserve meander channels), not more post-route
+  tuning.
+* Shoved diagonals can pick up small 45° staircases (legal, but not pretty), and the
+  shove does not yet move a differential pair as a ribbon.

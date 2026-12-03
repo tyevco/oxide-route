@@ -12,8 +12,8 @@ use tracing::{info, warn};
 
 use router_bga::{DetectOptions, EscapeKind, FanoutOptions, FanoutStyle};
 use router_cli::report::{
-    ArrayFanoutSummary, BgaSummary, DrcSummary, FanoutSummary, InputSummary, RatsnestSummary, RouteSummary, RunSummary,
-    SesSummary,
+    ArrayFanoutSummary, BgaSummary, DrcSummary, FanoutSummary, InputSummary, OptimizeSummary, RatsnestSummary,
+    RouteSummary, RunSummary, SesSummary, TuneSummary,
 };
 use router_cli::svg::{self, Overlay, PadColoring, SvgOptions};
 use router_core::connectivity::ratsnest;
@@ -146,6 +146,22 @@ struct RouteArgs {
     /// Routing lattice pitch in mm.
     #[arg(long, default_value_t = 0.2)]
     grid_mm: f64,
+    /// Post-route optimisation: mitre 90° corners to 45° and remove redundant vias.
+    #[arg(long)]
+    optimize: bool,
+    /// Length-match the match groups on propagation delay (ps) with serpentine meanders,
+    /// shoving neighbouring tracks aside where needed (Milestone 5).
+    #[arg(long)]
+    tune: bool,
+    /// Tune only these match groups (default: all).
+    #[arg(long, value_delimiter = ',')]
+    tune_groups: Vec<String>,
+    /// Largest meander amplitude in mm.
+    #[arg(long, default_value_t = 1.2)]
+    max_meander_mm: f64,
+    /// Never shove other nets' tracks to make room for meanders.
+    #[arg(long)]
+    no_shove: bool,
 }
 
 #[derive(Args, Debug)]
@@ -518,6 +534,73 @@ fn run_route(board: &mut Board, args: &RouteArgs, snap: router_core::units::Coor
     Ok(s)
 }
 
+/// Phase 4 after routing: optional corner mitring / via clean-up, then delay matching.
+fn run_post(
+    board: &mut Board,
+    args: &RouteArgs,
+    snap: router_core::units::Coord,
+) -> Result<(Option<OptimizeSummary>, Option<TuneSummary>)> {
+    let optimize = if args.optimize {
+        let t = Instant::now();
+        let r = router_engine::optimize(board, None, snap);
+        let s = OptimizeSummary::new(&r, t.elapsed().as_secs_f64() * 1e3);
+        info!(
+            phase = "optimize",
+            corners_mitred = s.corners_mitred,
+            corners_kept = s.corners_kept,
+            vias_removed = s.vias_removed,
+            elapsed_ms = s.elapsed_ms,
+            "post-route optimisation complete"
+        );
+        Some(s)
+    } else {
+        None
+    };
+    let tune = if args.tune {
+        for g in &args.tune_groups {
+            if !board.match_groups.iter().any(|m| &m.name == g) {
+                bail!("--tune-groups: no match group {g:?}");
+            }
+        }
+        if args.max_meander_mm <= 0.0 {
+            bail!("--max-meander-mm must be positive");
+        }
+        let t = Instant::now();
+        let opts = router_engine::TuneOptions {
+            snap,
+            max_amplitude: mm(args.max_meander_mm),
+            groups: (!args.tune_groups.is_empty()).then(|| args.tune_groups.clone()),
+            shove: !args.no_shove,
+        };
+        let r = router_engine::tune_match_groups(board, &opts);
+        for g in &r.groups {
+            info!(
+                phase = "tune",
+                group = %g.name,
+                target_ps = g.target_ps,
+                spread_before_ps = g.spread_before_ps,
+                spread_after_ps = g.spread_after_ps,
+                within = g.within,
+                "match group"
+            );
+            for n in g.nets.iter().filter(|n| (g.target_ps - n.after_ps).abs() > g.tolerance_ps) {
+                warn!(
+                    phase = "tune",
+                    group = %g.name,
+                    net = %n.net,
+                    "{:.1} ps short of the target after {} meander cycles",
+                    g.target_ps - n.after_ps,
+                    n.meanders
+                );
+            }
+        }
+        Some(TuneSummary::new(&r, t.elapsed().as_secs_f64() * 1e3))
+    } else {
+        None
+    };
+    Ok((optimize, tune))
+}
+
 fn load(a: &LoadArgs) -> Result<RunSummary> {
     let t = Instant::now();
     let opts = LoadOptions { lenient: a.lenient };
@@ -600,9 +683,12 @@ fn load(a: &LoadArgs) -> Result<RunSummary> {
     // Route on the design's own resolution grid so the `.ses` reproduces it exactly.
     let snap = lb.context.resolution.nm_per_count().unwrap_or(1);
     let route = if a.route.route { Some(run_route(&mut lb.board, &a.route, snap)?) } else { None };
+    let (optimize, tune) = run_post(&mut lb.board, &a.route, snap)?;
     let mut summary = analyze_and_render("load", &lb.board, &a.render, &windows, overlays)?;
     summary.fanout = fanout;
     summary.route = route;
+    summary.optimize = optimize;
+    summary.tune = tune;
     if let Some(path) = &a.ses {
         let out = router_dsn::write_ses(&lb.board, &lb.context, &SesOptions::default());
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -669,10 +755,13 @@ fn run(cli: &Cli) -> Result<RunSummary> {
                     (None, Vec::new())
                 };
                 let route = if a.route.route { Some(run_route(&mut fx.board, &a.route, 100)?) } else { None };
+                let (optimize, tune) = run_post(&mut fx.board, &a.route, 100)?;
                 let mut summary = analyze_and_render("fixture bga", &fx.board, &a.render, &windows, overlays)?;
                 summary.bga = Some(BgaSummary::from(&fx));
                 summary.fanout = fanout;
                 summary.route = route;
+                summary.optimize = optimize;
+                summary.tune = tune;
                 Ok(summary)
             }
             FixtureKind::Primitives(r) => {

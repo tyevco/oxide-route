@@ -35,6 +35,15 @@ jobs:
           cargo run -p router-cli --release -- load tests/fixtures/bga_ddr_fixture.dsn \
             --constraints tests/fixtures/constraints.toml --fanout --route \
             --name bga_ddr_fixture_routed --ses out/bga_ddr_fixture_routed.ses --out-dir out
+          LANE0=DDR_DQ0,DDR_DQ1,DDR_DQ2,DDR_DQ3,DDR_DQ4,DDR_DQ5,DDR_DQ6,DDR_DQ7,DDR_DM0,DDR_DQS0_P,DDR_DQS0_N
+          cargo run -p router-cli --release -- fixture bga --fanout --route --optimize --tune \
+            --name bga_tuned --out-dir out
+          cargo run -p router-cli --release -- fixture bga --fanout --route --route-nets $LANE0 \
+            --optimize --tune --tune-groups DDR_BYTE_LANE_0 --highlight $LANE0 \
+            --name bga_lane0_tuned --out-dir out
+          cargo run -p router-cli --release -- load tests/fixtures/bga_ddr_fixture.dsn \
+            --constraints tests/fixtures/constraints.toml --fanout --route --optimize --tune \
+            --name bga_ddr_fixture_tuned --ses out/bga_ddr_fixture_tuned.ses --out-dir out
       - name: Whole-board routing benchmark
         run: cargo test --release -p router-engine --test fixture -- --ignored
       - uses: actions/upload-artifact@v4

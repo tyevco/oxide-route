@@ -154,12 +154,23 @@ pub struct Layer {
     pub reference_plane: Option<LayerId>,
     /// For planes: the net the plane is tied to (e.g. `GND`).
     pub plane_net: Option<String>,
+    /// Dielectric thickness between this layer and the next one down (nm); unknown gaps
+    /// share the rest of the board thickness equally.
+    #[serde(default)]
+    pub thickness_below: Option<Coord>,
 }
 
 impl Layer {
     /// A signal layer with no electrical metadata.
     pub fn signal(name: impl Into<String>) -> Self {
-        Layer { name: name.into(), kind: LayerKind::Signal, dk_eff: None, reference_plane: None, plane_net: None }
+        Layer {
+            name: name.into(),
+            kind: LayerKind::Signal,
+            dk_eff: None,
+            reference_plane: None,
+            plane_net: None,
+            thickness_below: None,
+        }
     }
 
     /// A plane layer tied to `net`.
@@ -170,6 +181,7 @@ impl Layer {
             dk_eff: None,
             reference_plane: None,
             plane_net: net.map(str::to_owned),
+            thickness_below: None,
         }
     }
 
@@ -204,10 +216,19 @@ impl Layer {
     }
 }
 
+/// Default finished board thickness when the stackup does not give one (1.6 mm).
+pub const DEFAULT_BOARD_THICKNESS: Coord = 1_600_000;
+
 /// The ordered copper stackup (index 0 = top).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Stackup {
     layers: Vec<Layer>,
+    /// Finished board thickness (nm), used for unknown dielectric gaps.
+    #[serde(default)]
+    board_thickness: Option<Coord>,
+    /// Dielectric constant seen by a via barrel (defaults to the largest layer Dk_eff).
+    #[serde(default)]
+    via_dk: Option<f64>,
 }
 
 impl Stackup {
@@ -220,7 +241,7 @@ impl Stackup {
         for (i, l) in layers.iter().enumerate() {
             assert!(layers[..i].iter().all(|o| o.name != l.name), "duplicate layer name {}", l.name);
         }
-        Stackup { layers }
+        Stackup { layers, board_thickness: None, via_dk: None }
     }
 
     /// A plain all-signal stackup with the KiCad naming convention (`F.Cu`, `In1.Cu`, …, `B.Cu`).
@@ -320,11 +341,71 @@ impl Stackup {
     pub fn length_for_delay(&self, l: LayerId, ps: f64) -> Coord {
         (ps / self.layer(l).ps_per_mm() * MM as f64).round() as Coord
     }
+
+    /// Finished board thickness (nm).
+    pub fn board_thickness(&self) -> Coord {
+        self.board_thickness.unwrap_or(DEFAULT_BOARD_THICKNESS)
+    }
+
+    /// Sets the finished board thickness.
+    pub fn set_board_thickness(&mut self, t: Option<Coord>) {
+        self.board_thickness = t;
+    }
+
+    /// Dielectric constant of a via barrel's surroundings.
+    pub fn via_dk(&self) -> f64 {
+        self.via_dk.unwrap_or_else(|| self.layers.iter().map(Layer::effective_dk).fold(DEFAULT_DK_EFF, f64::max))
+    }
+
+    /// Sets the via barrel Dk.
+    pub fn set_via_dk(&mut self, dk: Option<f64>) {
+        self.via_dk = dk;
+    }
+
+    /// Depth of a layer below the top copper (nm). Gaps without a known
+    /// `thickness_below` share what is left of the board thickness equally.
+    pub fn layer_z(&self, l: LayerId) -> Coord {
+        let n = self.layers.len();
+        if n < 2 {
+            return 0;
+        }
+        let gaps = &self.layers[..n - 1];
+        let known: Coord = gaps.iter().filter_map(|x| x.thickness_below).sum();
+        let unknown = gaps.iter().filter(|x| x.thickness_below.is_none()).count() as Coord;
+        let share = if unknown > 0 { (self.board_thickness() - known).max(0) / unknown } else { 0 };
+        gaps.iter().take(l.idx()).map(|x| x.thickness_below.unwrap_or(share)).sum()
+    }
+
+    /// Propagation delay of a via barrel between layers `a` and `b` (ps):
+    /// `|z(a) − z(b)| · sqrt(Dk_via) / c`.
+    pub fn via_delay_ps(&self, a: LayerId, b: LayerId) -> f64 {
+        let len = (self.layer_z(a) - self.layer_z(b)).abs() as f64;
+        len / MM as f64 * self.via_dk().sqrt() / C_MM_PER_PS
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn via_barrel_delay() {
+        let mut st = Stackup::kicad_signal(6);
+        // 1.6 mm over five gaps: 0.32 mm each.
+        assert_eq!(st.layer_z(LayerId(0)), 0);
+        assert_eq!(st.layer_z(LayerId(2)), 640_000);
+        assert_eq!(st.layer_z(LayerId(5)), 1_600_000);
+        // A known 0.1 mm prepreg under F.Cu; the rest is shared by the other four gaps.
+        st.layer_mut(LayerId(0)).thickness_below = Some(100_000);
+        assert_eq!(st.layer_z(LayerId(1)), 100_000);
+        assert_eq!(st.layer_z(LayerId(2)), 100_000 + 375_000);
+        // Through via at Dk 4: 1.6 mm · 2 / c ≈ 10.67 ps.
+        let d = st.via_delay_ps(LayerId(0), LayerId(5));
+        assert!((d - 1.6 * 2.0 / C_MM_PER_PS).abs() < 1e-9, "{d}");
+        assert_eq!(st.via_delay_ps(LayerId(3), LayerId(3)), 0.0);
+        st.set_via_dk(Some(4.41));
+        assert!((st.via_delay_ps(LayerId(0), LayerId(1)) - 0.1 * 2.1 / C_MM_PER_PS).abs() < 1e-9);
+    }
 
     #[test]
     fn layer_set_ops() {

@@ -9,11 +9,16 @@ min_via_pad_nm = 300_000          # 0.300 mm (12 mil)
 enforce_obtuse_pad_exit = true    # Require obtuse (>= 135 deg) trace-to-pad exits to prevent acid traps
 
 # Physical stackup for propagation delay (ps) and microstrip vs. stripline sizing
+[stackup]
+board_thickness_nm = 1_600_000    # Via barrel lengths come from layer depths in this
+via_dk = 4.20                     # Dk around via barrels (barrel delay = depth · sqrt(Dk) / c)
+
 [[stackup.layers]]
 name = "F.Cu"
 type = "signal"
 dk_eff = 3.15                     # Outer microstrip effective Dk (air + soldermask + core)
 reference_plane = "In1.Cu"
+thickness_nm = 100_000            # Prepreg to In1.Cu; unspecified gaps share the remainder
 
 [[stackup.layers]]
 name = "In1.Cu"

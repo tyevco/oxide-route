@@ -142,6 +142,12 @@ pub struct RunSummary {
     /// Routing, when `--route` was given.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub route: Option<RouteSummary>,
+    /// Post-route optimisation, when `--optimize` was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub optimize: Option<OptimizeSummary>,
+    /// Length matching, when `--tune` was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tune: Option<TuneSummary>,
     /// Files written.
     pub outputs: Vec<String>,
     /// Total wall time (ms).
@@ -162,6 +168,8 @@ impl RunSummary {
             ses: None,
             fanout: None,
             route: None,
+            optimize: None,
+            tune: None,
             outputs: Vec::new(),
             elapsed_ms: 0.0,
         }
@@ -327,6 +335,8 @@ pub struct RouteSummary {
     pub stitching_vias: usize,
     /// Signal vias still without a GND via in reach.
     pub stitching_missing: usize,
+    /// Residual conflicts resolved by push-and-shove instead of rip-up.
+    pub shoves: usize,
     /// Tracks committed.
     pub tracks: usize,
     /// Vias committed.
@@ -385,9 +395,113 @@ impl RouteSummary {
                 .collect(),
             stitching_vias: r.stitching_vias,
             stitching_missing: r.stitching_missing,
+            shoves: r.shoves,
             tracks: r.tracks,
             vias: r.vias,
             length_mm: r.connections.iter().map(|c| c.length_mm).sum(),
+            elapsed_ms,
+        }
+    }
+}
+
+/// Post-route optimisation (`--optimize`).
+#[derive(Clone, Debug, Serialize)]
+pub struct OptimizeSummary {
+    /// 90° corners replaced by 45° chamfers.
+    pub corners_mitred: usize,
+    /// 90° corners left square for lack of room.
+    pub corners_kept: usize,
+    /// Redundant vias removed.
+    pub vias_removed: usize,
+    /// Wall time (ms).
+    pub elapsed_ms: f64,
+}
+
+impl OptimizeSummary {
+    /// Builds the summary from an optimiser report.
+    pub fn new(r: &router_engine::OptimizeReport, elapsed_ms: f64) -> Self {
+        OptimizeSummary {
+            corners_mitred: r.corners_mitred,
+            corners_kept: r.corners_kept,
+            vias_removed: r.vias_removed,
+            elapsed_ms,
+        }
+    }
+}
+
+/// Propagation-delay length matching (`--tune`).
+#[derive(Clone, Debug, Serialize)]
+pub struct TuneSummary {
+    /// Every tuned group ended within tolerance.
+    pub all_within: bool,
+    /// Per match group.
+    pub groups: Vec<TuneGroupSummary>,
+    /// Wall time (ms).
+    pub elapsed_ms: f64,
+}
+
+/// One match group.
+#[derive(Clone, Debug, Serialize)]
+pub struct TuneGroupSummary {
+    /// Group name.
+    pub name: String,
+    /// Target delay: the slowest member (ps).
+    pub target_ps: f64,
+    /// Allowed deviation from the target (ps).
+    pub tolerance_ps: f64,
+    /// Max − min member delay before tuning (ps).
+    pub spread_before_ps: f64,
+    /// Max − min member delay after tuning (ps).
+    pub spread_after_ps: f64,
+    /// Every member within tolerance.
+    pub within: bool,
+    /// Members (pairs listed once, under the P net).
+    pub nets: Vec<TuneNetSummary>,
+}
+
+/// One tuned member.
+#[derive(Clone, Debug, Serialize)]
+pub struct TuneNetSummary {
+    /// Net name (the P net for a pair).
+    pub net: String,
+    /// Tuned as a coupled pair.
+    pub pair: bool,
+    /// Delay before (ps).
+    pub before_ps: f64,
+    /// Delay after (ps).
+    pub after_ps: f64,
+    /// Meander cycles inserted.
+    pub meanders: usize,
+}
+
+impl TuneSummary {
+    /// Builds the summary from a tuner report.
+    pub fn new(r: &router_engine::TuneReport, elapsed_ms: f64) -> Self {
+        TuneSummary {
+            all_within: r.groups.iter().all(|g| g.within),
+            groups: r
+                .groups
+                .iter()
+                .map(|g| TuneGroupSummary {
+                    name: g.name.clone(),
+                    target_ps: g.target_ps,
+                    tolerance_ps: g.tolerance_ps,
+                    spread_before_ps: g.spread_before_ps,
+                    spread_after_ps: g.spread_after_ps,
+                    within: g.within,
+                    nets: g
+                        .nets
+                        .iter()
+                        .map(|n| TuneNetSummary {
+                            net: n.net.clone(),
+                            pair: n.pair,
+                            before_ps: n.before_ps,
+                            after_ps: n.after_ps,
+                            meanders: n.meanders,
+                        })
+                        .collect(),
+                })
+                .collect(),
             elapsed_ms,
         }
     }

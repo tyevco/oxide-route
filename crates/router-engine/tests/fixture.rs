@@ -25,6 +25,30 @@ fn full_synthetic_board() {
     assert_eq!(ratsnest(&fx.board).incomplete_nets, 2, "only the plane nets (GND, VDD_DDR) stay open");
     let ddr: Vec<_> = rep.pairs.iter().filter(|p| p.name.starts_with("DDR")).collect();
     assert!(ddr.len() == 3 && ddr.iter().all(|p| p.coupled && p.skew_ps.abs() <= 0.5), "{ddr:#?}");
+    // USB has no pair gap, so it routes uncoupled; its legs are still phase-matched pin to
+    // pin (within the default 1 ps) with serpentines on the shorter one.
+    let usb = rep.pairs.iter().find(|p| p.name == "USB_D").expect("USB pair");
+    assert!(!usb.coupled && usb.skew_ps_before.abs() > 1.0 && usb.skew_ps.abs() <= 1.0, "{usb:#?}");
+    let d = router_engine::net_delays(
+        &fx.board,
+        &[fx.board.net_by_name("USB_D+").unwrap(), fx.board.net_by_name("USB_D-").unwrap()],
+    );
+    let v: Vec<f64> = d.values().map(|x| x.total_ps()).collect();
+    assert!((v[0] - v[1]).abs() <= 1.0, "{v:?}");
+
+    // Phase 4 on the dense board: tuning only shrinks spreads (the U1–U2 corridor leaves
+    // little room for meanders) and never breaks DRC or connectivity.
+    let o = router_engine::optimize(&mut fx.board, None, 100);
+    let t = std::time::Instant::now();
+    let tune = router_engine::tune_match_groups(&mut fx.board, &router_engine::TuneOptions::default());
+    eprintln!("optimize {o:?}; tuned in {:?}", t.elapsed());
+    for g in &tune.groups {
+        eprintln!("{}: spread {:.1} -> {:.1} ps (within {})", g.name, g.spread_before_ps, g.spread_after_ps, g.within);
+        assert!(g.spread_after_ps <= g.spread_before_ps + g.tolerance_ps, "{g:#?}");
+    }
+    let r = drc::check(&fx.board);
+    assert!(r.is_clean(), "{:#?}", &r.violations[..r.violations.len().min(8)]);
+    assert_eq!(ratsnest(&fx.board).incomplete_nets, 2);
 }
 
 /// Byte lane 0 of the synthetic board: DQ0–7, DM0 and the DQS0 pair, from the fanned-out
@@ -72,6 +96,30 @@ fn synthetic_byte_lane_routes_coupled_and_clean() {
             t.width
         );
     }
+
+    // Phase 4: mitre, then match the lane on delay. With the rest of the board empty there
+    // is room for every member: the whole lane lands within its tolerance, DRC-clean.
+    router_engine::optimize(&mut fx.board, Some(&nets), 100);
+    let tune = router_engine::tune_match_groups(
+        &mut fx.board,
+        &router_engine::TuneOptions { groups: Some(vec!["DDR_BYTE_LANE_0".into()]), ..Default::default() },
+    );
+    let g = &tune.groups[0];
+    assert!(g.spread_before_ps > 20.0 && g.within, "{g:#?}");
+    assert!(g.nets.iter().filter(|n| n.meanders > 0).count() >= 6, "{g:#?}");
+    let r = drc::check(&fx.board);
+    assert!(r.is_clean(), "{:#?}", &r.violations[..r.violations.len().min(8)]);
+    let rn = ratsnest(&fx.board);
+    assert!(rn.airwires.iter().all(|a| !nets.contains(&a.net)), "tuning keeps every lane net connected");
+    // Per member (the DQS pair counts as its slower leg; its own skew is phase matching's
+    // business and stays within 0.5 ps).
+    let delays = router_engine::net_delays(&fx.board, &nets);
+    let d = |name: &str| delays[&fx.board.net_by_name(name).unwrap()].total_ps();
+    for name in &names[..9] {
+        assert!((d(name) - g.target_ps).abs() <= g.tolerance_ps, "{name}");
+    }
+    let (p, n) = (d("DDR_DQS0_P"), d("DDR_DQS0_N"));
+    assert!((p.max(n) - g.target_ps).abs() <= g.tolerance_ps && (p - n).abs() <= 0.5, "{p} {n}");
 }
 
 /// The DSN fixture end to end: sidecar, fanout, routing, `.ses` export and re-import.

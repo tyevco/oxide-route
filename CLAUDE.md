@@ -88,6 +88,11 @@ cargo run -p router-cli --release -- load tests/fixtures/bga_ddr_fixture.dsn \
     --constraints tests/fixtures/constraints.toml --fanout --zoom U1 --out-dir out
 # Routing (Milestone 4) after fanout; --highlight emphasises nets in the SVG:
 cargo run -p router-cli --release -- fixture bga --fanout --route --out-dir out
+# Phase 4 (Milestone 5): mitre / via clean-up and ps delay matching with serpentines:
+cargo run -p router-cli --release -- fixture bga --fanout --route --optimize --tune --out-dir out
+cargo run -p router-cli --release -- fixture bga --fanout --route --optimize --tune \
+    --route-nets DDR_DQ0,DDR_DQ1,DDR_DQ2,DDR_DQ3,DDR_DQ4,DDR_DQ5,DDR_DQ6,DDR_DQ7,DDR_DM0,DDR_DQS0_P,DDR_DQS0_N \
+    --tune-groups DDR_BYTE_LANE_0 --out-dir out
 # Whole-board routing benchmark (slow in debug):
 cargo test --release -p router-engine --test fixture -- --ignored
 ```
@@ -121,7 +126,16 @@ cargo test --release -p router-engine --test fixture -- --ignored
   (`Board::required_clearance`); every other pair of nets needs the class clearance.
 - The router keeps tentative copper in its own soft index and commits `Unfixed` tracks/vias
   at the end; computed geometry is snapped to `RouteOptions::snap` (the design's resolution
-  step) so `.ses` output reproduces it exactly.
+  step) so `.ses` output reproduces it exactly. Shove, tuner and optimiser keep every
+  vertex on that grid too (exact integer intersections; no float rounding of offsets).
+- Delays are always compared in ps from `router_engine::net_delays` (layer `ps/mm` plus
+  via barrels between the layers actually used, from `Stackup::layer_z`), never raw length;
+  intra-pair skew is pin-to-pin (escapes included).
+- Push-and-shove only moves `Unfixed` single-ended tracks (never diff-pair legs, pads, vias
+  or locked copper), stays octilinear, and runs on a board clone (transactional).
+- Meanders keep ≥ `meander_gap_multiplier` widths between parallel legs, never enter
+  neck-down courtyards, and a shove made for a meander may not push another group member
+  past `target + tolerance/2`.
 
 ### Fixtures
 - `tests/fixtures/bga_ddr_fixture.dsn` — hand-written KiCad-style DSN (240-ball BGA + partial
@@ -132,4 +146,5 @@ cargo test --release -p router-engine --test fixture -- --ignored
   preserving the original fixture's defects.
 - `router_core::fixtures::bga_ddr_board()` — synthetic 16×16 0.8 mm BGA + DDR4 DRAM + headers,
   built in code (deterministic) for Milestone 1/3/4 testing.
-- `docs/algorithms.md` — solver blueprints (MCMF escape, coupled diff-pair A*).
+- `docs/algorithms.md` — solver blueprints (MCMF escape, coupled diff-pair A*, delay model,
+  push-and-shove, serpentine tuner).

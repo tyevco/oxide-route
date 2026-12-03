@@ -58,6 +58,13 @@ fn constraints_sidecar_applies_layer_aware_rules() {
     assert_eq!(b.stackup().layer(in2).dk_eff, Some(4.20));
     assert_eq!(b.stackup().layer(in4).plane_net.as_deref(), Some("VDD_DDR"));
     assert_eq!(b.stackup().layer(in1).kind, LayerKind::Plane);
+    // Via barrel geometry: 0.1 mm prepreg under F.Cu, the other four gaps share 1.5 mm.
+    assert_eq!(b.stackup().board_thickness(), 1_600_000);
+    assert_eq!(b.stackup().via_dk(), 4.20);
+    assert_eq!(b.stackup().layer_z(in1), 100_000);
+    assert_eq!(b.stackup().layer_z(in2), 475_000);
+    let through = b.stackup().via_delay_ps(f, LayerId(5));
+    assert!((through - 1.6 * 4.2f64.sqrt() / 0.299_792_458).abs() < 1e-6, "{through}");
 
     // Limits and neck-down.
     assert_eq!(b.rules.limits.min_trace_width, 75 * UM);

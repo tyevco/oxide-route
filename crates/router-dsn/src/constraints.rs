@@ -78,6 +78,10 @@ pub struct StackupSection {
     /// Layers, top to bottom.
     #[serde(default)]
     pub layers: Vec<StackupLayer>,
+    /// Finished board thickness (nm); dielectric gaps without `thickness_nm` share it.
+    pub board_thickness_nm: Option<Coord>,
+    /// Dielectric constant around via barrels (for via delay).
+    pub via_dk: Option<f64>,
 }
 
 /// Layer type in the sidecar.
@@ -107,6 +111,8 @@ pub struct StackupLayer {
     pub reference_plane: Option<String>,
     /// Net poured on a plane layer.
     pub net: Option<String>,
+    /// Dielectric thickness between this layer and the next one down (nm).
+    pub thickness_nm: Option<Coord>,
 }
 
 /// BGA fanout style.
@@ -307,7 +313,12 @@ impl Constraints {
         if b.edge_clearance_nm.is_some_and(|v| v < 0) {
             return bad("board.edge_clearance_nm must not be negative".into());
         }
+        positive("stackup.board_thickness_nm", self.stackup.board_thickness_nm)?;
+        if self.stackup.via_dk.is_some_and(|dk| !(1.0..=100.0).contains(&dk)) {
+            return bad("stackup.via_dk must be between 1 and 100".into());
+        }
         for l in &self.stackup.layers {
+            positive(&format!("stackup layer {}: thickness_nm", l.name), l.thickness_nm)?;
             if l.dk_eff.is_some_and(|dk| !(1.0..=100.0).contains(&dk)) {
                 return bad(format!("stackup layer {}: dk_eff must be between 1 and 100", l.name));
             }
@@ -412,6 +423,15 @@ impl Constraints {
             if let Some(net) = &l.net {
                 layer.plane_net = Some(net.clone());
             }
+            if l.thickness_nm.is_some() {
+                layer.thickness_below = l.thickness_nm;
+            }
+        }
+        if self.stackup.board_thickness_nm.is_some() {
+            board.stackup_mut().set_board_thickness(self.stackup.board_thickness_nm);
+        }
+        if self.stackup.via_dk.is_some() {
+            board.stackup_mut().set_via_dk(self.stackup.via_dk);
         }
         if !self.stackup.layers.is_empty() {
             let missing: Vec<String> = board

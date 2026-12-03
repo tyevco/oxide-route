@@ -120,7 +120,7 @@ pub struct PairReport {
     pub skew_ps_before: f64,
     /// Skew after phase matching (ps).
     pub skew_ps: f64,
-    /// Phase-matching bumps inserted.
+    /// Phase-matching bumps inserted (serpentine cycles for a pair routed uncoupled).
     pub bumps: usize,
     /// Why the pair was not coupled, if it was not.
     pub note: Option<String>,
@@ -162,6 +162,8 @@ pub struct RouteReport {
     pub tracks: usize,
     /// Vias committed.
     pub vias: usize,
+    /// Residual conflicts resolved by push-and-shove after the last pass.
+    pub shoves: usize,
 }
 
 /// Present-overlap scale for differential-pair jobs.
@@ -370,6 +372,13 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
             }
         }
         let _ = k;
+    }
+
+    // Residual conflicts after the last pass: shove before giving up.
+    if !report.converged {
+        let (fixed, left) = crate::shove::shove_repair(board, opts.snap.max(1));
+        report.shoves = fixed;
+        report.converged = left == 0 && errors.iter().all(Option::is_none);
     }
 
     // Reports.

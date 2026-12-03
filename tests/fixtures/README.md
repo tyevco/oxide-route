@@ -3,7 +3,7 @@
 | File | Purpose |
 |------|---------|
 | `bga_ddr_fixture.dsn` | Hand-written KiCad-8-style Specctra DSN: 16×16 0.8 mm BGA (`U1`, 240 balls, centre G7–K10 depopulated), partial DDR4 DRAM (`U2`, 16 pads), 6-layer stack with two `power` planes, `(resolution um 10)`, polygon pad shape. Loads strictly with no warnings and is DRC-clean. |
-| `constraints.toml` | Sidecar high-speed constraints (fab limits, stackup Dk, layer-aware net classes, diff pairs, match groups, BGA fanout options) that KiCad strips from `.dsn`. |
+| `constraints.toml` | Sidecar high-speed constraints (fab limits, stackup Dk / thicknesses / via Dk for ps delay, layer-aware net classes, diff pairs, match groups, BGA fanout options) that KiCad strips from `.dsn`. |
 | `bga_ddr_fixture_sample.ses` | Hand-written FreeRouting-style session routing `DDR_DQ0` (In2) and `DDR_DQ1` (In3) from U1 to U2 through dog-bones and through vias. DRC-clean on the fixture; used to test `--import-ses` and the render of imported routing. |
 | `quirks/netlist_short.dsn` | Pad `U2-D1` listed in both `GND` and `DDR_DQ7`. Strict loading fails with a `line:col` error; `--lenient` keeps it in `GND` and warns. |
 | `quirks/misplaced_ball.dsn` | 4×4 BGA whose ball `C4` sits at row D's position and `D4` is missing. Loads verbatim; the BGA detector reports `C4→D4`. |

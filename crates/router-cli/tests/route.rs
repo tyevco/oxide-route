@@ -37,6 +37,54 @@ fn fixture_route_subset_with_a_coupled_pair() {
 }
 
 #[test]
+fn fixture_byte_lane_is_delay_matched() {
+    let dir = std::env::temp_dir().join(format!("oxide-route-tune-{}", std::process::id()));
+    let lane = "DDR_DQ0,DDR_DQ1,DDR_DQ2,DDR_DQ3,DDR_DQ4,DDR_DQ5,DDR_DQ6,DDR_DQ7,DDR_DM0,DDR_DQS0_P,DDR_DQS0_N";
+    let j = oxide(&[
+        "--json",
+        "fixture",
+        "bga",
+        "--fanout",
+        "--route",
+        "--route-nets",
+        lane,
+        "--optimize",
+        "--tune",
+        "--tune-groups",
+        "DDR_BYTE_LANE_0",
+        "--highlight",
+        lane,
+        "--zoom",
+        "false",
+        "--out-dir",
+        dir.to_str().unwrap(),
+    ]);
+    assert_eq!(j["drc"]["clean"], true, "{:#}", j["drc"]);
+    let g = &j["tune"]["groups"][0];
+    assert_eq!((g["name"].as_str(), g["within"].as_bool()), (Some("DDR_BYTE_LANE_0"), Some(true)), "{g:#}");
+    assert!(g["spread_before_ps"].as_f64().unwrap() > 40.0);
+    assert!(g["spread_after_ps"].as_f64().unwrap() <= g["tolerance_ps"].as_f64().unwrap());
+    let meandered = g["nets"].as_array().unwrap().iter().filter(|n| n["meanders"].as_u64().unwrap() > 0).count();
+    assert!(meandered >= 6, "{g:#}");
+    // The pair stays phase-matched pin to pin.
+    assert!(j["route"]["pairs"][0]["skew_ps"].as_f64().unwrap().abs() <= 0.5);
+    let svg = std::fs::read_to_string(dir.join("synthetic_bga256_ddr4.svg")).unwrap();
+    assert!(svg.contains("DDR_DQ2"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unknown_tune_group_is_an_error() {
+    let out = Command::new(env!("CARGO_BIN_EXE_oxide-route"))
+        .args(["fixture", "bga", "--tune", "--tune-groups", "NOPE", "--out-dir"])
+        .arg(std::env::temp_dir().join(format!("oxide-route-tune-err-{}", std::process::id())))
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no match group \"NOPE\""));
+}
+
+#[test]
 fn dsn_full_flow_writes_a_routed_session() {
     let fx = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
     let dir = std::env::temp_dir().join(format!("oxide-route-route-dsn-{}", std::process::id()));
@@ -50,6 +98,8 @@ fn dsn_full_flow_writes_a_routed_session() {
         &s(&fx.join("constraints.toml")),
         "--fanout",
         "--route",
+        "--optimize",
+        "--tune",
         "--ses",
         &s(&ses),
         "--out-dir",
@@ -59,7 +109,15 @@ fn dsn_full_flow_writes_a_routed_session() {
     assert_eq!(j["route"]["converged"], true);
     assert_eq!(j["route"]["routed"], 12);
     assert_eq!(j["ratsnest"]["incomplete_nets"], 2, "plane nets only");
-    assert_eq!(j["ses"]["off_grid"], 0, "routes lie on the design's 0.1 µm grid");
+    assert_eq!(j["ses"]["off_grid"], 0, "routes, mitres, meanders and shoves lie on the design's 0.1 µm grid");
+    // Phase 4: byte lane 0 is delay-matched within its 5 ps tolerance.
+    let t = &j["tune"];
+    assert_eq!(t["all_within"], true, "{t:#}");
+    let lane = &t["groups"][0];
+    assert_eq!(lane["name"], "DDR_BYTE_LANE_0");
+    assert!(lane["spread_before_ps"].as_f64().unwrap() > 20.0);
+    assert!(lane["spread_after_ps"].as_f64().unwrap() <= lane["tolerance_ps"].as_f64().unwrap(), "{lane:#}");
+    assert!(j["optimize"]["corners_mitred"].as_u64().is_some());
     assert!(j["ses"]["segments"].as_u64().unwrap() > 50);
     let text = std::fs::read_to_string(&ses).unwrap();
     assert!(text.contains("(net DDR_DQS0_P") && text.contains("(library_out"));
