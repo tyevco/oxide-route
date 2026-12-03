@@ -123,6 +123,12 @@ pub(crate) struct Env<'a> {
     pub extra: Vec<SoftItem>,
     /// Restricts the search to lattice nodes inside this rectangle (pair breakouts).
     pub bounds: Option<Rect>,
+    /// Same-net copper this search must keep `avoid_gap` from (earlier legs of a detour).
+    pub avoid: Vec<(LayerId, Shape)>,
+    pub avoid_gap: Coord,
+    /// Heading the route arrives with at a start point lying on a lattice node, so the first
+    /// move turns by at most 90° from it (a detour leg continuing the previous one).
+    pub start_dir: Option<usize>,
 }
 
 impl<'a> Env<'a> {
@@ -163,6 +169,9 @@ impl<'a> Env<'a> {
             edge_cache: RefCell::new(FxMap::default()),
             extra: Vec::new(),
             bounds: None,
+            avoid: Vec::new(),
+            avoid_gap: 0,
+            start_dir: None,
         }
     }
 
@@ -181,7 +190,15 @@ impl<'a> Env<'a> {
             edge_cache: RefCell::new(FxMap::default()),
             extra,
             bounds: self.bounds,
+            avoid: self.avoid.clone(),
+            avoid_gap: self.avoid_gap,
+            start_dir: self.start_dir,
         }
+    }
+
+    /// `true` if `shape` on `layer` keeps the avoid gap from the avoided same-net copper.
+    fn avoid_ok(&self, shape: &Shape, layer: LayerId) -> bool {
+        self.avoid.iter().all(|(l, s)| *l != layer || shape.clearance_ok(s, self.avoid_gap))
     }
 
     /// Overlaps of `shape` with other nets' tentative copper (soft index + extra).
@@ -231,7 +248,7 @@ impl<'a> Env<'a> {
             return None;
         }
         let shape = Shape::track(a, b, probe);
-        if self.board.has_conflict(&shape, layer, Some(net), ProbeKind::Track) {
+        if self.board.has_conflict(&shape, layer, Some(net), ProbeKind::Track) || !self.avoid_ok(&shape, layer) {
             return None;
         }
         Some((w, self.overlaps(&shape, layer, net)))
@@ -253,7 +270,7 @@ impl<'a> Env<'a> {
         let mut soft = 0;
         for (l, s) in &pad.shapes {
             let shape = s.translated(p);
-            if self.board.has_conflict(&shape, *l, Some(net), ProbeKind::Via) {
+            if self.board.has_conflict(&shape, *l, Some(net), ProbeKind::Via) || !self.avoid_ok(&shape, *l) {
                 return None;
             }
             soft += self.overlaps(&shape, *l, net);
@@ -346,6 +363,12 @@ enum Step {
 
 /// Routes `net` from any of `src` to any of `dst`.
 pub(crate) fn route(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Access]) -> Option<Path> {
+    route_with_cost(env, net, src, dst).map(|(p, _)| p)
+}
+
+/// [`route`], also returning the search cost of the path found (length weighted by layer
+/// delay and direction bias, congestion and overlap terms, vias).
+pub(crate) fn route_with_cost(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Access]) -> Option<(Path, f64)> {
     let grid = env.grid;
     let r = env.tune.landing_radius;
     let via_ps = env.via_padstack(net);
@@ -388,8 +411,11 @@ pub(crate) fn route(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Access]) -
                     .collect(),
             };
             for ((i, j), poly, c) in starts {
-                let dir =
-                    if poly.len() >= 2 { dir_of(poly[poly.len() - 1] - poly[poly.len() - 2]).unwrap_or(8) } else { 8 };
+                let dir = if poly.len() >= 2 {
+                    dir_of(poly[poly.len() - 1] - poly[poly.len() - 2]).unwrap_or(8)
+                } else {
+                    env.start_dir.unwrap_or(8)
+                };
                 let st = (i, j, li, dir);
                 if g.get(&st).is_none_or(|&old| c < old) {
                     g.insert(st, c);
@@ -421,8 +447,8 @@ pub(crate) fn route(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Access]) -
                     }
                 }
             }
-            if let Some((poly, _)) = best {
-                return Some(build(env, net, st, &parent, poly));
+            if let Some((poly, c)) = best {
+                return Some((build(env, net, st, &parent, poly), gc + c));
             }
         }
         expanded += 1;

@@ -62,10 +62,12 @@ fn fixture_byte_lane_is_delay_matched() {
     assert_eq!(j["drc"]["clean"], true, "{:#}", j["drc"]);
     let g = &j["tune"]["groups"][0];
     assert_eq!((g["name"].as_str(), g["within"].as_bool()), (Some("DDR_BYTE_LANE_0"), Some(true)), "{g:#}");
-    assert!(g["spread_before_ps"].as_f64().unwrap() > 40.0);
+    // Routing already lands the lane near its target with delay detours; the tuner trims.
+    let detours = j["route"]["detours"].as_array().unwrap();
+    assert!(detours.len() >= 6, "{detours:#?}");
+    assert!(detours.iter().all(|d| d["added_ps"].as_f64().unwrap() <= d["short_ps"].as_f64().unwrap()));
+    assert!(g["spread_before_ps"].as_f64().unwrap() <= g["tolerance_ps"].as_f64().unwrap(), "{g:#}");
     assert!(g["spread_after_ps"].as_f64().unwrap() <= g["tolerance_ps"].as_f64().unwrap());
-    let meandered = g["nets"].as_array().unwrap().iter().filter(|n| n["meanders"].as_u64().unwrap() > 0).count();
-    assert!(meandered >= 6, "{g:#}");
     // The pair stays phase-matched pin to pin.
     assert!(j["route"]["pairs"][0]["skew_ps"].as_f64().unwrap().abs() <= 0.5);
     let svg = std::fs::read_to_string(dir.join("synthetic_bga256_ddr4.svg")).unwrap();

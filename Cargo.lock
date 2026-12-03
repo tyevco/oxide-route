@@ -406,6 +406,7 @@ dependencies = [
 name = "router-engine"
 version = "0.1.0"
 dependencies = [
+ "rayon",
  "router-bga",
  "router-core",
  "router-dsn",

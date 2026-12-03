@@ -22,7 +22,7 @@ are core primitives, not add-ons. See [`CLAUDE.md`](CLAUDE.md) for the full arch
 | `router-core` | `i64` nanometer units, exact geometry (`Shape = core ⊕ radius` for circles, capsules, ovals, (rounded) rects, polygons), transforms, per-layer `rstar` index, stackup with Dk_eff / ps-per-mm, layer-aware net classes, `slotmap` board arenas, parallel DRC, connectivity / ratsnest, synthetic fixtures. `#![forbid(unsafe_code)]`. |
 | `router-dsn` | `winnow` s-expression reader, Specctra `.dsn` → `Board` loader (exact decimal → nm, KiCad quirks, strict netlist checks with `line:col` errors), `.ses` writer / reader / importer (input resolution preserved, `library_out` via declarations, blind-via padstack synthesis), `constraints.toml` sidecar (`deny_unknown_fields`, layer-aware classes, glob net membership, pairs, match groups, BGA neck-down). |
 | `router-bga` | Area-array detection (dual pitch, depopulated centres, missing corners, JEDEC name check), rings / escape sides / roles, min-cost-flow via-site and layer assignment, plane drops, 45° dog-bones or stacked via-in-pad microvias, octilinear A* escapes with neck-down widths — all `EscapeLocked`, with terminals for Phase 3. |
-| `router-engine` | PathFinder negotiated-congestion router (weighted multi-layer octilinear A*, delay-weighted costs, layer direction bias, via and stitching costs), coupled differential-pair ribbons with layer-aware gap, bounded breakouts and pin-to-pin phase-matching bumps, GND stitching vias; octilinear push-and-shove (exact integer shifts, sliding corners, push-ahead, transactional); picosecond delay model with via-barrel spans; serpentine length matching for match groups (≥ 3w leg gap, coupled-pair accordions with unchanged skew, shove for room); 45° corner mitring and redundant-via removal. |
+| `router-engine` | PathFinder negotiated-congestion router (weighted multi-layer octilinear A*, delay-weighted costs, layer direction bias, via and stitching costs), coupled differential-pair ribbons with layer-aware gap, bounded breakouts and pin-to-pin phase-matching bumps, GND stitching vias; octilinear push-and-shove (exact integer shifts, sliding corners, push-ahead, transactional); picosecond delay model with via-barrel spans; serpentine length matching for match groups (≥ 3w leg gap, coupled-pair accordions with unchanged skew, shove for room); 45° corner mitring and redundant-via removal; delay-aware routing (short match-group members detour through bumps that land them just under their group's target, negotiated inside PathFinder). |
 | `router-cli` | `oxide-route` binary (`clap`, `tracing` JSON logs) and the SVG board renderer. |
 
 ## Quick start
@@ -68,6 +68,8 @@ cargo run -p router-cli --release -- fixture bga --fanout --route --route-nets $
     --optimize --tune --tune-groups DDR_BYTE_LANE_0 --highlight $LANE0
 cargo run -p router-cli --release -- load tests/fixtures/bga_ddr_fixture.dsn \
     --constraints tests/fixtures/constraints.toml --fanout --route --optimize --tune --ses out/tuned.ses
+# Delay-aware detours are on by default (route.detours in the JSON summary); turn them off with
+cargo run -p router-cli --release -- fixture bga --fanout --route --optimize --tune --no-detours
 # Netlist problems are errors by default; --lenient downgrades them to warnings
 cargo run -p router-cli --release -- load tests/fixtures/quirks/netlist_short.dsn --lenient
 ```

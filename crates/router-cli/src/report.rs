@@ -337,6 +337,8 @@ pub struct RouteSummary {
     pub stitching_missing: usize,
     /// Residual conflicts resolved by push-and-shove instead of rip-up.
     pub shoves: usize,
+    /// Match-group members re-routed through delay detours.
+    pub detours: Vec<DetourSummary>,
     /// Tracks committed.
     pub tracks: usize,
     /// Vias committed.
@@ -345,6 +347,19 @@ pub struct RouteSummary {
     pub length_mm: f64,
     /// Wall time (ms).
     pub elapsed_ms: f64,
+}
+
+/// One delay detour.
+#[derive(Clone, Debug, Serialize)]
+pub struct DetourSummary {
+    /// Net.
+    pub net: String,
+    /// Match group.
+    pub group: String,
+    /// Delay short of the group's target before the detour (ps).
+    pub short_ps: f64,
+    /// Delay the detour added (ps).
+    pub added_ps: f64,
 }
 
 /// One differential pair.
@@ -396,6 +411,16 @@ impl RouteSummary {
             stitching_vias: r.stitching_vias,
             stitching_missing: r.stitching_missing,
             shoves: r.shoves,
+            detours: r
+                .detours
+                .iter()
+                .map(|d| DetourSummary {
+                    net: d.net.clone(),
+                    group: d.group.clone(),
+                    short_ps: d.short_ps,
+                    added_ps: d.added_ps,
+                })
+                .collect(),
             tracks: r.tracks,
             vias: r.vias,
             length_mm: r.connections.iter().map(|c| c.length_mm).sum(),

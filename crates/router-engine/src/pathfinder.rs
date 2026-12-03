@@ -6,9 +6,12 @@
 //! 2. After each pass the jobs whose copper violates clearance with another net are
 //!    collected; the lattice nodes under the offending copper get extra history cost and
 //!    `pf` grows. Only those jobs are ripped up and re-routed in the next pass.
-//! 3. When no conflicts remain (or the iteration limit is hit) the routes are committed to
-//!    the board as `Unfixed` tracks and vias; GND stitching vias and diff-pair phase bumps
-//!    are added afterwards.
+//! 3. Once no conflicts remain, match-group members well short of their group's target
+//!    delay are re-routed through detours ([`crate::elongate`]): first negotiated (detours
+//!    priced against congestion, members at their targets frozen), then greedy and
+//!    conflict-free.
+//! 4. The routes are committed to the board as `Unfixed` tracks and vias; GND stitching vias
+//!    and diff-pair phase bumps are added afterwards.
 
 use std::collections::BTreeSet;
 use std::time::Instant;
@@ -16,7 +19,7 @@ use std::time::Instant;
 use router_core::connectivity::items_by_net;
 use router_core::ids::{DiffPairId, NetId};
 use router_core::units::{Coord, MM, UM};
-use router_core::{Board, FixedState, LayerId, Shape};
+use router_core::{Board, FixedState, LayerId, Point, Rect, Shape};
 
 use crate::access::{Conn, is_plane_net, net_connections};
 use crate::astar::{Congestion, Env, Path, Tune, route};
@@ -60,6 +63,11 @@ pub struct RouteOptions {
     /// multiples of this, so a `.ses` written at that resolution reproduces it exactly.
     /// Use the design's resolution step (100 nm for KiCad's `um 10`).
     pub snap: Coord,
+    /// Re-route match-group members that are well short of their group's target delay
+    /// through detours that land just under it (see `docs/algorithms.md`, section E).
+    pub delay_detours: bool,
+    /// Negotiation passes allowed for the delay-aware stage.
+    pub delay_passes: usize,
 }
 
 impl Default for RouteOptions {
@@ -80,6 +88,8 @@ impl Default for RouteOptions {
             stitching_vias: true,
             remove_existing: true,
             snap: 100,
+            delay_detours: true,
+            delay_passes: 16,
         }
     }
 }
@@ -164,6 +174,8 @@ pub struct RouteReport {
     pub vias: usize,
     /// Residual conflicts resolved by push-and-shove after the last pass.
     pub shoves: usize,
+    /// Delay-aware detours taken by short match-group members.
+    pub detours: Vec<crate::elongate::DetourReport>,
 }
 
 /// Present-overlap scale for differential-pair jobs.
@@ -203,6 +215,7 @@ pub(crate) fn tune(opts: &RouteOptions) -> Tune {
     }
 }
 
+/// Adds a path to the soft index.
 pub(crate) fn register(board: &Board, soft: &mut SoftIndex, conn: usize, net: NetId, path: &Path) {
     for s in &path.segs {
         soft.insert(SoftItem { net, conn, layer: s.layer, shape: Shape::track(s.a, s.b, s.width) });
@@ -212,6 +225,79 @@ pub(crate) fn register(board: &Board, soft: &mut SoftIndex, conn: usize, net: Ne
             soft.insert(SoftItem { net, conn, layer: *l, shape: sh.translated(v.at) });
         }
     }
+}
+
+/// Splits `a → b` into consecutive pieces, each flagged `true` when it lies outside every
+/// rectangle of `zone` (exact Liang–Barsky clipping per rectangle).
+pub(crate) fn split_by_zone(zone: &[Rect], a: Point, b: Point) -> Vec<(Point, Point, bool)> {
+    let d = ((), (b - a).x as f64, (b - a).y as f64);
+    let mut inside: Vec<(f64, f64)> = Vec::new();
+    for r in zone {
+        let (mut t0, mut t1) = (0.0f64, 1.0f64);
+        let mut ok = true;
+        for (p, q) in [
+            (-d.1, (a.x - r.min.x) as f64),
+            (d.1, (r.max.x - a.x) as f64),
+            (-d.2, (a.y - r.min.y) as f64),
+            (d.2, (r.max.y - a.y) as f64),
+        ] {
+            if p == 0.0 {
+                if q < 0.0 {
+                    ok = false;
+                    break;
+                }
+            } else {
+                let t = q / p;
+                if p < 0.0 { t0 = t0.max(t) } else { t1 = t1.min(t) }
+            }
+        }
+        if ok && t0 < t1 {
+            inside.push((t0, t1));
+        }
+    }
+    inside.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let at = |t: f64| a + Point::new((d.1 * t).round() as Coord, (d.2 * t).round() as Coord);
+    let mut out = Vec::new();
+    let mut t = 0.0;
+    for (s0, s1) in inside {
+        if s1 <= t {
+            continue;
+        }
+        if s0 > t {
+            out.push((at(t), at(s0), true));
+        }
+        out.push((at(t.max(s0)), at(s1), false));
+        t = s1;
+    }
+    if t < 1.0 {
+        out.push((at(t), b, true));
+    }
+    out.retain(|(p, q, _)| p != q);
+    if out.is_empty() {
+        out.push((a, b, !zone.iter().any(|r| r.contains(a))));
+    }
+    out
+}
+
+/// Margin around component courtyards that detours keep out of.
+const ZONE_MARGIN: Coord = 500 * UM;
+
+/// Component courtyards (or pad extents) inflated by [`ZONE_MARGIN`]: nets converge on pins
+/// there, so detours start and end outside.
+fn courtyard_zone(board: &Board) -> Vec<Rect> {
+    board
+        .components()
+        .filter_map(|(_, c)| {
+            let bbox = c.courtyard.as_ref().map(|cy| cy.bbox()).or_else(|| {
+                c.pads
+                    .iter()
+                    .map(|&p| board.pad(p))
+                    .flat_map(|p| p.layers.iter().filter_map(|l| p.shape_on(l).map(|s| s.bbox())))
+                    .reduce(|x, y| x.union(&y))
+            })?;
+            Some(bbox.inflate(ZONE_MARGIN))
+        })
+        .collect()
 }
 
 /// Length (mm) and delay (ps) of a path.
@@ -225,6 +311,143 @@ pub(crate) fn path_metrics(board: &Board, path: &Path) -> (f64, f64) {
         ps += l * st.layer(s.layer).ps_per_mm();
     }
     (len, ps)
+}
+
+/// PathFinder state shared by the negotiation stages.
+pub(crate) struct Negotiation<'b> {
+    pub board: &'b Board,
+    pub jobs: &'b [Job],
+    pub grid: Grid,
+    pub soft: SoftIndex,
+    pub cong: Congestion,
+    pub tune: Tune,
+    pub zone: Vec<Rect>,
+    pub routes: Vec<Option<JobRoute>>,
+    pub errors: Vec<Option<String>>,
+    /// A job that exhausts its search budget is retried in the next pass with 4× the
+    /// budget. Retries also search from the other end, which is often far less confined
+    /// (e.g. a header pin behind its own row).
+    boost: Vec<usize>,
+    reverse: Vec<bool>,
+    /// Delay goals of short match-group members (negotiated detours) and their cached bump
+    /// shapes.
+    pub goals: Vec<Option<crate::elongate::Plan>>,
+    pub shapes: Vec<Option<crate::elongate::BumpShape>>,
+    /// Jobs whose routes must not change (match-group members that set or already meet
+    /// their group's target, during the delay stage): conflicts are resolved by moving the
+    /// other side.
+    pub frozen: Vec<bool>,
+}
+
+const MAX_BOOST: usize = 16;
+
+impl Negotiation<'_> {
+    /// Re-registers every route with the current reserves.
+    fn reregister(&mut self) {
+        for k in 0..self.jobs.len() {
+            self.soft.remove_conn(k);
+            if let Some(r) = &self.routes[k] {
+                for (net, p) in r.paths() {
+                    register(self.board, &mut self.soft, k, net, p);
+                }
+            }
+        }
+    }
+
+    /// Up to `passes` negotiation passes starting with the jobs in `todo`. Returns whether
+    /// it converged (no conflicts, every job routed or out of retries).
+    fn run(&mut self, mut todo: Vec<usize>, passes: usize, opts: &RouteOptions, report: &mut RouteReport) -> bool {
+        let board = self.board;
+        for pass in 0..passes {
+            let t = Instant::now();
+            for &k in &todo {
+                if self.frozen[k] && self.routes[k].is_some() {
+                    continue;
+                }
+                self.soft.remove_conn(k);
+                let mut shape = None;
+                let result = if let (Some(plan), Job::Single(c)) = (&self.goals[k], &self.jobs[k]) {
+                    // A member with a delay goal: plain route or detour, whichever is cheaper
+                    // with the shortfall priced in; a full shape search every fourth pass.
+                    let full = self.shapes[k].is_none() || pass % 4 == 3;
+                    crate::elongate::route_goal(self, plan, self.shapes[k], full, self.boost[k])
+                        .map(|(p, s)| {
+                            shape = s;
+                            JobRoute::Single(c.net, p)
+                        })
+                        .ok_or_else(|| "no path".to_owned())
+                } else {
+                    let mut tn = self.tune;
+                    tn.budget = self.tune.budget.saturating_mul(self.boost[k]);
+                    // Differential pairs suffer most from detours: they pay less for
+                    // overlapping, so single-ended nets are the ones that move.
+                    if matches!(self.jobs[k], Job::Pair(_)) {
+                        tn.pf_scale = PAIR_PRIORITY;
+                    }
+                    let env = Env::new(board, &self.grid, &self.soft, &self.cong, tn);
+                    match &self.jobs[k] {
+                        Job::Single(c) => {
+                            let (from, to) = if self.reverse[k] { (&c.dst, &c.src) } else { (&c.src, &c.dst) };
+                            route(&env, c.net, from, to)
+                                .map(|p| JobRoute::Single(c.net, p))
+                                .ok_or_else(|| "no path".to_owned())
+                        }
+                        Job::Pair(pj) => route_pair(&env, pj).map(JobRoute::Pair),
+                    }
+                };
+                if self.goals[k].is_some() {
+                    self.shapes[k] = shape;
+                }
+                match result {
+                    Ok(r) => {
+                        for (net, p) in r.paths() {
+                            register(board, &mut self.soft, k, net, p);
+                        }
+                        self.routes[k] = Some(r);
+                        self.errors[k] = None;
+                    }
+                    Err(e) => {
+                        self.routes[k] = None;
+                        self.errors[k] = Some(e);
+                        self.reverse[k] = !self.reverse[k];
+                        if !self.reverse[k] {
+                            self.boost[k] = self.boost[k].saturating_mul(4);
+                        }
+                    }
+                }
+            }
+            let n = self.jobs.len();
+            let retry: Vec<usize> =
+                (0..n).filter(|&k| self.routes[k].is_none() && self.boost[k] <= MAX_BOOST).collect();
+            let (conflicts, items) = self.soft.conflict_set(board);
+            report.iterations.push(IterationReport {
+                iteration: report.iterations.len() + 1,
+                rerouted: todo.len(),
+                conflicts: conflicts.len(),
+                conflict_items: items.len(),
+                ms: t.elapsed().as_secs_f64() * 1e3,
+            });
+            if conflicts.is_empty() && retry.is_empty() {
+                return true;
+            }
+            let layer_index = |l: LayerId| board.stackup().routable().iter().position(|x| x == l);
+            for id in items {
+                if let Some(item) = self.soft.item(id) {
+                    let Some(li) = layer_index(item.layer) else { continue };
+                    let (a, b) = match &item.shape.core {
+                        router_core::geom::Core::Segment(s) => (s.a, s.b),
+                        other => (other.anchor(), other.anchor()),
+                    };
+                    self.cong.bump(&self.grid, li, a, b, opts.history_increment);
+                }
+            }
+            self.cong.pf *= opts.present_growth;
+            let mut set: BTreeSet<usize> = conflicts;
+            set.extend(retry);
+            todo = (0..n).filter(|k| set.contains(k)).collect();
+        }
+        false
+    }
 }
 
 /// Routes the board: negotiated congestion over all connections (or `opts.nets`), coupled
@@ -271,90 +494,58 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     let pair_ids: Vec<Option<DiffPairId>> =
         jobs.iter().map(|j| if let Job::Pair(p) = j { Some(p.pair) } else { None }).collect();
 
-    let grid = Grid::new(board.outline().bbox(), opts.pitch);
-    let mut soft = SoftIndex::new(board.stackup().len(), board.rules.max_clearance());
-    let mut cong = Congestion { history: Default::default(), pf: opts.present_factor };
-    let tune = tune(opts);
-    let mut routes: Vec<Option<JobRoute>> = vec![None; jobs.len()];
-    let mut errors: Vec<Option<String>> = vec![None; jobs.len()];
-    // A job that exhausts its search budget is retried in the next pass with 4× the budget.
-    // Retries also search from the other end, which is often far less confined (e.g. a
-    // header pin behind its own row).
-    let mut boost: Vec<usize> = vec![1; jobs.len()];
-    let mut reverse: Vec<bool> = vec![false; jobs.len()];
-    const MAX_BOOST: usize = 16;
-    let mut todo: Vec<usize> = (0..jobs.len()).collect();
+    let mut neg = Negotiation {
+        board,
+        jobs: &jobs,
+        grid: Grid::new(board.outline().bbox(), opts.pitch),
+        soft: SoftIndex::new(board.stackup().len(), board.rules.max_clearance()),
+        cong: Congestion { history: Default::default(), pf: opts.present_factor },
+        tune: tune(opts),
+        zone: courtyard_zone(board),
+        routes: vec![None; jobs.len()],
+        errors: vec![None; jobs.len()],
+        boost: vec![1; jobs.len()],
+        reverse: vec![false; jobs.len()],
+        goals: vec![None; jobs.len()],
+        shapes: vec![None; jobs.len()],
+        frozen: vec![false; jobs.len()],
+    };
+    report.converged = neg.run((0..jobs.len()).collect(), opts.max_iterations.max(1), opts, &mut report);
 
-    for it in 1..=opts.max_iterations.max(1) {
-        let t = Instant::now();
-        for &k in &todo {
-            soft.remove_conn(k);
-            let result = {
-                let mut t = tune;
-                t.budget = tune.budget.saturating_mul(boost[k]);
-                // Differential pairs suffer most from detours: they pay less for overlapping,
-                // so single-ended nets are the ones that move.
-                if matches!(jobs[k], Job::Pair(_)) {
-                    t.pf_scale = PAIR_PRIORITY;
-                }
-                let env = Env::new(board, &grid, &soft, &cong, t);
-                match &jobs[k] {
-                    Job::Single(c) => {
-                        let (from, to) = if reverse[k] { (&c.dst, &c.src) } else { (&c.src, &c.dst) };
-                        route(&env, c.net, from, to)
-                            .map(|p| JobRoute::Single(c.net, p))
-                            .ok_or_else(|| "no path".to_owned())
-                    }
-                    Job::Pair(pj) => route_pair(&env, pj).map(JobRoute::Pair),
-                }
-            };
-            match result {
-                Ok(r) => {
-                    for (net, p) in r.paths() {
-                        register(board, &mut soft, k, net, p);
-                    }
-                    routes[k] = Some(r);
-                    errors[k] = None;
-                }
-                Err(e) => {
-                    routes[k] = None;
-                    errors[k] = Some(e);
-                    reverse[k] = !reverse[k];
-                    if !reverse[k] {
-                        boost[k] = boost[k].saturating_mul(4);
-                    }
+    // Short match-group members detour towards their group's target: first negotiated
+    // (detours priced against congestion, so the corridor can reorganise), then greedy,
+    // conflict-free top-ups. If the negotiated stage cannot converge it is abandoned.
+    if opts.delay_detours && report.converged {
+        let plans = crate::elongate::plans(&neg, 0.5);
+        let planned: Vec<(usize, crate::elongate::Plan)> =
+            plans.iter().enumerate().filter_map(|(k, p)| p.clone().map(|p| (k, p))).collect();
+        if !planned.is_empty() {
+            let plain = (neg.routes.clone(), neg.errors.clone());
+            // Group members without a goal keep their routes, so no target moves.
+            neg.frozen =
+                crate::elongate::group_jobs(&neg).into_iter().zip(&plans).map(|(g, p)| g && p.is_none()).collect();
+            neg.goals = plans;
+            neg.shapes = vec![None; jobs.len()];
+            neg.cong.pf = opts.present_factor;
+            let todo: Vec<usize> = planned.iter().map(|(k, _)| *k).collect();
+            let ok = neg.run(todo, opts.delay_passes, opts, &mut report);
+            neg.goals = vec![None; jobs.len()];
+            neg.frozen = vec![false; jobs.len()];
+            if !ok {
+                let (conflicts, _) = neg.soft.conflict_set(board);
+                let settled = conflicts.is_empty()
+                    || neg.run(conflicts.into_iter().collect(), opts.max_iterations, opts, &mut report);
+                if !settled {
+                    (neg.routes, neg.errors) = plain;
+                    neg.reregister();
                 }
             }
+            crate::elongate::elongate(&mut neg);
+            report.detours = crate::elongate::reports(&neg, &planned);
         }
-        let retry: Vec<usize> = (0..jobs.len()).filter(|&k| routes[k].is_none() && boost[k] <= MAX_BOOST).collect();
-        let (conflicts, items) = soft.conflict_set(board);
-        report.iterations.push(IterationReport {
-            iteration: it,
-            rerouted: todo.len(),
-            conflicts: conflicts.len(),
-            conflict_items: items.len(),
-            ms: t.elapsed().as_secs_f64() * 1e3,
-        });
-        if conflicts.is_empty() && retry.is_empty() {
-            report.converged = true;
-            break;
-        }
-        let layer_index = |l: LayerId| board.stackup().routable().iter().position(|x| x == l);
-        for id in items {
-            if let Some(item) = soft.item(id) {
-                let Some(li) = layer_index(item.layer) else { continue };
-                let (a, b) = match &item.shape.core {
-                    router_core::geom::Core::Segment(s) => (s.a, s.b),
-                    other => (other.anchor(), other.anchor()),
-                };
-                cong.bump(&grid, li, a, b, opts.history_increment);
-            }
-        }
-        cong.pf *= opts.present_growth;
-        let mut set: BTreeSet<usize> = conflicts;
-        set.extend(retry);
-        todo = (0..jobs.len()).filter(|k| set.contains(k)).collect();
     }
+
+    let Negotiation { routes, errors, grid, .. } = neg;
 
     // Commit.
     for (k, r) in routes.iter().enumerate() {

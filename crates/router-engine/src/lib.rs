@@ -16,6 +16,7 @@
 mod access;
 mod astar;
 mod delay;
+mod elongate;
 mod fx;
 mod grid;
 mod optimize;
@@ -27,6 +28,7 @@ mod stitch;
 mod tune;
 
 pub use delay::{NetDelay, net_delay, net_delays};
+pub use elongate::DetourReport;
 pub use optimize::{OptimizeReport, optimize};
 pub use pathfinder::{ConnReport, IterationReport, PairReport, RouteOptions, RouteReport, route_board};
 pub use tune::{GroupTune, NetTune, TuneOptions, TuneReport, tune_match_groups};

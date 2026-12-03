@@ -42,10 +42,16 @@ fn full_synthetic_board() {
     let t = std::time::Instant::now();
     let tune = router_engine::tune_match_groups(&mut fx.board, &router_engine::TuneOptions::default());
     eprintln!("optimize {o:?}; tuned in {:?}", t.elapsed());
+    // Delay detours during routing more than halve how far members end up outside their
+    // tolerance after tuning (756 ps summed over all members without them, 339 ps with).
+    let mut outside = 0.0;
     for g in &tune.groups {
         eprintln!("{}: spread {:.1} -> {:.1} ps (within {})", g.name, g.spread_before_ps, g.spread_after_ps, g.within);
         assert!(g.spread_after_ps <= g.spread_before_ps + g.tolerance_ps, "{g:#?}");
+        outside += g.nets.iter().map(|n| (g.target_ps - n.after_ps - g.tolerance_ps).max(0.0)).sum::<f64>();
     }
+    eprintln!("{} detours; {outside:.0} ps outside tolerance in total", rep.detours.len());
+    assert!(!rep.detours.is_empty() && outside < 600.0, "{outside}");
     let r = drc::check(&fx.board);
     assert!(r.is_clean(), "{:#?}", &r.violations[..r.violations.len().min(8)]);
     assert_eq!(ratsnest(&fx.board).incomplete_nets, 2);
@@ -104,9 +110,12 @@ fn synthetic_byte_lane_routes_coupled_and_clean() {
         &mut fx.board,
         &router_engine::TuneOptions { groups: Some(vec!["DDR_BYTE_LANE_0".into()]), ..Default::default() },
     );
+    // Delay detours already bring the lane within tolerance during routing (never past
+    // the target); the tuner only trims.
+    assert!(rep.detours.len() >= 6, "{:#?}", rep.detours);
+    assert!(rep.detours.iter().all(|d| d.added_ps <= d.short_ps), "{:#?}", rep.detours);
     let g = &tune.groups[0];
-    assert!(g.spread_before_ps > 20.0 && g.within, "{g:#?}");
-    assert!(g.nets.iter().filter(|n| n.meanders > 0).count() >= 6, "{g:#?}");
+    assert!(g.spread_before_ps <= g.tolerance_ps && g.within, "{g:#?}");
     let r = drc::check(&fx.board);
     assert!(r.is_clean(), "{:#?}", &r.violations[..r.violations.len().min(8)]);
     let rn = ratsnest(&fx.board);

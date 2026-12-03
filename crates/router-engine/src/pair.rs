@@ -602,6 +602,14 @@ pub(crate) fn finish_pair(
             }
         };
         skew = if skew < 0.0 { skew + added } else { skew - added };
+        // Bumps that did not fit (e.g. other nets' detours took the room near the fanout
+        // exit): serpentines on the shorter leg make up the rest.
+        if r.coupled && skew.abs() > tol {
+            let net = if skew < 0.0 { r.p_net } else { r.n_net };
+            let (more, cycles) = crate::tune::lengthen(board, net, skew.abs(), opts.snap.max(1));
+            bumps += cycles;
+            skew = if skew < 0.0 { skew + more } else { skew - more };
+        }
     }
     PairReport {
         name,

@@ -136,6 +136,10 @@ cargo test --release -p router-engine --test fixture -- --ignored
 - Meanders keep ≥ `meander_gap_multiplier` widths between parallel legs, never enter
   neck-down courtyards, and a shove made for a meander may not push another group member
   past `target + tolerance/2`.
+- Delay detours (`router_engine::elongate`) only lengthen single-ended members that are
+  short of their group's target, never past `target − tolerance/10`; members that set or
+  meet a target stay frozen during the delay stage, so targets never move. Candidate delays
+  are exact whole-net delays (escapes and via spans), and detour corners are pre-chamfered.
 
 ### Fixtures
 - `tests/fixtures/bga_ddr_fixture.dsn` — hand-written KiCad-style DSN (240-ball BGA + partial
@@ -147,4 +151,4 @@ cargo test --release -p router-engine --test fixture -- --ignored
 - `router_core::fixtures::bga_ddr_board()` — synthetic 16×16 0.8 mm BGA + DDR4 DRAM + headers,
   built in code (deterministic) for Milestone 1/3/4 testing.
 - `docs/algorithms.md` — solver blueprints (MCMF escape, coupled diff-pair A*, delay model,
-  push-and-shove, serpentine tuner).
+  push-and-shove, serpentine tuner, delay-aware detours).

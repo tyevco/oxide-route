@@ -163,6 +163,7 @@ at least half a pitch beyond the outer balls for neck-down to cover the terminal
   via within that radius at the nearest clear lattice node, when none is there.
 
 Results: the synthetic board's 179 jobs (183 connections) converge in 8 passes in ≈ 3 s
+before the delay stage of §E
 (release), DRC-clean, with all three DDR pairs coupled on In2 and their skew phase-matched
 to 0.00 ps; the DSN fixture's 12 signal connections route and round-trip through `.ses`
 exactly (routes are snapped to the design's 0.1 µm resolution).
@@ -270,14 +271,14 @@ DRC runs afterwards in the CLI as always; every placement was probed with
 
 ### Results and known limits
 
-* Byte lane 0 of the synthetic board routed on its own: spread 53.7 ps → 0.4 ps
+* (Without delay-aware routing, §E.) Byte lane 0 of the synthetic board routed on its own: spread 53.7 ps → 0.4 ps
   (tolerance 5 ps), 9 members meandered, DQS0 still at 0.00 ps pin-to-pin skew, DRC-clean.
   On the DSN fixture lane 0 goes from 38.4 ps to 1.3 ps (tolerance 5 ps), and the `.ses`
   stays on the design's 0.1 µm grid.
 * Measuring skew pin to pin exposed 24 ps between the legs of the synthetic board's USB
   pair, which routes uncoupled. It is now serpentined to 0.00 ps; the DDR pairs stay at
   0.00 ps after their phase bumps.
-* On the fully routed synthetic board the U1–U2 corridor is a bundle at about 0.4 mm pitch
+* (Without §E.) On the fully routed synthetic board the U1–U2 corridor is a bundle at about 0.4 mm pitch
   whose neighbours are members of the same groups. They cannot be pushed past the target,
   and the bundle edges are locked or boxed in. Tuning shrinks lane 0 from 55 to 40 ps and
   lane 1 from 124 to 117 ps, and leaves the address group at about 106 ps. Lane 1's target
@@ -286,3 +287,73 @@ DRC runs afterwards in the CLI as always; every placement was probed with
   tuning.
 * Shoved diagonals can pick up small 45° staircases (legal, but not pretty), and the
   shove does not yet move a differential pair as a ribbon.
+
+## E. Delay-aware routing (`router-engine/src/elongate.rs`)
+
+Post-route serpentines need free room beside each member. In a dense corridor there is
+none, and the shove cannot make any: the corridor is full of router vias, stitching vias and
+escape copper, which never move. Measured on the synthetic board, relaxing the meander
+amplitude, the shove guard or the pair-leg rule changed nothing. So the router itself must
+leave members near their group's target. That is what this stage does once plain
+negotiation has converged.
+
+**What sets the targets.** Lane 1's target (232 ps) is the DQS1 pair: its DRAM balls sit in
+the DRAM's far column group, a coupled ribbon cannot thread the near group's via field
+within the 1.2 mm uncoupled-breakout limit, so it goes over the top of the DRAM (32.8 mm
+against 17.5 mm direct). The DQ members are 108–180 ps. Via barrels add 0–22 ps per
+member depending on the layers used, and inner layers cost 15 % more per mm.
+
+**Detours.** A short member's route outside the component courtyards (`E1 → E2`) is
+replaced by 1–3 rectangular bumps on either side, inset from both ends. Their height
+starts from the length the shortfall is worth at the member's ps/mm and is refined from the
+measured result (obstacles and vias make legs longer than planned). Each leg between
+waypoints is an ordinary A* search that keeps `meander_gap_multiplier` widths from the
+member's earlier legs and turns by at most 90° where it continues the previous one. Corners
+are chamfered as the optimiser would, so a later `--optimize` takes nothing back (unchamfered,
+mitring removed 8 ps from some detours). Delays are whole-net and exact (escape copper,
+via spans), the same numbers `net_delays` reports. A member aims at `target − tolerance/2`
+and may never pass `target − tolerance/10`: an overshoot would raise the target for the
+whole group.
+
+**Negotiated, then greedy.**
+1. Short members re-route inside PathFinder. Each pass, a member takes the cheapest of
+   its plain route and its detour candidates. A candidate's score is its A* cost (overlaps
+   priced as usual) plus 3× the cost of the track length by which it falls short of the
+   aim. Other nets negotiate around the detours. Members that set or already meet their
+   group's target are frozen meanwhile; without that, re-routed pairs came out longer and
+   the address target jumped from 177 to 237 ps. Shapes are cached per member, with a full
+   shape search every fourth pass. If the stage cannot converge it is abandoned.
+2. Members still short try conflict-free detours, largest shortfall first, for up to three
+   rounds, with several insets and partial heights so a bump can nest inside a
+   neighbour's. Candidate shapes are evaluated in parallel (`rayon`); results are
+   deterministic.
+
+When phase bumps no longer fit next to a pair's fanout exit (other members' detours may
+take that room), single-ended serpentines on the shorter leg make up the rest of the
+pin-to-pin skew.
+
+**Tried and dropped.** Reserving meander room by widening short members' footprints
+during negotiation (sized from the serpentine height each would need) made every net
+detour, the long ones and the references included: targets rose (lane 1 from 232 to
+312 ps) and spreads grew.
+
+**Results** (full synthetic board, fanout → route → optimise → tune; ps outside tolerance
+summed over all members, members outside in brackets):
+
+| Group | without detours | with detours |
+|-------|-----------------|--------------|
+| Byte lane 0 | 56 (2 / 10) | 105 (4 / 10) |
+| Byte lane 1 | 318 (7 / 10) | 41 (2 / 10) |
+| Address / command | 382 (8 / 23) | 193 (6 / 23) |
+| **Total** | **756 (17)** | **339 (12)** |
+
+All pairs stay at 0.00 ps skew and the board stays DRC-clean, but routing takes about 11 s
+instead of 3.3 s (release). Byte lane 0 routed on its own lands within tolerance during
+routing (53.7 → 2.3 ps spread, 0.5 ps after the tuner).
+
+**Limits.** Not every group ends within tolerance on the dense board. The members left
+over sit mid-bundle with no free space in reach. Lane 0 loses ground because other groups'
+detours take room its tuner used. Next steps: plan bumps for a whole bundle together
+(nested, ordered from the outside in); choose the DRAM escape side by where each net goes,
+which would remove the DQS1 detour behind lane 1's high target; and prioritise between
+groups.

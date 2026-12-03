@@ -146,6 +146,10 @@ struct RouteArgs {
     /// Routing lattice pitch in mm.
     #[arg(long, default_value_t = 0.2)]
     grid_mm: f64,
+    /// Do not detour match-group members that are short of their group's target delay
+    /// (by default they are re-routed through bumps that land just under it).
+    #[arg(long)]
+    no_detours: bool,
     /// Post-route optimisation: mitre 90° corners to 45° and remove redundant vias.
     #[arg(long)]
     optimize: bool,
@@ -490,6 +494,7 @@ fn run_route(board: &mut Board, args: &RouteArgs, snap: router_core::units::Coor
         max_iterations: args.max_iterations,
         pitch: mm(args.grid_mm),
         snap,
+        delay_detours: !args.no_detours,
         ..router_engine::RouteOptions::default()
     };
     let report = router_engine::route_board(board, &opts);
@@ -515,6 +520,16 @@ fn run_route(board: &mut Board, args: &RouteArgs, snap: router_core::units::Coor
         if let Some(n) = &p.note {
             warn!(phase = "route", pair = %p.name, "{n}");
         }
+    }
+    for d in &report.detours {
+        info!(
+            phase = "route",
+            net = %d.net,
+            group = %d.group,
+            short_ps = d.short_ps,
+            added_ps = d.added_ps,
+            "delay detour"
+        );
     }
     for f in &report.failed {
         warn!(phase = "route", "unrouted: {f}");
