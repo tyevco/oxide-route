@@ -376,6 +376,33 @@ mod tests {
     }
 
     #[test]
+    fn diff_pair_legs_only_need_the_pair_gap() {
+        let mut b = board();
+        let diff = b.rules.add_class(NetClass::new("DIFF", LayerRule::diff(100 * UM, 120 * UM, 200 * UM)));
+        let (p, n, x) = (
+            b.add_net("CLK_P", Some(diff)).unwrap(),
+            b.add_net("CLK_N", Some(diff)).unwrap(),
+            b.add_net("X", Some(diff)).unwrap(),
+        );
+        b.add_diff_pair("CLK", p, n, Some(diff)).unwrap();
+        let l = LayerId(0);
+        assert_eq!(b.required_clearance(l, Some(p), Some(n)), 120 * UM);
+        assert_eq!(b.required_clearance(l, Some(p), Some(x)), 200 * UM);
+        // Legs 220 µm apart centre to centre (100 µm wide): the gap is exactly 120 µm.
+        let leg = |b: &mut Board, net, y: i64| {
+            b.add_track(net, l, Point::new(2 * MM, y), Point::new(10 * MM, y), 100 * UM, FixedState::Unfixed).unwrap()
+        };
+        leg(&mut b, p, 5 * MM);
+        leg(&mut b, n, 5 * MM + 220 * UM);
+        assert!(check(&b).is_clean(), "{:#?}", check(&b).violations);
+        // A third net at the same spacing violates the class clearance.
+        leg(&mut b, x, 5 * MM + 440 * UM);
+        let r = check(&b);
+        assert_eq!(r.count(ViolationKind::Clearance), 1);
+        assert_eq!(r.violations[0].required, 200 * UM);
+    }
+
+    #[test]
     fn microvia_limits_apply_to_single_dielectric_spans_only() {
         let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
         let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));

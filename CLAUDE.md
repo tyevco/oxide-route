@@ -86,6 +86,10 @@ cargo run -p router-cli --release -- load tests/fixtures/bga_ddr_fixture.dsn \
 cargo run -p router-cli --release -- fixture bga --fanout --out-dir out
 cargo run -p router-cli --release -- load tests/fixtures/bga_ddr_fixture.dsn \
     --constraints tests/fixtures/constraints.toml --fanout --zoom U1 --out-dir out
+# Routing (Milestone 4) after fanout; --highlight emphasises nets in the SVG:
+cargo run -p router-cli --release -- fixture bga --fanout --route --out-dir out
+# Whole-board routing benchmark (slow in debug):
+cargo test --release -p router-engine --test fixture -- --ignored
 ```
 
 ### Modelling invariants (do not break)
@@ -113,6 +117,11 @@ cargo run -p router-cli --release -- load tests/fixtures/bga_ddr_fixture.dsn \
 - Everything the fanout places is `FixedState::EscapeLocked`; Phase 3 routes from the
   reported `Terminal`s. Escape bends never exceed 45° (interior angle ≥ 135°).
 - Vias spanning one dielectric (not through) are microvias and use the microvia fab limits.
+- The two nets of a differential pair only need the pair's `diff_pair_gap` between them
+  (`Board::required_clearance`); every other pair of nets needs the class clearance.
+- The router keeps tentative copper in its own soft index and commits `Unfixed` tracks/vias
+  at the end; computed geometry is snapped to `RouteOptions::snap` (the design's resolution
+  step) so `.ses` output reproduces it exactly.
 
 ### Fixtures
 - `tests/fixtures/bga_ddr_fixture.dsn` — hand-written KiCad-style DSN (240-ball BGA + partial

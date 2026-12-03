@@ -38,3 +38,17 @@ todo = "warn"
 
 [profile.release]
 debug = 1
+
+# The geometry and search crates are compute-bound; optimise them (and dependencies) even
+# in test builds so routing tests stay fast. Debug assertions remain on.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.router-core]
+opt-level = 2
+
+[profile.dev.package.router-bga]
+opt-level = 2
+
+[profile.dev.package.router-engine]
+opt-level = 2

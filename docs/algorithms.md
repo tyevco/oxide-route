@@ -129,6 +129,47 @@ at least half a pitch beyond the outer balls for neck-down to cover the terminal
    `max_uncoupled_length` of the start and end pads before the search snaps into coupled
    centre-line states. Phase-matching bumps go immediately at the BGA fanout exit.
 
+### What Milestone 4 implements (`router-engine`)
+
+* **PathFinder.** Every MST connection between a net's copper islands (escape terminals,
+  pads, vias) is a job; a differential pair is one job. Routed copper lives in a separate
+  soft R*-tree during negotiation: fixed copper on the board is a hard obstacle, other nets'
+  tentative copper costs `pf · overlaps` (clearance via `Board::effective_clearance`). After
+  each pass, history cost is added under every conflicting item, `pf` grows ×1.8 and only
+  the conflicting jobs are re-routed. Pair jobs pay 0.3 × the overlap cost, so single-ended
+  nets give way to them. Jobs that exhaust their search budget are retried from the other
+  end, then with 4× the budget (up to 16×).
+* **Search.** Weighted A* (`w = 2`, cost ≤ 2× optimal) over a 0.2 mm lattice at absolute
+  coordinates (BGA terminals land on nodes) with states `(node, layer, heading)`: turns
+  ≤ 90°, via moves, cost = length · `ps/mm` of the layer · direction bias (inner layers
+  alternate H / V) · congestion, plus the via cost (0.8 mm) and a 2 mm stitching penalty for
+  a via of a class with `require_stitching_via_radius` when no GND via is in reach.
+  Off-lattice pins are reached with two-segment octilinear doglegs; every segment is
+  probed with `Board::has_conflict` and the board-edge clearance.
+* **Coupled pairs.** As blueprint B, with three practical refinements: the centre-line
+  state also records which side the P leg is on (legs never swap); ribbon ends are chosen
+  near the terminals' midpoint, preferring balanced breakouts (their difference is skew);
+  breakouts are single-ended searches confined to two lattice steps around their ends, so
+  a congested breakout overlaps and lets PathFinder move the other net instead of
+  wandering. Leg offsets carry one output-grid step of cushion so rounding mitred diagonal
+  vertices to the grid never eats the gap. DRC treats the two nets of a pair as needing
+  only the pair gap (`Board::required_clearance`).
+* **Phase matching** happens after commit, on the shorter leg: octilinear trapezoid bumps
+  (`u`, `u + o`, `u`, `u − o` steps) adding `2q(|u+o| − |u|)` each, tallest on the longest
+  segments, retried at half / quarter height where space is tight.
+* **Stitching.** Every router via of a class with `require_stitching_via_radius` gets a GND
+  via within that radius at the nearest clear lattice node, when none is there.
+
+Results: the synthetic board's 179 jobs (183 connections) converge in 8 passes in ≈ 3 s
+(release), DRC-clean, with all three DDR pairs coupled on In2 and their skew phase-matched
+to 0.00 ps; the DSN fixture's 12 signal connections route and round-trip through `.ses`
+exactly (routes are snapped to the design's 0.1 µm resolution).
+
+Known limits: one breakout (DQS1, 1.40 mm) exceeds the 1.2 mm `max_uncoupled_length` and is
+reported; pairs without a `diff_pair_gap` (USB in the fixture's default class) route
+uncoupled; reference-plane splits are not modelled (planes are whole layers); no
+push-and-shove yet (Milestone 5).
+
 ## C. Propagation delay
 
 `t_pd = L · sqrt(Dk_eff) / c`, with `c = 0.299 792 458 mm/ps`:

@@ -437,6 +437,7 @@ pub struct Board {
     vias: SlotMap<ViaId, Via>,
     keepouts: SlotMap<KeepoutId, Keepout>,
     diff_pairs: SlotMap<DiffPairId, DiffPair>,
+    pair_of_net: HashMap<NetId, DiffPairId>,
     index: SpatialIndex,
 }
 
@@ -465,6 +466,7 @@ impl Board {
             vias: SlotMap::with_key(),
             keepouts: SlotMap::with_key(),
             diff_pairs: SlotMap::with_key(),
+            pair_of_net: HashMap::new(),
             index,
         }
     }
@@ -600,8 +602,24 @@ impl Board {
 
     /// Required clearance between copper of two (optional) nets on a layer.
     #[inline]
+    ///
+    /// The two nets of a differential pair only need the pair's own gap on that layer
+    /// (`LayerRule::diff_pair_gap` of the pair's class), never less than the fabrication
+    /// minimum: the coupled legs run closer than the class clearance by design.
     pub fn required_clearance(&self, layer: LayerId, a: Option<NetId>, b: Option<NetId>) -> Coord {
-        self.rules.clearance(layer, self.class_of(a), self.class_of(b))
+        let base = self.rules.clearance(layer, self.class_of(a), self.class_of(b));
+        if let (Some(a), Some(b)) = (a, b) {
+            if a != b {
+                if let Some(pid) = self.diff_pair_of(a).filter(|&p| self.diff_pair_of(b) == Some(p)) {
+                    let pair = &self.diff_pairs[pid];
+                    let class = pair.class.unwrap_or(self.nets[a].class);
+                    if let Some(gap) = self.rules.class(class).rule(layer).diff_pair_gap {
+                        return base.min(gap.max(self.rules.limits.min_clearance));
+                    }
+                }
+            }
+        }
+        base
     }
 
     // ----------------------------------------------------------------- components & pads
@@ -905,7 +923,10 @@ impl Board {
                 return Err(BoardError::NetAlreadyPaired(self.nets[net].name.clone()));
             }
         }
-        Ok(self.diff_pairs.insert(DiffPair { name, p, n, class }))
+        let id = self.diff_pairs.insert(DiffPair { name, p, n, class });
+        self.pair_of_net.insert(p, id);
+        self.pair_of_net.insert(n, id);
+        Ok(id)
     }
 
     /// Differential pair by id.
@@ -921,7 +942,13 @@ impl Board {
 
     /// The pair a net belongs to.
     pub fn diff_pair_of(&self, net: NetId) -> Option<DiffPairId> {
-        self.diff_pairs.iter().find(|(_, d)| d.p == net || d.n == net).map(|(id, _)| id)
+        self.pair_of_net.get(&net).copied()
+    }
+
+    /// The other net of `net`'s differential pair.
+    pub fn pair_partner(&self, net: NetId) -> Option<NetId> {
+        let d = &self.diff_pairs[self.diff_pair_of(net)?];
+        Some(if d.p == net { d.n } else { d.p })
     }
 
     /// Infers differential pairs from naming conventions — suffix pairs `_P`/`_N`, `+`/`-`,
@@ -1062,6 +1089,24 @@ impl Board {
         net: Option<NetId>,
         kind: ProbeKind,
     ) -> Vec<ItemRef> {
+        let mut out: Vec<ItemRef> = self.conflict_iter(shape, layer, net, kind).collect();
+        out.sort();
+        out
+    }
+
+    /// `true` if [`Board::clearance_conflicts`] would report anything; stops at the first
+    /// conflict and allocates nothing (the router's hot path).
+    pub fn has_conflict(&self, shape: &Shape, layer: LayerId, net: Option<NetId>, kind: ProbeKind) -> bool {
+        self.conflict_iter(shape, layer, net, kind).next().is_some()
+    }
+
+    fn conflict_iter<'s>(
+        &'s self,
+        shape: &'s Shape,
+        layer: LayerId,
+        net: Option<NetId>,
+        kind: ProbeKind,
+    ) -> impl Iterator<Item = ItemRef> + 's {
         let reach = shape.bbox().inflate(self.rules.max_clearance());
         let anchor = match &shape.core {
             crate::geom::Core::Point(p) => *p,
@@ -1069,33 +1114,27 @@ impl Board {
             crate::geom::Core::Polygon(p) => p.bbox().center(),
         };
         let neck = self.rules.neckdown.is_some() && self.in_neckdown_region(anchor);
-        let mut out: Vec<ItemRef> = self
-            .index
-            .query(layer, reach)
-            .filter(|&item| {
-                let Some(other) = self.item_shape(item, layer) else { return false };
-                if let ItemRef::Keepout(k) = item {
-                    let applies = match self.keepouts[k].kind {
-                        KeepoutKind::All => true,
-                        KeepoutKind::Track => kind == ProbeKind::Track,
-                        KeepoutKind::Via => kind == ProbeKind::Via,
-                    };
-                    return applies && shape.intersects(&other);
-                }
-                let other_net = self.item_net(item);
-                if net.is_some() && other_net == net {
-                    return false;
-                }
-                let required = if neck {
-                    self.effective_clearance(layer, net, other_net, anchor, self.item_anchor(item))
-                } else {
-                    self.required_clearance(layer, net, other_net)
+        self.index.query(layer, reach).filter(move |&item| {
+            let Some(other) = self.item_shape(item, layer) else { return false };
+            if let ItemRef::Keepout(k) = item {
+                let applies = match self.keepouts[k].kind {
+                    KeepoutKind::All => true,
+                    KeepoutKind::Track => kind == ProbeKind::Track,
+                    KeepoutKind::Via => kind == ProbeKind::Via,
                 };
-                !shape.clearance_ok(&other, required)
-            })
-            .collect();
-        out.sort();
-        out
+                return applies && shape.intersects(&other);
+            }
+            let other_net = self.item_net(item);
+            if net.is_some() && other_net == net {
+                return false;
+            }
+            let required = if neck {
+                self.effective_clearance(layer, net, other_net, anchor, self.item_anchor(item))
+            } else {
+                self.required_clearance(layer, net, other_net)
+            };
+            !shape.clearance_ok(&other, required)
+        })
     }
 
     /// The copper item on `layer` nearest to `p` (exact surface distance, approximated in

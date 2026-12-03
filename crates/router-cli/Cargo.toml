@@ -14,6 +14,7 @@ path = "src/main.rs"
 router-core.workspace = true
 router-dsn.workspace = true
 router-bga.workspace = true
+router-engine.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 serde.workspace = true

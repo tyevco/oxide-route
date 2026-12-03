@@ -12,8 +12,8 @@ are core primitives, not add-ons. See [`CLAUDE.md`](CLAUDE.md) for the full arch
 | 1 | Workspace, `i64` nm geometry, R*-tree index, DRC, synthetic BGA fixture, SVG renderer | **done** |
 | 2 | Specctra `.dsn` parser, `constraints.toml` loader, `.ses` round-trip | **done** |
 | 3 | BGA detector, power-via drop, ring/quadrant dog-bone fanout, MCMF escape | **done** |
-| 4 | Coupled diff-pair ribbon router, PathFinder negotiated congestion | next |
-| 5 | Octilinear push-and-shove, ps-delay serpentine tuner | — |
+| 4 | Coupled diff-pair ribbon router, PathFinder negotiated congestion | **done** |
+| 5 | Octilinear push-and-shove, ps-delay serpentine tuner | next |
 
 ## Workspace
 
@@ -22,7 +22,7 @@ are core primitives, not add-ons. See [`CLAUDE.md`](CLAUDE.md) for the full arch
 | `router-core` | `i64` nanometer units, exact geometry (`Shape = core ⊕ radius` for circles, capsules, ovals, (rounded) rects, polygons), transforms, per-layer `rstar` index, stackup with Dk_eff / ps-per-mm, layer-aware net classes, `slotmap` board arenas, parallel DRC, connectivity / ratsnest, synthetic fixtures. `#![forbid(unsafe_code)]`. |
 | `router-dsn` | `winnow` s-expression reader, Specctra `.dsn` → `Board` loader (exact decimal → nm, KiCad quirks, strict netlist checks with `line:col` errors), `.ses` writer / reader / importer (input resolution preserved, `library_out` via declarations, blind-via padstack synthesis), `constraints.toml` sidecar (`deny_unknown_fields`, layer-aware classes, glob net membership, pairs, match groups, BGA neck-down). |
 | `router-bga` | Area-array detection (dual pitch, depopulated centres, missing corners, JEDEC name check), rings / escape sides / roles, min-cost-flow via-site and layer assignment, plane drops, 45° dog-bones or stacked via-in-pad microvias, octilinear A* escapes with neck-down widths — all `EscapeLocked`, with terminals for Phase 3. |
-| `router-engine` | Diff-pair, PathFinder, push-and-shove, length tuning (Milestones 4–5). |
+| `router-engine` | PathFinder negotiated-congestion router (weighted multi-layer octilinear A*, delay-weighted costs, layer direction bias, via and stitching costs), coupled differential-pair ribbons with layer-aware gap, bounded breakouts and phase-matching bumps, GND stitching vias. Push-and-shove and serpentine tuning next (Milestone 5). |
 | `router-cli` | `oxide-route` binary (`clap`, `tracing` JSON logs) and the SVG board renderer. |
 
 ## Quick start
@@ -54,6 +54,12 @@ cargo run -p router-cli --release -- load tests/fixtures/bga_ddr_fixture.dsn \
 # 0.5 mm pitch with stacked via-in-pad microvias
 cargo run -p router-cli --release -- fixture bga --pitch-mm 0.5 --ball-mm 0.25 --fanout \
     --fanout-style via-in-pad --allow-via-in-pad
+# Full flow: fanout + PathFinder routing + coupled pairs + stitching, then a .ses for KiCad
+cargo run -p router-cli --release -- fixture bga --fanout --route
+cargo run -p router-cli --release -- load tests/fixtures/bga_ddr_fixture.dsn \
+    --constraints tests/fixtures/constraints.toml --fanout --route --ses out/routed.ses
+# Emphasise some nets in the render
+cargo run -p router-cli --release -- fixture bga --fanout --route --highlight DDR_DQS0_P,DDR_DQS0_N
 # Netlist problems are errors by default; --lenient downgrades them to warnings
 cargo run -p router-cli --release -- load tests/fixtures/quirks/netlist_short.dsn --lenient
 ```

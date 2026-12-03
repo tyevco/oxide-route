@@ -12,7 +12,8 @@ use tracing::{info, warn};
 
 use router_bga::{DetectOptions, EscapeKind, FanoutOptions, FanoutStyle};
 use router_cli::report::{
-    ArrayFanoutSummary, BgaSummary, DrcSummary, FanoutSummary, InputSummary, RatsnestSummary, RunSummary, SesSummary,
+    ArrayFanoutSummary, BgaSummary, DrcSummary, FanoutSummary, InputSummary, RatsnestSummary, RouteSummary, RunSummary,
+    SesSummary,
 };
 use router_cli::svg::{self, Overlay, PadColoring, SvgOptions};
 use router_core::connectivity::ratsnest;
@@ -83,6 +84,8 @@ struct LoadArgs {
     #[command(flatten)]
     fanout: FanoutArgs,
     #[command(flatten)]
+    route: RouteArgs,
+    #[command(flatten)]
     render: RenderArgs,
 }
 
@@ -120,7 +123,29 @@ struct BgaArgs {
     #[command(flatten)]
     fanout: FanoutArgs,
     #[command(flatten)]
+    route: RouteArgs,
+    #[command(flatten)]
     render: RenderArgs,
+}
+
+#[derive(Args, Debug)]
+struct RouteArgs {
+    /// Route the board after any fanout: PathFinder negotiated congestion, coupled
+    /// differential pairs, GND stitching vias and phase matching (Milestone 4).
+    #[arg(long)]
+    route: bool,
+    /// Route only these nets (default: every net not carried by a plane).
+    #[arg(long, value_delimiter = ',')]
+    route_nets: Vec<String>,
+    /// Route only nets whose name starts with this prefix.
+    #[arg(long)]
+    route_prefix: Option<String>,
+    /// Maximum negotiation passes.
+    #[arg(long, default_value_t = 30)]
+    max_iterations: usize,
+    /// Routing lattice pitch in mm.
+    #[arg(long, default_value_t = 0.2)]
+    grid_mm: f64,
 }
 
 #[derive(Args, Debug)]
@@ -175,6 +200,9 @@ struct RenderArgs {
     /// Output height in pixels.
     #[arg(long, default_value_t = 1400)]
     height_px: u32,
+    /// Comma-separated net names to emphasise (everything else is dimmed).
+    #[arg(long, value_delimiter = ',')]
+    highlight: Vec<String>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
@@ -228,6 +256,11 @@ fn svg_options(board: &Board, args: &RenderArgs) -> Result<SvgOptions> {
         ratsnest: !args.no_ratsnest,
         pin_names: args.pin_names.then_some(true),
         height_px: args.height_px,
+        highlight_nets: args
+            .highlight
+            .iter()
+            .map(|n| board.net_by_name(n).with_context(|| format!("--highlight: no net {n:?}")))
+            .collect::<Result<_>>()?,
         ..SvgOptions::default()
     })
 }
@@ -423,6 +456,68 @@ fn run_fanout(
     Ok((summary, overlays))
 }
 
+/// Routes the board and logs the negotiation.
+fn run_route(board: &mut Board, args: &RouteArgs, snap: router_core::units::Coord) -> Result<RouteSummary> {
+    let t = Instant::now();
+    let mut nets = Vec::new();
+    for name in &args.route_nets {
+        nets.push(board.net_by_name(name).with_context(|| format!("--route-nets: no net {name:?}"))?);
+    }
+    if let Some(prefix) = &args.route_prefix {
+        nets.extend(board.nets().filter(|(_, n)| n.name.starts_with(prefix.as_str())).map(|(id, _)| id));
+    }
+    if args.grid_mm <= 0.0 {
+        bail!("--grid-mm must be positive");
+    }
+    let opts = router_engine::RouteOptions {
+        nets: (!nets.is_empty()).then_some(nets),
+        max_iterations: args.max_iterations,
+        pitch: mm(args.grid_mm),
+        snap,
+        ..router_engine::RouteOptions::default()
+    };
+    let report = router_engine::route_board(board, &opts);
+    for it in &report.iterations {
+        info!(
+            phase = "route",
+            iteration = it.iteration,
+            rerouted = it.rerouted,
+            conflicts = it.conflicts,
+            elapsed_ms = it.ms,
+            "negotiation pass"
+        );
+    }
+    for p in &report.pairs {
+        info!(
+            phase = "route",
+            pair = %p.name,
+            coupled = p.coupled,
+            skew_ps = p.skew_ps,
+            bumps = p.bumps,
+            "differential pair"
+        );
+        if let Some(n) = &p.note {
+            warn!(phase = "route", pair = %p.name, "{n}");
+        }
+    }
+    for f in &report.failed {
+        warn!(phase = "route", "unrouted: {f}");
+    }
+    let s = RouteSummary::new(&report, t.elapsed().as_secs_f64() * 1e3);
+    info!(
+        phase = "route",
+        converged = s.converged,
+        routed = s.routed,
+        failed = s.failed.len(),
+        tracks = s.tracks,
+        vias = s.vias,
+        stitching_vias = s.stitching_vias,
+        elapsed_ms = s.elapsed_ms,
+        "routing complete"
+    );
+    Ok(s)
+}
+
 fn load(a: &LoadArgs) -> Result<RunSummary> {
     let t = Instant::now();
     let opts = LoadOptions { lenient: a.lenient };
@@ -502,8 +597,12 @@ fn load(a: &LoadArgs) -> Result<RunSummary> {
     } else {
         (None, Vec::new())
     };
+    // Route on the design's own resolution grid so the `.ses` reproduces it exactly.
+    let snap = lb.context.resolution.nm_per_count().unwrap_or(1);
+    let route = if a.route.route { Some(run_route(&mut lb.board, &a.route, snap)?) } else { None };
     let mut summary = analyze_and_render("load", &lb.board, &a.render, &windows, overlays)?;
     summary.fanout = fanout;
+    summary.route = route;
     if let Some(path) = &a.ses {
         let out = router_dsn::write_ses(&lb.board, &lb.context, &SesOptions::default());
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -569,9 +668,11 @@ fn run(cli: &Cli) -> Result<RunSummary> {
                 } else {
                     (None, Vec::new())
                 };
+                let route = if a.route.route { Some(run_route(&mut fx.board, &a.route, 100)?) } else { None };
                 let mut summary = analyze_and_render("fixture bga", &fx.board, &a.render, &windows, overlays)?;
                 summary.bga = Some(BgaSummary::from(&fx));
                 summary.fanout = fanout;
+                summary.route = route;
                 Ok(summary)
             }
             FixtureKind::Primitives(r) => {

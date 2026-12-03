@@ -8,6 +8,11 @@ publish.workspace = true
 
 [dependencies]
 router-core.workspace = true
+rstar.workspace = true
+
+[dev-dependencies]
+router-bga.workspace = true
+router-dsn.workspace = true
 
 [lints]
 workspace = true

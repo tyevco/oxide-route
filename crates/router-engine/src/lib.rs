@@ -1,10 +1,19 @@
-//! # router-engine (Milestones 4–5 — not yet implemented)
+//! # router-engine
 //!
-//! Planned responsibilities:
-//! * Coupled differential-pair ribbon A* (centre-line state with octilinear heading and
-//!   accumulated intra-pair skew).
-//! * Via-cost-aware, layer-biased octilinear A* with PathFinder negotiated congestion.
-//! * Octilinear push-and-shove of `Unfixed` tracks.
-//! * Propagation-delay (ps) match-group tuning with serpentine meanders (leg gap ≥ 3× width).
+//! Phase 3 of the oxide-route pipeline (Milestone 4): a PathFinder negotiated-congestion
+//! router over a multi-layer octilinear lattice, with coupled differential-pair ribbons,
+//! per-layer impedance rules, propagation-delay-weighted costs, GND stitching vias and
+//! phase-matching bumps. Push-and-shove and serpentine tuning follow in Milestone 5.
 
 #![forbid(unsafe_code)]
+
+mod access;
+mod astar;
+mod fx;
+mod grid;
+mod pair;
+mod pathfinder;
+mod soft;
+mod stitch;
+
+pub use pathfinder::{ConnReport, IterationReport, PairReport, RouteOptions, RouteReport, route_board};

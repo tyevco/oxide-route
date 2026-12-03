@@ -139,6 +139,9 @@ pub struct RunSummary {
     /// BGA detection and fanout, when `--fanout` was given.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fanout: Option<FanoutSummary>,
+    /// Routing, when `--route` was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route: Option<RouteSummary>,
     /// Files written.
     pub outputs: Vec<String>,
     /// Total wall time (ms).
@@ -158,6 +161,7 @@ impl RunSummary {
             input: None,
             ses: None,
             fanout: None,
+            route: None,
             outputs: Vec::new(),
             elapsed_ms: 0.0,
         }
@@ -302,6 +306,89 @@ impl ArrayFanoutSummary {
                 })
                 .collect(),
             diagnostics: f.diagnostics.clone(),
+        }
+    }
+}
+
+/// Routing results (`--route`).
+#[derive(Clone, Debug, Serialize)]
+pub struct RouteSummary {
+    /// No conflicts remain.
+    pub converged: bool,
+    /// Negotiation passes: (pass, re-routed jobs, jobs in conflict, ms).
+    pub iterations: Vec<(usize, usize, usize, f64)>,
+    /// Connections routed.
+    pub routed: usize,
+    /// Connections that could not be routed (`NET: reason`).
+    pub failed: Vec<String>,
+    /// Differential pairs.
+    pub pairs: Vec<PairSummary>,
+    /// GND stitching vias added.
+    pub stitching_vias: usize,
+    /// Signal vias still without a GND via in reach.
+    pub stitching_missing: usize,
+    /// Tracks committed.
+    pub tracks: usize,
+    /// Vias committed.
+    pub vias: usize,
+    /// Total routed length (mm).
+    pub length_mm: f64,
+    /// Wall time (ms).
+    pub elapsed_ms: f64,
+}
+
+/// One differential pair.
+#[derive(Clone, Debug, Serialize)]
+pub struct PairSummary {
+    /// Pair name.
+    pub name: String,
+    /// Routed as a coupled ribbon.
+    pub coupled: bool,
+    /// Ribbon layer.
+    pub layer: Option<String>,
+    /// Coupled length (mm).
+    pub coupled_mm: f64,
+    /// Longest uncoupled breakout (mm).
+    pub uncoupled_mm: f64,
+    /// Skew before phase matching (ps).
+    pub skew_ps_before: f64,
+    /// Skew after phase matching (ps).
+    pub skew_ps: f64,
+    /// Phase-matching bumps.
+    pub bumps: usize,
+    /// Notes (uncoupled reason, breakout over limit).
+    pub note: Option<String>,
+}
+
+impl RouteSummary {
+    /// Builds the summary from a router report.
+    pub fn new(r: &router_engine::RouteReport, elapsed_ms: f64) -> Self {
+        RouteSummary {
+            converged: r.converged,
+            iterations: r.iterations.iter().map(|i| (i.iteration, i.rerouted, i.conflicts, i.ms)).collect(),
+            routed: r.connections.iter().filter(|c| c.routed).count(),
+            failed: r.failed.clone(),
+            pairs: r
+                .pairs
+                .iter()
+                .map(|p| PairSummary {
+                    name: p.name.clone(),
+                    coupled: p.coupled,
+                    layer: p.layer.clone(),
+                    coupled_mm: p.coupled_mm,
+                    uncoupled_mm: p.uncoupled_mm,
+                    skew_ps_before: p.skew_ps_before,
+                    skew_ps: p.skew_ps,
+                    bumps: p.bumps,
+                    note: p.note.clone(),
+                })
+                .collect(),
+            stitching_vias: r.stitching_vias,
+            stitching_missing: r.stitching_missing,
+            tracks: r.tracks,
+            vias: r.vias,
+            length_mm: r.connections.iter().map(|c| c.length_mm).sum(),
+            elapsed_ms,
         }
     }
 }

@@ -31,6 +31,12 @@ jobs:
           cargo run -p router-cli --release -- load tests/fixtures/bga_ddr_fixture.dsn \
             --constraints tests/fixtures/constraints.toml --fanout --zoom U1 \
             --name bga_ddr_fixture_fanout --ses out/bga_ddr_fixture_fanout.ses --out-dir out
+          cargo run -p router-cli --release -- fixture bga --fanout --route --name bga_routed --out-dir out
+          cargo run -p router-cli --release -- load tests/fixtures/bga_ddr_fixture.dsn \
+            --constraints tests/fixtures/constraints.toml --fanout --route \
+            --name bga_ddr_fixture_routed --ses out/bga_ddr_fixture_routed.ses --out-dir out
+      - name: Whole-board routing benchmark
+        run: cargo test --release -p router-engine --test fixture -- --ignored
       - uses: actions/upload-artifact@v4
         with:
           name: fixture-renders
