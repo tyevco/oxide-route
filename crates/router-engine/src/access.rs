@@ -8,18 +8,47 @@
 
 use std::collections::HashMap;
 
-use router_core::connectivity::islands;
-use router_core::ids::{ItemRef, NetId};
-use router_core::layer::LayerKind;
-use router_core::{Board, FixedState, LayerId, LayerSet, Point};
+use std::sync::Arc;
 
-/// A point a route may start or end at, on any of `layers`.
+use router_core::connectivity::{Island, net_islands};
+use router_core::ids::{ItemRef, NetId};
+use router_core::units::Coord;
+use router_core::{Board, FixedState, LayerId, LayerSet, Point, Polygon};
+
+/// A point a route may start or end at, on any of `layers`, or (as a destination only) a
+/// copper area anywhere inside which the route may end.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Access {
     pub point: Point,
     pub layers: LayerSet,
     /// An escape terminal (end of fanout).
     pub escape: bool,
+    /// A zone / plane fill target; `point` is then only a representative point.
+    pub area: Option<Arc<AreaTarget>>,
+}
+
+impl Access {
+    pub fn at(point: Point, layers: LayerSet, escape: bool) -> Self {
+        Access { point, layers, escape, area: None }
+    }
+}
+
+/// A copper area a route may end in: on a routable layer by reaching any lattice node
+/// inside it, on a plane layer by dropping a via inside it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct AreaTarget {
+    pub layer: LayerId,
+    pub outline: Polygon,
+    /// The layer is not routable: the route ends with a via inside the outline.
+    pub via_drop: bool,
+}
+
+impl AreaTarget {
+    /// Lower bound of the distance from `p` to the area (distance to its bounding box).
+    pub fn bound(&self, p: Point) -> (Coord, Coord) {
+        let b = self.outline.bbox();
+        ((b.min.x - p.x).max(p.x - b.max.x).max(0), (b.min.y - p.y).max(p.y - b.max.y).max(0))
+    }
 }
 
 /// One connection between two islands of a net.
@@ -30,13 +59,6 @@ pub(crate) struct Conn {
     pub dst: Vec<Access>,
     /// Straight-line distance between the closest access points.
     pub est: f64,
-}
-
-/// `true` if a plane layer carries the net (it is connected through the plane).
-pub(crate) fn is_plane_net(board: &Board, net: NetId) -> bool {
-    let name = &board.net(net).name;
-    let st = board.stackup();
-    st.ids().any(|l| st.layer(l).kind != LayerKind::Signal && st.layer(l).plane_net.as_deref() == Some(name.as_str()))
 }
 
 /// Access points of one island.
@@ -63,8 +85,7 @@ pub(crate) fn island_access(board: &Board, items: &[ItemRef]) -> Vec<Access> {
         let t = board.track(id);
         for p in [t.seg.a, t.seg.b] {
             if ends[&(p, t.layer)] == 1 && !covered(p, t.layer) {
-                let a =
-                    Access { point: p, layers: LayerSet::single(t.layer), escape: t.fixed == FixedState::EscapeLocked };
+                let a = Access::at(p, LayerSet::single(t.layer), t.fixed == FixedState::EscapeLocked);
                 if a.escape { escapes.push(a) } else { free.push(a) }
             }
         }
@@ -77,11 +98,11 @@ pub(crate) fn island_access(board: &Board, items: &[ItemRef]) -> Vec<Access> {
         match it {
             ItemRef::Pad(id) => {
                 let p = board.pad(id);
-                out.push(Access { point: p.position, layers: p.layers, escape: false });
+                out.push(Access::at(p.position, p.layers, false));
             }
             ItemRef::Via(id) => {
                 let v = board.via(id);
-                out.push(Access { point: v.position, layers: v.layers, escape: false });
+                out.push(Access::at(v.position, v.layers, false));
             }
             _ => {}
         }
@@ -90,26 +111,59 @@ pub(crate) fn island_access(board: &Board, items: &[ItemRef]) -> Vec<Access> {
     out
 }
 
+/// Distance between two access points (an area counts as its bounding box; two areas are
+/// never joined directly).
+fn access_distance(x: &Access, y: &Access) -> f64 {
+    match (&x.area, &y.area) {
+        (Some(_), Some(_)) => f64::INFINITY,
+        (Some(a), None) | (None, Some(a)) => {
+            let p = if x.area.is_some() { y.point } else { x.point };
+            let (dx, dy) = a.bound(p);
+            (dx as f64).hypot(dy as f64)
+        }
+        (None, None) => (x.point - y.point).length(),
+    }
+}
+
 fn island_distance(a: &[Access], b: &[Access]) -> f64 {
     let mut best = f64::INFINITY;
     for x in a {
         for y in b {
-            let d = (x.point - y.point).length();
-            if d < best {
-                best = d;
-            }
+            best = best.min(access_distance(x, y));
         }
     }
     best
 }
 
-/// Connections needed to join the islands of `net` (Prim's minimum spanning tree).
+/// Access points of an island: its items' (see [`island_access`]) plus a target for every
+/// copper area it includes.
+fn access_of(board: &Board, island: &Island) -> Vec<Access> {
+    let mut out = if island.items.is_empty() { Vec::new() } else { island_access(board, &island.items) };
+    let routable = board.stackup().routable();
+    for a in &island.areas {
+        out.push(Access {
+            point: a.outline.bbox().center(),
+            layers: LayerSet::single(a.layer),
+            escape: false,
+            area: Some(Arc::new(AreaTarget {
+                layer: a.layer,
+                outline: a.outline.clone(),
+                via_drop: !routable.contains(a.layer),
+            })),
+        });
+    }
+    out
+}
+
+/// Connections needed to join the islands of `net` (Prim's minimum spanning tree). Copper
+/// areas (zones, plane fills) are islands too, so pads can drop straight into a plane;
+/// areas are only ever destinations.
 pub(crate) fn net_connections(board: &Board, net: NetId, items: &[ItemRef]) -> Vec<Conn> {
-    let groups = islands(board, items);
+    let groups = net_islands(board, items);
     if groups.len() < 2 {
         return Vec::new();
     }
-    let access: Vec<Vec<Access>> = groups.iter().map(|g| island_access(board, g)).collect();
+    let access: Vec<Vec<Access>> = groups.iter().map(|g| access_of(board, g)).collect();
     let n = access.len();
     let mut in_tree = vec![false; n];
     let mut best = vec![(f64::INFINITY, 0usize); n];
@@ -125,7 +179,15 @@ pub(crate) fn net_connections(board: &Board, net: NetId, items: &[ItemRef]) -> V
         };
         in_tree[j] = true;
         let (est, from) = best[j];
-        out.push(Conn { net, src: access[from].clone(), dst: access[j].clone(), est });
+        // Sources must be points and areas can only be reached as destinations: route
+        // towards the side with copper areas (a pad drops into the plane next to it).
+        let points = |k: usize| access[k].iter().filter(|a| a.area.is_none()).cloned().collect::<Vec<_>>();
+        let has_area = |k: usize| access[k].iter().any(|a| a.area.is_some());
+        let (s, d) = if has_area(from) && !has_area(j) || points(from).is_empty() { (j, from) } else { (from, j) };
+        let (src, dst) = (points(s), access[d].clone());
+        if est.is_finite() && !src.is_empty() {
+            out.push(Conn { net, src, dst, est });
+        }
         for k in 0..n {
             if !in_tree[k] {
                 let d = island_distance(&access[j], &access[k]);
@@ -136,4 +198,10 @@ pub(crate) fn net_connections(board: &Board, net: NetId, items: &[ItemRef]) -> V
         }
     }
     out
+}
+
+/// `true` if the net has copper areas (zones or a plane layer): its lone vias may be
+/// deliberate plane connections.
+pub(crate) fn is_plane_net(board: &Board, net: NetId) -> bool {
+    !board.areas_of(net).is_empty()
 }

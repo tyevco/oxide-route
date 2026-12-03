@@ -348,7 +348,7 @@ fn finish(
         }
     }
     // Breakouts: source terminal → leg start, leg end → target terminal.
-    let at = |p: Point| Access { point: p, layers: LayerSet::single(layer), escape: false };
+    let at = |p: Point| Access::at(p, LayerSet::single(layer), false);
     let mut breakout = [0.0f64; 2];
     let mut paths: Vec<Path> = Vec::new();
     for (k, (net, from, to)) in [

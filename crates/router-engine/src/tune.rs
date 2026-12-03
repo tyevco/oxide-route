@@ -305,14 +305,15 @@ fn poly_clear(
 }
 
 /// Lengthens one net by about `need_ps` with single-ended serpentines (3-width leg gap,
-/// default amplitude cap, no shoving). Returns (ps added, cycles). Used to phase-match a
-/// differential pair that could not be routed coupled.
+/// default amplitude cap, shoving other nets aside where needed). Returns (ps added,
+/// cycles). Used to phase-match a differential pair (it runs before the group tuner, so a
+/// shoved neighbour is re-matched later).
 pub(crate) fn lengthen(board: &mut Board, net: NetId, need_ps: f64, snap: Coord) -> (f64, usize) {
     let cx = Ctx {
         snap: snap.max(1),
         max_amp: TuneOptions::default().max_amplitude,
         gap_mult: 3.0,
-        shove: false,
+        shove: true,
         _board: std::marker::PhantomData,
     };
     tune_single(board, &cx, net, need_ps, &[])

@@ -21,7 +21,7 @@ use router_core::ids::{DiffPairId, NetId};
 use router_core::units::{Coord, MM, UM};
 use router_core::{Board, FixedState, LayerId, Point, Rect, Shape};
 
-use crate::access::{Conn, is_plane_net, net_connections};
+use crate::access::{Conn, net_connections};
 use crate::astar::{Congestion, Env, Path, Tune, route};
 use crate::grid::Grid;
 use crate::pair::{PairJob, PairRoute, pair_jobs, route_pair};
@@ -49,7 +49,7 @@ pub struct RouteOptions {
     pub present_growth: f64,
     /// History cost added per pass under conflicting copper.
     pub history_increment: f64,
-    /// Route only these nets (all non-plane nets when `None`).
+    /// Route only these nets (every net with two or more pads when `None`).
     pub nets: Option<Vec<NetId>>,
     /// Route differential pairs as coupled ribbons.
     pub diff_pairs: bool,
@@ -458,7 +458,8 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         Some(n) => n.clone(),
         None => board.nets().filter(|(_, n)| n.pads.len() >= 2).map(|(id, _)| id).collect(),
     };
-    let nets: Vec<NetId> = nets.into_iter().filter(|&n| !is_plane_net(board, n)).collect();
+    // Nets carried by zones or plane layers are routed too: only their islands that do not
+    // touch a copper area of the net need connections (usually a via into the plane).
     if opts.remove_existing {
         let tracks: Vec<_> = board
             .tracks()

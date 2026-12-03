@@ -377,6 +377,9 @@ pub(crate) fn route_with_cost(env: &Env<'_>, net: NetId, src: &[Access], dst: &[
     // Goal nodes: (node, layer) → target access indices.
     let mut goals: FxMap<(i64, i64, usize), Vec<usize>> = FxMap::default();
     for (k, t) in dst.iter().enumerate() {
+        if t.area.is_some() {
+            continue;
+        }
         for l in t.layers.iter() {
             let Some(li) = env.layer_index(l) else { continue };
             let nodes = grid.node_at(t.point).map_or_else(|| grid.near(t.point, r), |n| vec![n]);
@@ -385,13 +388,29 @@ pub(crate) fn route_with_cost(env: &Env<'_>, net: NetId, src: &[Access], dst: &[
             }
         }
     }
-    if goals.is_empty() {
+    // Copper areas the route may end in (zones on routable layers, plane fills via a via).
+    let areas: Vec<(&crate::access::AreaTarget, Option<usize>)> = dst
+        .iter()
+        .filter_map(|t| t.area.as_deref())
+        .filter(|a| !a.via_drop || via_ps.is_some())
+        .map(|a| (a, env.layer_index(a.layer)))
+        .collect();
+    if goals.is_empty() && areas.is_empty() {
         return None;
     }
-    let targets: Vec<Point> = dst.iter().map(|t| t.point).collect();
+    let targets: Vec<Point> = dst.iter().filter(|t| t.area.is_none()).map(|t| t.point).collect();
     let min_delay = env.delay.iter().copied().fold(f64::INFINITY, f64::min);
-    let h =
-        |p: Point| targets.iter().map(|&t| octile(p, t)).fold(f64::INFINITY, f64::min) * min_delay * env.tune.weight;
+    let h = |p: Point| {
+        let to_points = targets.iter().map(|&t| octile(p, t)).fold(f64::INFINITY, f64::min);
+        let to_areas = areas
+            .iter()
+            .map(|(a, _)| {
+                let (dx, dy) = a.bound(p);
+                octile(Point::ORIGIN, Point::new(dx, dy))
+            })
+            .fold(f64::INFINITY, f64::min);
+        to_points.min(to_areas) * min_delay * env.tune.weight
+    };
 
     let mut g: FxMap<State, f64> = FxMap::default();
     let mut parent: FxMap<State, (Option<State>, Step)> = FxMap::default();
@@ -436,6 +455,24 @@ pub(crate) fn route_with_cost(env: &Env<'_>, net: NetId, src: &[Access], dst: &[
         let gc = g[&st];
         let (i, j, li, dir) = st;
         let here = grid.pt(i, j);
+        for &(a, ali) in &areas {
+            if !a.outline.bbox().contains(here) || !a.outline.contains(here) {
+                continue;
+            }
+            if !a.via_drop && ali == Some(li) {
+                return Some((build(env, net, st, &parent, vec![here]), gc));
+            }
+            if a.via_drop {
+                // A via here reaches the plane layer; it must clear everything else.
+                if let Some(ps) = via_ps {
+                    if env.via_eval(net, ps, here).is_some_and(|ov| ov == 0) {
+                        let mut path = build(env, net, st, &parent, vec![here]);
+                        path.vias.push(ViaAt { at: here, padstack: ps });
+                        return Some((path, gc + env.tune.via_cost));
+                    }
+                }
+            }
+        }
         if let Some(ks) = goals.get(&(i, j, li)) {
             let mut best: Option<(Vec<Point>, f64)> = None;
             for &k in ks {

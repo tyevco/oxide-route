@@ -21,6 +21,8 @@ slotmap::new_key_type! {
     pub struct ViaId;
     /// A keepout region.
     pub struct KeepoutId;
+    /// A copper zone (pour / plane area).
+    pub struct ZoneId;
     /// A coupled differential pair.
     pub struct DiffPairId;
 }

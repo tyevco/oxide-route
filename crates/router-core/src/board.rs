@@ -9,7 +9,7 @@ use slotmap::SlotMap;
 
 use crate::geom::{Point, Polygon, Rect, Segment, Shape, Transform};
 use crate::ids::*;
-use crate::layer::{LayerId, LayerSet, Stackup};
+use crate::layer::{LayerId, LayerKind, LayerSet, Stackup};
 use crate::rules::Rules;
 use crate::spatial::SpatialIndex;
 use crate::units::{Coord, MAX_COORD};
@@ -45,6 +45,12 @@ pub enum BoardError {
     /// Geometry exceeds the supported coordinate range.
     #[error("coordinate outside the supported range of ±{MAX_COORD} nm")]
     OutOfRange,
+    /// A layer index beyond the stackup.
+    #[error("layer {0:?} is not in the stackup")]
+    UnknownLayer(LayerId),
+    /// A net id that is not on this board.
+    #[error("unknown net")]
+    UnknownNet,
 }
 
 /// Lock state of a routed item. Only [`FixedState::Unfixed`] items may be moved, shoved or
@@ -337,6 +343,39 @@ pub enum KeepoutKind {
     Via,
 }
 
+/// A copper zone: a pour or plane area of one net on one layer (KiCad `zone`).
+///
+/// Zones are refilled by the EDA tool around whatever copper is added, so they are
+/// connectivity, not obstacles: copper of the zone's net that touches the outline joins
+/// it, and other nets may route through it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Zone {
+    /// Optional name.
+    pub name: Option<String>,
+    /// Net the zone carries.
+    pub net: NetId,
+    /// Copper layer.
+    pub layer: LayerId,
+    /// Outline (the fill stays inside it).
+    pub outline: Polygon,
+    /// Fill priority (higher fills first where zones overlap).
+    pub priority: u32,
+}
+
+/// A copper area of one net on one layer: an explicit [`Zone`], or the whole-board fill of
+/// a plane layer (`Layer::plane_net`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CopperArea {
+    /// The zone, for explicit zones.
+    pub zone: Option<ZoneId>,
+    /// Net.
+    pub net: NetId,
+    /// Layer.
+    pub layer: LayerId,
+    /// Outline.
+    pub outline: Polygon,
+}
+
 /// A keepout region.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Keepout {
@@ -408,6 +447,8 @@ pub struct BoardStats {
     pub vias: usize,
     /// Keepouts.
     pub keepouts: usize,
+    /// Copper zones.
+    pub zones: usize,
     /// Differential pairs.
     pub diff_pairs: usize,
     /// Match groups.
@@ -436,6 +477,7 @@ pub struct Board {
     tracks: SlotMap<TrackId, Track>,
     vias: SlotMap<ViaId, Via>,
     keepouts: SlotMap<KeepoutId, Keepout>,
+    zones: SlotMap<ZoneId, Zone>,
     diff_pairs: SlotMap<DiffPairId, DiffPair>,
     pair_of_net: HashMap<NetId, DiffPairId>,
     index: SpatialIndex,
@@ -465,6 +507,7 @@ impl Board {
             tracks: SlotMap::with_key(),
             vias: SlotMap::with_key(),
             keepouts: SlotMap::with_key(),
+            zones: SlotMap::with_key(),
             diff_pairs: SlotMap::with_key(),
             pair_of_net: HashMap::new(),
             index,
@@ -899,6 +942,60 @@ impl Board {
         &self.keepouts[id]
     }
 
+    /// Adds a copper zone. Zones are not in the clearance index (they are refilled around
+    /// new copper); they only take part in connectivity.
+    pub fn add_zone(&mut self, z: Zone) -> Result<ZoneId, BoardError> {
+        check_rect(&z.outline.bbox())?;
+        if z.layer.idx() >= self.stackup.len() {
+            return Err(BoardError::UnknownLayer(z.layer));
+        }
+        if !self.nets.contains_key(z.net) {
+            return Err(BoardError::UnknownNet);
+        }
+        Ok(self.zones.insert(z))
+    }
+
+    /// Removes a zone.
+    pub fn remove_zone(&mut self, id: ZoneId) -> Option<Zone> {
+        self.zones.remove(id)
+    }
+
+    /// Zone by id.
+    #[inline]
+    pub fn zone(&self, id: ZoneId) -> &Zone {
+        &self.zones[id]
+    }
+
+    /// All zones.
+    pub fn zones(&self) -> impl Iterator<Item = (ZoneId, &Zone)> {
+        self.zones.iter()
+    }
+
+    /// Every copper area: explicit zones plus the whole-board fill of each plane layer whose
+    /// `plane_net` names a net of the board.
+    pub fn copper_areas(&self) -> Vec<CopperArea> {
+        let mut out: Vec<CopperArea> = self
+            .zones
+            .iter()
+            .map(|(id, z)| CopperArea { zone: Some(id), net: z.net, layer: z.layer, outline: z.outline.clone() })
+            .collect();
+        for l in self.stackup.ids() {
+            let layer = self.stackup.layer(l);
+            if layer.kind == LayerKind::Signal {
+                continue;
+            }
+            if let Some(net) = layer.plane_net.as_deref().and_then(|n| self.net_by_name(n)) {
+                out.push(CopperArea { zone: None, net, layer: l, outline: self.outline.clone() });
+            }
+        }
+        out
+    }
+
+    /// Copper areas of one net.
+    pub fn areas_of(&self, net: NetId) -> Vec<CopperArea> {
+        self.copper_areas().into_iter().filter(|a| a.net == net).collect()
+    }
+
     /// All keepouts.
     pub fn keepouts(&self) -> impl Iterator<Item = (KeepoutId, &Keepout)> {
         self.keepouts.iter()
@@ -1192,6 +1289,7 @@ impl Board {
             tracks: self.tracks.len(),
             vias: self.vias.len(),
             keepouts: self.keepouts.len(),
+            zones: self.zones.len(),
             diff_pairs: self.diff_pairs.len(),
             match_groups: self.match_groups.len(),
             index_entries: self.index.total_len(),

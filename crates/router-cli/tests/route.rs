@@ -109,8 +109,10 @@ fn dsn_full_flow_writes_a_routed_session() {
     ]);
     assert_eq!(j["drc"]["clean"], true, "{:#}", j["drc"]);
     assert_eq!(j["route"]["converged"], true);
-    assert_eq!(j["route"]["routed"], 12);
-    assert_eq!(j["ratsnest"]["incomplete_nets"], 2, "plane nets only");
+    // 12 signal connections plus the GND / VDD_DDR pads that do not reach their plane
+    // through the fanout (each drops a via into the plane).
+    assert_eq!(j["route"]["routed"], 16);
+    assert_eq!(j["ratsnest"]["incomplete_nets"], 0, "every net connected, planes included");
     assert_eq!(j["ses"]["off_grid"], 0, "routes, mitres, meanders and shoves lie on the design's 0.1 µm grid");
     // Phase 4: byte lane 0 is delay-matched within its 5 ps tolerance.
     let t = &j["tune"];

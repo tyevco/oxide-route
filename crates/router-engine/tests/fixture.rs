@@ -22,7 +22,7 @@ fn full_synthetic_board() {
     assert!(rep.converged && rep.failed.is_empty(), "{:#?}", rep.failed);
     let r = drc::check(&fx.board);
     assert!(r.is_clean(), "{:#?}", &r.violations[..r.violations.len().min(8)]);
-    assert_eq!(ratsnest(&fx.board).incomplete_nets, 2, "only the plane nets (GND, VDD_DDR) stay open");
+    assert_eq!(ratsnest(&fx.board).incomplete_nets, 0, "every net connected, plane nets included");
     let ddr: Vec<_> = rep.pairs.iter().filter(|p| p.name.starts_with("DDR")).collect();
     assert!(ddr.len() == 3 && ddr.iter().all(|p| p.coupled && p.skew_ps.abs() <= 0.5), "{ddr:#?}");
     // USB has no pair gap, so it routes uncoupled; its legs are still phase-matched pin to
@@ -54,7 +54,7 @@ fn full_synthetic_board() {
     assert!(!rep.detours.is_empty() && outside < 600.0, "{outside}");
     let r = drc::check(&fx.board);
     assert!(r.is_clean(), "{:#?}", &r.violations[..r.violations.len().min(8)]);
-    assert_eq!(ratsnest(&fx.board).incomplete_nets, 2);
+    assert_eq!(ratsnest(&fx.board).incomplete_nets, 0);
 }
 
 /// Byte lane 0 of the synthetic board: DQ0–7, DM0 and the DQS0 pair, from the fanned-out
@@ -154,12 +154,17 @@ fn dsn_fixture_full_flow_round_trips() {
     let mut lb = load();
     let rep = route_board(&mut lb.board, &RouteOptions::default());
     assert!(rep.converged && rep.failed.is_empty(), "{:#?}", rep.failed);
-    assert_eq!(rep.connections.len(), 12, "8 DQ + 2 pairs; GND / VDD_DDR are planes");
+    // 8 DQ + 2 pairs, plus 4 GND / VDD_DDR pads not reached by the fanout: each drops a via
+    // into its plane (the plane layer is a copper area of the net).
+    assert_eq!(rep.connections.len(), 16);
+    let plane_conns: Vec<_> = rep.connections.iter().filter(|c| c.net == "GND" || c.net == "VDD_DDR").collect();
+    assert_eq!(plane_conns.len(), 4, "{plane_conns:#?}");
+    assert!(plane_conns.iter().all(|c| c.routed && c.vias >= 1), "{plane_conns:#?}");
     assert_eq!(rep.pairs.len(), 2);
     assert!(rep.pairs.iter().all(|p| p.coupled && p.skew_ps.abs() <= 0.5), "{:#?}", rep.pairs);
     let r = drc::check(&lb.board);
     assert!(r.is_clean(), "{:#?}", r.violations);
-    assert_eq!(ratsnest(&lb.board).incomplete_nets, 2, "only the plane nets stay open in the ratsnest");
+    assert_eq!(ratsnest(&lb.board).incomplete_nets, 0, "every net connected, plane nets included");
 
     // Export and re-import: identical copper.
     let out = write_ses(&lb.board, &lb.context, &SesOptions::default());

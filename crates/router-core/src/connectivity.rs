@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use slotmap::SecondaryMap;
 
-use crate::board::Board;
-use crate::geom::Point;
+use crate::board::{Board, CopperArea};
+use crate::geom::{Point, Shape};
 use crate::ids::{ItemRef, NetId};
 
 /// An unrouted connection between two copper islands of the same net.
@@ -76,11 +76,44 @@ pub fn items_by_net(board: &Board) -> SecondaryMap<NetId, Vec<ItemRef>> {
     map
 }
 
+/// A copper island of one net: connected items plus the copper areas (zones, plane fills)
+/// they touch.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Island {
+    /// Items (pads, tracks, vias).
+    pub items: Vec<ItemRef>,
+    /// Copper areas joining the items. An area that no item touches forms an island of its
+    /// own (no items), so routers can connect to it.
+    pub areas: Vec<CopperArea>,
+}
+
 /// Partitions the given same-net items into electrically connected islands (items that
 /// overlap or touch on a shared layer). Islands are ordered by their first item.
 pub fn islands(board: &Board, items: &[ItemRef]) -> Vec<Vec<ItemRef>> {
+    net_islands(board, items).into_iter().filter(|i| !i.items.is_empty()).map(|i| i.items).collect()
+}
+
+/// [`islands`] including copper areas: items of the net that touch one of its zones or
+/// plane fills are connected through it. Areas no item touches come last, as islands
+/// without items.
+pub fn net_islands(board: &Board, items: &[ItemRef]) -> Vec<Island> {
     let local: HashMap<ItemRef, usize> = items.iter().enumerate().map(|(i, &it)| (it, i)).collect();
     let mut uf = UnionFind::new(items.len());
+    let areas = items.first().and_then(|&it| board.item_net(it)).map(|n| board.areas_of(n)).unwrap_or_default();
+    // Item each area attaches to (all items touching an area join one island).
+    let mut area_item: Vec<Option<usize>> = vec![None; areas.len()];
+    for (a, area) in areas.iter().enumerate() {
+        let shape = Shape::polygon(area.outline.clone());
+        for other in board.query_rect(area.layer, area.outline.bbox()) {
+            let Some(&j) = local.get(&other) else { continue };
+            if board.item_shape(other, area.layer).is_some_and(|os| shape.intersects(&os)) {
+                match area_item[a] {
+                    None => area_item[a] = Some(j),
+                    Some(f) => uf.union(f, j),
+                }
+            }
+        }
+    }
     for (i, &item) in items.iter().enumerate() {
         for layer in board.item_layers(item).iter() {
             let Some(shape) = board.item_shape(item, layer) else { continue };
@@ -97,15 +130,24 @@ pub fn islands(board: &Board, items: &[ItemRef]) -> Vec<Vec<ItemRef>> {
             }
         }
     }
-    let mut groups: Vec<Vec<ItemRef>> = Vec::new();
+    let mut groups: Vec<Island> = Vec::new();
     let mut root_to_group: HashMap<usize, usize> = HashMap::new();
     for (i, &item) in items.iter().enumerate() {
         let r = uf.find(i);
         let g = *root_to_group.entry(r).or_insert_with(|| {
-            groups.push(Vec::new());
+            groups.push(Island { items: Vec::new(), areas: Vec::new() });
             groups.len() - 1
         });
-        groups[g].push(item);
+        groups[g].items.push(item);
+    }
+    for (area, at) in areas.into_iter().zip(area_item) {
+        match at {
+            Some(i) => {
+                let g = root_to_group[&uf.find(i)];
+                groups[g].areas.push(area);
+            }
+            None => groups.push(Island { items: Vec::new(), areas: vec![area] }),
+        }
     }
     groups
 }

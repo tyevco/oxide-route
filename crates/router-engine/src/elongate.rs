@@ -554,7 +554,7 @@ fn detour(neg: &Negotiation<'_>, plan: &Plan, wps: &[Point], strict: bool) -> Op
     let mut from: Vec<Access> = plan.src.clone();
     for i in 0..=wps.len() {
         let to: Vec<Access> = match wps.get(i) {
-            Some(&p) => vec![Access { point: p, layers: routable, escape: false }],
+            Some(&p) => vec![Access::at(p, routable, false)],
             None => plan.dst.clone(),
         };
         // Legs are local: a small search budget makes hopeless candidates fail fast.
@@ -573,7 +573,7 @@ fn detour(neg: &Negotiation<'_>, plan: &Plan, wps: &[Point], strict: bool) -> Op
             if last.b != p {
                 return None;
             }
-            from = vec![Access { point: p, layers: LayerSet::single(last.layer), escape: false }];
+            from = vec![Access::at(p, LayerSet::single(last.layer), false)];
         }
         legs.push(leg);
     }
