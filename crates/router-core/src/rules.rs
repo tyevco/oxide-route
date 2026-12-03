@@ -1,0 +1,277 @@
+//! Layer-aware design rules.
+//!
+//! Rules are resolved per `(NetClass, LayerId)`: a net class carries a default
+//! [`LayerRule`] plus per-layer overrides, so a DDR net automatically narrows from its
+//! microstrip width on `F.Cu` to its stripline width on `In2.Cu` when it changes layer.
+
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+use slotmap::SlotMap;
+
+use crate::ids::{NetClassId, PadstackId};
+use crate::layer::{LayerId, MAX_LAYERS};
+use crate::units::Coord;
+
+/// Width / spacing rule for one net class on one layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct LayerRule {
+    /// Nominal trace width (nm).
+    pub trace_width: Coord,
+    /// Minimum copper-to-copper clearance to other nets (nm).
+    pub clearance: Coord,
+    /// Edge-to-edge gap between the two legs of a differential pair (nm).
+    pub diff_pair_gap: Option<Coord>,
+}
+
+impl LayerRule {
+    /// Single-ended rule.
+    pub const fn new(trace_width: Coord, clearance: Coord) -> Self {
+        LayerRule { trace_width, clearance, diff_pair_gap: None }
+    }
+
+    /// Differential rule.
+    pub const fn diff(trace_width: Coord, gap: Coord, clearance: Coord) -> Self {
+        LayerRule { trace_width, clearance, diff_pair_gap: Some(gap) }
+    }
+}
+
+/// A named set of layer-aware rules shared by a group of nets.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NetClass {
+    /// Class name (e.g. `DDR_SE_50OHM`).
+    pub name: String,
+    /// Rule used on layers without an override.
+    pub default_rule: LayerRule,
+    layer_rules: Vec<Option<LayerRule>>,
+    /// Via padstack this class should use when changing layers.
+    pub via_padstack: Option<PadstackId>,
+    /// Maximum number of vias per connection.
+    pub max_vias: Option<u32>,
+    /// Maximum uncoupled breakout length for differential pairs (nm).
+    pub max_uncoupled_length: Option<Coord>,
+    /// Allowed intra-pair skew (ps).
+    pub intra_pair_skew_tolerance_ps: Option<f64>,
+    /// A layer change must have a GND stitching via within this radius (nm).
+    pub require_stitching_via_radius: Option<Coord>,
+}
+
+impl NetClass {
+    /// Creates a class with the given default rule.
+    pub fn new(name: impl Into<String>, default_rule: LayerRule) -> Self {
+        NetClass {
+            name: name.into(),
+            default_rule,
+            layer_rules: Vec::new(),
+            via_padstack: None,
+            max_vias: None,
+            max_uncoupled_length: None,
+            intra_pair_skew_tolerance_ps: None,
+            require_stitching_via_radius: None,
+        }
+    }
+
+    /// Builder: overrides the rule on one layer.
+    pub fn with_layer_rule(mut self, layer: LayerId, rule: LayerRule) -> Self {
+        self.set_layer_rule(layer, rule);
+        self
+    }
+
+    /// Overrides the rule on one layer.
+    pub fn set_layer_rule(&mut self, layer: LayerId, rule: LayerRule) {
+        assert!(layer.idx() < MAX_LAYERS);
+        if self.layer_rules.len() <= layer.idx() {
+            self.layer_rules.resize(layer.idx() + 1, None);
+        }
+        self.layer_rules[layer.idx()] = Some(rule);
+    }
+
+    /// The rule in effect on `layer`.
+    #[inline]
+    pub fn rule(&self, layer: LayerId) -> LayerRule {
+        self.layer_rules.get(layer.idx()).copied().flatten().unwrap_or(self.default_rule)
+    }
+
+    /// The per-layer override, if one is set.
+    #[inline]
+    pub fn layer_override(&self, layer: LayerId) -> Option<LayerRule> {
+        self.layer_rules.get(layer.idx()).copied().flatten()
+    }
+
+    /// Largest clearance this class requires on any layer.
+    pub fn max_clearance(&self) -> Coord {
+        self.layer_rules.iter().flatten().map(|r| r.clearance).fold(self.default_rule.clearance, Coord::max)
+    }
+
+    /// `true` if this class defines a differential-pair gap on any layer.
+    pub fn is_differential(&self) -> bool {
+        self.default_rule.diff_pair_gap.is_some()
+            || self.layer_rules.iter().flatten().any(|r| r.diff_pair_gap.is_some())
+    }
+}
+
+/// Fabrication-house minimums.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManufacturingLimits {
+    /// Minimum trace width (nm).
+    pub min_trace_width: Coord,
+    /// Minimum copper clearance (nm).
+    pub min_clearance: Coord,
+    /// Minimum finished via drill (nm).
+    pub min_via_drill: Coord,
+    /// Minimum via annular pad diameter (nm).
+    pub min_via_pad: Coord,
+    /// Reject acute trace-to-pad exit angles (acid traps).
+    pub enforce_obtuse_pad_exit: bool,
+}
+
+impl Default for ManufacturingLimits {
+    fn default() -> Self {
+        ManufacturingLimits {
+            min_trace_width: 75_000,
+            min_clearance: 75_000,
+            min_via_drill: 150_000,
+            min_via_pad: 300_000,
+            enforce_obtuse_pad_exit: true,
+        }
+    }
+}
+
+/// Reduced width/clearance allowed inside neck-down regions (BGA courtyards).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NeckDown {
+    /// Minimum trace width inside the region (nm).
+    pub trace_width: Coord,
+    /// Minimum clearance inside the region (nm).
+    pub clearance: Coord,
+}
+
+/// All design rules of a board.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Rules {
+    classes: SlotMap<NetClassId, NetClass>,
+    class_by_name: HashMap<String, NetClassId>,
+    default_class: NetClassId,
+    /// Fabrication minimums.
+    pub limits: ManufacturingLimits,
+    /// Neck-down rules applied inside courtyards of components flagged for neck-down.
+    pub neckdown: Option<NeckDown>,
+    /// Whether vias may be placed inside SMD pads (VIPPO).
+    pub allow_via_in_pad: bool,
+    /// Copper-to-board-edge clearance (nm).
+    pub edge_clearance: Coord,
+}
+
+impl Rules {
+    /// Creates a rule set whose default class is `default_class`.
+    pub fn new(default_class: NetClass) -> Self {
+        let mut classes = SlotMap::with_key();
+        let name = default_class.name.clone();
+        let id = classes.insert(default_class);
+        Rules {
+            classes,
+            class_by_name: HashMap::from([(name, id)]),
+            default_class: id,
+            limits: ManufacturingLimits::default(),
+            neckdown: None,
+            allow_via_in_pad: false,
+            edge_clearance: 250_000,
+        }
+    }
+
+    /// Adds (or replaces, by name) a net class.
+    pub fn add_class(&mut self, class: NetClass) -> NetClassId {
+        if let Some(&id) = self.class_by_name.get(&class.name) {
+            self.classes[id] = class;
+            return id;
+        }
+        let name = class.name.clone();
+        let id = self.classes.insert(class);
+        self.class_by_name.insert(name, id);
+        id
+    }
+
+    /// The default class.
+    #[inline]
+    pub fn default_class(&self) -> NetClassId {
+        self.default_class
+    }
+
+    /// Class by id.
+    #[inline]
+    pub fn class(&self, id: NetClassId) -> &NetClass {
+        &self.classes[id]
+    }
+
+    /// Mutable class by id.
+    #[inline]
+    pub fn class_mut(&mut self, id: NetClassId) -> &mut NetClass {
+        &mut self.classes[id]
+    }
+
+    /// Class by name.
+    pub fn class_by_name(&self, name: &str) -> Option<NetClassId> {
+        self.class_by_name.get(name).copied()
+    }
+
+    /// All classes in insertion order.
+    pub fn classes(&self) -> impl Iterator<Item = (NetClassId, &NetClass)> {
+        self.classes.iter()
+    }
+
+    /// Required clearance between two classes on a layer (the stricter of the two, never
+    /// below the fabrication minimum).
+    #[inline]
+    pub fn clearance(&self, layer: LayerId, a: NetClassId, b: NetClassId) -> Coord {
+        self.classes[a].rule(layer).clearance.max(self.classes[b].rule(layer).clearance).max(self.limits.min_clearance)
+    }
+
+    /// Largest clearance any class requires on any layer — the safe inflation radius for
+    /// spatial candidate queries.
+    pub fn max_clearance(&self) -> Coord {
+        self.classes.values().map(NetClass::max_clearance).fold(self.limits.min_clearance, Coord::max)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layer_aware_lookup() {
+        let f = LayerId(0);
+        let in2 = LayerId(2);
+        let mut rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(120_000, 120_000)));
+        let ddr = rules.add_class(
+            NetClass::new("DDR_SE_50OHM", LayerRule::new(135_000, 150_000))
+                .with_layer_rule(in2, LayerRule::new(95_000, 140_000)),
+        );
+        let def = rules.default_class();
+        assert_eq!(rules.class(ddr).rule(f).trace_width, 135_000);
+        assert_eq!(rules.class(ddr).rule(in2).trace_width, 95_000);
+        assert_eq!(rules.class(ddr).rule(LayerId(5)).trace_width, 135_000);
+        assert_eq!(rules.clearance(in2, def, ddr), 140_000);
+        assert_eq!(rules.clearance(f, def, def), 120_000);
+        assert_eq!(rules.max_clearance(), 150_000);
+        assert_eq!(rules.class_by_name("DDR_SE_50OHM"), Some(ddr));
+        assert!(!rules.class(ddr).is_differential());
+    }
+
+    #[test]
+    fn fabrication_minimum_floors_clearance() {
+        let mut rules = Rules::new(NetClass::new("TINY", LayerRule::new(50_000, 10_000)));
+        rules.limits.min_clearance = 75_000;
+        let d = rules.default_class();
+        assert_eq!(rules.clearance(LayerId(0), d, d), 75_000);
+    }
+
+    #[test]
+    fn replacing_class_by_name_keeps_id() {
+        let mut rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(1, 1)));
+        let a = rules.add_class(NetClass::new("X", LayerRule::new(2, 2)));
+        let b = rules.add_class(NetClass::new("X", LayerRule::diff(3, 4, 5)));
+        assert_eq!(a, b);
+        assert!(rules.class(a).is_differential());
+        assert_eq!(rules.classes().count(), 2);
+    }
+}

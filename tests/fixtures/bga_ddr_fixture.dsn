@@ -1,0 +1,171 @@
+(pcb "bga_ddr_fixture.dsn"
+  (parser
+    (string_quote ")
+    (space_in_quoted_tokens on)
+    (host_cad "KiCad's Pcbnew")
+    (host_version "8.0.0")
+  )
+  (resolution um 10)
+  (unit um)
+  (structure
+    (layer F.Cu (type signal) (property (index 0)))
+    (layer In1.Cu (type power) (property (index 1)))
+    (layer In2.Cu (type signal) (property (index 2)))
+    (layer In3.Cu (type signal) (property (index 3)))
+    (layer In4.Cu (type power) (property (index 4)))
+    (layer B.Cu (type signal) (property (index 5)))
+    (boundary
+      (rect pcb 0 -50000 60000 0)
+    )
+    (via "Via[0-5]_300:150_um")
+    (rule
+      (width 120)
+      (clearance 120)
+      (clearance 120 (type default_smd))
+      (clearance 75 (type smd_smd))
+    )
+  )
+  (placement
+    (component "BGA256_0.8mm"
+      (place U1 15000 -25000 front 0 (PN "SOC_DDR_CTRL"))
+    )
+    (component "DDR4_X16_FBGA96"
+      (place U2 42000 -25000 front 0 (PN "DDR4_DRAM"))
+    )
+  )
+  (library
+    (image "BGA256_0.8mm"
+      ; Outer Ring & Signal Balls (0.8 mm = 800 um pitch, 0.4 mm = 400 um pad)
+      (pin "Pad_BGA_400um" A1 -6000 6000)
+      (pin "Pad_BGA_400um" A2 -5200 6000)
+      (pin "Pad_BGA_400um" A3 -4400 6000)
+      (pin "Pad_BGA_400um" A4 -3600 6000)
+      (pin "Pad_BGA_400um" A5 -2800 6000)
+      (pin "Pad_BGA_400um" A6 -2000 6000)
+      (pin "Pad_BGA_400um" A7 -1200 6000)
+      (pin "Pad_BGA_400um" A8 -400 6000)
+      (pin "Pad_BGA_400um" B1 -6000 5200)
+      (pin "Pad_BGA_400um" B2 -5200 5200)
+      (pin "Pad_BGA_400um" B3 -4400 5200)
+      (pin "Pad_BGA_400um" B4 -3600 5200)
+      (pin "Pad_BGA_400um" C1 -6000 4400)
+      (pin "Pad_BGA_400um" C2 -5200 4400)
+      (pin "Pad_BGA_400um" C3 -4400 4400)
+      (pin "Pad_BGA_400um" D1 -6000 3600)
+      (pin "Pad_BGA_400um" D2 -5200 3600)
+      ; East Quadrant facing DDR4 DRAM (U2)
+      (pin "Pad_BGA_400um" D15 5200 3600)
+      (pin "Pad_BGA_400um" D16 6000 3600)
+      (pin "Pad_BGA_400um" E14 4400 2800)
+      (pin "Pad_BGA_400um" E15 5200 2800)
+      (pin "Pad_BGA_400um" E16 6000 2800)
+      (pin "Pad_BGA_400um" F13 3600 2000)
+      (pin "Pad_BGA_400um" F14 4400 2000)
+      (pin "Pad_BGA_400um" F15 5200 2000)
+      (pin "Pad_BGA_400um" F16 6000 2000)
+      (pin "Pad_BGA_400um" G13 3600 1200)
+      (pin "Pad_BGA_400um" G14 4400 1200)
+      (pin "Pad_BGA_400um" G15 5200 1200)
+      (pin "Pad_BGA_400um" G16 6000 1200)
+      (pin "Pad_BGA_400um" H14 4400 400)
+      (pin "Pad_BGA_400um" H15 5200 400)
+      (pin "Pad_BGA_400um" H16 6000 400)
+      ; Note: Center grid G7..K10 intentionally depopulated for decoupling caps
+      (pin "Pad_BGA_400um" L11 2000 -2000)
+      (pin "Pad_BGA_400um" M12 2800 -2800)
+      (pin "Pad_BGA_400um" R16 6000 -6000)
+    )
+    (image "DDR4_X16_FBGA96"
+      (pin "Pad_DRAM_Poly" A1 -3200 3200)
+      (pin "Pad_DRAM_Poly" A2 -2400 3200)
+      (pin "Pad_DRAM_Poly" B1 -3200 2400)
+      (pin "Pad_DRAM_Poly" B2 -2400 2400)
+      (pin "Pad_DRAM_Poly" C1 -3200 1600)
+      (pin "Pad_DRAM_Poly" C2 -2400 1600)
+      (pin "Pad_DRAM_Poly" D1 -3200 800)
+      (pin "Pad_DRAM_Poly" D2 -2400 800)
+      (pin "Pad_DRAM_Poly" E1 -3200 0)
+      (pin "Pad_DRAM_Poly" E2 -2400 0)
+      (pin "Pad_DRAM_Poly" F1 -3200 -800)
+      (pin "Pad_DRAM_Poly" F2 -2400 -800)
+      (pin "Pad_DRAM_Poly" G1 -3200 -1600)
+      (pin "Pad_DRAM_Poly" G2 -2400 -1600)
+      (pin "Pad_DRAM_Poly" H1 -3200 -2400)
+      (pin "Pad_DRAM_Poly" H2 -2400 -2400)
+    )
+    (padstack "Pad_BGA_400um"
+      (shape (circle F.Cu 400))
+      (attach off)
+    )
+    (padstack "Pad_DRAM_Poly"
+      ; Octagonal/rounded polygon pad typical of KiCad exports
+      (shape (polygon F.Cu 0 -180 -140 180 -140 180 140 -180 140))
+      (attach off)
+    )
+    (padstack "Via[0-5]_300:150_um"
+      (shape (circle F.Cu 300))
+      (shape (circle In1.Cu 300))
+      (shape (circle In2.Cu 300))
+      (shape (circle In3.Cu 300))
+      (shape (circle In4.Cu 300))
+      (shape (circle B.Cu 300))
+      (attach off)
+    )
+  )
+  (network
+    (net "GND"
+      (pins U1-A1 U1-E14 U1-G13 U1-H14 U2-A1 U2-D1 U2-G1)
+    )
+    (net "VDD_DDR"
+      (pins U1-B2 U1-F13 U1-L11 U2-B1 U2-E1)
+    )
+    (net "DDR_CLK0_P"
+      (pins U1-D15 U2-A2)
+    )
+    (net "DDR_CLK0_N"
+      (pins U1-D16 U2-B2)
+    )
+    (net "DDR_DQS0_P"
+      (pins U1-E15 U2-C2)
+    )
+    (net "DDR_DQS0_N"
+      (pins U1-E16 U2-D2)
+    )
+    (net "DDR_DQ0"
+      (pins U1-F14 U2-C1)
+    )
+    (net "DDR_DQ1"
+      (pins U1-F15 U2-E2)
+    )
+    (net "DDR_DQ2"
+      (pins U1-F16 U2-F1)
+    )
+    (net "DDR_DQ3"
+      (pins U1-G14 U2-F2)
+    )
+    (net "DDR_DQ4"
+      (pins U1-G15 U2-G2)
+    )
+    (net "DDR_DQ5"
+      (pins U1-G16 U2-H1)
+    )
+    (net "DDR_DQ6"
+      (pins U1-H15 U2-H2)
+    )
+    (net "DDR_DQ7"
+      (pins U1-H16 U2-D1)
+    )
+    (class "kicad_default" "GND" "VDD_DDR" "DDR_CLK0_P" "DDR_CLK0_N"
+      "DDR_DQS0_P" "DDR_DQS0_N" "DDR_DQ0" "DDR_DQ1" "DDR_DQ2"
+      "DDR_DQ3" "DDR_DQ4" "DDR_DQ5" "DDR_DQ6" "DDR_DQ7"
+      (circuit
+        (use_via "Via[0-5]_300:150_um")
+      )
+      (rule
+        (width 120)
+        (clearance 120)
+      )
+    )
+  )
+  (wiring)
+)

@@ -1,0 +1,238 @@
+//! Net connectivity: copper islands (union-find over touching items) and the ratsnest
+//! (minimum spanning tree of air-wires between islands).
+
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+use slotmap::SecondaryMap;
+
+use crate::board::Board;
+use crate::geom::Point;
+use crate::ids::{ItemRef, NetId};
+
+/// An unrouted connection between two copper islands of the same net.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Airwire {
+    /// Net.
+    pub net: NetId,
+    /// Start point (on an item of one island).
+    pub from: Point,
+    /// End point (on an item of the other island).
+    pub to: Point,
+    /// Item the air-wire starts at.
+    pub from_item: ItemRef,
+    /// Item the air-wire ends at.
+    pub to_item: ItemRef,
+}
+
+/// Connectivity summary of a board.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Ratsnest {
+    /// All air-wires, grouped by net in net order.
+    pub airwires: Vec<Airwire>,
+    /// Nets with at least two pads.
+    pub routable_nets: usize,
+    /// Nets whose copper is not yet a single island.
+    pub incomplete_nets: usize,
+}
+
+struct UnionFind(Vec<usize>);
+
+impl UnionFind {
+    fn new(n: usize) -> Self {
+        UnionFind((0..n).collect())
+    }
+    fn find(&mut self, mut i: usize) -> usize {
+        while self.0[i] != i {
+            self.0[i] = self.0[self.0[i]];
+            i = self.0[i];
+        }
+        i
+    }
+    fn union(&mut self, a: usize, b: usize) {
+        let (ra, rb) = (self.find(a), self.find(b));
+        if ra != rb {
+            self.0[ra.max(rb)] = ra.min(rb);
+        }
+    }
+}
+
+/// All copper items of every net (pads in net order, then tracks, then vias).
+pub fn items_by_net(board: &Board) -> SecondaryMap<NetId, Vec<ItemRef>> {
+    let mut map: SecondaryMap<NetId, Vec<ItemRef>> = SecondaryMap::new();
+    for (id, net) in board.nets() {
+        map.insert(id, net.pads.iter().map(|&p| ItemRef::Pad(p)).collect());
+    }
+    for (id, t) in board.tracks() {
+        if let Some(v) = map.get_mut(t.net) {
+            v.push(ItemRef::Track(id));
+        }
+    }
+    for (id, v) in board.vias() {
+        if let Some(list) = map.get_mut(v.net) {
+            list.push(ItemRef::Via(id));
+        }
+    }
+    map
+}
+
+/// Partitions the given same-net items into electrically connected islands (items that
+/// overlap or touch on a shared layer). Islands are ordered by their first item.
+pub fn islands(board: &Board, items: &[ItemRef]) -> Vec<Vec<ItemRef>> {
+    let local: HashMap<ItemRef, usize> = items.iter().enumerate().map(|(i, &it)| (it, i)).collect();
+    let mut uf = UnionFind::new(items.len());
+    for (i, &item) in items.iter().enumerate() {
+        for layer in board.item_layers(item).iter() {
+            let Some(shape) = board.item_shape(item, layer) else { continue };
+            for other in board.query_rect(layer, shape.bbox()) {
+                let Some(&j) = local.get(&other) else { continue };
+                if j <= i || uf.find(i) == uf.find(j) {
+                    continue;
+                }
+                if let Some(os) = board.item_shape(other, layer) {
+                    if shape.intersects(&os) {
+                        uf.union(i, j);
+                    }
+                }
+            }
+        }
+    }
+    let mut groups: Vec<Vec<ItemRef>> = Vec::new();
+    let mut root_to_group: HashMap<usize, usize> = HashMap::new();
+    for (i, &item) in items.iter().enumerate() {
+        let r = uf.find(i);
+        let g = *root_to_group.entry(r).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[g].push(item);
+    }
+    groups
+}
+
+fn anchor_points(board: &Board, item: ItemRef) -> Vec<Point> {
+    match item {
+        ItemRef::Track(id) => {
+            let s = board.track(id).seg;
+            vec![s.a, s.b]
+        }
+        _ => vec![board.item_anchor(item)],
+    }
+}
+
+/// Computes the ratsnest: per net, a Euclidean minimum spanning tree over its copper
+/// islands (Prim's algorithm on island-to-island anchor distances).
+pub fn ratsnest(board: &Board) -> Ratsnest {
+    let by_net = items_by_net(board);
+    let mut out = Ratsnest::default();
+    for (net_id, net) in board.nets() {
+        if net.pads.len() < 2 {
+            continue;
+        }
+        out.routable_nets += 1;
+        let groups = islands(board, &by_net[net_id]);
+        if groups.len() < 2 {
+            continue;
+        }
+        out.incomplete_nets += 1;
+        let pts: Vec<Vec<(Point, ItemRef)>> = groups
+            .iter()
+            .map(|g| g.iter().flat_map(|&it| anchor_points(board, it).into_iter().map(move |p| (p, it))).collect())
+            .collect();
+        let closest = |a: usize, b: usize| {
+            let mut best = (i128::MAX, pts[a][0], pts[b][0]);
+            for &pa in &pts[a] {
+                for &pb in &pts[b] {
+                    let d = pa.0.dist2(pb.0);
+                    if d < best.0 {
+                        best = (d, pa, pb);
+                    }
+                }
+            }
+            best
+        };
+        // Prim: grow the tree from island 0.
+        let n = groups.len();
+        let mut in_tree = vec![false; n];
+        in_tree[0] = true;
+        let mut best: Vec<_> = (0..n).map(|j| closest(0, j)).collect();
+        for _ in 1..n {
+            let next = (0..n)
+                .filter(|&j| !in_tree[j])
+                .min_by_key(|&j| best[j].0)
+                .expect("at least one island outside the tree");
+            let (_, from, to) = best[next];
+            out.airwires.push(Airwire { net: net_id, from: from.0, to: to.0, from_item: from.1, to_item: to.1 });
+            in_tree[next] = true;
+            for j in 0..n {
+                if !in_tree[j] {
+                    let c = closest(next, j);
+                    if c.0 < best[j].0 {
+                        best[j] = c;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::{FixedState, Footprint, FootprintPin, Padstack, Placement};
+    use crate::geom::{Polygon, Rect, Shape};
+    use crate::layer::{LayerId, Stackup};
+    use crate::rules::{LayerRule, NetClass, Rules};
+    use crate::units::{MM, UM};
+
+    #[test]
+    fn islands_and_airwires() {
+        let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(30 * MM, 30 * MM)));
+        let mut b = Board::new("conn", Stackup::kicad_signal(2), rules, outline);
+        let ps = b.add_padstack(Padstack::smd("c", LayerId(0), Shape::circle(Point::ORIGIN, 300 * UM)));
+        let fp = b.add_footprint(Footprint {
+            name: "TP".into(),
+            pins: vec![FootprintPin { name: "1".into(), padstack: ps, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+            courtyard: None,
+        });
+        let n = b.add_net("N", None).unwrap();
+        for (i, x) in [2, 10, 20, 28].into_iter().enumerate() {
+            b.place_component(format!("TP{i}"), fp, Placement::front(Point::new(x * MM, 5 * MM), 0)).unwrap();
+            let pad = b.pad_by_pin(&format!("TP{i}"), "1").unwrap();
+            b.connect_pad(pad, n).unwrap();
+        }
+        let r = ratsnest(&b);
+        assert_eq!(r.airwires.len(), 3);
+        assert_eq!(r.incomplete_nets, 1);
+        // MST over collinear points connects neighbours.
+        let total: f64 = r.airwires.iter().map(|a| a.from.dist(a.to)).sum();
+        assert!((total - 26.0 * MM as f64).abs() < 1.0);
+
+        // Route TP0 -> TP1 with a track: one fewer air-wire.
+        b.add_track(
+            n,
+            LayerId(0),
+            Point::new(2 * MM, 5 * MM),
+            Point::new(10 * MM, 5 * MM),
+            100 * UM,
+            FixedState::Unfixed,
+        )
+        .unwrap();
+        assert_eq!(ratsnest(&b).airwires.len(), 2);
+        // A track on the other layer does not touch SMD pads.
+        b.add_track(
+            n,
+            LayerId(1),
+            Point::new(10 * MM, 5 * MM),
+            Point::new(20 * MM, 5 * MM),
+            100 * UM,
+            FixedState::Unfixed,
+        )
+        .unwrap();
+        let items = items_by_net(&b);
+        assert_eq!(islands(&b, &items[n]).len(), 4);
+        assert_eq!(ratsnest(&b).airwires.len(), 3, "dangling bottom track is its own island");
+    }
+}

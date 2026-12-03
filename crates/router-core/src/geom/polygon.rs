@@ -1,0 +1,195 @@
+//! Simple (non-self-intersecting) polygons.
+
+use serde::{Deserialize, Serialize};
+
+use super::{Point, Rect, Segment, Transform, orient};
+use crate::units::Coord;
+
+/// A simple polygon given by its vertices (either winding order; the closing edge is
+/// implicit). Holds at least three distinct vertices and caches its bounding box.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Polygon {
+    pts: Vec<Point>,
+    bbox: Rect,
+}
+
+impl Polygon {
+    /// Builds a polygon, removing consecutive duplicate vertices and an explicit closing
+    /// vertex. Returns `None` if fewer than three distinct vertices remain or all vertices
+    /// are collinear (zero area).
+    pub fn try_new(mut pts: Vec<Point>) -> Option<Self> {
+        pts.dedup();
+        while pts.len() > 1 && pts.first() == pts.last() {
+            pts.pop();
+        }
+        if pts.len() < 3 {
+            return None;
+        }
+        let bbox = Rect::from_points(pts.iter().copied())?;
+        let poly = Polygon { pts, bbox };
+        (poly.signed_area2() != 0).then_some(poly)
+    }
+
+    /// Like [`Polygon::try_new`] but panics on degenerate input.
+    ///
+    /// # Panics
+    /// If the polygon has fewer than three distinct vertices or zero area.
+    pub fn new(pts: Vec<Point>) -> Self {
+        Self::try_new(pts).expect("degenerate polygon (needs >= 3 non-collinear vertices)")
+    }
+
+    /// Rectangle as a counter-clockwise polygon.
+    pub fn from_rect(r: &Rect) -> Self {
+        Polygon::new(r.corners().to_vec())
+    }
+
+    /// Axis-aligned rectangle with chamfered (45°) corners, counter-clockwise. A chamfer of
+    /// zero yields a plain rectangle; the chamfer is clamped to half the shorter side.
+    pub fn chamfered_rect(r: &Rect, chamfer: Coord) -> Self {
+        let c = chamfer.clamp(0, r.width().min(r.height()) / 2);
+        if c == 0 {
+            return Self::from_rect(r);
+        }
+        let (x0, y0, x1, y1) = (r.min.x, r.min.y, r.max.x, r.max.y);
+        Polygon::new(vec![
+            Point::new(x0 + c, y0),
+            Point::new(x1 - c, y0),
+            Point::new(x1, y0 + c),
+            Point::new(x1, y1 - c),
+            Point::new(x1 - c, y1),
+            Point::new(x0 + c, y1),
+            Point::new(x0, y1 - c),
+            Point::new(x0, y0 + c),
+        ])
+    }
+
+    /// Vertices.
+    #[inline]
+    pub fn points(&self) -> &[Point] {
+        &self.pts
+    }
+
+    /// Number of vertices.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.pts.len()
+    }
+
+    /// Always `false` (a polygon has at least three vertices); provided for API symmetry.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.pts.is_empty()
+    }
+
+    /// Cached bounding box.
+    #[inline]
+    pub fn bbox(&self) -> Rect {
+        self.bbox
+    }
+
+    /// Edges, including the closing edge.
+    pub fn edges(&self) -> impl Iterator<Item = Segment> + '_ {
+        let n = self.pts.len();
+        (0..n).map(move |i| Segment::new(self.pts[i], self.pts[(i + 1) % n]))
+    }
+
+    /// Twice the signed area (positive for counter-clockwise winding).
+    pub fn signed_area2(&self) -> i128 {
+        let n = self.pts.len();
+        (0..n).map(|i| self.pts[i].cross(self.pts[(i + 1) % n])).sum()
+    }
+
+    /// `true` when the vertices wind counter-clockwise.
+    #[inline]
+    pub fn is_ccw(&self) -> bool {
+        self.signed_area2() > 0
+    }
+
+    /// Exact point-in-polygon test; points on the boundary count as inside.
+    pub fn contains(&self, p: Point) -> bool {
+        if !self.bbox.contains(p) {
+            return false;
+        }
+        let mut winding = 0i32;
+        for e in self.edges() {
+            if e.contains_point(p) {
+                return true;
+            }
+            if e.a.y <= p.y {
+                if e.b.y > p.y && orient(e.a, e.b, p) > 0 {
+                    winding += 1;
+                }
+            } else if e.b.y <= p.y && orient(e.a, e.b, p) < 0 {
+                winding -= 1;
+            }
+        }
+        winding != 0
+    }
+
+    /// Translated copy.
+    pub fn translated(&self, v: Point) -> Polygon {
+        Polygon {
+            pts: self.pts.iter().map(|&p| p + v).collect(),
+            bbox: Rect::new(self.bbox.min + v, self.bbox.max + v),
+        }
+    }
+
+    /// Transformed copy. Arbitrary-angle rotation may round vertices to the nearest nm.
+    pub fn transformed(&self, t: &Transform) -> Polygon {
+        let pts: Vec<Point> = self.pts.iter().map(|&p| t.apply(p)).collect();
+        let bbox = Rect::from_points(pts.iter().copied()).expect("non-empty");
+        Polygon { pts, bbox }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(x: i64, y: i64) -> Point {
+        Point::new(x, y)
+    }
+
+    #[test]
+    fn degenerate_rejected() {
+        assert!(Polygon::try_new(vec![p(0, 0), p(1, 1)]).is_none());
+        assert!(Polygon::try_new(vec![p(0, 0), p(1, 1), p(2, 2)]).is_none());
+        assert!(Polygon::try_new(vec![p(0, 0), p(0, 0), p(1, 0), p(1, 1), p(0, 0)]).is_some());
+    }
+
+    #[test]
+    fn concave_containment() {
+        // U shape, opening upwards.
+        let u = Polygon::new(vec![p(0, 0), p(30, 0), p(30, 30), p(20, 30), p(20, 10), p(10, 10), p(10, 30), p(0, 30)]);
+        assert!(u.contains(p(5, 25)));
+        assert!(u.contains(p(25, 25)));
+        assert!(!u.contains(p(15, 25)), "inside the notch");
+        assert!(u.contains(p(15, 5)));
+        assert!(u.contains(p(15, 10)), "boundary counts as inside");
+        assert!(u.contains(p(0, 0)), "vertex counts as inside");
+        assert!(!u.contains(p(31, 5)));
+        assert_eq!(u.signed_area2(), 2 * (30 * 30 - 10 * 20));
+    }
+
+    #[test]
+    fn winding_independent() {
+        let ccw = Polygon::from_rect(&Rect::new(p(0, 0), p(10, 10)));
+        assert!(ccw.is_ccw());
+        let mut rev = ccw.points().to_vec();
+        rev.reverse();
+        let cw = Polygon::new(rev);
+        assert!(!cw.is_ccw());
+        for q in [p(5, 5), p(0, 5), p(11, 5), p(-1, -1)] {
+            assert_eq!(ccw.contains(q), cw.contains(q));
+        }
+    }
+
+    #[test]
+    fn chamfer_shape() {
+        let c = Polygon::chamfered_rect(&Rect::new(p(0, 0), p(100, 50)), 10);
+        assert_eq!(c.len(), 8);
+        assert!(!c.contains(p(1, 1)));
+        assert!(c.contains(p(10, 1)));
+        assert_eq!(c.signed_area2(), 2 * (100 * 50 - 4 * 50));
+    }
+}

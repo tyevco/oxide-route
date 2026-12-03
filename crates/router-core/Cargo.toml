@@ -1,0 +1,17 @@
+[package]
+name = "router-core"
+description = "oxide-route core: i64 nanometer geometry, R*-tree spatial index, stackup/rules model and DRC engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+rstar.workspace = true
+slotmap.workspace = true
+rayon.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

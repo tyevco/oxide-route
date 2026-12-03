@@ -1,0 +1,1297 @@
+//! The board model: flat `slotmap` arenas plus a per-layer R*-tree that is kept in sync by
+//! every mutating method.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+use slotmap::SlotMap;
+
+use crate::geom::{Point, Polygon, Rect, Segment, Shape, Transform};
+use crate::ids::*;
+use crate::layer::{LayerId, LayerSet, Stackup};
+use crate::rules::Rules;
+use crate::spatial::SpatialIndex;
+use crate::units::{Coord, MAX_COORD};
+
+/// Errors raised while building or editing a board.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum BoardError {
+    /// A component with this reference designator already exists.
+    #[error("duplicate component reference designator `{0}`")]
+    DuplicateRefdes(String),
+    /// A net with this name already exists.
+    #[error("duplicate net `{0}`")]
+    DuplicateNet(String),
+    /// A pad was assigned to two different nets.
+    #[error("pad {pad} is already connected to net `{existing}`, cannot also connect it to `{requested}`")]
+    PadAlreadyConnected {
+        /// `REFDES-PIN`.
+        pad: String,
+        /// Net the pad already belongs to.
+        existing: String,
+        /// Net that was requested.
+        requested: String,
+    },
+    /// Both nets of a differential pair must differ.
+    #[error("differential pair `{0}` uses the same net for P and N")]
+    DegenerateDiffPair(String),
+    /// A net is already a member of another pair.
+    #[error("net `{0}` already belongs to a differential pair")]
+    NetAlreadyPaired(String),
+    /// A via span references layers its padstack has no copper on.
+    #[error("via padstack `{0}` has no copper on the requested span")]
+    EmptyViaSpan(String),
+    /// Geometry exceeds the supported coordinate range.
+    #[error("coordinate outside the supported range of ±{MAX_COORD} nm")]
+    OutOfRange,
+}
+
+/// Lock state of a routed item. Only [`FixedState::Unfixed`] items may be moved, shoved or
+/// ripped up by the routing engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum FixedState {
+    /// Freely editable by the router.
+    #[default]
+    Unfixed,
+    /// Locked by the user (pre-existing wiring marked fixed in the input).
+    UserFixed,
+    /// Synthesized BGA escape trace/via; later phases route *from* it.
+    EscapeLocked,
+    /// Never editable (e.g. imported "protect" wiring).
+    System,
+}
+
+impl FixedState {
+    /// `true` if routing may modify the item.
+    #[inline]
+    pub fn is_movable(self) -> bool {
+        self == FixedState::Unfixed
+    }
+}
+
+/// Electrical role of a net.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NetKind {
+    /// Ordinary signal.
+    Signal,
+    /// Supply rail.
+    Power,
+    /// Ground / return.
+    Ground,
+}
+
+impl NetKind {
+    /// Heuristic classification from a net name (`GND`, `VSS`, `VDD_DDR`, `+3V3`, `1V8`, …).
+    pub fn classify(name: &str) -> NetKind {
+        let n = name.trim_start_matches('/').to_ascii_uppercase();
+        let n = n.trim_start_matches(['+', '-']);
+        const GROUND: [&str; 6] = ["GND", "VSS", "AGND", "DGND", "PGND", "EARTH"];
+        const POWER: [&str; 7] = ["VCC", "VDD", "VBAT", "VIN", "VBUS", "VPP", "PWR"];
+        if GROUND.iter().any(|g| n.starts_with(g)) || n == "0V" {
+            return NetKind::Ground;
+        }
+        if POWER.iter().any(|p| n.starts_with(p)) {
+            return NetKind::Power;
+        }
+        // Rail names such as 3V3, 1V8, 12V, 5V0.
+        let b = n.as_bytes();
+        let digits = b.iter().take_while(|c| c.is_ascii_digit()).count();
+        if digits > 0 && b.get(digits) == Some(&b'V') && b[digits + 1..].iter().all(u8::is_ascii_digit) {
+            return NetKind::Power;
+        }
+        NetKind::Signal
+    }
+
+    /// `true` for power and ground nets.
+    #[inline]
+    pub fn is_supply(self) -> bool {
+        self != NetKind::Signal
+    }
+}
+
+/// A net.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Net {
+    /// Net name.
+    pub name: String,
+    /// Design-rule class.
+    pub class: NetClassId,
+    /// Electrical role.
+    pub kind: NetKind,
+    /// Pads connected to this net, in connection order.
+    pub pads: Vec<PadId>,
+}
+
+/// A padstack: per-layer copper shapes relative to the pad origin, plus an optional drill.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Padstack {
+    /// Padstack name (must survive round-trips to `.ses`).
+    pub name: String,
+    /// Copper shape on each layer (local coordinates, front-side orientation).
+    pub shapes: Vec<(LayerId, Shape)>,
+    /// Plated drill diameter for through-hole pads / vias.
+    pub drill: Option<Coord>,
+    /// Whether a via may be placed inside this pad (VIPPO).
+    pub allow_via_in_pad: bool,
+}
+
+impl Padstack {
+    /// SMD / single-layer padstack.
+    pub fn smd(name: impl Into<String>, layer: LayerId, shape: Shape) -> Self {
+        Padstack { name: name.into(), shapes: vec![(layer, shape)], drill: None, allow_via_in_pad: false }
+    }
+
+    /// Through-hole padstack (same shape on every layer of `layers`).
+    pub fn through(name: impl Into<String>, layers: LayerSet, shape: Shape, drill: Coord) -> Self {
+        Padstack {
+            name: name.into(),
+            shapes: layers.iter().map(|l| (l, shape.clone())).collect(),
+            drill: Some(drill),
+            allow_via_in_pad: false,
+        }
+    }
+
+    /// Layers with copper.
+    pub fn layers(&self) -> LayerSet {
+        self.shapes.iter().map(|(l, _)| *l).collect()
+    }
+
+    /// Shape on a layer.
+    pub fn shape_on(&self, layer: LayerId) -> Option<&Shape> {
+        self.shapes.iter().find(|(l, _)| *l == layer).map(|(_, s)| s)
+    }
+}
+
+/// A pin of a footprint definition.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FootprintPin {
+    /// Pin name / number (`A1`, `12`).
+    pub name: String,
+    /// Padstack.
+    pub padstack: PadstackId,
+    /// Position relative to the footprint origin.
+    pub offset: Point,
+    /// Pad rotation relative to the footprint, in millidegrees.
+    pub rotation_mdeg: i32,
+}
+
+/// A footprint (Specctra "image") definition.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Footprint {
+    /// Footprint name.
+    pub name: String,
+    /// Pins.
+    pub pins: Vec<FootprintPin>,
+    /// Courtyard outline in local coordinates.
+    pub courtyard: Option<Polygon>,
+}
+
+/// Board side a component is mounted on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Side {
+    /// Top (component) side.
+    Front,
+    /// Bottom side: footprint is mirrored and its layers flipped.
+    Back,
+}
+
+/// Where and how a component is placed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Placement {
+    /// Footprint origin on the board.
+    pub position: Point,
+    /// Counter-clockwise rotation in millidegrees.
+    pub rotation_mdeg: i32,
+    /// Mounting side.
+    pub side: Side,
+}
+
+impl Placement {
+    /// Front-side placement.
+    pub fn front(position: Point, rotation_mdeg: i32) -> Self {
+        Placement { position, rotation_mdeg, side: Side::Front }
+    }
+
+    /// Back-side placement.
+    pub fn back(position: Point, rotation_mdeg: i32) -> Self {
+        Placement { position, rotation_mdeg, side: Side::Back }
+    }
+
+    /// Local → board transform.
+    pub fn transform(&self) -> Transform {
+        Transform::new(self.position, self.rotation_mdeg, self.side == Side::Back)
+    }
+}
+
+/// A placed component.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Component {
+    /// Reference designator (`U1`).
+    pub refdes: String,
+    /// Footprint definition.
+    pub footprint: FootprintId,
+    /// Placement.
+    pub placement: Placement,
+    /// Instantiated pads in footprint pin order.
+    pub pads: Vec<PadId>,
+    /// Courtyard in board coordinates.
+    pub courtyard: Option<Polygon>,
+    /// Neck-down rules apply inside this component's courtyard.
+    pub neckdown: bool,
+    /// Optional part number.
+    pub part_number: Option<String>,
+}
+
+/// A placed pad (component pin instance) with its absolute copper geometry.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Pad {
+    /// Owning component.
+    pub component: ComponentId,
+    /// Pin name.
+    pub pin: String,
+    /// Connected net (`None` = not connected).
+    pub net: Option<NetId>,
+    /// Padstack definition.
+    pub padstack: PadstackId,
+    /// Absolute pad center.
+    pub position: Point,
+    /// Layers with copper.
+    pub layers: LayerSet,
+    /// Absolute copper shape per layer.
+    pub shapes: Vec<(LayerId, Shape)>,
+    /// Plated drill diameter (through-hole pads).
+    pub drill: Option<Coord>,
+}
+
+impl Pad {
+    /// Shape on a layer.
+    pub fn shape_on(&self, layer: LayerId) -> Option<&Shape> {
+        self.shapes.iter().find(|(l, _)| *l == layer).map(|(_, s)| s)
+    }
+
+    /// `true` for single-layer (surface-mount) pads.
+    #[inline]
+    pub fn is_smd(&self) -> bool {
+        self.drill.is_none() && self.layers.count() == 1
+    }
+}
+
+/// A straight track segment.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Track {
+    /// Net.
+    pub net: NetId,
+    /// Copper layer.
+    pub layer: LayerId,
+    /// Centerline.
+    pub seg: Segment,
+    /// Full width (nm).
+    pub width: Coord,
+    /// Lock state.
+    pub fixed: FixedState,
+}
+
+impl Track {
+    /// Copper shape (capsule).
+    #[inline]
+    pub fn shape(&self) -> Shape {
+        Shape::track(self.seg.a, self.seg.b, self.width)
+    }
+}
+
+/// A via (through, blind, buried or micro).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Via {
+    /// Net.
+    pub net: NetId,
+    /// Center.
+    pub position: Point,
+    /// Padstack definition.
+    pub padstack: PadstackId,
+    /// Layers spanned.
+    pub layers: LayerSet,
+    /// Absolute copper shape per spanned layer.
+    pub shapes: Vec<(LayerId, Shape)>,
+    /// Drill diameter.
+    pub drill: Option<Coord>,
+    /// Lock state.
+    pub fixed: FixedState,
+}
+
+impl Via {
+    /// Shape on a layer.
+    pub fn shape_on(&self, layer: LayerId) -> Option<&Shape> {
+        self.shapes.iter().find(|(l, _)| *l == layer).map(|(_, s)| s)
+    }
+}
+
+/// What a keepout forbids.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum KeepoutKind {
+    /// Tracks and vias.
+    All,
+    /// Tracks only.
+    Track,
+    /// Vias only.
+    Via,
+}
+
+/// A keepout region.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Keepout {
+    /// Optional name.
+    pub name: Option<String>,
+    /// Region.
+    pub shape: Shape,
+    /// Layers it applies to.
+    pub layers: LayerSet,
+    /// What it forbids.
+    pub kind: KeepoutKind,
+}
+
+/// A coupled differential pair.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DiffPair {
+    /// Pair name (`DDR_CLK0`).
+    pub name: String,
+    /// Positive leg.
+    pub p: NetId,
+    /// Negative leg.
+    pub n: NetId,
+    /// Class override (falls back to the P net's class).
+    pub class: Option<NetClassId>,
+}
+
+/// A propagation-delay match group.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MatchGroup {
+    /// Group name (`DDR_BYTE_LANE_0`).
+    pub name: String,
+    /// Reference net whose delay the others match.
+    pub reference: Option<NetId>,
+    /// Member nets.
+    pub nets: Vec<NetId>,
+    /// Allowed deviation from the reference (ps).
+    pub tolerance_ps: f64,
+    /// Minimum gap between serpentine legs as a multiple of the trace width.
+    pub meander_gap_multiplier: f64,
+}
+
+/// What kind of new copper a clearance probe represents (keepouts apply selectively).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeKind {
+    /// A track segment.
+    Track,
+    /// A via.
+    Via,
+}
+
+/// Summary counts of a board.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardStats {
+    /// Copper layers.
+    pub layers: usize,
+    /// Components.
+    pub components: usize,
+    /// Pads.
+    pub pads: usize,
+    /// Pads with a net.
+    pub connected_pads: usize,
+    /// Nets.
+    pub nets: usize,
+    /// Net classes.
+    pub net_classes: usize,
+    /// Track segments.
+    pub tracks: usize,
+    /// Vias.
+    pub vias: usize,
+    /// Keepouts.
+    pub keepouts: usize,
+    /// Differential pairs.
+    pub diff_pairs: usize,
+    /// Match groups.
+    pub match_groups: usize,
+    /// Spatial index entries over all layers.
+    pub index_entries: usize,
+}
+
+/// A printed circuit board.
+#[derive(Clone, Debug)]
+pub struct Board {
+    /// Board / design name.
+    pub name: String,
+    /// Design rules (mutable: rules do not affect the spatial index).
+    pub rules: Rules,
+    /// Propagation-delay match groups.
+    pub match_groups: Vec<MatchGroup>,
+    stackup: Stackup,
+    outline: Polygon,
+    nets: SlotMap<NetId, Net>,
+    net_by_name: HashMap<String, NetId>,
+    padstacks: SlotMap<PadstackId, Padstack>,
+    footprints: SlotMap<FootprintId, Footprint>,
+    components: SlotMap<ComponentId, Component>,
+    pads: SlotMap<PadId, Pad>,
+    tracks: SlotMap<TrackId, Track>,
+    vias: SlotMap<ViaId, Via>,
+    keepouts: SlotMap<KeepoutId, Keepout>,
+    diff_pairs: SlotMap<DiffPairId, DiffPair>,
+    index: SpatialIndex,
+}
+
+fn check_rect(r: &Rect) -> Result<(), BoardError> {
+    let ok = |c: Coord| (-MAX_COORD..=MAX_COORD).contains(&c);
+    if ok(r.min.x) && ok(r.min.y) && ok(r.max.x) && ok(r.max.y) { Ok(()) } else { Err(BoardError::OutOfRange) }
+}
+
+impl Board {
+    /// Creates an empty board.
+    pub fn new(name: impl Into<String>, stackup: Stackup, rules: Rules, outline: Polygon) -> Self {
+        let index = SpatialIndex::new(stackup.len());
+        Board {
+            name: name.into(),
+            rules,
+            match_groups: Vec::new(),
+            stackup,
+            outline,
+            nets: SlotMap::with_key(),
+            net_by_name: HashMap::new(),
+            padstacks: SlotMap::with_key(),
+            footprints: SlotMap::with_key(),
+            components: SlotMap::with_key(),
+            pads: SlotMap::with_key(),
+            tracks: SlotMap::with_key(),
+            vias: SlotMap::with_key(),
+            keepouts: SlotMap::with_key(),
+            diff_pairs: SlotMap::with_key(),
+            index,
+        }
+    }
+
+    // ----------------------------------------------------------------- structure
+
+    /// The copper stackup.
+    #[inline]
+    pub fn stackup(&self) -> &Stackup {
+        &self.stackup
+    }
+
+    /// Mutable stackup metadata (Dk, reference planes). The layer count cannot change.
+    #[inline]
+    pub fn stackup_mut(&mut self) -> &mut Stackup {
+        &mut self.stackup
+    }
+
+    /// Board outline.
+    #[inline]
+    pub fn outline(&self) -> &Polygon {
+        &self.outline
+    }
+
+    /// Bounding box of the outline.
+    #[inline]
+    pub fn bbox(&self) -> Rect {
+        self.outline.bbox()
+    }
+
+    /// The spatial index (read-only).
+    #[inline]
+    pub fn index(&self) -> &SpatialIndex {
+        &self.index
+    }
+
+    // ----------------------------------------------------------------- library
+
+    /// Adds a padstack definition.
+    pub fn add_padstack(&mut self, ps: Padstack) -> PadstackId {
+        self.padstacks.insert(ps)
+    }
+
+    /// Padstack by id.
+    #[inline]
+    pub fn padstack(&self, id: PadstackId) -> &Padstack {
+        &self.padstacks[id]
+    }
+
+    /// Padstack by name.
+    pub fn padstack_by_name(&self, name: &str) -> Option<PadstackId> {
+        self.padstacks.iter().find(|(_, p)| p.name == name).map(|(id, _)| id)
+    }
+
+    /// All padstacks.
+    pub fn padstacks(&self) -> impl Iterator<Item = (PadstackId, &Padstack)> {
+        self.padstacks.iter()
+    }
+
+    /// Adds a footprint definition.
+    pub fn add_footprint(&mut self, fp: Footprint) -> FootprintId {
+        self.footprints.insert(fp)
+    }
+
+    /// Footprint by id.
+    #[inline]
+    pub fn footprint(&self, id: FootprintId) -> &Footprint {
+        &self.footprints[id]
+    }
+
+    /// All footprints.
+    pub fn footprints(&self) -> impl Iterator<Item = (FootprintId, &Footprint)> {
+        self.footprints.iter()
+    }
+
+    // ----------------------------------------------------------------- nets
+
+    /// Adds a net; its kind is classified from the name and the class defaults to the
+    /// rule set's default class.
+    pub fn add_net(&mut self, name: impl Into<String>, class: Option<NetClassId>) -> Result<NetId, BoardError> {
+        let name = name.into();
+        if self.net_by_name.contains_key(&name) {
+            return Err(BoardError::DuplicateNet(name));
+        }
+        let id = self.nets.insert(Net {
+            kind: NetKind::classify(&name),
+            name: name.clone(),
+            class: class.unwrap_or(self.rules.default_class()),
+            pads: Vec::new(),
+        });
+        self.net_by_name.insert(name, id);
+        Ok(id)
+    }
+
+    /// Net by id.
+    #[inline]
+    pub fn net(&self, id: NetId) -> &Net {
+        &self.nets[id]
+    }
+
+    /// Net by name.
+    #[inline]
+    pub fn net_by_name(&self, name: &str) -> Option<NetId> {
+        self.net_by_name.get(name).copied()
+    }
+
+    /// All nets in creation order.
+    pub fn nets(&self) -> impl Iterator<Item = (NetId, &Net)> {
+        self.nets.iter()
+    }
+
+    /// Number of nets.
+    #[inline]
+    pub fn net_count(&self) -> usize {
+        self.nets.len()
+    }
+
+    /// Changes a net's class.
+    pub fn set_net_class(&mut self, net: NetId, class: NetClassId) {
+        self.nets[net].class = class;
+    }
+
+    /// Overrides a net's electrical kind.
+    pub fn set_net_kind(&mut self, net: NetId, kind: NetKind) {
+        self.nets[net].kind = kind;
+    }
+
+    /// Effective class of an optional net (unconnected copper uses the default class).
+    #[inline]
+    pub fn class_of(&self, net: Option<NetId>) -> NetClassId {
+        net.map_or(self.rules.default_class(), |n| self.nets[n].class)
+    }
+
+    /// Required clearance between copper of two (optional) nets on a layer.
+    #[inline]
+    pub fn required_clearance(&self, layer: LayerId, a: Option<NetId>, b: Option<NetId>) -> Coord {
+        self.rules.clearance(layer, self.class_of(a), self.class_of(b))
+    }
+
+    // ----------------------------------------------------------------- components & pads
+
+    /// Places a component, instantiating all of its pads in board coordinates.
+    pub fn place_component(
+        &mut self,
+        refdes: impl Into<String>,
+        footprint: FootprintId,
+        placement: Placement,
+    ) -> Result<ComponentId, BoardError> {
+        let refdes = refdes.into();
+        if self.components.values().any(|c| c.refdes == refdes) {
+            return Err(BoardError::DuplicateRefdes(refdes));
+        }
+        let t = placement.transform();
+        let back = placement.side == Side::Back;
+        let fp = &self.footprints[footprint];
+        let courtyard = fp.courtyard.as_ref().map(|c| c.transformed(&t));
+        let mut new_pads = Vec::with_capacity(fp.pins.len());
+        for pin in &fp.pins {
+            let ps = &self.padstacks[pin.padstack];
+            let pin_t = Transform::new(pin.offset, pin.rotation_mdeg, false);
+            let shapes: Vec<(LayerId, Shape)> = ps
+                .shapes
+                .iter()
+                .map(|(l, s)| {
+                    let layer = if back { self.stackup.flip(*l) } else { *l };
+                    (layer, s.transformed(&pin_t).transformed(&t))
+                })
+                .collect();
+            for (_, s) in &shapes {
+                check_rect(&s.bbox())?;
+            }
+            new_pads.push(Pad {
+                component: ComponentId::default(),
+                pin: pin.name.clone(),
+                net: None,
+                padstack: pin.padstack,
+                position: t.apply(pin.offset),
+                layers: shapes.iter().map(|(l, _)| *l).collect(),
+                shapes,
+                drill: ps.drill,
+            });
+        }
+        let cid = self.components.insert(Component {
+            refdes,
+            footprint,
+            placement,
+            pads: Vec::new(),
+            courtyard,
+            neckdown: false,
+            part_number: None,
+        });
+        let mut ids = Vec::with_capacity(new_pads.len());
+        for mut pad in new_pads {
+            pad.component = cid;
+            let shapes = pad.shapes.clone();
+            let id = self.pads.insert(pad);
+            for (l, s) in shapes {
+                self.index.insert(l, s.bbox(), ItemRef::Pad(id));
+            }
+            ids.push(id);
+        }
+        self.components[cid].pads = ids;
+        Ok(cid)
+    }
+
+    /// Component by id.
+    #[inline]
+    pub fn component(&self, id: ComponentId) -> &Component {
+        &self.components[id]
+    }
+
+    /// All components.
+    pub fn components(&self) -> impl Iterator<Item = (ComponentId, &Component)> {
+        self.components.iter()
+    }
+
+    /// Component by reference designator.
+    pub fn component_by_refdes(&self, refdes: &str) -> Option<ComponentId> {
+        self.components.iter().find(|(_, c)| c.refdes == refdes).map(|(id, _)| id)
+    }
+
+    /// Enables / disables neck-down rules inside a component's courtyard.
+    pub fn set_component_neckdown(&mut self, id: ComponentId, enabled: bool) {
+        self.components[id].neckdown = enabled;
+    }
+
+    /// Sets a component's part number.
+    pub fn set_component_part_number(&mut self, id: ComponentId, pn: impl Into<String>) {
+        self.components[id].part_number = Some(pn.into());
+    }
+
+    /// Pad by id.
+    #[inline]
+    pub fn pad(&self, id: PadId) -> &Pad {
+        &self.pads[id]
+    }
+
+    /// All pads.
+    pub fn pads(&self) -> impl Iterator<Item = (PadId, &Pad)> {
+        self.pads.iter()
+    }
+
+    /// Number of pads.
+    #[inline]
+    pub fn pad_count(&self) -> usize {
+        self.pads.len()
+    }
+
+    /// Pad by `refdes` and pin name.
+    pub fn pad_by_pin(&self, refdes: &str, pin: &str) -> Option<PadId> {
+        let c = self.component_by_refdes(refdes)?;
+        self.components[c].pads.iter().copied().find(|&p| self.pads[p].pin == pin)
+    }
+
+    /// `REFDES-PIN` label of a pad.
+    pub fn pad_label(&self, id: PadId) -> String {
+        let p = &self.pads[id];
+        format!("{}-{}", self.components[p.component].refdes, p.pin)
+    }
+
+    /// Connects a pad to a net. Re-connecting to the same net is a no-op; connecting a pad
+    /// that already belongs to a different net is an error (a netlist short).
+    pub fn connect_pad(&mut self, pad: PadId, net: NetId) -> Result<(), BoardError> {
+        match self.pads[pad].net {
+            Some(n) if n == net => Ok(()),
+            Some(n) => Err(BoardError::PadAlreadyConnected {
+                pad: self.pad_label(pad),
+                existing: self.nets[n].name.clone(),
+                requested: self.nets[net].name.clone(),
+            }),
+            None => {
+                self.pads[pad].net = Some(net);
+                self.nets[net].pads.push(pad);
+                Ok(())
+            }
+        }
+    }
+
+    // ----------------------------------------------------------------- tracks & vias
+
+    /// Adds a track segment.
+    pub fn add_track(
+        &mut self,
+        net: NetId,
+        layer: LayerId,
+        a: Point,
+        b: Point,
+        width: Coord,
+        fixed: FixedState,
+    ) -> Result<TrackId, BoardError> {
+        let t = Track { net, layer, seg: Segment::new(a, b), width, fixed };
+        let bbox = t.shape().bbox();
+        check_rect(&bbox)?;
+        let id = self.tracks.insert(t);
+        self.index.insert(layer, bbox, ItemRef::Track(id));
+        Ok(id)
+    }
+
+    /// Removes a track segment.
+    pub fn remove_track(&mut self, id: TrackId) -> Option<Track> {
+        let t = self.tracks.remove(id)?;
+        let removed = self.index.remove(t.layer, t.shape().bbox(), ItemRef::Track(id));
+        debug_assert!(removed, "spatial index out of sync");
+        Some(t)
+    }
+
+    /// Track by id.
+    #[inline]
+    pub fn track(&self, id: TrackId) -> &Track {
+        &self.tracks[id]
+    }
+
+    /// Track by id, if it still exists.
+    #[inline]
+    pub fn get_track(&self, id: TrackId) -> Option<&Track> {
+        self.tracks.get(id)
+    }
+
+    /// All tracks.
+    pub fn tracks(&self) -> impl Iterator<Item = (TrackId, &Track)> {
+        self.tracks.iter()
+    }
+
+    /// Number of track segments.
+    #[inline]
+    pub fn track_count(&self) -> usize {
+        self.tracks.len()
+    }
+
+    /// Changes a track's lock state.
+    pub fn set_track_fixed(&mut self, id: TrackId, fixed: FixedState) {
+        self.tracks[id].fixed = fixed;
+    }
+
+    /// Adds a via. `span` restricts a padstack to a sub-range of layers (blind / buried /
+    /// micro vias); `None` uses every layer the padstack has copper on.
+    pub fn add_via(
+        &mut self,
+        net: NetId,
+        position: Point,
+        padstack: PadstackId,
+        span: Option<(LayerId, LayerId)>,
+        fixed: FixedState,
+    ) -> Result<ViaId, BoardError> {
+        let ps = &self.padstacks[padstack];
+        let allowed = span.map_or(LayerSet::all(64), |(a, b)| LayerSet::span(a, b));
+        let shapes: Vec<(LayerId, Shape)> =
+            ps.shapes.iter().filter(|(l, _)| allowed.contains(*l)).map(|(l, s)| (*l, s.translated(position))).collect();
+        if shapes.is_empty() {
+            return Err(BoardError::EmptyViaSpan(ps.name.clone()));
+        }
+        for (_, s) in &shapes {
+            check_rect(&s.bbox())?;
+        }
+        let via = Via {
+            net,
+            position,
+            padstack,
+            layers: shapes.iter().map(|(l, _)| *l).collect(),
+            drill: ps.drill,
+            shapes,
+            fixed,
+        };
+        let entries: Vec<(LayerId, Rect)> = via.shapes.iter().map(|(l, s)| (*l, s.bbox())).collect();
+        let id = self.vias.insert(via);
+        for (l, bbox) in entries {
+            self.index.insert(l, bbox, ItemRef::Via(id));
+        }
+        Ok(id)
+    }
+
+    /// Removes a via.
+    pub fn remove_via(&mut self, id: ViaId) -> Option<Via> {
+        let v = self.vias.remove(id)?;
+        for (l, s) in &v.shapes {
+            let removed = self.index.remove(*l, s.bbox(), ItemRef::Via(id));
+            debug_assert!(removed, "spatial index out of sync");
+        }
+        Some(v)
+    }
+
+    /// Via by id.
+    #[inline]
+    pub fn via(&self, id: ViaId) -> &Via {
+        &self.vias[id]
+    }
+
+    /// All vias.
+    pub fn vias(&self) -> impl Iterator<Item = (ViaId, &Via)> {
+        self.vias.iter()
+    }
+
+    /// Number of vias.
+    #[inline]
+    pub fn via_count(&self) -> usize {
+        self.vias.len()
+    }
+
+    /// Adds a keepout region.
+    pub fn add_keepout(&mut self, k: Keepout) -> Result<KeepoutId, BoardError> {
+        let bbox = k.shape.bbox();
+        check_rect(&bbox)?;
+        let layers = k.layers;
+        let id = self.keepouts.insert(k);
+        for l in layers.iter() {
+            self.index.insert(l, bbox, ItemRef::Keepout(id));
+        }
+        Ok(id)
+    }
+
+    /// Keepout by id.
+    #[inline]
+    pub fn keepout(&self, id: KeepoutId) -> &Keepout {
+        &self.keepouts[id]
+    }
+
+    /// All keepouts.
+    pub fn keepouts(&self) -> impl Iterator<Item = (KeepoutId, &Keepout)> {
+        self.keepouts.iter()
+    }
+
+    // ----------------------------------------------------------------- high-speed metadata
+
+    /// Declares a differential pair.
+    pub fn add_diff_pair(
+        &mut self,
+        name: impl Into<String>,
+        p: NetId,
+        n: NetId,
+        class: Option<NetClassId>,
+    ) -> Result<DiffPairId, BoardError> {
+        let name = name.into();
+        if p == n {
+            return Err(BoardError::DegenerateDiffPair(name));
+        }
+        for net in [p, n] {
+            if self.diff_pair_of(net).is_some() {
+                return Err(BoardError::NetAlreadyPaired(self.nets[net].name.clone()));
+            }
+        }
+        Ok(self.diff_pairs.insert(DiffPair { name, p, n, class }))
+    }
+
+    /// Differential pair by id.
+    #[inline]
+    pub fn diff_pair(&self, id: DiffPairId) -> &DiffPair {
+        &self.diff_pairs[id]
+    }
+
+    /// All differential pairs.
+    pub fn diff_pairs(&self) -> impl Iterator<Item = (DiffPairId, &DiffPair)> {
+        self.diff_pairs.iter()
+    }
+
+    /// The pair a net belongs to.
+    pub fn diff_pair_of(&self, net: NetId) -> Option<DiffPairId> {
+        self.diff_pairs.iter().find(|(_, d)| d.p == net || d.n == net).map(|(id, _)| id)
+    }
+
+    /// Infers differential pairs from naming conventions — suffix pairs `_P`/`_N`, `+`/`-`,
+    /// `_DP`/`_DN` and `_T`/`_C` (DDR4 true/complement) — for nets not already paired.
+    /// Returns the ids of the newly created pairs, in net order.
+    pub fn infer_diff_pairs(&mut self) -> Vec<DiffPairId> {
+        const SUFFIXES: [(&str, &str); 4] = [("_P", "_N"), ("+", "-"), ("_DP", "_DN"), ("_T", "_C")];
+        let mut found = Vec::new();
+        let names: Vec<(NetId, String)> = self.nets.iter().map(|(id, n)| (id, n.name.clone())).collect();
+        for (p_id, name) in names {
+            for (ps, ns) in SUFFIXES {
+                let Some(stem) = name.strip_suffix(ps) else { continue };
+                let Some(n_id) = self.net_by_name(&format!("{stem}{ns}")) else { continue };
+                if self.diff_pair_of(p_id).is_none() && self.diff_pair_of(n_id).is_none() {
+                    let stem = stem.trim_end_matches('_').to_owned();
+                    if let Ok(id) = self.add_diff_pair(stem, p_id, n_id, None) {
+                        found.push(id);
+                    }
+                }
+                break;
+            }
+        }
+        found
+    }
+
+    // ----------------------------------------------------------------- generic item access
+
+    /// Layers an item occupies.
+    pub fn item_layers(&self, item: ItemRef) -> LayerSet {
+        match item {
+            ItemRef::Pad(id) => self.pads[id].layers,
+            ItemRef::Track(id) => LayerSet::single(self.tracks[id].layer),
+            ItemRef::Via(id) => self.vias[id].layers,
+            ItemRef::Keepout(id) => self.keepouts[id].layers,
+        }
+    }
+
+    /// Shape of an item on a layer (`None` if it is not present there).
+    pub fn item_shape(&self, item: ItemRef, layer: LayerId) -> Option<Cow<'_, Shape>> {
+        match item {
+            ItemRef::Pad(id) => self.pads[id].shape_on(layer).map(Cow::Borrowed),
+            ItemRef::Track(id) => {
+                let t = &self.tracks[id];
+                (t.layer == layer).then(|| Cow::Owned(t.shape()))
+            }
+            ItemRef::Via(id) => self.vias[id].shape_on(layer).map(Cow::Borrowed),
+            ItemRef::Keepout(id) => {
+                let k = &self.keepouts[id];
+                k.layers.contains(layer).then_some(Cow::Borrowed(&k.shape))
+            }
+        }
+    }
+
+    /// Net of an item (`None` for unconnected pads and keepouts).
+    pub fn item_net(&self, item: ItemRef) -> Option<NetId> {
+        match item {
+            ItemRef::Pad(id) => self.pads[id].net,
+            ItemRef::Track(id) => Some(self.tracks[id].net),
+            ItemRef::Via(id) => Some(self.vias[id].net),
+            ItemRef::Keepout(_) => None,
+        }
+    }
+
+    /// Lock state of an item (pads and keepouts are always [`FixedState::System`]).
+    pub fn item_fixed(&self, item: ItemRef) -> FixedState {
+        match item {
+            ItemRef::Track(id) => self.tracks[id].fixed,
+            ItemRef::Via(id) => self.vias[id].fixed,
+            ItemRef::Pad(_) | ItemRef::Keepout(_) => FixedState::System,
+        }
+    }
+
+    /// `true` if the referenced item still exists.
+    pub fn contains_item(&self, item: ItemRef) -> bool {
+        match item {
+            ItemRef::Pad(id) => self.pads.contains_key(id),
+            ItemRef::Track(id) => self.tracks.contains_key(id),
+            ItemRef::Via(id) => self.vias.contains_key(id),
+            ItemRef::Keepout(id) => self.keepouts.contains_key(id),
+        }
+    }
+
+    /// A representative location of an item (pad/via center, track midpoint, keepout bbox
+    /// center).
+    pub fn item_anchor(&self, item: ItemRef) -> Point {
+        match item {
+            ItemRef::Pad(id) => self.pads[id].position,
+            ItemRef::Track(id) => {
+                let s = self.tracks[id].seg;
+                s.a.midpoint(s.b)
+            }
+            ItemRef::Via(id) => self.vias[id].position,
+            ItemRef::Keepout(id) => self.keepouts[id].shape.bbox().center(),
+        }
+    }
+
+    // ----------------------------------------------------------------- queries
+
+    /// Candidate items whose bounding box touches `rect` on `layer`.
+    pub fn query_rect(&self, layer: LayerId, rect: Rect) -> impl Iterator<Item = ItemRef> + '_ {
+        self.index.query(layer, rect)
+    }
+
+    /// `true` if `p` is inside the courtyard of a component with neck-down enabled.
+    pub fn in_neckdown_region(&self, p: Point) -> bool {
+        self.components.values().any(|c| c.neckdown && c.courtyard.as_ref().is_some_and(|cy| cy.contains(p)))
+    }
+
+    /// Items that a new piece of copper (`shape` on `layer`, belonging to `net`) would
+    /// violate: other-net copper closer than the layer-aware class clearance, plus keepouts
+    /// that forbid `kind`. Results are sorted for determinism.
+    pub fn clearance_conflicts(
+        &self,
+        shape: &Shape,
+        layer: LayerId,
+        net: Option<NetId>,
+        kind: ProbeKind,
+    ) -> Vec<ItemRef> {
+        let reach = shape.bbox().inflate(self.rules.max_clearance());
+        let mut out: Vec<ItemRef> = self
+            .index
+            .query(layer, reach)
+            .filter(|&item| {
+                let Some(other) = self.item_shape(item, layer) else { return false };
+                if let ItemRef::Keepout(k) = item {
+                    let applies = match self.keepouts[k].kind {
+                        KeepoutKind::All => true,
+                        KeepoutKind::Track => kind == ProbeKind::Track,
+                        KeepoutKind::Via => kind == ProbeKind::Via,
+                    };
+                    return applies && shape.intersects(&other);
+                }
+                let other_net = self.item_net(item);
+                if net.is_some() && other_net == net {
+                    return false;
+                }
+                let required = self.required_clearance(layer, net, other_net);
+                !shape.clearance_ok(&other, required)
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// The copper item on `layer` nearest to `p` (exact surface distance, approximated in
+    /// `f64`), optionally ignoring one net. Uses the R*-tree's best-first traversal and stops
+    /// as soon as bounding-box distances exceed the best exact distance found.
+    pub fn nearest_copper(&self, layer: LayerId, p: Point, ignore_net: Option<NetId>) -> Option<(ItemRef, f64)> {
+        let probe = Shape::circle(p, 0);
+        let mut best: Option<(ItemRef, f64)> = None;
+        for (item, box_d2) in self.index.nearest(layer, p) {
+            if let Some((_, bd)) = best {
+                if (box_d2 as f64) > bd.max(0.0).powi(2) {
+                    break;
+                }
+            }
+            if !item.is_copper() || (ignore_net.is_some() && self.item_net(item) == ignore_net) {
+                continue;
+            }
+            let Some(s) = self.item_shape(item, layer) else { continue };
+            let d = probe.gap(&s).max(0.0);
+            if best.is_none_or(|(_, bd)| d < bd) {
+                best = Some((item, d));
+            }
+        }
+        best
+    }
+
+    /// Rebuilds the spatial index from scratch with bulk loading.
+    pub fn rebuild_index(&mut self) {
+        let mut entries = Vec::new();
+        for (id, p) in &self.pads {
+            entries.extend(p.shapes.iter().map(|(l, s)| (*l, s.bbox(), ItemRef::Pad(id))));
+        }
+        for (id, t) in &self.tracks {
+            entries.push((t.layer, t.shape().bbox(), ItemRef::Track(id)));
+        }
+        for (id, v) in &self.vias {
+            entries.extend(v.shapes.iter().map(|(l, s)| (*l, s.bbox(), ItemRef::Via(id))));
+        }
+        for (id, k) in &self.keepouts {
+            let bbox = k.shape.bbox();
+            entries.extend(k.layers.iter().map(|l| (l, bbox, ItemRef::Keepout(id))));
+        }
+        self.index = SpatialIndex::bulk_load(self.stackup.len(), entries);
+    }
+
+    /// Summary counts.
+    pub fn stats(&self) -> BoardStats {
+        BoardStats {
+            layers: self.stackup.len(),
+            components: self.components.len(),
+            pads: self.pads.len(),
+            connected_pads: self.pads.values().filter(|p| p.net.is_some()).count(),
+            nets: self.nets.len(),
+            net_classes: self.rules.classes().count(),
+            tracks: self.tracks.len(),
+            vias: self.vias.len(),
+            keepouts: self.keepouts.len(),
+            diff_pairs: self.diff_pairs.len(),
+            match_groups: self.match_groups.len(),
+            index_entries: self.index.total_len(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rules::{LayerRule, NetClass};
+    use crate::units::{MM, UM};
+
+    pub(crate) fn tiny_board() -> Board {
+        let stackup = Stackup::kicad_signal(4);
+        let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
+        Board::new("tiny", stackup, rules, outline)
+    }
+
+    #[test]
+    fn net_kind_heuristics() {
+        for (n, k) in [
+            ("GND", NetKind::Ground),
+            ("/AGND", NetKind::Ground),
+            ("VSSQ", NetKind::Ground),
+            ("VDD_DDR", NetKind::Power),
+            ("+3V3", NetKind::Power),
+            ("1V8", NetKind::Power),
+            ("12V", NetKind::Power),
+            ("VCC_IO", NetKind::Power),
+            ("DDR_DQ0", NetKind::Signal),
+            ("USB_D+", NetKind::Signal),
+            ("3V3_EN", NetKind::Signal),
+            ("V", NetKind::Signal),
+        ] {
+            assert_eq!(NetKind::classify(n), k, "{n}");
+        }
+    }
+
+    #[test]
+    fn place_component_front_and_back() {
+        let mut b = tiny_board();
+        let ps =
+            b.add_padstack(Padstack::smd("rect", LayerId(0), Shape::rect(Rect::from_center(Point::ORIGIN, 100, 50))));
+        let fp = b.add_footprint(Footprint {
+            name: "R".into(),
+            pins: vec![
+                FootprintPin { name: "1".into(), padstack: ps, offset: Point::new(-500, 0), rotation_mdeg: 0 },
+                FootprintPin { name: "2".into(), padstack: ps, offset: Point::new(500, 0), rotation_mdeg: 90_000 },
+            ],
+            courtyard: None,
+        });
+        b.place_component("R1", fp, Placement::front(Point::new(MM, MM), 0)).unwrap();
+        b.place_component("R2", fp, Placement::back(Point::new(5 * MM, MM), 0)).unwrap();
+        assert_eq!(
+            b.place_component("R1", fp, Placement::front(Point::ORIGIN, 0)),
+            Err(BoardError::DuplicateRefdes("R1".into()))
+        );
+        let r1p2 = b.pad(b.pad_by_pin("R1", "2").unwrap());
+        assert_eq!(r1p2.position, Point::new(MM + 500, MM));
+        // Pin rotated 90°: the 200x100 rect (half extents 100x50) becomes 100x200.
+        let bb = r1p2.shape_on(LayerId(0)).unwrap().bbox();
+        assert_eq!((bb.width(), bb.height()), (100, 200));
+        // Back side: mirrored (pin 1 moves to +x) and flipped to B.Cu.
+        let r2p1 = b.pad(b.pad_by_pin("R2", "1").unwrap());
+        assert_eq!(r2p1.position, Point::new(5 * MM + 500, MM));
+        assert_eq!(r2p1.layers, LayerSet::single(LayerId(3)));
+        assert_eq!(b.index().total_len(), 4);
+        assert_eq!(b.pad_label(b.pad_by_pin("R2", "1").unwrap()), "R2-1");
+    }
+
+    #[test]
+    fn netlist_short_is_rejected() {
+        let mut b = tiny_board();
+        let ps = b.add_padstack(Padstack::smd("c", LayerId(0), Shape::circle(Point::ORIGIN, 100)));
+        let fp = b.add_footprint(Footprint {
+            name: "TP".into(),
+            pins: vec![FootprintPin { name: "1".into(), padstack: ps, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+            courtyard: None,
+        });
+        b.place_component("TP1", fp, Placement::front(Point::new(MM, MM), 0)).unwrap();
+        let gnd = b.add_net("GND", None).unwrap();
+        let sig = b.add_net("SIG", None).unwrap();
+        let pad = b.pad_by_pin("TP1", "1").unwrap();
+        b.connect_pad(pad, gnd).unwrap();
+        b.connect_pad(pad, gnd).unwrap();
+        let err = b.connect_pad(pad, sig).unwrap_err();
+        assert!(matches!(err, BoardError::PadAlreadyConnected { .. }));
+        assert_eq!(b.net(gnd).pads.len(), 1);
+        assert_eq!(b.add_net("GND", None), Err(BoardError::DuplicateNet("GND".into())));
+        assert_eq!(b.net(gnd).kind, NetKind::Ground);
+    }
+
+    #[test]
+    fn tracks_and_vias_keep_index_in_sync() {
+        let mut b = tiny_board();
+        let n = b.add_net("A", None).unwrap();
+        let via_ps = b.add_padstack(Padstack::through(
+            "via",
+            LayerSet::all(4),
+            Shape::circle(Point::ORIGIN, 150 * UM),
+            150 * UM,
+        ));
+        let t = b
+            .add_track(n, LayerId(0), Point::new(MM, MM), Point::new(5 * MM, MM), 100 * UM, FixedState::Unfixed)
+            .unwrap();
+        let v = b.add_via(n, Point::new(5 * MM, MM), via_ps, None, FixedState::EscapeLocked).unwrap();
+        let micro =
+            b.add_via(n, Point::new(8 * MM, MM), via_ps, Some((LayerId(0), LayerId(1))), FixedState::Unfixed).unwrap();
+        assert_eq!(b.via(micro).layers.count(), 2);
+        assert_eq!(b.index().total_len(), 1 + 4 + 2);
+        assert_eq!(b.item_fixed(ItemRef::Via(v)), FixedState::EscapeLocked);
+        assert!(!b.item_fixed(ItemRef::Via(v)).is_movable());
+        let near = Rect::from_center(Point::new(3 * MM, MM), 10, 10);
+        assert_eq!(b.query_rect(LayerId(0), near).collect::<Vec<_>>(), vec![ItemRef::Track(t)]);
+        b.remove_track(t).unwrap();
+        b.remove_via(v).unwrap();
+        assert_eq!(b.index().total_len(), 2);
+        assert_eq!(b.query_rect(LayerId(0), near).count(), 0);
+        b.rebuild_index();
+        assert_eq!(b.index().total_len(), 2);
+    }
+
+    #[test]
+    fn clearance_conflicts_respect_nets_and_keepouts() {
+        let mut b = tiny_board();
+        let a = b.add_net("A", None).unwrap();
+        let c = b.add_net("C", None).unwrap();
+        b.add_track(a, LayerId(0), Point::new(MM, MM), Point::new(9 * MM, MM), 100 * UM, FixedState::Unfixed).unwrap();
+        b.add_keepout(Keepout {
+            name: None,
+            shape: Shape::rect(Rect::new(Point::new(MM, 5 * MM), Point::new(3 * MM, 7 * MM))),
+            layers: LayerSet::single(LayerId(0)),
+            kind: KeepoutKind::Via,
+        })
+        .unwrap();
+        // Parallel track of net C, 150 µm centerline distance => 50 µm gap < 100 µm.
+        let probe = Shape::track(Point::new(2 * MM, MM + 150 * UM), Point::new(4 * MM, MM + 150 * UM), 100 * UM);
+        assert_eq!(b.clearance_conflicts(&probe, LayerId(0), Some(c), ProbeKind::Track).len(), 1);
+        // Same net never conflicts.
+        assert!(b.clearance_conflicts(&probe, LayerId(0), Some(a), ProbeKind::Track).is_empty());
+        // Exactly at clearance: 200 µm centerline => 100 µm gap.
+        let ok = Shape::track(Point::new(2 * MM, MM + 200 * UM), Point::new(4 * MM, MM + 200 * UM), 100 * UM);
+        assert!(b.clearance_conflicts(&ok, LayerId(0), Some(c), ProbeKind::Track).is_empty());
+        // Keepout forbids vias but not tracks.
+        let in_ko = Shape::circle(Point::new(2 * MM, 6 * MM), 100 * UM);
+        assert!(b.clearance_conflicts(&in_ko, LayerId(0), Some(c), ProbeKind::Track).is_empty());
+        assert_eq!(b.clearance_conflicts(&in_ko, LayerId(0), Some(c), ProbeKind::Via).len(), 1);
+        // Nearest copper from a point above the track: 1 mm - 50 µm.
+        let (item, d) = b.nearest_copper(LayerId(0), Point::new(5 * MM, 2 * MM), None).unwrap();
+        assert!(matches!(item, ItemRef::Track(_)));
+        assert!((d - 950_000.0).abs() < 1.0);
+        assert!(b.nearest_copper(LayerId(0), Point::new(5 * MM, 2 * MM), Some(a)).is_none());
+    }
+
+    #[test]
+    fn diff_pair_inference() {
+        let mut b = tiny_board();
+        for n in ["USB_D+", "USB_D-", "CLK_P", "CLK_N", "LONE_P", "ETH_TX_DP", "ETH_TX_DN"] {
+            b.add_net(n, None).unwrap();
+        }
+        let found = b.infer_diff_pairs();
+        let names: Vec<_> = found.iter().map(|&id| b.diff_pair(id).name.clone()).collect();
+        assert_eq!(names, vec!["USB_D", "CLK", "ETH_TX"]);
+        let p = b.net_by_name("CLK_P").unwrap();
+        let pair = b.diff_pair(b.diff_pair_of(p).unwrap());
+        assert_eq!(b.net(pair.n).name, "CLK_N");
+        // Running again finds nothing new.
+        assert!(b.infer_diff_pairs().is_empty());
+        let usb = b.net_by_name("USB_D+").unwrap();
+        assert!(matches!(b.add_diff_pair("X", usb, p, None), Err(BoardError::NetAlreadyPaired(_))));
+    }
+}

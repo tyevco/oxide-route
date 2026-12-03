@@ -1,0 +1,152 @@
+//! Machine-readable run summaries (JSON telemetry).
+
+use std::collections::BTreeMap;
+
+use serde::Serialize;
+
+use router_core::Board;
+use router_core::board::BoardStats;
+use router_core::connectivity::Ratsnest;
+use router_core::drc::DrcReport;
+use router_core::fixtures::{BallRole, BgaFixture};
+
+/// DRC section of a summary.
+#[derive(Clone, Debug, Serialize)]
+pub struct DrcSummary {
+    /// `true` when there are no violations.
+    pub clean: bool,
+    /// Total violations.
+    pub violations: usize,
+    /// Violations per kind.
+    pub by_kind: BTreeMap<String, usize>,
+    /// First few violation messages.
+    pub samples: Vec<String>,
+    /// (item, layer) occurrences visited.
+    pub items_checked: usize,
+    /// Exact pair tests.
+    pub pairs_checked: usize,
+    /// Wall time (ms).
+    pub elapsed_ms: f64,
+}
+
+impl DrcSummary {
+    /// Builds the summary from a report.
+    pub fn new(r: &DrcReport, elapsed_ms: f64) -> Self {
+        let mut by_kind = BTreeMap::new();
+        for v in &r.violations {
+            *by_kind.entry(format!("{:?}", v.kind)).or_insert(0) += 1;
+        }
+        DrcSummary {
+            clean: r.is_clean(),
+            violations: r.violations.len(),
+            by_kind,
+            samples: r.violations.iter().take(10).map(|v| v.message.clone()).collect(),
+            items_checked: r.items_checked,
+            pairs_checked: r.pairs_checked,
+            elapsed_ms,
+        }
+    }
+}
+
+/// Ratsnest section of a summary.
+#[derive(Clone, Debug, Serialize)]
+pub struct RatsnestSummary {
+    /// Air-wires.
+    pub airwires: usize,
+    /// Nets with >= 2 pads.
+    pub routable_nets: usize,
+    /// Nets not yet fully connected.
+    pub incomplete_nets: usize,
+}
+
+impl From<&Ratsnest> for RatsnestSummary {
+    fn from(r: &Ratsnest) -> Self {
+        RatsnestSummary {
+            airwires: r.airwires.len(),
+            routable_nets: r.routable_nets,
+            incomplete_nets: r.incomplete_nets,
+        }
+    }
+}
+
+/// Ground-truth statistics of a synthetic BGA fixture.
+#[derive(Clone, Debug, Serialize)]
+pub struct BgaSummary {
+    /// Grid rows × cols.
+    pub grid: (usize, usize),
+    /// Pitch (mm).
+    pub pitch_mm: f64,
+    /// Populated balls.
+    pub balls: usize,
+    /// Balls per ring.
+    pub rings: BTreeMap<usize, usize>,
+    /// Balls per quadrant.
+    pub quadrants: BTreeMap<String, usize>,
+    /// Balls per role.
+    pub roles: BTreeMap<String, usize>,
+}
+
+impl From<&BgaFixture> for BgaSummary {
+    fn from(fx: &BgaFixture) -> Self {
+        let mut rings = BTreeMap::new();
+        let mut quadrants = BTreeMap::new();
+        let mut roles = BTreeMap::new();
+        for b in &fx.balls {
+            *rings.entry(b.ring).or_insert(0) += 1;
+            *quadrants.entry(format!("{:?}", b.quadrant)).or_insert(0) += 1;
+            let role = match b.role {
+                BallRole::Ground => "ground".to_owned(),
+                BallRole::Power(n) => format!("power:{n}"),
+                BallRole::NoConnect => "nc".to_owned(),
+                BallRole::Signal => "signal".to_owned(),
+            };
+            *roles.entry(role).or_insert(0) += 1;
+        }
+        BgaSummary {
+            grid: (fx.spec.rows, fx.spec.cols),
+            pitch_mm: router_core::units::to_mm(fx.spec.pitch),
+            balls: fx.balls.len(),
+            rings,
+            quadrants,
+            roles,
+        }
+    }
+}
+
+/// Top-level summary printed with `--json`.
+#[derive(Clone, Debug, Serialize)]
+pub struct RunSummary {
+    /// Sub-command that ran.
+    pub command: String,
+    /// Board name.
+    pub board_name: String,
+    /// Board statistics.
+    pub board: BoardStats,
+    /// DRC result.
+    pub drc: DrcSummary,
+    /// Connectivity.
+    pub ratsnest: RatsnestSummary,
+    /// BGA ground truth, for BGA fixtures.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bga: Option<BgaSummary>,
+    /// Files written.
+    pub outputs: Vec<String>,
+    /// Total wall time (ms).
+    pub elapsed_ms: f64,
+}
+
+impl RunSummary {
+    /// Starts a summary for a board.
+    pub fn new(command: &str, board: &Board, drc: DrcSummary, ratsnest: RatsnestSummary) -> Self {
+        RunSummary {
+            command: command.to_owned(),
+            board_name: board.name.clone(),
+            board: board.stats(),
+            drc,
+            ratsnest,
+            bga: None,
+            outputs: Vec::new(),
+            elapsed_ms: 0.0,
+        }
+    }
+}

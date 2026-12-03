@@ -1,0 +1,373 @@
+//! Copper layers, layer sets and the physical stackup.
+
+use serde::{Deserialize, Serialize};
+
+use crate::units::{Coord, MM};
+
+/// Maximum number of copper layers supported by [`LayerSet`].
+pub const MAX_LAYERS: usize = 64;
+
+/// Index of a copper layer in the stackup; 0 is the top (component side) layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct LayerId(pub u8);
+
+impl LayerId {
+    /// The index as `usize`.
+    #[inline]
+    pub fn idx(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// A set of copper layers (bitmask; up to [`MAX_LAYERS`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct LayerSet(pub u64);
+
+impl LayerSet {
+    /// The empty set.
+    pub const EMPTY: LayerSet = LayerSet(0);
+
+    /// A set containing a single layer.
+    #[inline]
+    pub fn single(l: LayerId) -> Self {
+        LayerSet(1u64 << l.0)
+    }
+
+    /// All layers `0..n`.
+    #[inline]
+    pub fn all(n: usize) -> Self {
+        if n >= 64 { LayerSet(u64::MAX) } else { LayerSet((1u64 << n) - 1) }
+    }
+
+    /// The inclusive span `a..=b` (order-insensitive), as used for via spans.
+    #[inline]
+    pub fn span(a: LayerId, b: LayerId) -> Self {
+        let (lo, hi) = (a.0.min(b.0), a.0.max(b.0));
+        LayerSet(Self::all(hi as usize + 1).0 & !Self::all(lo as usize).0)
+    }
+
+    /// Membership test.
+    #[inline]
+    pub fn contains(self, l: LayerId) -> bool {
+        self.0 & (1u64 << l.0) != 0
+    }
+
+    /// Adds a layer.
+    #[inline]
+    pub fn insert(&mut self, l: LayerId) {
+        self.0 |= 1u64 << l.0;
+    }
+
+    /// Removes a layer.
+    #[inline]
+    pub fn remove(&mut self, l: LayerId) {
+        self.0 &= !(1u64 << l.0);
+    }
+
+    /// Set union.
+    #[inline]
+    pub fn union(self, o: LayerSet) -> LayerSet {
+        LayerSet(self.0 | o.0)
+    }
+
+    /// Set intersection.
+    #[inline]
+    pub fn intersection(self, o: LayerSet) -> LayerSet {
+        LayerSet(self.0 & o.0)
+    }
+
+    /// `true` when empty.
+    #[inline]
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Number of layers in the set.
+    #[inline]
+    pub fn count(self) -> u32 {
+        self.0.count_ones()
+    }
+
+    /// Lowest (top-most) layer in the set.
+    #[inline]
+    pub fn first(self) -> Option<LayerId> {
+        (!self.is_empty()).then(|| LayerId(self.0.trailing_zeros() as u8))
+    }
+
+    /// Highest (bottom-most) layer in the set.
+    #[inline]
+    pub fn last(self) -> Option<LayerId> {
+        (!self.is_empty()).then(|| LayerId(63 - self.0.leading_zeros() as u8))
+    }
+
+    /// Iterates layers from top to bottom.
+    pub fn iter(self) -> impl Iterator<Item = LayerId> {
+        let mut bits = self.0;
+        std::iter::from_fn(move || {
+            if bits == 0 {
+                return None;
+            }
+            let i = bits.trailing_zeros();
+            bits &= bits - 1;
+            Some(LayerId(i as u8))
+        })
+    }
+}
+
+impl FromIterator<LayerId> for LayerSet {
+    fn from_iter<I: IntoIterator<Item = LayerId>>(iter: I) -> Self {
+        let mut s = LayerSet::EMPTY;
+        for l in iter {
+            s.insert(l);
+        }
+        s
+    }
+}
+
+/// Electrical role of a copper layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LayerKind {
+    /// Routing layer.
+    Signal,
+    /// Solid reference / power plane (no routing).
+    Plane,
+    /// Routing layer that also carries plane fills.
+    Mixed,
+}
+
+/// Default effective dielectric constant used when the stackup does not provide one.
+pub const DEFAULT_DK_EFF: f64 = 4.0;
+
+/// Speed of light in vacuum, in millimeters per picosecond.
+pub const C_MM_PER_PS: f64 = 0.299_792_458;
+
+/// One copper layer of the stackup.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Layer {
+    /// Layer name as used by the EDA tool (e.g. `F.Cu`, `In2.Cu`).
+    pub name: String,
+    /// Electrical role.
+    pub kind: LayerKind,
+    /// Effective dielectric constant seen by a trace on this layer (microstrip vs stripline).
+    pub dk_eff: Option<f64>,
+    /// The plane layer that provides this layer's return path.
+    pub reference_plane: Option<LayerId>,
+    /// For planes: the net the plane is tied to (e.g. `GND`).
+    pub plane_net: Option<String>,
+}
+
+impl Layer {
+    /// A signal layer with no electrical metadata.
+    pub fn signal(name: impl Into<String>) -> Self {
+        Layer { name: name.into(), kind: LayerKind::Signal, dk_eff: None, reference_plane: None, plane_net: None }
+    }
+
+    /// A plane layer tied to `net`.
+    pub fn plane(name: impl Into<String>, net: Option<&str>) -> Self {
+        Layer {
+            name: name.into(),
+            kind: LayerKind::Plane,
+            dk_eff: None,
+            reference_plane: None,
+            plane_net: net.map(str::to_owned),
+        }
+    }
+
+    /// Builder: sets the effective dielectric constant.
+    pub fn with_dk(mut self, dk_eff: f64) -> Self {
+        self.dk_eff = Some(dk_eff);
+        self
+    }
+
+    /// Builder: sets the reference plane.
+    pub fn with_reference(mut self, plane: LayerId) -> Self {
+        self.reference_plane = Some(plane);
+        self
+    }
+
+    /// `true` if traces may be routed on this layer.
+    #[inline]
+    pub fn is_routable(&self) -> bool {
+        matches!(self.kind, LayerKind::Signal | LayerKind::Mixed)
+    }
+
+    /// Effective Dk, falling back to [`DEFAULT_DK_EFF`].
+    #[inline]
+    pub fn effective_dk(&self) -> f64 {
+        self.dk_eff.unwrap_or(DEFAULT_DK_EFF)
+    }
+
+    /// Propagation delay per millimeter on this layer: `sqrt(Dk_eff) / c`.
+    #[inline]
+    pub fn ps_per_mm(&self) -> f64 {
+        self.effective_dk().sqrt() / C_MM_PER_PS
+    }
+}
+
+/// The ordered copper stackup (index 0 = top).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Stackup {
+    layers: Vec<Layer>,
+}
+
+impl Stackup {
+    /// Creates a stackup.
+    ///
+    /// # Panics
+    /// If `layers` is empty, has more than [`MAX_LAYERS`] entries, or repeats a name.
+    pub fn new(layers: Vec<Layer>) -> Self {
+        assert!(!layers.is_empty() && layers.len() <= MAX_LAYERS, "1..=64 copper layers required");
+        for (i, l) in layers.iter().enumerate() {
+            assert!(layers[..i].iter().all(|o| o.name != l.name), "duplicate layer name {}", l.name);
+        }
+        Stackup { layers }
+    }
+
+    /// A plain all-signal stackup with the KiCad naming convention (`F.Cu`, `In1.Cu`, …, `B.Cu`).
+    pub fn kicad_signal(n: usize) -> Self {
+        assert!(n >= 1);
+        let names = (0..n).map(|i| match i {
+            0 => "F.Cu".to_owned(),
+            i if i == n - 1 => "B.Cu".to_owned(),
+            i => format!("In{i}.Cu"),
+        });
+        Stackup::new(names.map(Layer::signal).collect())
+    }
+
+    /// Number of copper layers.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// Always `false` (a stackup has at least one layer).
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.layers.is_empty()
+    }
+
+    /// Layer metadata.
+    #[inline]
+    pub fn layer(&self, id: LayerId) -> &Layer {
+        &self.layers[id.idx()]
+    }
+
+    /// Mutable layer metadata (layer count and order cannot change).
+    #[inline]
+    pub fn layer_mut(&mut self, id: LayerId) -> &mut Layer {
+        &mut self.layers[id.idx()]
+    }
+
+    /// Looks a layer up by name.
+    pub fn by_name(&self, name: &str) -> Option<LayerId> {
+        self.layers.iter().position(|l| l.name == name).map(|i| LayerId(i as u8))
+    }
+
+    /// All layer ids, top to bottom.
+    pub fn ids(&self) -> impl Iterator<Item = LayerId> + '_ {
+        (0..self.layers.len()).map(|i| LayerId(i as u8))
+    }
+
+    /// Top layer.
+    #[inline]
+    pub fn top(&self) -> LayerId {
+        LayerId(0)
+    }
+
+    /// Bottom layer.
+    #[inline]
+    pub fn bottom(&self) -> LayerId {
+        LayerId((self.layers.len() - 1) as u8)
+    }
+
+    /// All layers.
+    #[inline]
+    pub fn all(&self) -> LayerSet {
+        LayerSet::all(self.layers.len())
+    }
+
+    /// Layers on which traces may be routed.
+    pub fn routable(&self) -> LayerSet {
+        self.ids().filter(|&l| self.layer(l).is_routable()).collect()
+    }
+
+    /// Mirrors a layer through the board thickness (top ↔ bottom), used when a footprint is
+    /// placed on the back side.
+    #[inline]
+    pub fn flip(&self, l: LayerId) -> LayerId {
+        LayerId((self.layers.len() - 1 - l.idx()) as u8)
+    }
+
+    /// Mirrors every layer of a set (see [`Stackup::flip`]).
+    pub fn flip_set(&self, s: LayerSet) -> LayerSet {
+        s.iter().map(|l| self.flip(l)).collect()
+    }
+
+    /// Propagation delay in picoseconds of a trace of `length` nm on layer `l`.
+    #[inline]
+    pub fn trace_delay_ps(&self, l: LayerId, length: f64) -> f64 {
+        self.layer(l).ps_per_mm() * length / MM as f64
+    }
+
+    /// Propagation delay of a straight segment of integer length on layer `l`.
+    #[inline]
+    pub fn segment_delay_ps(&self, l: LayerId, a: crate::geom::Point, b: crate::geom::Point) -> f64 {
+        self.trace_delay_ps(l, a.dist(b))
+    }
+
+    /// Converts a delay budget back into a physical length on layer `l` (nm).
+    #[inline]
+    pub fn length_for_delay(&self, l: LayerId, ps: f64) -> Coord {
+        (ps / self.layer(l).ps_per_mm() * MM as f64).round() as Coord
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layer_set_ops() {
+        let s = LayerSet::span(LayerId(4), LayerId(1));
+        assert_eq!(s.iter().map(|l| l.0).collect::<Vec<_>>(), vec![1, 2, 3, 4]);
+        assert_eq!(s.first(), Some(LayerId(1)));
+        assert_eq!(s.last(), Some(LayerId(4)));
+        assert_eq!(s.count(), 4);
+        assert!(s.contains(LayerId(3)) && !s.contains(LayerId(0)));
+        let mut t = LayerSet::single(LayerId(0));
+        t.insert(LayerId(63));
+        assert_eq!(t.last(), Some(LayerId(63)));
+        t.remove(LayerId(0));
+        assert_eq!(t.count(), 1);
+        assert_eq!(LayerSet::all(64).count(), 64);
+        assert!(LayerSet::EMPTY.first().is_none());
+        assert_eq!(s.intersection(LayerSet::all(3)).count(), 2);
+    }
+
+    #[test]
+    fn kicad_names_and_flip() {
+        let st = Stackup::kicad_signal(6);
+        assert_eq!(st.layer(LayerId(0)).name, "F.Cu");
+        assert_eq!(st.layer(LayerId(5)).name, "B.Cu");
+        assert_eq!(st.by_name("In3.Cu"), Some(LayerId(3)));
+        assert_eq!(st.flip(LayerId(0)), LayerId(5));
+        assert_eq!(st.flip(LayerId(2)), LayerId(3));
+        assert_eq!(st.flip_set(LayerSet::single(LayerId(0))), LayerSet::single(LayerId(5)));
+    }
+
+    #[test]
+    fn propagation_delay() {
+        let st = Stackup::new(vec![
+            Layer::signal("F.Cu").with_dk(3.15),
+            Layer::plane("In1.Cu", Some("GND")),
+            Layer::signal("B.Cu").with_dk(4.2),
+        ]);
+        // Microstrip: sqrt(3.15)/c = 5.92 ps/mm; stripline: sqrt(4.2)/c = 6.84 ps/mm.
+        assert!((st.layer(LayerId(0)).ps_per_mm() - 5.920).abs() < 1e-3);
+        assert!((st.layer(LayerId(2)).ps_per_mm() - 6.836).abs() < 1e-3);
+        let d = st.trace_delay_ps(LayerId(2), 10.0 * MM as f64);
+        assert!((d - 68.36).abs() < 1e-2);
+        assert_eq!(st.length_for_delay(LayerId(2), d), 10 * MM);
+        assert_eq!(st.routable().iter().count(), 2);
+    }
+}
