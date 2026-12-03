@@ -59,6 +59,10 @@ pub struct BoardSection {
     pub min_via_drill_nm: Option<Coord>,
     /// Minimum via pad diameter (nm).
     pub min_via_pad_nm: Option<Coord>,
+    /// Minimum laser microvia drill (nm).
+    pub min_microvia_drill_nm: Option<Coord>,
+    /// Minimum laser microvia pad diameter (nm).
+    pub min_microvia_pad_nm: Option<Coord>,
     /// Require obtuse trace-to-pad exits.
     pub enforce_obtuse_pad_exit: Option<bool>,
     /// Copper-to-edge clearance (nm).
@@ -298,6 +302,8 @@ impl Constraints {
         positive("board.min_clearance_nm", b.min_clearance_nm)?;
         positive("board.min_via_drill_nm", b.min_via_drill_nm)?;
         positive("board.min_via_pad_nm", b.min_via_pad_nm)?;
+        positive("board.min_microvia_drill_nm", b.min_microvia_drill_nm)?;
+        positive("board.min_microvia_pad_nm", b.min_microvia_pad_nm)?;
         if b.edge_clearance_nm.is_some_and(|v| v < 0) {
             return bad("board.edge_clearance_nm must not be negative".into());
         }
@@ -355,6 +361,8 @@ impl Constraints {
         lim.min_clearance = b.min_clearance_nm.unwrap_or(lim.min_clearance);
         lim.min_via_drill = b.min_via_drill_nm.unwrap_or(lim.min_via_drill);
         lim.min_via_pad = b.min_via_pad_nm.unwrap_or(lim.min_via_pad);
+        lim.min_microvia_drill = b.min_microvia_drill_nm.unwrap_or(lim.min_microvia_drill);
+        lim.min_microvia_pad = b.min_microvia_pad_nm.unwrap_or(lim.min_microvia_pad);
         lim.enforce_obtuse_pad_exit = b.enforce_obtuse_pad_exit.unwrap_or(lim.enforce_obtuse_pad_exit);
         board.rules.edge_clearance = b.edge_clearance_nm.unwrap_or(board.rules.edge_clearance);
         board.rules.allow_via_in_pad = b.allow_via_in_pad.unwrap_or(board.rules.allow_via_in_pad);

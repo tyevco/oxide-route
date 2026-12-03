@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -9,14 +10,18 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use tracing::{info, warn};
 
-use router_cli::report::{BgaSummary, DrcSummary, InputSummary, RatsnestSummary, RunSummary, SesSummary};
-use router_cli::svg::{self, PadColoring, SvgOptions};
+use router_bga::{DetectOptions, EscapeKind, FanoutOptions, FanoutStyle};
+use router_cli::report::{
+    ArrayFanoutSummary, BgaSummary, DrcSummary, FanoutSummary, InputSummary, RatsnestSummary, RunSummary, SesSummary,
+};
+use router_cli::svg::{self, Overlay, PadColoring, SvgOptions};
 use router_core::connectivity::ratsnest;
 use router_core::fixtures::{self, BgaFixtureSpec};
 use router_core::geom::{Point, Rect};
 use router_core::layer::LayerSet;
 use router_core::units::{MM, mm};
 use router_core::{Board, drc};
+use router_dsn::constraints::{BgaConfig, FanoutStyle as SidecarStyle};
 use router_dsn::{ApplyOptions, Constraints, LoadOptions, SesOptions};
 
 #[derive(Parser, Debug)]
@@ -76,6 +81,8 @@ struct LoadArgs {
     #[arg(long, value_delimiter = ',')]
     zoom: Vec<String>,
     #[command(flatten)]
+    fanout: FanoutArgs,
+    #[command(flatten)]
     render: RenderArgs,
 }
 
@@ -111,7 +118,35 @@ struct BgaArgs {
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     zoom: bool,
     #[command(flatten)]
+    fanout: FanoutArgs,
+    #[command(flatten)]
     render: RenderArgs,
+}
+
+#[derive(Args, Debug)]
+struct FanoutArgs {
+    /// Detect BGAs and synthesise plane drops, dog-bones and escape traces (Milestone 3).
+    #[arg(long)]
+    fanout: bool,
+    /// Only fan out these components (default: every detected area array).
+    #[arg(long, value_delimiter = ',')]
+    bga: Vec<String>,
+    /// Rings (from the perimeter) escaped on the surface layer without vias.
+    #[arg(long, default_value_t = 2)]
+    surface_rings: usize,
+    /// Fanout style (default: from constraints.toml, else dog-bone).
+    #[arg(long, value_enum)]
+    fanout_style: Option<StyleArg>,
+    /// Permit vias inside SMD pads (needed for `--fanout-style via-in-pad` unless the
+    /// constraints already allow it).
+    #[arg(long)]
+    allow_via_in_pad: bool,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum StyleArg {
+    Dogbone,
+    ViaInPad,
 }
 
 #[derive(Args, Debug)]
@@ -217,6 +252,7 @@ fn analyze_and_render(
     board: &Board,
     args: &RenderArgs,
     extra_windows: &[(&str, Rect)],
+    overlays: Vec<Overlay>,
 ) -> Result<RunSummary> {
     let t = Instant::now();
     let stats = board.stats();
@@ -261,6 +297,7 @@ fn analyze_and_render(
     let mut opts = svg_options(board, args)?;
     opts.violations = report.violations.clone();
     opts.drc_ran = true;
+    opts.overlays = overlays;
 
     let mut summary = RunSummary::new(command, board, DrcSummary::new(&report, drc_ms), RatsnestSummary::from(&rn));
     summary.outputs.push(write_svg(&args.out_dir.join(format!("{base}.svg")), board, &opts)?);
@@ -271,6 +308,119 @@ fn analyze_and_render(
     }
     summary.elapsed_ms = t.elapsed().as_secs_f64() * 1e3;
     Ok(summary)
+}
+
+/// Detects BGAs, fans them out and returns the summary plus SVG overlays (escape
+/// terminals, and red rings around balls without a complete escape).
+fn run_fanout(
+    board: &mut Board,
+    args: &FanoutArgs,
+    cfg: &BTreeMap<String, BgaConfig>,
+) -> Result<(FanoutSummary, Vec<Overlay>)> {
+    let t = Instant::now();
+    if args.allow_via_in_pad {
+        board.rules.allow_via_in_pad = true;
+    }
+    let default = cfg.get("default");
+    let mut only = Vec::new();
+    for refdes in &args.bga {
+        only.push(board.component_by_refdes(refdes).with_context(|| format!("--bga: no component {refdes:?}"))?);
+    }
+    if only.is_empty() && default.is_some_and(|d| !d.auto_detect) {
+        // Auto-detection off: only components with their own `[bga.<REFDES>]` section.
+        only = cfg.keys().filter_map(|k| board.component_by_refdes(k)).collect();
+    }
+    let det_opts = DetectOptions {
+        max_pitch: default.map_or(DetectOptions::default().max_pitch, |d| d.max_pitch),
+        power_nets: cfg.values().flat_map(|c| c.power_nets.iter().copied()).collect(),
+        components: (!only.is_empty()).then_some(only),
+        ..DetectOptions::default()
+    };
+    let det = router_bga::detect_bgas(board, &det_opts);
+    let mut summary = FanoutSummary {
+        rejected: det.rejected.iter().map(|r| format!("{}: {}", r.refdes, r.reason)).collect(),
+        ..FanoutSummary::default()
+    };
+    for r in &det.rejected {
+        info!(phase = "bga", component = %r.refdes, "not an area array: {}", r.reason);
+    }
+    let mut overlays = Vec::new();
+    for a in &det.arrays {
+        let c = cfg.get(&a.refdes).or(default);
+        let style = match (args.fanout_style, c.map(|c| c.fanout_style)) {
+            (Some(StyleArg::ViaInPad), _) | (None, Some(SidecarStyle::VippoMicrovia)) => FanoutStyle::ViaInPad,
+            _ => FanoutStyle::DogBone,
+        };
+        let opts = FanoutOptions {
+            surface_rings: args.surface_rings,
+            style,
+            via_padstack: c.and_then(|c| c.via_padstack),
+            ..FanoutOptions::default()
+        };
+        info!(
+            phase = "bga",
+            component = %a.refdes,
+            grid = %format!("{}x{}", a.rows, a.cols),
+            pitch_um = a.pitch_x / 1_000,
+            balls = a.balls.len(),
+            holes = a.holes.len(),
+            "area array detected"
+        );
+        if let Some(n) = &a.naming {
+            for m in &n.mismatches {
+                warn!(phase = "bga", component = %a.refdes, "ball {} sits at grid position {}", m.name, m.expected);
+            }
+        }
+        let tf = Instant::now();
+        let res = router_bga::fanout(board, std::slice::from_ref(a), &opts).remove(0);
+        let s = ArrayFanoutSummary::new(board, a, &res);
+        info!(
+            phase = "fanout",
+            component = %a.refdes,
+            surface = s.surface,
+            dogbone = s.dogbone,
+            via_in_pad = s.via_in_pad,
+            plane_drops = s.plane_drops,
+            incomplete = s.incomplete.len(),
+            elapsed_ms = tf.elapsed().as_secs_f64() * 1e3,
+            "fanout complete"
+        );
+        for d in &res.diagnostics {
+            warn!(phase = "fanout", "{d}");
+        }
+        for e in &res.escapes {
+            let ball = board.pad(e.pad).position;
+            match &e.kind {
+                EscapeKind::Failed(why) => overlays.push(Overlay::Circle {
+                    center: ball,
+                    radius: a.ball_size / 2 + 120_000,
+                    stroke: "#ff3b30".into(),
+                    fill: None,
+                    label: Some(format!("{}: {why}", e.name)),
+                }),
+                EscapeKind::ViaOnly { .. } => overlays.push(Overlay::Circle {
+                    center: ball,
+                    radius: a.ball_size / 2 + 120_000,
+                    stroke: "#ff9f0a".into(),
+                    fill: None,
+                    label: Some(format!("{}: via placed, escape blocked", e.name)),
+                }),
+                _ => {}
+            }
+            if let Some(term) = e.terminal {
+                overlays.push(Overlay::Circle {
+                    center: term.point,
+                    radius: 70_000,
+                    stroke: svg::layer_color(board, term.layer).into(),
+                    fill: Some("#ffffff".into()),
+                    label: Some(format!("{} terminal ({})", e.name, board.stackup().layer(term.layer).name)),
+                });
+            }
+        }
+        summary.arrays.push(s);
+    }
+    summary.elapsed_ms = t.elapsed().as_secs_f64() * 1e3;
+    Ok((summary, overlays))
 }
 
 fn load(a: &LoadArgs) -> Result<RunSummary> {
@@ -296,6 +446,7 @@ fn load(a: &LoadArgs) -> Result<RunSummary> {
         warnings: lb.warnings.iter().map(ToString::to_string).collect(),
         ..InputSummary::default()
     };
+    let mut bga_cfg: BTreeMap<String, BgaConfig> = BTreeMap::new();
     if let Some(path) = &a.constraints {
         let c = Constraints::from_file(path)?;
         let applied = c.apply(&mut lb.board);
@@ -314,6 +465,7 @@ fn load(a: &LoadArgs) -> Result<RunSummary> {
         input.constraints = Some(path.display().to_string());
         input.constraint_warnings = applied.warnings.iter().map(ToString::to_string).collect();
         input.class_members = applied.class_members;
+        bga_cfg = applied.bga;
     }
     if !a.no_infer_pairs {
         input.inferred_pairs = lb.board.infer_diff_pairs().len();
@@ -344,7 +496,14 @@ fn load(a: &LoadArgs) -> Result<RunSummary> {
             .unwrap_or_else(|| Rect::from_center(c.placement.position, 5 * MM, 5 * MM));
         windows.push((refdes.as_str(), bbox.inflate(MM / 2)));
     }
-    let mut summary = analyze_and_render("load", &lb.board, &a.render, &windows)?;
+    let (fanout, overlays) = if a.fanout.fanout {
+        let (f, o) = run_fanout(&mut lb.board, &a.fanout, &bga_cfg)?;
+        (Some(f), o)
+    } else {
+        (None, Vec::new())
+    };
+    let mut summary = analyze_and_render("load", &lb.board, &a.render, &windows, overlays)?;
+    summary.fanout = fanout;
     if let Some(path) = &a.ses {
         let out = router_dsn::write_ses(&lb.board, &lb.context, &SesOptions::default());
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -395,7 +554,7 @@ fn run(cli: &Cli) -> Result<RunSummary> {
                     bail!("ball diameter must be smaller than the pitch");
                 }
                 let t = Instant::now();
-                let fx = fixtures::bga_ddr_fixture(&spec);
+                let mut fx = fixtures::bga_ddr_fixture(&spec);
                 info!(phase = "fixture", elapsed_ms = t.elapsed().as_secs_f64() * 1e3, "generated BGA fixture");
                 let soc = fx.board.component(fx.soc);
                 let zoom = soc
@@ -404,13 +563,20 @@ fn run(cli: &Cli) -> Result<RunSummary> {
                     .map(|c| c.bbox().inflate(MM / 2))
                     .unwrap_or_else(|| Rect::from_center(soc.placement.position, 8 * MM, 8 * MM));
                 let windows: Vec<(&str, Rect)> = if a.zoom { vec![("bga_zoom", zoom)] } else { vec![] };
-                let mut summary = analyze_and_render("fixture bga", &fx.board, &a.render, &windows)?;
+                let (fanout, overlays) = if a.fanout.fanout {
+                    let (f, o) = run_fanout(&mut fx.board, &a.fanout, &BTreeMap::new())?;
+                    (Some(f), o)
+                } else {
+                    (None, Vec::new())
+                };
+                let mut summary = analyze_and_render("fixture bga", &fx.board, &a.render, &windows, overlays)?;
                 summary.bga = Some(BgaSummary::from(&fx));
+                summary.fanout = fanout;
                 Ok(summary)
             }
             FixtureKind::Primitives(r) => {
                 let board = fixtures::primitives_showcase();
-                analyze_and_render("fixture primitives", &board, r, &[])
+                analyze_and_render("fixture primitives", &board, r, &[], Vec::new())
             }
         },
     }

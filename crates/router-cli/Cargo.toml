@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 router-core.workspace = true
 router-dsn.workspace = true
+router-bga.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 serde.workspace = true

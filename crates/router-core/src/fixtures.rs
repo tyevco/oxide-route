@@ -217,6 +217,7 @@ pub fn ddr_rules() -> (Rules, DdrClasses) {
         min_via_drill: 150 * UM,
         min_via_pad: 300 * UM,
         enforce_obtuse_pad_exit: true,
+        ..ManufacturingLimits::default()
     };
     rules.neckdown = Some(NeckDown { trace_width: 65 * UM, clearance: 65 * UM });
     rules.edge_clearance = 300 * UM;

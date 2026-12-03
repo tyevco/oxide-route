@@ -360,6 +360,7 @@ name = "router-bga"
 version = "0.1.0"
 dependencies = [
  "router-core",
+ "router-dsn",
 ]
 
 [[package]]
@@ -368,6 +369,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "router-bga",
  "router-core",
  "router-dsn",
  "roxmltree",

@@ -52,6 +52,49 @@ side (630 µm total), which is more than the 500 µm between two vias. Pairs the
 break out uncoupled inside the BGA (bounded by `max_uncoupled_length = 1.2 mm`) unless neck-down
 clearance applies (`270 + 2·75 = 420 µm ≤ 500 µm`).
 
+### What Milestone 3 implements
+
+The full tile-graph flow above is the target; Milestone 3 ships a hybrid that is simpler to
+make DRC-clean by construction and leaves the tile solver as a drop-in upgrade:
+
+* **Detection** (`router_bga::detect`). Per component, in footprint-local coordinates: per-axis
+  pitch from nearest same-row / same-column neighbours (so dual-pitch grids work), lattice
+  snap (pads > 15 % of a pitch off-grid are reported), acceptance at ≥ 4 × 4 cells, ≥ 12 balls,
+  pitch ≤ 1.27 mm and ≥ 30 % populated. Interior holes come from a flood fill from outside the
+  box; ring = distance to the nearest box edge; the escape side is that edge (pinwheel on
+  ties — identical to the diagonal-triangle quadrants for square grids, but it keeps every
+  perimeter ball of a rectangular array facing its own edge). JEDEC names are checked against
+  positions under the best of the eight grid symmetries.
+* **Via sites — min-cost flow.** Power/ground balls and signal balls in rings ≥ 2 each pick
+  one of their four interstitial sites (one via per site). Power balls get priority (negative
+  source cost) and pay for sites that signals need, where "need" includes the 45° jog and the
+  straight run of every planned surface escape; perimeter power balls may instead drop one
+  pitch straight out of the grid. Every candidate via and dog-bone is clearance-probed first,
+  and two dog-bones in one 2×2 cell must share its centre site, so the unit site capacity also
+  rules out crossing dog-bones.
+* **Layer assignment — min-cost flow.** Via escapes go to inner routing layers with cost
+  `10·|rank − (ring − 2) mod L| + rank` and per-(layer, side) capacity, so deeper rings land on
+  deeper layers without overloading one.
+* **Materialisation — octilinear A\*** on the half-pitch lattice (ball centres at even, sites at
+  odd coordinates), turns ≤ 45° (interior angle ≥ 135°, no acid traps), each segment probed
+  against the live board with the same neck-down rule DRC uses (`Board::effective_clearance`).
+  Escapes are committed one at a time (outer rings first, side centre outwards), so later ones
+  see earlier ones and nothing can cross.
+* **Via-in-pad** (≤ 0.5 mm pitch, when the rules allow it): stacked span-limited microvias
+  (`L1→L2`, `L2→L3`, …) at the ball centre down to the escape layer (signals) or the plane
+  (power). Because each stack stops at its own layer, deeper layers stay free under it.
+  Microvias (one dielectric, not a through via) are checked against
+  `min_microvia_drill/pad` rather than the mechanical via minimums.
+
+Results on the fixtures: the synthetic 16×16 board escapes all 166 signal balls (98 surface,
+37 on In2, 31 on In3) and drops all 67 power/ground balls, the 96-ball DRAM escapes
+completely, and the 0.5 mm via-in-pad variant escapes everything through 272 microvias —
+all DRC-clean.
+
+Known limits: one track per channel (half-pitch lattice) even where neck-down would allow two;
+diff pairs break out uncoupled (coupling is Milestone 4); escapes need the courtyard to extend
+at least half a pitch beyond the outer balls for neck-down to cover the terminal.
+
 ## B. Coupled differential-pair ribbon A* (`router-engine`)
 
 1. **State.** The pair's virtual centre-line `(x, y, θ, layer)` with octilinear heading

@@ -82,6 +82,10 @@ cargo run -p router-cli --release -- fixture primitives --out-dir out
 cargo run -p router-cli --release -- load tests/fixtures/bga_ddr_fixture.dsn \
     --constraints tests/fixtures/constraints.toml --import-ses tests/fixtures/bga_ddr_fixture_sample.ses \
     --ses out/bga_ddr_fixture.ses --zoom U1,U2 --out-dir out
+# BGA detection + fanout (Milestone 3), with terminal / failure overlays in the SVGs:
+cargo run -p router-cli --release -- fixture bga --fanout --out-dir out
+cargo run -p router-cli --release -- load tests/fixtures/bga_ddr_fixture.dsn \
+    --constraints tests/fixtures/constraints.toml --fanout --zoom U1 --out-dir out
 ```
 
 ### Modelling invariants (do not break)
@@ -104,6 +108,11 @@ cargo run -p router-cli --release -- load tests/fixtures/bga_ddr_fixture.dsn \
   errors with `line:col`. Only `LoadOptions { lenient: true }` turns them into warnings.
 - `constraints.toml` is parsed with `deny_unknown_fields`; applying it never fails (unknown
   nets/layers become warnings).
+- Clearance probes and DRC share one rule (`Board::effective_clearance`, neck-down aware);
+  routers must probe with `Board::clearance_conflicts` so anything they place is DRC-clean.
+- Everything the fanout places is `FixedState::EscapeLocked`; Phase 3 routes from the
+  reported `Terminal`s. Escape bends never exceed 45° (interior angle ≥ 135°).
+- Vias spanning one dielectric (not through) are microvias and use the microvia fab limits.
 
 ### Fixtures
 - `tests/fixtures/bga_ddr_fixture.dsn` — hand-written KiCad-style DSN (240-ball BGA + partial

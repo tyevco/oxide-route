@@ -1030,9 +1030,31 @@ impl Board {
         self.components.values().any(|c| c.neckdown && c.courtyard.as_ref().is_some_and(|cy| cy.contains(p)))
     }
 
+    /// Clearance required between copper of nets `a` and `b` on `layer` whose anchors are
+    /// `pa` and `pb`: the layer-aware class clearance, relaxed to the neck-down clearance
+    /// (never below the fabrication minimum) when both anchors lie in a neck-down
+    /// courtyard. DRC and [`Board::clearance_conflicts`] both use this rule.
+    pub fn effective_clearance(
+        &self,
+        layer: LayerId,
+        a: Option<NetId>,
+        b: Option<NetId>,
+        pa: Point,
+        pb: Point,
+    ) -> Coord {
+        let required = self.required_clearance(layer, a, b);
+        match self.rules.neckdown {
+            Some(nd) if self.in_neckdown_region(pa) && self.in_neckdown_region(pb) => {
+                required.min(nd.clearance.max(self.rules.limits.min_clearance))
+            }
+            _ => required,
+        }
+    }
+
     /// Items that a new piece of copper (`shape` on `layer`, belonging to `net`) would
-    /// violate: other-net copper closer than the layer-aware class clearance, plus keepouts
-    /// that forbid `kind`. Results are sorted for determinism.
+    /// violate: other-net copper closer than the clearance of
+    /// [`Board::effective_clearance`] (neck-down aware, anchored at the shape's centre),
+    /// plus keepouts that forbid `kind`. Results are sorted for determinism.
     pub fn clearance_conflicts(
         &self,
         shape: &Shape,
@@ -1041,6 +1063,12 @@ impl Board {
         kind: ProbeKind,
     ) -> Vec<ItemRef> {
         let reach = shape.bbox().inflate(self.rules.max_clearance());
+        let anchor = match &shape.core {
+            crate::geom::Core::Point(p) => *p,
+            crate::geom::Core::Segment(s) => s.a.midpoint(s.b),
+            crate::geom::Core::Polygon(p) => p.bbox().center(),
+        };
+        let neck = self.rules.neckdown.is_some() && self.in_neckdown_region(anchor);
         let mut out: Vec<ItemRef> = self
             .index
             .query(layer, reach)
@@ -1058,7 +1086,11 @@ impl Board {
                 if net.is_some() && other_net == net {
                     return false;
                 }
-                let required = self.required_clearance(layer, net, other_net);
+                let required = if neck {
+                    self.effective_clearance(layer, net, other_net, anchor, self.item_anchor(item))
+                } else {
+                    self.required_clearance(layer, net, other_net)
+                };
                 !shape.clearance_ok(&other, required)
             })
             .collect();

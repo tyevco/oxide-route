@@ -171,12 +171,7 @@ fn check_occurrence(board: &Board, item: ItemRef, layer: LayerId, reach: Coord) 
             continue;
         }
         pairs += 1;
-        let mut required = board.required_clearance(layer, net, onet);
-        if let Some(nd) = board.rules.neckdown {
-            if board.in_neckdown_region(board.item_anchor(item)) && board.in_neckdown_region(board.item_anchor(other)) {
-                required = required.min(nd.clearance.max(board.rules.limits.min_clearance));
-            }
-        }
+        let required = board.effective_clearance(layer, net, onet, board.item_anchor(item), board.item_anchor(other));
         match shape.dist_cmp(&oshape, required) {
             Ordering::Less => {
                 let short = shape.intersects(&oshape);
@@ -269,18 +264,31 @@ fn check_items(board: &Board) -> Vec<Violation> {
     }
     for (id, v) in board.vias() {
         let pad = v.shapes.iter().map(|(_, s)| s.bbox().width().min(s.bbox().height())).min().unwrap_or(0);
-        let drill_bad = v.drill.is_some_and(|d| d < limits.min_via_drill);
-        if drill_bad || pad < limits.min_via_pad {
+        // A via spanning exactly one dielectric (two adjacent layers) that is not a through
+        // via (as it would be on a 2-layer board) is a laser microvia.
+        let st = board.stackup();
+        let through = v.layers.first() == Some(st.top()) && v.layers.last() == Some(st.bottom());
+        let micro = !through
+            && v.layers.count() == 2
+            && v.layers.first().zip(v.layers.last()).is_some_and(|(a, b)| b.0 == a.0 + 1);
+        let (min_drill, min_pad) = if micro {
+            (limits.min_microvia_drill, limits.min_microvia_pad)
+        } else {
+            (limits.min_via_drill, limits.min_via_pad)
+        };
+        let drill_bad = v.drill.is_some_and(|d| d < min_drill);
+        if drill_bad || pad < min_pad {
             out.push(Violation {
                 kind: ViolationKind::ViaSize,
                 layer: None,
                 a: ItemRef::Via(id),
                 b: None,
                 location: v.position,
-                required: if drill_bad { limits.min_via_drill } else { limits.min_via_pad },
+                required: if drill_bad { min_drill } else { min_pad },
                 actual: if drill_bad { v.drill.unwrap_or(0) as f64 } else { pad as f64 },
                 message: format!(
-                    "via {} below fab minimum (drill {:.3} mm / pad {:.3} mm)",
+                    "{} {} below fab minimum (drill {:.3} mm / pad {:.3} mm)",
+                    if micro { "microvia" } else { "via" },
                     board.padstack(v.padstack).name,
                     to_mm(v.drill.unwrap_or(0)),
                     to_mm(pad)
@@ -365,6 +373,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(check(&b).violations.len(), 2);
+    }
+
+    #[test]
+    fn microvia_limits_apply_to_single_dielectric_spans_only() {
+        let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
+        let mut b = Board::new("micro", Stackup::kicad_signal(4), rules, outline);
+        let a = b.add_net("A", None).unwrap();
+        let ps = Padstack::through(
+            "Via[0-3]_200:100_um",
+            LayerSet::all(4),
+            Shape::circle(Point::ORIGIN, 100 * UM),
+            100 * UM,
+        );
+        let ps = b.add_padstack(ps);
+        // L1→L2 laser microvia: within the 75 µm / 200 µm microvia limits.
+        b.add_via(a, Point::new(5 * MM, 5 * MM), ps, Some((LayerId(0), LayerId(1))), FixedState::Unfixed).unwrap();
+        assert!(check(&b).is_clean(), "{:#?}", check(&b).violations);
+        // The same size as a through via breaks the mechanical 150 µm / 300 µm limits.
+        b.add_via(a, Point::new(10 * MM, 5 * MM), ps, None, FixedState::Unfixed).unwrap();
+        let r = check(&b);
+        assert_eq!(r.count(ViolationKind::ViaSize), 1);
+        assert!(r.violations[0].message.starts_with("via "), "{}", r.violations[0].message);
     }
 
     #[test]

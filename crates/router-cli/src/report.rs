@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
+use router_bga::{ArrayFanout, BgaArray, EscapeKind};
 use router_core::Board;
 use router_core::board::BoardStats;
 use router_core::connectivity::Ratsnest;
@@ -135,6 +136,9 @@ pub struct RunSummary {
     /// Written session, when `--ses` was given.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ses: Option<SesSummary>,
+    /// BGA detection and fanout, when `--fanout` was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fanout: Option<FanoutSummary>,
     /// Files written.
     pub outputs: Vec<String>,
     /// Total wall time (ms).
@@ -153,6 +157,7 @@ impl RunSummary {
             bga: None,
             input: None,
             ses: None,
+            fanout: None,
             outputs: Vec::new(),
             elapsed_ms: 0.0,
         }
@@ -199,4 +204,104 @@ pub struct SesSummary {
     pub declared_padstacks: Vec<String>,
     /// Coordinates rounded onto the resolution grid.
     pub off_grid: usize,
+}
+
+/// BGA detection and fanout results.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct FanoutSummary {
+    /// Fanned-out arrays.
+    pub arrays: Vec<ArrayFanoutSummary>,
+    /// Components considered but not accepted as area arrays (`REFDES: reason`).
+    pub rejected: Vec<String>,
+    /// Wall time of detection + fanout (ms).
+    pub elapsed_ms: f64,
+}
+
+/// One array's detection and fanout.
+#[derive(Clone, Debug, Serialize)]
+pub struct ArrayFanoutSummary {
+    /// Reference designator.
+    pub refdes: String,
+    /// Rows × columns.
+    pub grid: (usize, usize),
+    /// Column × row pitch (mm).
+    pub pitch_mm: (f64, f64),
+    /// Populated balls.
+    pub balls: usize,
+    /// Balls per ring (ring 0 first).
+    pub rings: Vec<usize>,
+    /// Interior holes (depopulated regions).
+    pub holes: usize,
+    /// Missing corner balls.
+    pub missing_corners: Vec<String>,
+    /// Balls whose JEDEC name disagrees with their position (`NAME→EXPECTED`).
+    pub naming_mismatches: Vec<String>,
+    /// Surface escapes.
+    pub surface: usize,
+    /// Dog-bone escapes.
+    pub dogbone: usize,
+    /// Via-in-pad escapes.
+    pub via_in_pad: usize,
+    /// Power / ground plane drops.
+    pub plane_drops: usize,
+    /// Vias without an escape trace.
+    pub via_only: usize,
+    /// Not escaped.
+    pub failed: usize,
+    /// No-connect balls.
+    pub no_connect: usize,
+    /// Escapes ending on each layer.
+    pub per_layer: BTreeMap<String, usize>,
+    /// Tracks placed.
+    pub tracks: usize,
+    /// Vias placed.
+    pub vias: usize,
+    /// Balls without a complete escape (`NAME (ring R, SIDE): reason`).
+    pub incomplete: Vec<String>,
+    /// Findings.
+    pub diagnostics: Vec<String>,
+}
+
+impl ArrayFanoutSummary {
+    /// Builds the summary of one array.
+    pub fn new(board: &Board, a: &BgaArray, f: &ArrayFanout) -> Self {
+        let st = f.stats(board);
+        ArrayFanoutSummary {
+            refdes: a.refdes.clone(),
+            grid: (a.rows, a.cols),
+            pitch_mm: (router_core::units::to_mm(a.pitch_x), router_core::units::to_mm(a.pitch_y)),
+            balls: a.balls.len(),
+            rings: a.ring_histogram(),
+            holes: a.holes.len(),
+            missing_corners: a.missing_corners.iter().map(|c| format!("{c:?}")).collect(),
+            naming_mismatches: a
+                .naming
+                .iter()
+                .flat_map(|n| n.mismatches.iter().map(|m| format!("{}→{}", m.name, m.expected)))
+                .collect(),
+            surface: st.surface,
+            dogbone: st.dogbone,
+            via_in_pad: st.via_in_pad,
+            plane_drops: st.plane_drops,
+            via_only: st.via_only,
+            failed: st.failed,
+            no_connect: st.no_connect,
+            per_layer: st.per_layer,
+            tracks: st.tracks,
+            vias: st.vias,
+            incomplete: f
+                .escapes
+                .iter()
+                .filter_map(|e| {
+                    let why = match &e.kind {
+                        EscapeKind::Failed(r) => r.clone(),
+                        EscapeKind::ViaOnly { .. } => "via placed, escape trace blocked".to_owned(),
+                        _ => return None,
+                    };
+                    Some(format!("{} (ring {}, {}): {why}", e.name, e.ring, e.side.letter()))
+                })
+                .collect(),
+            diagnostics: f.diagnostics.clone(),
+        }
+    }
 }

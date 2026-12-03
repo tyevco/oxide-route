@@ -121,6 +121,10 @@ pub struct ManufacturingLimits {
     pub min_via_drill: Coord,
     /// Minimum via annular pad diameter (nm).
     pub min_via_pad: Coord,
+    /// Minimum laser microvia drill (nm); applies to vias spanning two adjacent layers.
+    pub min_microvia_drill: Coord,
+    /// Minimum laser microvia pad diameter (nm).
+    pub min_microvia_pad: Coord,
     /// Reject acute trace-to-pad exit angles (acid traps).
     pub enforce_obtuse_pad_exit: bool,
 }
@@ -132,6 +136,8 @@ impl Default for ManufacturingLimits {
             min_clearance: 75_000,
             min_via_drill: 150_000,
             min_via_pad: 300_000,
+            min_microvia_drill: 75_000,
+            min_microvia_pad: 200_000,
             enforce_obtuse_pad_exit: true,
         }
     }
