@@ -70,10 +70,13 @@ bridge-hop) with breakout vias to inner layers at both connectors, phase-matched
 1 ps.
 
 The via counts are not like for like: the originals include GND stitching fields, which
-oxide-route does not generate (only per-class stitching next to signal vias). The bench is
-reproducible: `OXIDE_KICAD_BOARDS=<dirs> cargo test --release -p router-dsn --test
-kicad_external -- --ignored --nocapture` checks the readers, and the CLI command above
-does the routing.
+oxide-route does not generate (only per-class stitching next to signal vias). The table is
+reproducible: `OXIDE_KICAD_BOARDS=<dirs> cargo run -p router-cli --release -- bench
+--baseline bench/baseline.json` routes every board (plus the repository fixtures) and prints
+connections, open nets, router-made DRC violations, coupled pairs, worst pair skew,
+match-group miss, vias, length and time, with changes against the committed baseline.
+`cargo test --release -p router-dsn --test kicad_external -- --ignored --nocapture`
+checks the readers on the boards as designed.
 
 ## Known gaps, ranked
 

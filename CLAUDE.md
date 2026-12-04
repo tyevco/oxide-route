@@ -95,6 +95,11 @@ cargo run -p router-cli --release -- fixture bga --fanout --route --optimize --t
     --tune-groups DDR_BYTE_LANE_0 --out-dir out
 # Whole-board routing benchmark (slow in debug):
 cargo test --release -p router-engine --test fixture -- --ignored
+# Per-board quality table against the committed baseline (fixtures, plus real KiCad boards
+# when OXIDE_KICAD_BOARDS lists them); run it before and after routing changes, and refresh
+# the baseline (--save bench/baseline.json) when a change is accepted:
+OXIDE_KICAD_BOARDS=/path/to/boards cargo run -p router-cli --release -- bench \
+    --baseline bench/baseline.json [--fail-on-regression] [--only kvm] [--jobs 4]
 # KiCad boards: load, route from scratch, write a routed .kicad_pcb:
 cargo run -p router-cli --release -- load board.kicad_pcb --strip-routing --route --optimize \
     --kicad-out out/board_routed.kicad_pcb --out-dir out

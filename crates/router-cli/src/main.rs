@@ -57,6 +57,36 @@ enum Command {
     /// Load a Specctra `.dsn` (plus an optional `constraints.toml`), run DRC, render SVG
     /// and optionally write the routing as a `.ses` session.
     Load(LoadArgs),
+    /// Route the benchmark boards (repository fixtures plus external KiCad boards) and print
+    /// per-board quality metrics, optionally against a saved baseline.
+    Bench(BenchArgs),
+}
+
+#[derive(Args, Debug)]
+struct BenchArgs {
+    /// Extra KiCad boards: files or directories searched recursively for `.kicad_pcb`.
+    /// `$OXIDE_KICAD_BOARDS` (paths separated by `:`) is added to these.
+    #[arg(long, value_delimiter = ',')]
+    boards: Vec<PathBuf>,
+    /// Repository fixture directory (default: `tests/fixtures` of the source tree).
+    #[arg(long)]
+    fixtures: Option<PathBuf>,
+    /// Run only cases whose name contains one of these strings.
+    #[arg(long, value_delimiter = ',')]
+    only: Vec<String>,
+    /// Compare against a baseline written by `--save`.
+    #[arg(long)]
+    baseline: Option<PathBuf>,
+    /// Write the results as JSON (a baseline for later runs).
+    #[arg(long)]
+    save: Option<PathBuf>,
+    /// Exit with an error if any case regresses against the baseline (connections, open
+    /// nets, router DRC, coupled pairs, pair skew, match-group miss, convergence).
+    #[arg(long)]
+    fail_on_regression: bool,
+    /// Cases run in parallel (times are only comparable at 1).
+    #[arg(long, default_value_t = 1)]
+    jobs: usize,
 }
 
 #[derive(Args, Debug)]
@@ -819,6 +849,7 @@ fn load(a: &LoadArgs) -> Result<RunSummary> {
 
 fn run(cli: &Cli) -> Result<RunSummary> {
     match &cli.command {
+        Command::Bench(_) => bail!("bench is handled in main"),
         Command::Load(a) => load(a),
         Command::Fixture { kind } => match kind {
             FixtureKind::Bga(a) => {
@@ -870,9 +901,99 @@ fn run(cli: &Cli) -> Result<RunSummary> {
     }
 }
 
+/// `oxide-route bench`: runs the cases, prints the table (or JSON with `--json`), saves
+/// and compares baselines. Returns whether a regression was found.
+fn bench(cli: &Cli, a: &BenchArgs) -> Result<bool> {
+    use rayon::prelude::*;
+    use router_cli::bench::{Metrics, default_cases, find_boards, regressions, repo_fixtures, run_case, table};
+    let mut paths = a.boards.clone();
+    if let Ok(env) = std::env::var("OXIDE_KICAD_BOARDS") {
+        paths.extend(env.split(':').filter(|s| !s.is_empty()).map(PathBuf::from));
+    }
+    let fixtures = a.fixtures.clone().unwrap_or_else(repo_fixtures);
+    let mut cases = default_cases(&fixtures, &find_boards(&paths));
+    if !a.only.is_empty() {
+        cases.retain(|c| a.only.iter().any(|o| c.name.contains(o.as_str())));
+    }
+    if cases.is_empty() {
+        bail!("no benchmark cases selected");
+    }
+    let baseline: Option<Vec<Metrics>> = match &a.baseline {
+        Some(p) => Some(
+            serde_json::from_str(&std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?)
+                .with_context(|| format!("parsing {}", p.display()))?,
+        ),
+        None => None,
+    };
+    let run_one = |c: &router_cli::bench::Case| {
+        let m = run_case(c);
+        info!(
+            phase = "bench",
+            case = %m.name,
+            routed = m.routed,
+            connections = m.connections,
+            open_nets = m.open_nets,
+            router_drc = m.router_drc,
+            route_s = m.route_s,
+            "case done"
+        );
+        if let Some(e) = &m.error {
+            warn!(phase = "bench", case = %m.name, "{e}");
+        }
+        m
+    };
+    let results: Vec<Metrics> = if a.jobs > 1 {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(a.jobs)
+            .build()
+            .context("building the thread pool")?
+            .install(|| cases.par_iter().map(run_one).collect())
+    } else {
+        cases.iter().map(run_one).collect()
+    };
+    if let Some(p) = &a.save {
+        if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
+        std::fs::write(p, serde_json::to_string_pretty(&results)?)
+            .with_context(|| format!("writing {}", p.display()))?;
+        info!(phase = "bench", file = %p.display(), "results saved");
+    }
+    if cli.json {
+        println!("{}", serde_json::to_string_pretty(&results)?);
+    } else {
+        print!("{}", table(&results, baseline.as_deref()));
+        for m in results.iter().filter(|m| !m.groups.is_empty()) {
+            let g: Vec<String> = m
+                .groups
+                .iter()
+                .map(|g| format!("{} {:.1} ps{}", g.name, g.spread_ps, if g.within { " ✓" } else { "" }))
+                .collect();
+            println!("{} match groups (spread after tuning): {}", m.name, g.join(", "));
+        }
+    }
+    let regressed = baseline.as_ref().is_some_and(|b| {
+        results.iter().any(|m| b.iter().find(|o| o.name == m.name).is_some_and(|o| !regressions(m, o).is_empty()))
+    });
+    Ok(regressed)
+}
+
 fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
     init_logging(&cli);
+    if let Command::Bench(a) = &cli.command {
+        return match bench(&cli, a) {
+            Ok(regressed) if regressed && a.fail_on_regression => {
+                eprintln!("error: regressions against the baseline");
+                std::process::ExitCode::FAILURE
+            }
+            Ok(_) => std::process::ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e:#}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     let result = run(&cli).and_then(|summary| {
         if cli.json {
             println!("{}", serde_json::to_string_pretty(&summary)?);

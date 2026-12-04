@@ -78,6 +78,9 @@ cargo run -p router-cli --release -- load my_board.kicad_pcb --strip-routing --r
     --kicad-out out/my_board_routed.kicad_pcb
 # Netlist problems are errors by default; --lenient downgrades them to warnings
 cargo run -p router-cli --release -- load tests/fixtures/quirks/netlist_short.dsn --lenient
+# Benchmark: route the fixtures (and any KiCad boards listed in OXIDE_KICAD_BOARDS) and print
+# a per-board quality table, with "old → new" cells and verdicts against a saved baseline
+cargo run -p router-cli --release -- bench --baseline bench/baseline.json
 ```
 
 The SVGs use millimetres with y pointing up like the board. Each layer is its own `<g id="layer-…">`

@@ -51,6 +51,8 @@ jobs:
             --name kicad_mini_routed --out-dir out
       - name: Whole-board routing benchmark
         run: cargo test --release -p router-engine --test fixture -- --ignored
+      - name: Benchmark against the baseline (repository fixtures)
+        run: cargo run -p router-cli --release -- bench --baseline bench/baseline.json --fail-on-regression
       - uses: actions/upload-artifact@v4
         with:
           name: fixture-renders
