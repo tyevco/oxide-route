@@ -26,7 +26,7 @@ use std::collections::BinaryHeap;
 use router_core::board::ProbeKind;
 use router_core::ids::{NetId, PadstackId};
 use router_core::units::Coord;
-use router_core::{Board, LayerId, NetKind, Point, Polygon, Rect, Shape};
+use router_core::{Board, LayerId, LayerSet, NetKind, Point, Polygon, Rect, Shape};
 
 use crate::access::Access;
 use crate::fx::FxMap;
@@ -126,6 +126,9 @@ pub(crate) struct Env<'a> {
     /// Same-net copper this search must keep `avoid_gap` from (earlier legs of a detour).
     pub avoid: Vec<(LayerId, Shape)>,
     pub avoid_gap: Coord,
+    /// Per-layer overrides of `avoid_gap` (e.g. a pair's clearance, which follows the
+    /// layer's diff-pair gap).
+    pub avoid_gaps: Vec<(LayerId, Coord)>,
     /// Heading the route arrives with at a start point lying on a lattice node, so the first
     /// move turns by at most 90° from it (a detour leg continuing the previous one).
     pub start_dir: Option<usize>,
@@ -133,6 +136,16 @@ pub(crate) struct Env<'a> {
     pub pin_necks: Vec<(Point, Coord, Coord)>,
     /// Whether pair jobs try coupled ribbons (false: straight to the uncoupled fallback).
     pub ribbons: bool,
+    /// Coarse masks for search guides, cached for the routing run (see `guide`).
+    pub masks: Option<&'a crate::guide::Masks>,
+    /// Pair jobs: the layer the last coupled route used, and layers whose ribbon failed
+    /// in earlier passes.
+    pub ribbon_memory: (Option<LayerId>, LayerSet),
+    /// Multiplier of the ribbon search budget (the coupling recovery pass searches longer).
+    pub ribbon_boost: usize,
+    /// Connections at least this long (straight line) use a guide heuristic when `masks`
+    /// is set (0: every connection, e.g. a retry after an exhausted search).
+    pub guide_span: Coord,
 }
 
 impl<'a> Env<'a> {
@@ -175,9 +188,14 @@ impl<'a> Env<'a> {
             bounds: None,
             avoid: Vec::new(),
             avoid_gap: 0,
+            avoid_gaps: Vec::new(),
             start_dir: None,
             pin_necks: Vec::new(),
             ribbons: true,
+            masks: None,
+            ribbon_memory: (None, LayerSet::EMPTY),
+            ribbon_boost: 1,
+            guide_span: GUIDE_MIN_SPAN,
         }
     }
 
@@ -198,15 +216,21 @@ impl<'a> Env<'a> {
             bounds: self.bounds,
             avoid: self.avoid.clone(),
             avoid_gap: self.avoid_gap,
+            avoid_gaps: self.avoid_gaps.clone(),
             start_dir: self.start_dir,
             pin_necks: self.pin_necks.clone(),
             ribbons: self.ribbons,
+            masks: self.masks,
+            ribbon_memory: self.ribbon_memory,
+            ribbon_boost: self.ribbon_boost,
+            guide_span: self.guide_span,
         }
     }
 
     /// `true` if `shape` on `layer` keeps the avoid gap from the avoided same-net copper.
-    fn avoid_ok(&self, shape: &Shape, layer: LayerId) -> bool {
-        self.avoid.iter().all(|(l, s)| *l != layer || shape.clearance_ok(s, self.avoid_gap))
+    pub(crate) fn avoid_ok(&self, shape: &Shape, layer: LayerId) -> bool {
+        let gap = self.avoid_gaps.iter().find(|(l, _)| *l == layer).map_or(self.avoid_gap, |&(_, g)| g);
+        self.avoid.iter().all(|(l, s)| *l != layer || shape.clearance_ok(s, gap))
     }
 
     /// Overlaps of `shape` with other nets' tentative copper (soft index + extra).
@@ -372,6 +396,54 @@ enum Step {
     Via(PadstackId),
 }
 
+/// Chamfers the path's 90° corners with 45° cuts, as the post-route optimiser would (up to
+/// 3 widths, under 45 % of either segment, halved until clear of fixed copper, the avoid
+/// list and other nets' tentative copper), so delays measured on the path (detours, pair
+/// phase matching) are the ones it keeps after mitring.
+pub(crate) fn chamfer(env: &Env<'_>, net: NetId, path: Path) -> Path {
+    let board = env.board;
+    let snap = env.tune.snap.max(1);
+    let step = |v: Point| dir_of(v).map(|d| Point::new(DIRS[d].0, DIRS[d].1));
+    let vias: Vec<Point> = path.vias.iter().map(|v| v.at).collect();
+    let mut segs = path.segs;
+    let mut i = 0;
+    while i + 1 < segs.len() {
+        let (a, b) = (segs[i], segs[i + 1]);
+        let corner = a.b;
+        let right = a.b == b.a && a.layer == b.layer && a.width == b.width && !vias.contains(&corner);
+        if let (true, Some(ua), Some(ub)) = (right, step(a.a - corner), step(b.b - corner)) {
+            if ua.x * ub.x + ua.y * ub.y == 0 {
+                let la = (a.a - corner).x.abs().max((a.a - corner).y.abs());
+                let lb = (b.b - corner).x.abs().max((b.b - corner).y.abs());
+                let mut c = (3 * a.width).min(la * 9 / 20).min(lb * 9 / 20) / snap * snap;
+                while c >= (a.width / 2).max(snap) {
+                    let (pa, pb) = (corner + ua * c, corner + ub * c);
+                    let shape = Shape::track(pa, pb, a.width);
+                    let clear = !board.has_conflict(&shape, a.layer, Some(net), ProbeKind::Track)
+                        && env.avoid_ok(&shape, a.layer)
+                        && env.overlaps(&shape, a.layer, net) == 0
+                        && crate::grid::edge_ok(board, pa, board.rules.edge_clearance + a.width / 2);
+                    if clear {
+                        segs[i].b = pa;
+                        segs[i + 1].a = pb;
+                        segs.insert(i + 1, Seg { layer: a.layer, a: pa, b: pb, width: a.width });
+                        i += 1;
+                        break;
+                    }
+                    c = c / 2 / snap * snap;
+                }
+            }
+        }
+        i += 1;
+    }
+    Path { segs, vias: path.vias }
+}
+
+/// Connections at least this long (straight line) use a guide heuristic by default: never.
+/// A guide overestimates near blocked cells, so it can trade path quality for speed; it is
+/// switched on (`Env::guide_span = 0`) for jobs whose searches failed from both ends.
+pub(crate) const GUIDE_MIN_SPAN: Coord = Coord::MAX;
+
 /// Routes `net` from any of `src` to any of `dst`.
 pub(crate) fn route(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Access]) -> Option<Path> {
     route_with_cost(env, net, src, dst).map(|(p, _)| p)
@@ -411,7 +483,18 @@ pub(crate) fn route_with_cost(env: &Env<'_>, net: NetId, src: &[Access], dst: &[
     }
     let targets: Vec<Point> = dst.iter().filter(|t| t.area.is_none()).map(|t| t.point).collect();
     let min_delay = env.delay.iter().copied().fold(f64::INFINITY, f64::min);
+    // Long connections to points are guided around large obstacles and congested pin
+    // fields (see `guide`); short ones keep the straight-line heuristic.
+    let span = src.iter().flat_map(|s| targets.iter().map(move |&t| octile(s.point, t))).fold(f64::INFINITY, f64::min);
+    let field = env.masks.filter(|_| areas.is_empty() && span >= env.guide_span as f64 && span.is_finite()).map(|m| {
+        let radius = env.board.rules.class(env.board.net(net).class).rule(env.layers[0]).trace_width / 2;
+        let seeds: Vec<(Point, f64)> = targets.iter().map(|&t| (t, 0.0)).collect();
+        m.get_any(env.board, &env.layers, radius).field(&seeds, &m.scale_any())
+    });
     let h = |p: Point| {
+        if let Some(f) = &field {
+            return f.at(p) * min_delay * env.tune.weight;
+        }
         let to_points = targets.iter().map(|&t| octile(p, t)).fold(f64::INFINITY, f64::min);
         let to_areas = areas
             .iter()

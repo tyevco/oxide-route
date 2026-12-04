@@ -19,6 +19,7 @@ mod delay;
 mod elongate;
 mod fx;
 mod grid;
+mod guide;
 mod optimize;
 mod pair;
 mod pathfinder;

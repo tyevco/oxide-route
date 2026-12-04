@@ -176,19 +176,25 @@ fn check_occurrence(board: &Board, item: ItemRef, layer: LayerId, reach: Coord) 
             Ordering::Less => {
                 let short = shape.intersects(&oshape);
                 let gap = shape.gap(&oshape).max(0.0);
+                let location = marker(&bbox, &oshape.bbox(), required / 2);
+                let at = format!("({:.3}, {:.3}) mm", to_mm(location.x), to_mm(location.y));
                 out.push(Violation {
                     kind: if short { ViolationKind::Short } else { ViolationKind::Clearance },
                     layer: Some(layer),
                     a: item,
                     b: Some(other),
-                    location: marker(&bbox, &oshape.bbox(), required / 2),
+                    location,
                     required,
                     actual: gap,
                     message: if short {
-                        format!("short between {} and {} on {lname}", describe(board, item), describe(board, other))
+                        format!(
+                            "short between {} and {} on {lname} near {at}",
+                            describe(board, item),
+                            describe(board, other)
+                        )
                     } else {
                         format!(
-                            "clearance {:.4} mm < {:.4} mm between {} and {} on {lname}",
+                            "clearance {:.4} mm < {:.4} mm between {} and {} on {lname} near {at}",
                             gap / 1e6,
                             to_mm(required),
                             describe(board, item),

@@ -39,7 +39,7 @@ use router_core::units::{Coord, MM};
 use router_core::{Board, FixedState, LayerId, LayerSet, Point, Rect, Shape};
 
 use crate::access::Access;
-use crate::astar::{Env, Path, Seg, merge, route_with_cost};
+use crate::astar::{Env, Path, merge, route_with_cost};
 use crate::grid::{DIRS, dir_of};
 use crate::pathfinder::{Job, JobRoute, Negotiation, register, split_by_zone};
 
@@ -587,7 +587,13 @@ fn detour(neg: &Negotiation<'_>, plan: &Plan, wps: &[Point], strict: bool) -> Op
     }
     let env = Env::new(board, &neg.grid, &neg.soft, &neg.cong, neg.tune);
     let segs = merge(&env, net, legs.iter().flat_map(|l| l.segs.iter().copied()).collect());
-    let path = chamfer(neg, net, Path { segs, vias: legs.iter().flat_map(|l| l.vias.iter().copied()).collect() });
+    // Pre-chamfered, so the delay measured is the one the detour keeps after mitring.
+    let env = Env::new(neg.board, &neg.grid, &neg.soft, &neg.cong, neg.tune);
+    let path = crate::astar::chamfer(
+        &env,
+        net,
+        Path { segs, vias: legs.iter().flat_map(|l| l.vias.iter().copied()).collect() },
+    );
     if strict {
         for s in &path.segs {
             if neg.soft.count(board, &Shape::track(s.a, s.b, s.width), s.layer, net) > 0 {
@@ -603,47 +609,6 @@ fn detour(neg: &Negotiation<'_>, plan: &Plan, wps: &[Point], strict: bool) -> Op
         }
     }
     Some((path, cost))
-}
-
-/// Chamfers the path's 90° corners with 45° cuts, as the post-route optimiser would (up to
-/// 3 widths, under 45 % of either segment, halved until clear), so the delay measured for
-/// a detour is the delay it keeps after mitring.
-fn chamfer(neg: &Negotiation<'_>, net: NetId, path: Path) -> Path {
-    let board = neg.board;
-    let snap = neg.tune.snap.max(1);
-    let step = |v: Point| dir_of(v).map(|d| Point::new(DIRS[d].0, DIRS[d].1));
-    let vias: Vec<Point> = path.vias.iter().map(|v| v.at).collect();
-    let mut segs = path.segs;
-    let mut i = 0;
-    while i + 1 < segs.len() {
-        let (a, b) = (segs[i], segs[i + 1]);
-        let corner = a.b;
-        let right = a.b == b.a && a.layer == b.layer && a.width == b.width && !vias.contains(&corner);
-        if let (true, Some(ua), Some(ub)) = (right, step(a.a - corner), step(b.b - corner)) {
-            if ua.x * ub.x + ua.y * ub.y == 0 {
-                let la = (a.a - corner).x.abs().max((a.a - corner).y.abs());
-                let lb = (b.b - corner).x.abs().max((b.b - corner).y.abs());
-                let mut c = (3 * a.width).min(la * 9 / 20).min(lb * 9 / 20) / snap * snap;
-                while c >= (a.width / 2).max(snap) {
-                    let (pa, pb) = (corner + ua * c, corner + ub * c);
-                    let shape = Shape::track(pa, pb, a.width);
-                    let clear = !board.has_conflict(&shape, a.layer, Some(net), ProbeKind::Track)
-                        && neg.soft.count(board, &shape, a.layer, net) == 0
-                        && crate::grid::edge_ok(board, pa, board.rules.edge_clearance + a.width / 2);
-                    if clear {
-                        segs[i].b = pa;
-                        segs[i + 1].a = pb;
-                        segs.insert(i + 1, Seg { layer: a.layer, a: pa, b: pb, width: a.width });
-                        i += 1;
-                        break;
-                    }
-                    c = c / 2 / snap * snap;
-                }
-            }
-        }
-        i += 1;
-    }
-    Path { segs, vias: path.vias }
 }
 
 /// `true` if a track of width `w` through `p` would clear fixed copper and other nets'

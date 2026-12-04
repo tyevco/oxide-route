@@ -19,7 +19,7 @@ use std::time::Instant;
 use router_core::connectivity::items_by_net;
 use router_core::ids::{DiffPairId, NetId};
 use router_core::units::{Coord, MM, UM};
-use router_core::{Board, FixedState, LayerId, Point, Rect, Shape};
+use router_core::{Board, FixedState, LayerId, LayerSet, Point, Rect, Shape};
 
 use crate::access::{Conn, net_connections};
 use crate::astar::{Congestion, Env, Path, Tune, route};
@@ -339,11 +339,46 @@ pub(crate) struct Negotiation<'b> {
     pub frozen: Vec<bool>,
     /// Pair jobs that fell back to uncoupled routing (ribbons are not retried).
     pub uncoupled: Vec<bool>,
+    /// Search-guide masks (fixed copper only, so valid for the whole run).
+    pub masks: crate::guide::Masks,
+    /// Pair jobs: last coupled layer, layers whose ribbon failed (see `Env::ribbon_memory`).
+    pub ribbon_memory: Vec<(Option<LayerId>, LayerSet)>,
 }
 
 const MAX_BOOST: usize = 16;
 
 impl Negotiation<'_> {
+    /// After convergence, pairs that fell back to uncoupled routing get one more, longer
+    /// coupled search against the settled board; a coupled route is kept only if it
+    /// overlaps nothing, so the board stays converged.
+    fn recouple(&mut self) {
+        let board = self.board;
+        for k in 0..self.jobs.len() {
+            let Job::Pair(pj) = &self.jobs[k] else { continue };
+            if !self.uncoupled[k] || self.routes[k].is_none() {
+                continue;
+            }
+            self.soft.remove_conn(k);
+            let mut tn = self.tune;
+            tn.pf_scale = PAIR_PRIORITY;
+            let mut env = Env::new(board, &self.grid, &self.soft, &self.cong, tn);
+            env.masks = Some(&self.masks);
+            env.ribbon_boost = 3;
+            let fresh = crate::pair::route_pair(&env, pj)
+                .ok()
+                .filter(|r| r.coupled && crate::pair::route_overlaps(&env, r) == 0);
+            if let Some(r) = fresh {
+                self.uncoupled[k] = false;
+                self.routes[k] = Some(JobRoute::Pair(r));
+            }
+            if let Some(r) = &self.routes[k] {
+                for (net, p) in r.paths() {
+                    register(board, &mut self.soft, k, net, p);
+                }
+            }
+        }
+    }
+
     /// Re-registers every route with the current reserves.
     fn reregister(&mut self) {
         for k in 0..self.jobs.len() {
@@ -360,8 +395,10 @@ impl Negotiation<'_> {
     /// it converged (no conflicts, every job routed or out of retries).
     fn run(&mut self, mut todo: Vec<usize>, passes: usize, opts: &RouteOptions, report: &mut RouteReport) -> bool {
         let board = self.board;
+        let nlayers = board.stackup().routable().iter().count();
         for pass in 0..passes {
             let t = Instant::now();
+            self.masks.set_history(&self.cong, &self.grid, nlayers);
             for &k in &todo {
                 if self.frozen[k] && self.routes[k].is_some() {
                     continue;
@@ -394,6 +431,12 @@ impl Negotiation<'_> {
                     // A pair that already fell back to uncoupled routing does not retry the
                     // (single-layer) ribbon search every pass.
                     env.ribbons = !self.uncoupled[k];
+                    env.masks = Some(&self.masks);
+                    // A job that failed twice (from both ends) is guided whatever its length.
+                    if self.boost[k] >= 4 {
+                        env.guide_span = 0;
+                    }
+                    env.ribbon_memory = self.ribbon_memory[k];
                     match &self.jobs[k] {
                         Job::Single(c) => {
                             let (from, to) = if self.reverse[k] { (&c.dst, &c.src) } else { (&c.src, &c.dst) };
@@ -409,6 +452,11 @@ impl Negotiation<'_> {
                 }
                 if let Ok(JobRoute::Pair(pr)) = &result {
                     self.uncoupled[k] |= !pr.coupled;
+                    let mem = &mut self.ribbon_memory[k];
+                    mem.1 = mem.1.union(pr.failed_layers);
+                    if pr.coupled {
+                        mem.0 = pr.layer;
+                    }
                 }
                 match result {
                     Ok(r) => {
@@ -523,8 +571,13 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         shapes: vec![None; jobs.len()],
         frozen: vec![false; jobs.len()],
         uncoupled: vec![false; jobs.len()],
+        masks: crate::guide::Masks::new(board),
+        ribbon_memory: vec![(None, LayerSet::EMPTY); jobs.len()],
     };
     report.converged = neg.run((0..jobs.len()).collect(), opts.max_iterations.max(1), opts, &mut report);
+    if report.converged {
+        neg.recouple();
+    }
 
     // Short match-group members detour towards their group's target: first negotiated
     // (detours priced against congestion, so the corridor can reorganise), then greedy,

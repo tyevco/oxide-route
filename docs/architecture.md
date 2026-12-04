@@ -43,6 +43,8 @@ constraints.toml┘     pads, tracks, vias, zones, keepouts    delay detours (op
 | Neck-down regions | `Rules::neckdown`, BGA courtyards | Fine-pitch BGA fields allow narrower widths and clearances. |
 | Keepouts | `Keepout { kind: All / Track / Via }` | Rule areas, NPTH holes (with hole clearance), interior board cutouts (with edge clearance), copper graphics without a net. |
 | Lock states | `FixedState` | Imported locked routing is `UserFixed`; routers only move `Unfixed` copper. |
+| Search guides | `guide::Masks`, `Env::masks` | Coarse cost-to-go fields (fixed copper, outline, congestion history) steer searches around cutouts and congested pin fields. Always on for pair ribbons; for single-ended searches only after a job failed from both ends. |
+| Verified pair ends | `pair::ribbon_on` | A ribbon end counts only once its breakouts are routed. Ends are priced on length, vias, pin-to-pin skew and `max_uncoupled_length`, so pairs can change layer through breakout vias at either end. |
 
 ## Real-board scorecard
 
@@ -58,11 +60,15 @@ scratch (`load --strip-routing --route --optimize`, release build):
 | dial-me-spinner bench_display | 2 | 83/83 | 0/31 | clean | 277 → 96 | 1315 → 943 | 0.7 s |
 | dial-me-spinner base | 4 | 39/39 | 0/15 | clean | 123 → 44 | 665 → 464 | 0.1 s |
 | dial-me-spinner bench_nfc_base | 2 | 13/13 | 0/6 | clean | 121 → 0 | 92 → 54 | < 0.1 s |
-| caliper slider (135 parts) | 4 | 262/262 | 0/82 | clean¹ | 553 → 442 | 3423 → 2781 | 13.6 s |
-| kvm bridge | 6 | 155/158 | 3/34 | 1 clearance¹ | 718 → 225 | 3347 → 2373 | 124 s |
-| kvm bridge-hop | 6 | 150/158 | 8/34 | clean¹ | 1337 → 183 | 9747 → 6724 | 102 s |
+| caliper slider (135 parts) | 4 | 262/262 | 0/82 | clean¹ | 553 → 424 | 3423 → 2713 | 12 s |
+| kvm bridge | 6 | 158/158 | 0/34 | 1 short¹ ² | 718 → 215 | 3347 → 2504 | 112 s |
+| kvm bridge-hop | 6 | 154/158 | 2/34 | clean¹ | 1337 → 193 | 9747 → 7824 | 130 s |
 
 ¹ Plus the original's own intentional edge pads (card-edge fingers, mounting holes).
+² Two pairs whose card-edge fingers sit back to back (one on each side of the board)
+compete for the same breakout-via spot; negotiation does not settle it in 30 passes, and
+the run reports itself as not converged. 10 of the 11 pairs route coupled (8 of 11 on
+bridge-hop), with breakout vias to inner layers at both connectors.
 
 The via counts are not like for like: the originals include GND stitching fields, which
 oxide-route does not generate (only per-class stitching next to signal vias). The bench is
@@ -76,17 +82,25 @@ The long-term KiCad plan (a lossless project parser: `.kicad_pcb`, `.kicad_pro`,
 `.kicad_dru` custom rules, `.kicad_sch`, library tables, in a `router-kicad` crate) is
 tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
 
-1. **Differential pairs cannot change layers.** The coupled ribbon search runs on one layer
-   from breakout to breakout. When a pair must drop through vias (card-edge fingers to an
-   inner layer on the KVM boards), every layer's ribbon fails and the pair routes
-   uncoupled. *Plan:* add a pair-via transition to the ribbon state (two vias at the pair
-   pitch, mirrored legs, optional GND return vias), and allow breakouts on different layers
-   at each end.
-2. **Negotiation on long, dense buses is slow and may not converge.** On the KVM boards
-   (two 1 mm-pitch edge connectors, about 100 mm apart) PathFinder takes 100+ s and leaves
-   3–8 connections, mostly through budget escalation on hard jobs. *Plan:* a coarse global
-   pass (channel assignment on a tile graph, like the BGA MCMF escape) before detailed A*;
-   job-level parallelism with `rayon` on board snapshots; better ordering of hard jobs.
+1. **Differential pairs: mid-route layer changes and pair-vs-pair contention.** Pairs now
+   reach a ribbon on any layer through breakout vias at either end, and end selection is
+   verified, so card-edge and BGA pairs couple on inner layers. Two problems remain:
+   * The ribbon itself still runs on one layer. A pair that must change layer mid-route
+     falls back to uncoupled routing. *Plan:* a pair-via move in the ribbon state (two
+     vias at a spacing that clears both, mirrored legs, optional GND return vias).
+   * Ends are priced without congestion, so that single-ended nets make way for pairs.
+     Two pairs competing for one breakout spot (back-to-back fingers on the KVM bridge)
+     therefore do not negotiate it. *Plan:* price congestion from other pair jobs only.
+   Comparing up to three layers per pair route also roughly doubles routing time on the
+   synthetic BGA board (11 → 21 s). *Plan:* compare layers once per pair and on
+   conflict, if that can be made stable (a first attempt shifted the match-group results).
+2. **Negotiation on long, dense buses is slow and may not converge.** The KVM boards are
+   two 1 mm-pitch edge connectors joined pin for pin; bridge-hop has them 264 mm apart.
+   Guides (above) stop the searches from flooding pin fields, but runs still take
+   2 minutes, and some long single-ended routes (and pair fallbacks) exhaust their
+   budgets. *Plan:* a coarse global pass (channel assignment on the guide grid, like the
+   BGA MCMF escape) whose corridors bound the detailed A*; job-level parallelism with
+   `rayon` on board snapshots; better ordering of hard jobs.
 3. **Fixed 0.2 mm lattice.** Off-lattice pins are reached with doglegs. That works down to
    0.4 mm-pitch QFNs on these boards, but very fine pitch (0.35 mm BGAs, 0.3 mm WLCSP) will
    need pad-aligned or adaptive grids, and eventually gridless detail routing near pins.
@@ -116,3 +130,7 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
 * Pads joined inside a part reported as unconnected → `Board::link_pads`.
 * Class widths always enforced as minimums → `Rules::class_width_is_minimum`.
 * Power nets unable to reach fine-pitch pins → pin-entry neck-down.
+* Pairs whose terminals are on another layer than the ribbon never coupling → breakouts
+  with vias at the DRC pair clearance, verified ribbon ends, guides for the ribbon search.
+* Runs reported as converged with shorts left → the final repair counts every violation
+  of router copper.

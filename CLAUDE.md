@@ -129,6 +129,13 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
 - Vias spanning one dielectric (not through) are microvias and use the microvia fab limits.
 - The two nets of a differential pair only need the pair's `diff_pair_gap` between them
   (`Board::required_clearance`); every other pair of nets needs the class clearance.
+- Pair breakouts keep `Board::required_clearance` of their layer from the partner's copper
+  (a hard rule); a ribbon end counts only once its breakouts are routed, and is priced on
+  geometry (length, vias, pin-to-pin skew, `max_uncoupled_length`), not congestion. Pair
+  copper is pre-chamfered so the optimiser's mitres cannot undo phase matching.
+- Search guides (`router_engine::guide`) use only fixed copper and the outline (cached per
+  run) plus per-pass history; single-ended searches use them only after failing from both
+  ends (they overestimate, so they cost path quality).
 - The router keeps tentative copper in its own soft index and commits `Unfixed` tracks/vias
   at the end; computed geometry is snapped to `RouteOptions::snap` (the design's resolution
   step) so `.ses` output reproduces it exactly. Shove, tuner and optimiser keep every

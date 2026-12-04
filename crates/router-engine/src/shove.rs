@@ -340,10 +340,21 @@ pub(crate) fn make_room(
 /// them aside (the shorter one first). Returns (successful shoves, violations it could not
 /// resolve); one shove often clears several violations.
 pub(crate) fn shove_repair(board: &mut Board, snap: Coord) -> (usize, usize) {
+    use router_core::drc::ViolationKind;
     let report = router_core::drc::check(board);
     let (mut fixed, mut left) = (0, 0);
-    for v in report.violations.iter().filter(|v| v.kind == router_core::drc::ViolationKind::Clearance) {
-        let (ItemRef::Track(a), Some(ItemRef::Track(b))) = (v.a, v.b) else {
+    // Only violations involving the router's own copper count: the design's pre-existing
+    // ones (e.g. card-edge fingers on the edge) are not ours to fix.
+    let ours = |board: &Board, it: ItemRef| {
+        matches!(it, ItemRef::Track(_) | ItemRef::Via(_)) && board.item_fixed(it) == FixedState::Unfixed
+    };
+    let todo: Vec<_> =
+        report.violations.iter().filter(|v| ours(board, v.a) || v.b.is_some_and(|b| ours(board, b))).collect();
+    for v in todo {
+        let pair = (v.a, v.b);
+        let (ViolationKind::Clearance | ViolationKind::Short, ItemRef::Track(a), Some(ItemRef::Track(b))) =
+            (v.kind, pair.0, pair.1)
+        else {
             left += 1;
             continue;
         };

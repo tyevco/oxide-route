@@ -146,14 +146,36 @@ at least half a pitch beyond the outer balls for neck-down to cover the terminal
   a via of a class with `require_stitching_via_radius` when no GND via is in reach.
   Off-lattice pins are reached with two-segment octilinear doglegs; every segment is
   probed with `Board::has_conflict` and the board-edge clearance.
-* **Coupled pairs.** As blueprint B, with three practical refinements: the centre-line
-  state also records which side the P leg is on (legs never swap); ribbon ends are chosen
-  near the terminals' midpoint, preferring balanced breakouts (their difference is skew);
-  breakouts are single-ended searches confined to two lattice steps around their ends, so
-  a congested breakout overlaps and lets PathFinder move the other net instead of
-  wandering. Leg offsets carry one output-grid step of cushion so rounding mitred diagonal
-  vertices to the grid never eats the gap. DRC treats the two nets of a pair as needing
-  only the pair gap (`Board::required_clearance`).
+* **Coupled pairs.** As blueprint B, with practical refinements:
+  * The centre-line state also records which side the P leg is on, so the legs never swap.
+    A route whose ends need the other order (e.g. a U between two connectors with the same
+    pin order) crosses over in the breakouts, on another layer.
+  * Breakouts are single-ended searches, vias allowed, confined to a few lattice steps
+    around their ends. Each keeps `Board::required_clearance` (per layer) from its
+    partner's copper as a hard rule. The pair gap is the coupled spacing, not a clearance.
+    The first breakout of an end can wall off its partner (e.g. by crossing its pad), so
+    a blocked end is retried in the other order.
+  * Ribbon ends are verified. Candidates near the terminals' midpoint are queued at an
+    octile estimate. When the search first takes one, both breakouts are routed for real
+    against a one-step stub of the legs. Infeasible ends are dropped. Feasible ones are
+    priced on geometry: length, vias, the pin-to-pin skew they leave given the escapes'
+    own skew (half of it is each end's to cancel), and 25× any length beyond
+    `max_uncoupled_length`. Congestion is deliberately left out: a pair has priority, and
+    single-ended nets make way for it. Once a node has a verified end, its other headings
+    are re-queued with that node's observed excess, so verification spreads over
+    positions. The breakouts found are reused when the route is finished.
+  * Layers are tried in this order: those both source terminals share (no breakout vias),
+    then inner, then outer (BGA surface escapes leave little room for phase bumps). A
+    route whose breakouts exceed `max_uncoupled_length` or that overlaps other copper is
+    compared with up to two more layers. The ranking is the least excess (in 50 µm
+    steps), then no overlaps, then cost with skew priced in.
+  * A coarse guide (`guide.rs`) gives the ribbon search a cost-to-go around cutouts, key
+    slots and congested pin fields (§F).
+  * Leg offsets carry one output-grid step of cushion, so rounding mitred diagonal
+    vertices to the grid never eats the gap. The joined legs are pre-chamfered like the
+    optimiser would, so mitring after phase matching cannot bring the skew back. DRC
+    treats the two nets of a pair as needing only the pair gap
+    (`Board::required_clearance`).
 * **Phase matching** happens after commit, on the shorter leg, against the *pin-to-pin*
   skew of the two nets (BGA escapes and via barrels included, see §C): octilinear trapezoid
   bumps (`u`, `u + o`, `u`, `u − o` steps) adding `2q(|u+o| − |u|)` each, tallest on the
@@ -168,9 +190,11 @@ before the delay stage of §E
 to 0.00 ps; the DSN fixture's 12 signal connections route and round-trip through `.ses`
 exactly (routes are snapped to the design's 0.1 µm resolution).
 
-Known limits: one breakout (DQS1, 1.40 mm) exceeds the 1.2 mm `max_uncoupled_length` and is
-reported; pairs without a `diff_pair_gap` (USB in the fixture's default class) route
-uncoupled; reference-plane splits are not modelled (planes are whole layers).
+Known limits: on the dense synthetic board some breakouts exceed the 1.2 mm
+`max_uncoupled_length` by a few tenths of a millimetre (reported per pair); pairs without a
+`diff_pair_gap` (USB in the fixture's default class) route uncoupled, as two legs (when
+they come out more than 20 ps apart, the other leg order is tried as well);
+reference-plane splits are not modelled (planes are whole layers).
 
 ## C. Propagation delay
 
@@ -357,3 +381,30 @@ detours take room its tuner used. Next steps: plan bumps for a whole bundle toge
 (nested, ordered from the outside in); choose the DRAM escape side by where each net goes,
 which would remove the DQS1 detour behind lane 1's high target; and prioritise between
 groups.
+
+## F. Search guides (`router-engine/src/guide.rs`)
+
+A lattice A* with a straight-line heuristic spends its budget in pockets behind large
+obstacles: board cutouts, connector key slots, long rows of pads. It also stalls in
+heavily negotiated areas, where PathFinder's history makes each step cost many times
+what the heuristic expects. On the KVM boards (two 1 mm card-edge connectors with a key
+slot beside the fingers), a ribbon search used to cross the 64 mm corridor in a few
+hundred expansions, then flood the area next to the target connector until its budget
+ran out.
+
+A guide is a coarse grid over the board (0.5 mm cells or more, at most 40 000 cells):
+
+* **Mask.** Per (layer, radius), whether a conductor of that radius fits at each cell
+  centre. Only fixed copper and the board outline count, so masks are cached for the
+  whole routing run. Unions over layers serve searches that may change layer.
+* **Scale.** Per layer and cell, 1 + the mean congestion history of the lattice nodes in
+  the cell, refreshed once per negotiation pass.
+* **Field.** Per search, a Dijkstra from the goal cells over mask and scale. Blocked
+  cells cost 8×, not ∞, because a narrow passage can fall between cell centres. Goal
+  cells are seeded with each goal's own finishing estimate, so the heuristic stays
+  informative inside the goal region.
+
+Ribbon searches always use a guide. Single-ended searches use one only after a job has
+failed from both ends: a guide overestimates near blocked cells, which can buy speed at
+the cost of path quality. On the BGA board that cost showed up as a 20 mm detour of one
+USB leg.
