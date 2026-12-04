@@ -56,13 +56,13 @@ scratch (`load --strip-routing --route --optimize`, release build):
 
 | Board | Layers | Connections | Open nets | DRC | Vias (orig → ours) | Track length mm (orig → ours) | Time |
 |---|---|---|---|---|---|---|---|
-| dial-me-spinner main (209 parts) | 4 | 332/332 | 0/120 | clean | 366 → 294 | 2570 → 2127 | 2.5 s |
+| dial-me-spinner main (209 parts) | 4 | 332/332 | 0/120 | clean | 366 → 294 | 2570 → 2127 | 3 s |
 | dial-me-spinner bench_display | 2 | 83/83 | 0/31 | clean | 277 → 96 | 1315 → 943 | 0.7 s |
 | dial-me-spinner base | 4 | 39/39 | 0/15 | clean | 123 → 44 | 665 → 464 | 0.1 s |
 | dial-me-spinner bench_nfc_base | 2 | 13/13 | 0/6 | clean | 121 → 0 | 92 → 54 | < 0.1 s |
-| caliper slider (135 parts) | 4 | 262/262 | 0/82 | clean¹ | 553 → 424 | 3423 → 2713 | 12 s |
+| caliper slider (135 parts) | 4 | 262/262 | 0/82 | clean¹ | 553 → 424 | 3423 → 2713 | 9 s |
 | kvm bridge | 6 | 158/158 | 0/34 | 1 short¹ ² | 718 → 215 | 3347 → 2504 | 112 s |
-| kvm bridge-hop | 6 | 154/158 | 2/34 | clean¹ | 1337 → 193 | 9747 → 7824 | 130 s |
+| kvm bridge-hop | 6 | 154/158 | 4/34 | clean¹ | 1337 → 193 | 9747 → 7824 | 130 s |
 
 ¹ Plus the original's own intentional edge pads (card-edge fingers, mounting holes).
 ² Two pairs whose card-edge fingers sit back to back (one on each side of the board)
