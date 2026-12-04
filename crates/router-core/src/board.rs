@@ -1213,6 +1213,19 @@ impl Board {
         self.conflict_iter(shape, layer, net, kind).next().is_some()
     }
 
+    /// [`Board::has_conflict`], ignoring the items for which `ignore` is `true` (for
+    /// example the track a probe is meant to replace).
+    pub fn has_conflict_except(
+        &self,
+        shape: &Shape,
+        layer: LayerId,
+        net: Option<NetId>,
+        kind: ProbeKind,
+        ignore: impl Fn(ItemRef) -> bool,
+    ) -> bool {
+        self.conflict_iter(shape, layer, net, kind).any(|it| !ignore(it))
+    }
+
     fn conflict_iter<'s>(
         &'s self,
         shape: &'s Shape,

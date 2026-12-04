@@ -168,6 +168,11 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   short of their group's target, never past `target − tolerance/10`; members that set or
   meet a target stay frozen during the delay stage, so targets never move. Candidate delays
   are exact whole-net delays (escapes and via spans), and detour corners are pre-chamfered.
+  Members further short get priority (lower present-overlap price, `tolerance / shortfall`);
+  a member that would overshoot its ceiling takes top priority for its plain route.
+- The tuner fills free room with variable-height (skyline) bumps first, uniform accordions
+  (with shove) only as a fallback; members are tuned largest need first, and a member left
+  short by under half the lowest bump's gain is not bumped (it would overshoot more).
 
 ### Fixtures
 - `tests/fixtures/bga_ddr_fixture.dsn` — hand-written KiCad-style DSN (240-ball BGA + partial

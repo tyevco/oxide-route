@@ -41,7 +41,7 @@ pub struct TuneOptions {
 
 impl Default for TuneOptions {
     fn default() -> Self {
-        TuneOptions { snap: 100, max_amplitude: 1_200_000, groups: None, shove: true }
+        TuneOptions { snap: 100, max_amplitude: 3_000_000, groups: None, shove: true }
     }
 }
 
@@ -101,22 +101,35 @@ impl Unit {
     }
 }
 
-/// Rectangular trombone vertices before chamfering, with their (in, out) directions.
-/// `u`, `o`: integer direction steps (parallel / outward); lengths in steps.
-fn trombone(a: Point, u: Point, o: Point, lead: Coord, n: usize, h: Coord, s: Coord) -> Vec<(Point, Point, Point)> {
-    let mut v = Vec::with_capacity(4 * n);
-    let base = a + u * lead;
-    for k in 0..n as Coord {
-        let b = base + u * (2 * s * k);
-        v.push((b, u, o));
-        v.push((b + o * h, o, u));
-        v.push((b + o * h + u * s, u, -o));
-        v.push((b + u * s, -o, u));
-    }
-    v
+/// One bump of an accordion: its first leg `at` steps along the segment, `h` steps high, on
+/// the side of the outward step `o`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Bump {
+    at: Coord,
+    h: Coord,
+    o: Point,
 }
 
-/// The chamfered accordion polyline from `a` to `b`.
+/// The chamfered polyline from `a` to `b` (direction step `u`) through `bumps`, sorted by
+/// position, each `s` steps wide, every corner cut by `c` steps (45°).
+fn bump_line(a: Point, b: Point, u: Point, bumps: &[Bump], s: Coord, c: Coord) -> Vec<Point> {
+    let mut pts = Vec::with_capacity(8 * bumps.len() + 2);
+    pts.push(a);
+    for bp in bumps {
+        let (base, o) = (a + u * bp.at, bp.o);
+        for (v, din, dout) in
+            [(base, u, o), (base + o * bp.h, o, u), (base + o * bp.h + u * s, u, -o), (base + u * s, -o, u)]
+        {
+            pts.push(v - din * c);
+            pts.push(v + dout * c);
+        }
+    }
+    pts.push(b);
+    pts
+}
+
+/// The chamfered accordion polyline from `a` to `b`: `n` bumps of height `h` on side `o`,
+/// the first `lead` steps from `a`, `2s` apart.
 #[allow(clippy::too_many_arguments)]
 fn accordion(
     a: Point,
@@ -129,13 +142,8 @@ fn accordion(
     s: Coord,
     c: Coord,
 ) -> Vec<Point> {
-    let mut pts = vec![a];
-    for (v, din, dout) in trombone(a, u, o, lead, n, h, s) {
-        pts.push(v - din * c);
-        pts.push(v + dout * c);
-    }
-    pts.push(b);
-    pts
+    let bumps: Vec<Bump> = (0..n as Coord).map(|k| Bump { at: lead + 2 * s * k, h, o }).collect();
+    bump_line(a, b, u, &bumps, s, c)
 }
 
 /// The longest run `[f0, f1]` of steps along `a + u·k`, `0 ≤ k ≤ units`, outside every
@@ -332,6 +340,210 @@ fn guard_holds(board: &Board, guard: &[(NetId, f64)]) -> bool {
     guard.iter().all(|(n, max)| d[n].total_ps() <= *max)
 }
 
+/// Accordion dimensions for one straight track, in direction steps.
+#[derive(Clone, Copy, Debug)]
+struct Comb {
+    /// Leg pitch (centre to centre): `meander_gap_multiplier + 1` widths.
+    s: Coord,
+    /// Lowest and highest bump.
+    h_min: Coord,
+    h_max: Coord,
+    /// Self-coupling gap to the net's own copper.
+    gap: Coord,
+    /// Length lost to the four chamfers of one bump.
+    corner: f64,
+}
+
+impl Comb {
+    fn gain(&self, h: Coord) -> f64 {
+        2.0 * h as f64 - self.corner
+    }
+}
+
+/// The straight run a skyline accordion replaces: from `a` to `b` on `layer`, a footprint
+/// `width` wide (one track, or both legs of a pair around its centre-line), owned by `nets`
+/// and drawn by the tracks `skip`.
+struct Run<'a> {
+    a: Point,
+    b: Point,
+    layer: LayerId,
+    width: Coord,
+    nets: &'a [NetId],
+    skip: &'a [TrackId],
+}
+
+/// Variable-height meanders for a straight run, `need_steps` long (direction steps),
+/// inside the free span `[f0, f1]` of the run.
+///
+/// The free height beside the run is measured on both sides at fine steps along it (the
+/// highest leg that clears other nets' copper, keeps the self-coupling gap to the run's own
+/// copper and stays out of neck-down courtyards). A dynamic programme then places the bumps
+/// of greatest total gain wherever the room is, each as high as its whole width allows, so
+/// a bump can rise inside a neighbour's bump or between its legs where a uniform accordion
+/// finds nothing. The fewest, tallest bumps that cover the need are kept and levelled to a
+/// common cap so the gain lands on the need. `finish` turns bumps into copper and checks
+/// it exactly (`None` if it does not clear). Returns its result and the bump count.
+#[allow(clippy::too_many_arguments)]
+fn skyline<T>(
+    board: &Board,
+    cx: &Ctx<'_>,
+    run: &Run<'_>,
+    span: (Coord, Coord),
+    comb: Comb,
+    lead: Coord,
+    need_steps: f64,
+    finish: impl Fn(&[Bump], Coord) -> Option<T>,
+) -> Option<(T, usize)> {
+    let (a, b, w, layer) = (run.a, run.b, run.width, run.layer);
+    let (u, o) = frame(a, b, true)?;
+    let diag = u.x != 0 && u.y != 0;
+    let unit_len = if diag { std::f64::consts::SQRT_2 } else { 1.0 };
+    // Columns: a leg at `lo + i·q`; a bump spans `cols` columns, legs `s` apart.
+    let q = cx.up(comb.s / 4).max(cx.snap);
+    let cols = (comb.s + q - 1) / q;
+    let s = cols * q;
+    let lo = span.0 + lead;
+    let hi = span.1 - lead;
+    if hi - lo < s {
+        return None;
+    }
+    let n = ((hi - lo) / q + 1) as usize;
+    let edge = board.rules.edge_clearance + w / 2;
+    let own = |it: ItemRef| match it {
+        ItemRef::Track(t) if run.skip.contains(&t) => true,
+        _ => board.item_net(it).is_some_and(|net| run.nets.contains(&net)),
+    };
+    let leg_clear = |base: Point, top: Point| -> bool {
+        let mid = Point::new((base.x + top.x) / 2, (base.y + top.y) / 2);
+        if !crate::grid::edge_ok(board, top, edge) || board.in_neckdown_region(top) || board.in_neckdown_region(mid) {
+            return false;
+        }
+        let shape = Shape::track(base, top, w);
+        if board.has_conflict_except(&shape, layer, Some(run.nets[0]), ProbeKind::Track, own) {
+            return false;
+        }
+        board.query_rect(layer, shape.bbox().inflate(comb.gap + w)).all(|it| match it {
+            ItemRef::Track(t) if !run.skip.contains(&t) && run.nets.contains(&board.track(t).net) => {
+                shape.clearance_ok(&board.track(t).shape(), comb.gap)
+            }
+            _ => true,
+        })
+    };
+    // Free height per side and column (0: not even the lowest bump fits).
+    let quant = cx.up((10_000.0 / unit_len) as Coord);
+    let height = |k: Coord, o: Point| -> Coord {
+        let base = a + u * k;
+        let ok = |h: Coord| leg_clear(base, base + o * h);
+        if ok(comb.h_max) {
+            return comb.h_max;
+        }
+        if !ok(comb.h_min) {
+            return 0;
+        }
+        let (mut good, mut bad) = (comb.h_min, comb.h_max);
+        while bad - good > quant {
+            let mid = cx.down((good + bad) / 2);
+            if mid <= good {
+                break;
+            }
+            if ok(mid) {
+                good = mid;
+            } else {
+                bad = mid;
+            }
+        }
+        good
+    };
+    let sides = [o, -o];
+    let free: Vec<Vec<Coord>> =
+        sides.iter().map(|&side| (0..n).map(|i| height(lo + i as Coord * q, side)).collect()).collect();
+    // Highest bump with its first leg at column i: the lowest free height under its top.
+    let cols = cols as usize;
+    let top: Vec<Vec<Coord>> = free
+        .iter()
+        .map(|f| {
+            (0..n).map(|i| if i + cols < n { f[i..=i + cols].iter().copied().min().unwrap_or(0) } else { 0 }).collect()
+        })
+        .collect();
+    // best[i]: greatest gain from bumps starting at column i or later; consecutive bumps
+    // keep a straight run of at least `s` between them.
+    let mut best = vec![0.0f64; n + 2 * cols + 1];
+    let mut pick: Vec<Option<usize>> = vec![None; n];
+    for i in (0..n).rev() {
+        best[i] = best[i + 1];
+        for (side, heights) in top.iter().enumerate() {
+            let h = heights[i];
+            if h >= comb.h_min {
+                let g = comb.gain(h) + best[i + 2 * cols];
+                if g > best[i] {
+                    best[i] = g;
+                    pick[i] = Some(side);
+                }
+            }
+        }
+    }
+    let mut room: Vec<Bump> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        match pick[i] {
+            Some(side) => {
+                room.push(Bump { at: lo + i as Coord * q, h: top[side][i], o: sides[side] });
+                i += 2 * cols;
+            }
+            None => i += 1,
+        }
+    }
+    let centre = (lo + hi - s) / 2;
+    loop {
+        if room.is_empty() {
+            return None;
+        }
+        // The fewest tallest bumps (nearest the middle on ties) that cover the need ...
+        let mut order: Vec<usize> = (0..room.len()).collect();
+        order.sort_by_key(|&k| (std::cmp::Reverse(room[k].h), (room[k].at - centre).abs(), k));
+        let (mut m, mut total) = (0, 0.0);
+        while m < order.len() && total < need_steps {
+            total += comb.gain(room[order[m]].h);
+            m += 1;
+        }
+        let chosen = &order[..m];
+        // ... levelled: the lowest common cap whose gain still covers it.
+        let gain_at = |cap: Coord| chosen.iter().map(|&k| comb.gain(room[k].h.min(cap))).sum::<f64>();
+        let tallest = chosen.iter().map(|&k| room[k].h).max().unwrap_or(comb.h_min);
+        let cap = if gain_at(tallest) <= need_steps {
+            tallest
+        } else {
+            let (mut lo_c, mut hi_c) = (comb.h_min, tallest);
+            if gain_at(lo_c) >= need_steps {
+                hi_c = lo_c;
+            }
+            while hi_c - lo_c > cx.snap {
+                let mid = cx.up((lo_c + hi_c) / 2);
+                if mid >= hi_c {
+                    break;
+                }
+                if gain_at(mid) >= need_steps {
+                    hi_c = mid;
+                } else {
+                    lo_c = mid;
+                }
+            }
+            hi_c
+        };
+        let mut bumps: Vec<Bump> = chosen.iter().map(|&k| Bump { h: room[k].h.min(cap), ..room[k] }).collect();
+        bumps.sort_by_key(|bp| bp.at);
+        if let Some(done) = finish(&bumps, s) {
+            return Some((done, bumps.len()));
+        }
+        // Sampling missed something: drop the bumps that fail on their own and retry.
+        let before = room.len();
+        room.retain(|bp| finish(&[Bump { h: bp.h.min(cap), ..*bp }], s).is_some());
+        if room.len() == before {
+            return None;
+        }
+    }
+}
+
 /// Lengthens a single-ended net by about `need_ps`. Returns (ps added, cycles).
 fn tune_single(board: &mut Board, cx: &Ctx<'_>, net: NetId, mut need_ps: f64, guard: &[(NetId, f64)]) -> (f64, usize) {
     let (mut added, mut cycles) = (0.0, 0);
@@ -361,6 +573,7 @@ fn tune_single(board: &mut Board, cx: &Ctx<'_>, net: NetId, mut need_ps: f64, gu
         let ps_per_nm = board.stackup().layer(t.layer).ps_per_mm() / MM as f64;
         let w = t.width;
         let (a, b) = (t.seg.a, t.seg.b);
+        let Some((u0, _)) = frame(a, b, true) else { continue };
         let diag = (b - a).x != 0 && (b - a).y != 0;
         let unit_len = if diag { std::f64::consts::SQRT_2 } else { 1.0 };
         // Geometry in direction steps.
@@ -387,8 +600,23 @@ fn tune_single(board: &mut Board, cx: &Ctx<'_>, net: NetId, mut need_ps: f64, gu
             cap = cx.down(cap * 3 / 5);
         }
         let gap = cx.up((cx.gap_mult * w as f64) as Coord);
-        let mut placed = None;
+        // Variable-height bumps wherever there is room first; a uniform accordion (which may
+        // shove neighbours aside) when there is none.
+        let comb = Comb { s, h_min, h_max, gap, corner };
+        // The lowest bump would overshoot by more than it leaves short: stop here.
+        if need_steps < comb.gain(h_min) / 2.0 {
+            continue;
+        }
+        let skyline_lead = cx.up((((cx.gap_mult + 1.0) * w as f64) / unit_len).ceil() as Coord).max(lead);
+        let run = Run { a, b, layer: t.layer, width: w, nets: &[net], skip: &[tid] };
+        let mut placed = skyline(board, cx, &run, (f0, f1), comb, skyline_lead, need_steps, |bumps, s| {
+            let pts = bump_line(a, b, u0, bumps, s, c);
+            poly_clear(board, net, t.layer, w, &pts, &[tid], gap, &[net], &[a, b]).then_some(pts)
+        });
         'search: for &cap in &caps {
+            if placed.is_some() {
+                break;
+            }
             let n = (1..=n_max).find(|&n| h_for(n) <= cap).unwrap_or(n_max);
             let h = cx.up(h_for(n).max(h_min)).min(cap);
             // Where along the free span: centred first (segment ends tend to be crowded by
@@ -585,12 +813,47 @@ fn tune_pair(board: &mut Board, cx: &Ctx<'_>, p: NetId, n: NetId, mut need_ps: f
         let gap = cx.up((cx.gap_mult * w as f64) as Coord);
         let anchors = [pt.seg.a, pt.seg.b, na, nb];
         let skip = [pid, nid];
-        let mut placed = None;
+        let base_len = (pt.seg.b - pt.seg.a).length();
+        let dp = kp as f64 * unit_len;
+        let dn = (k_steps - kp) as f64 * unit_len;
+        // Both legs of a bump offset from its centre-line; `None` unless they clear and the
+        // gain stays within `over` of the need.
+        let legs = |centre: &[Point], over: f64| -> Option<(Vec<Point>, Vec<Point>)> {
+            let mut lp = offset_exact(centre, -n_side, dp, cx.snap)?;
+            let mut ln = offset_exact(centre, n_side, dn, cx.snap)?;
+            let (lp_len, ln_len) = (lp.len(), ln.len());
+            lp[0] = pt.seg.a;
+            lp[lp_len - 1] = pt.seg.b;
+            ln[0] = na;
+            ln[ln_len - 1] = nb;
+            if (poly_len(&lp) - base_len) * ps_per_nm > need_ps + over {
+                return None;
+            }
+            (poly_clear(board, p, pt.layer, w, &lp, &skip, gap, &[p, n], &anchors)
+                && poly_clear(board, n, pt.layer, nt.width, &ln, &skip, gap, &[p, n], &anchors))
+            .then_some((lp, ln))
+        };
+        // Variable-height bumps on the centre-line first (the probe covers both legs).
+        let comb = Comb { s, h_min, h_max, gap, corner };
+        let run = Run {
+            a: ca,
+            b: cb,
+            layer: pt.layer,
+            width: 2 * dp.max(dn).ceil() as Coord + w.max(nt.width),
+            nets: &[p, n],
+            skip: &skip,
+        };
+        let mut placed = skyline(board, cx, &run, (f0, f1), comb, lead.max(s), need_steps, |bumps, s| {
+            legs(&bump_line(ca, cb, u0, bumps, s, c), 0.5 * tol)
+        })
+        .map(|((lp, ln), k)| (lp, ln, k));
         // An accordion's step is coarse (minimum height, grid rounding): first only one that
         // lands within target + tolerance / 2 (as shoves for meanders), else one within
         // target + tolerance (still matched).
-        let base_len = (pt.seg.b - pt.seg.a).length();
         'tier: for over in [0.5 * tol, tol] {
+            if placed.is_some() {
+                break;
+            }
             for &cap in &caps {
                 let k = (1..=n_max).find(|&k| h_for(k) <= cap).unwrap_or(n_max);
                 let h = cx.up(h_for(k).max(h_min)).min(cap);
@@ -602,24 +865,7 @@ fn tune_pair(board: &mut Board, cx: &Ctx<'_>, p: NetId, n: NetId, mut need_ps: f
                     let Some((u, o)) = frame(ca, cb, left) else { continue };
                     for &at in &leads {
                         let centre = accordion(ca, cb, u, o, at, k, h, s, c);
-                        let dp = kp as f64 * unit_len;
-                        let dn = (k_steps - kp) as f64 * unit_len;
-                        let (Some(mut lp), Some(mut ln)) =
-                            (offset_exact(&centre, -n_side, dp, cx.snap), offset_exact(&centre, n_side, dn, cx.snap))
-                        else {
-                            continue;
-                        };
-                        let (lp_len, ln_len) = (lp.len(), ln.len());
-                        lp[0] = pt.seg.a;
-                        lp[lp_len - 1] = pt.seg.b;
-                        ln[0] = na;
-                        ln[ln_len - 1] = nb;
-                        if (poly_len(&lp) - base_len) * ps_per_nm > need_ps + over {
-                            continue;
-                        }
-                        if poly_clear(board, p, pt.layer, w, &lp, &skip, gap, &[p, n], &anchors)
-                            && poly_clear(board, n, pt.layer, nt.width, &ln, &skip, gap, &[p, n], &anchors)
-                        {
+                        if let Some((lp, ln)) = legs(&centre, over) {
                             placed = Some((lp, ln, k));
                             break 'tier;
                         }
@@ -684,7 +930,13 @@ pub fn tune_match_groups(board: &mut Board, opts: &TuneOptions) -> TuneReport {
         let mut cycles = vec![0usize; units.len()];
         for _pass in 0..3 {
             let mut progressed = false;
-            for (k, &u) in units.iter().enumerate() {
+            // Largest need first: the members furthest from the target claim the free room
+            // beside them before members already near it (which fit in small bumps) take it.
+            let needs: Vec<f64> = units.iter().map(|&u| target - delay_of(board, u)).collect();
+            let mut order: Vec<usize> = (0..units.len()).collect();
+            order.sort_by(|&x, &y| needs[y].total_cmp(&needs[x]).then(x.cmp(&y)));
+            for k in order {
+                let u = units[k];
                 let need = target - delay_of(board, u);
                 if need <= 0.02 {
                     continue;

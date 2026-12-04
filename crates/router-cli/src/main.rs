@@ -199,7 +199,7 @@ struct RouteArgs {
     #[arg(long, value_delimiter = ',')]
     tune_groups: Vec<String>,
     /// Largest meander amplitude in mm.
-    #[arg(long, default_value_t = 1.2)]
+    #[arg(long, default_value_t = 3.0)]
     max_meander_mm: f64,
     /// Never shove other nets' tracks to make room for meanders.
     #[arg(long)]

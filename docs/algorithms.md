@@ -285,11 +285,29 @@ segments:
   cycles is `h = (need/n + 4c(2 − √2)) / 2`.
 * **Search.** Segments are tried longest free run first, where the free run is the part
   outside every neck-down courtyard (BGA fields are never meandered; necked-down tracks
-  are skipped). Amplitude caps go from `max_amplitude` (1.2 mm) down by 3/5; under each
-  cap the fewest cycles that fit are used, so lower amplitude trades for more cycles at
-  the same gain. Positions: centred in the free run first, then hugging either end; both
-  sides. Bumps as low as `2c` are allowed, so small residuals are trimmed instead of
-  overshot.
+  are skipped).
+* **Skyline bumps.** On each segment the free height is measured on both sides every
+  `s/4` along the run: the highest leg of the member's width that clears other nets'
+  copper, keeps the self-coupling gap to the net's own copper and stays out of neck-down
+  courtyards and the edge clearance (binary search on the height, up to `max_amplitude`,
+  3 mm by default). A bump whose legs stand at columns `i` and `i + s` can be as high as
+  the lowest free height between them. A dynamic programme over the columns picks the
+  bumps of greatest total gain, on either side, with a straight run of at least `s`
+  between consecutive bumps. So a bump can rise into a neighbour's bump or between its
+  legs, where a uniform accordion finds nothing. The fewest, tallest bumps covering the
+  need are kept (ties: nearest the middle of the run) and levelled to the lowest common
+  cap whose gain still covers the need, so the result lands on the target. The exact
+  polyline is clearance-checked; a bump that fails on its own (a narrow obstacle between
+  samples) is dropped and the rest re-selected.
+* **Uniform fallback.** When the skyline places nothing, the earlier accordion search
+  runs: amplitude caps from `max_amplitude` down by 3/5, under each cap the fewest cycles
+  that fit; centred in the free run first, then hugging either end; both sides. This is
+  the path that can shove neighbours (below). Bumps as low as `2c` are allowed so small
+  residuals are trimmed, but a member whose remaining need is under half the lowest bump's
+  gain is left as it is (the bump would overshoot by more than it leaves short).
+* **Order.** Each pass tunes the members largest need first, so the members furthest
+  from the target claim the room beside them before members already near it (which fit
+  in small bumps) take it.
 * **Shove for room.** If only other nets' unfixed tracks block a meander, they are shoved
   aside; the shove is kept only if the meander then fits and every other group member stays
   at most `target + tolerance/2` (shoved tracks get longer). Members matched earlier
@@ -302,6 +320,9 @@ segments:
   integers (exact, since an accordion only turns by 45°). The legs therefore stay
   octilinear, on the grid and never closer than the pair gap. Each cycle turns left and
   right equally, so both legs gain the same delay and the pair's own skew is unchanged.
+  Pairs use the skyline too: the probe is the centre-line leg with the footprint of both
+  legs, the pair's two nets count as its own copper, and the levelled bumps are offset to
+  both legs before the exact check.
 
 ### Post-route optimisation (`router-engine/src/optimize.rs`)
 
@@ -405,13 +426,31 @@ full board ends at 122 ps outside tolerance in total, down from 339: byte lane 1
 within tolerance (2.6 ps spread), byte lane 0 is at 43 ps and address / command at 78 ps,
 in 14 s.
 
-**Limits.** Not every group ends within tolerance on the dense board. The members left
-over (DQ6, A10, A4) sit mid-bundle: free space is in reach, but only across their own
-group's other members on every layer, so no conflict-free detour exists and the negotiated
-stage prices crossing them too high. Next steps: order a bundle's tracks so the members
-needing the most length run on its outside, next to the free space (track ordering);
-plan bumps for a whole bundle together (nested, from the outside in); give pair jobs delay
-goals; and prioritise between groups.
+**Priority by need.** The members left over after that (DQ6, A10, A4) sat mid-bundle
+beside members of their own groups that needed far less length (DQ4 beside DQ6, A0 and
+BA1 around A10). Those neighbours had taken the free room with their own detours, so the
+room the needy members could reach was gone. Now a member's searches in the negotiated
+stage pay `pf_scale = clamp(tolerance / shortfall, 0.1, 1)` of the present-overlap price:
+the member furthest from its target crosses a neighbour cheaply, and the neighbour, which
+pays full price for crossing it, moves or shrinks its own detour. A member whose every
+candidate (plain route included) would overshoot its ceiling, because it was pushed
+around, re-routes its plain route at top priority instead. An overshoot would raise the
+whole group's target (on the DSN fixture it raised lane 0 from 152 to 166 ps, and every
+other member followed).
+
+With both changes and the skyline tuner (§D), the full board ends at **11 ps outside
+tolerance** in total (from 122): byte lane 1 at 2.6 ps spread and address / command at
+8.8 ps spread are within tolerance, and byte lane 0 is within except for its DQS0 pair
+(16 ps short). The cost is 33 more vias (161 → 194; detours change layer to reach free
+room) and routing takes 16.6 s instead of 14.5 s.
+
+**Limits.** DQS0 is a pair, and pairs get no delay goals while routing. Its phase bumps
+(each at most 3 widths high, so about seven of them) cover most of its coupled run, which
+leaves no straight coupled section long enough for the tuner's pair accordion. Next steps:
+give pair jobs delay goals (a ribbon detour) and plan phase compensation more compactly.
+The detours themselves are long single loops where a designer would use serpentines.
+Planning a whole bundle's bumps together (nested, from the outside in) would use less
+room.
 
 The tuner's pair accordions first only accept a size that lands within target +
 tolerance/2 (the same guard as shoves made for meanders), then one within target +

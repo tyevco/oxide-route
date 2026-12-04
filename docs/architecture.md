@@ -94,12 +94,12 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
      Two pairs competing for one breakout spot (back-to-back fingers on the KVM bridge)
      only settle through layer choice. *Plan:* price congestion from other pair jobs only.
    * Delay detours during routing only lengthen single-ended match-group members; a pair
-     that ends up the short member of its group is lengthened by the tuner afterwards.
-     *Plan:* give pair jobs delay goals too.
-   * Length matching on dense boards: a member that needs a lot of length but runs
-     mid-bundle cannot reach free space without crossing its own group (synthetic board:
-     DQ6, A10). *Plan:* track ordering inside a bundle (members needing most length on the
-     outside), then nested bump planning per bundle.
+     that ends up the short member of its group is lengthened by the tuner afterwards,
+     which needs a straight coupled section. On the synthetic board, DQS0's phase bumps
+     cover most of its run, so it stays 16 ps short, the only member there outside
+     tolerance. *Plan:* give pair jobs delay goals too, and compact phase compensation.
+   * Delay detours are single long loops (often with a layer change) where a designer
+     would use serpentines, and cost vias. *Plan:* nested bump planning per bundle.
    Comparing up to three layers per pair route also makes routing slower on the synthetic
    BGA board (11 → 19 s). *Plan:* compare layers once per pair and on conflict, if that
    can be made stable (a first attempt shifted the match-group results).
@@ -137,6 +137,9 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
 * Whole-layer planes only, plane nets never routed → zones as first-class copper areas.
 * DSN-only input → native KiCad 8/9/10 reader and routed-board writer.
 * Pads joined inside a part reported as unconnected → `Board::link_pads`.
+* Members trapped mid-bundle on dense boards (synthetic DQ6, A10, A4) → priority by
+  shortfall in the negotiated delay stage, plus skyline (pocket-filling) meanders in the
+  tuner; synthetic board 122 → 11 ps outside tolerance.
 * Class widths always enforced as minimums → `Rules::class_width_is_minimum`.
 * Power nets unable to reach fine-pitch pins → pin-entry neck-down.
 * Pairs whose terminals are on another layer than the ribbon never coupling → breakouts

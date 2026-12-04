@@ -12,7 +12,7 @@
     "groups": [
       {
         "name": "DDR_BYTE_LANE_0",
-        "spread_ps": 43.096647534621,
+        "spread_ps": 16.37414582700015,
         "within": false
       },
       {
@@ -22,16 +22,16 @@
       },
       {
         "name": "DDR_ADDR_CMD",
-        "spread_ps": 77.82973515183028,
-        "within": false
+        "spread_ps": 8.821249614020445,
+        "within": true
       }
     ],
-    "outside_ps": 122.15295859672842,
-    "vias": 161,
-    "length_mm": 2530.715925539993,
+    "outside_ps": 11.210148744204758,
+    "vias": 194,
+    "length_mm": 2542.20386745939,
     "converged": true,
-    "route_s": 15.599478712,
-    "total_s": 15.744813754,
+    "route_s": 26.364377326,
+    "total_s": 26.446003628,
     "error": null
   },
   {
@@ -43,20 +43,20 @@
     "router_drc": 0,
     "pairs_coupled": 1,
     "pairs": 1,
-    "worst_skew_ps": 0.0006656799729034546,
+    "worst_skew_ps": 0.0003333427895668706,
     "groups": [
       {
         "name": "DDR_BYTE_LANE_0",
-        "spread_ps": 5.170361287745095,
+        "spread_ps": 0.7172709621212334,
         "within": true
       }
     ],
     "outside_ps": 0.0,
-    "vias": 15,
-    "length_mm": 163.89902350002143,
+    "vias": 14,
+    "length_mm": 162.79613480108813,
     "converged": true,
-    "route_s": 0.560359158,
-    "total_s": 0.573920614,
+    "route_s": 0.939981164,
+    "total_s": 0.954627364,
     "error": null
   },
   {
@@ -72,16 +72,16 @@
     "groups": [
       {
         "name": "DDR_BYTE_LANE_0",
-        "spread_ps": 0.2569984153690825,
+        "spread_ps": 2.3418530759078067,
         "within": true
       }
     ],
     "outside_ps": 0.0,
-    "vias": 29,
-    "length_mm": 252.70906892449662,
+    "vias": 26,
+    "length_mm": 257.72483001974797,
     "converged": true,
-    "route_s": 1.301647763,
-    "total_s": 1.305223683,
+    "route_s": 2.469153954,
+    "total_s": 2.473944729,
     "error": null
   },
   {
@@ -99,8 +99,8 @@
     "vias": 3,
     "length_mm": 18.022539674441617,
     "converged": true,
-    "route_s": 0.000843377,
-    "total_s": 0.001397962,
+    "route_s": 0.00054378,
+    "total_s": 0.000878972,
     "error": null
   },
   {
@@ -118,8 +118,8 @@
     "vias": 44,
     "length_mm": 463.5087812403578,
     "converged": true,
-    "route_s": 0.110198468,
-    "total_s": 0.121087553,
+    "route_s": 0.097708162,
+    "total_s": 0.106318121,
     "error": null
   },
   {
@@ -137,8 +137,8 @@
     "vias": 96,
     "length_mm": 943.2767825043812,
     "converged": true,
-    "route_s": 0.70723981,
-    "total_s": 0.718988727,
+    "route_s": 0.777609302,
+    "total_s": 0.78978809,
     "error": null
   },
   {
@@ -156,8 +156,8 @@
     "vias": 0,
     "length_mm": 53.64904723680626,
     "converged": true,
-    "route_s": 0.002699615,
-    "total_s": 0.006808437,
+    "route_s": 0.004472823,
+    "total_s": 0.01134267,
     "error": null
   },
   {
@@ -175,8 +175,8 @@
     "vias": 0,
     "length_mm": 0.0,
     "converged": true,
-    "route_s": 0.000050591,
-    "total_s": 0.006738085,
+    "route_s": 0.00006281,
+    "total_s": 0.010497108,
     "error": null
   },
   {
@@ -194,8 +194,8 @@
     "vias": 294,
     "length_mm": 2126.5715624008963,
     "converged": true,
-    "route_s": 2.700284445,
-    "total_s": 2.75463352,
+    "route_s": 2.559665168,
+    "total_s": 2.645349246,
     "error": null
   },
   {
@@ -213,8 +213,8 @@
     "vias": 0,
     "length_mm": 0.0,
     "converged": true,
-    "route_s": 0.000027227,
-    "total_s": 0.001207794,
+    "route_s": 0.000034014,
+    "total_s": 0.000831292,
     "error": null
   },
   {
@@ -232,8 +232,8 @@
     "vias": 424,
     "length_mm": 2712.5663912643927,
     "converged": true,
-    "route_s": 9.184919028,
-    "total_s": 9.233577453,
+    "route_s": 10.375921122,
+    "total_s": 10.432231736,
     "error": null
   },
   {
@@ -249,10 +249,10 @@
     "groups": [],
     "outside_ps": 0.0,
     "vias": 211,
-    "length_mm": 2552.955613099563,
+    "length_mm": 2553.2922667552207,
     "converged": true,
-    "route_s": 66.036721777,
-    "total_s": 66.052951591,
+    "route_s": 66.166132769,
+    "total_s": 66.18399866,
     "error": null
   },
   {
@@ -268,10 +268,10 @@
     "groups": [],
     "outside_ps": 0.0,
     "vias": 206,
-    "length_mm": 9019.645409924522,
+    "length_mm": 9019.643062456207,
     "converged": true,
-    "route_s": 111.199842204,
-    "total_s": 111.220061711,
+    "route_s": 111.063241843,
+    "total_s": 111.090035831,
     "error": null
   }
 ]

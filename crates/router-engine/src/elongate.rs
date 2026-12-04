@@ -43,6 +43,10 @@ use crate::astar::{Env, Path, merge, route_with_cost};
 use crate::grid::{DIRS, dir_of};
 use crate::pathfinder::{Job, JobRoute, Negotiation, register, split_by_zone};
 
+/// Lowest present-overlap scale a short member's searches get (the member furthest from
+/// its target, relative to the group tolerance).
+const MIN_DELAY_PRIORITY: f64 = 0.1;
+
 /// A detour that was taken.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DetourReport {
@@ -232,6 +236,9 @@ pub(crate) struct Plan {
     short0: f64,
     gap: Coord,
     r0: f64,
+    /// Scale of the present-overlap price for this member's searches: members further
+    /// short of their target pay less, so neighbours that need less length yield the room.
+    pf_scale: f64,
 }
 
 /// A detour shape: bumps of height `h` inset `inset_mm` from both ends of the baseline, on
@@ -320,6 +327,7 @@ fn plan(neg: &Negotiation<'_>, k: usize, sf: &Shortfall) -> Option<Plan> {
         short0: sf.short_ps,
         gap,
         r0: (gap + 2 * w + pitch) as f64,
+        pf_scale: (tol / sf.short_ps).clamp(MIN_DELAY_PRIORITY, 1.0),
     })
 }
 
@@ -460,6 +468,7 @@ pub(crate) fn route_goal(
     let mut cands: Vec<Candidate> = Vec::new();
     let mut tn = neg.tune;
     tn.budget = neg.tune.budget.saturating_mul(boost);
+    tn.pf_scale = plan.pf_scale;
     let env = Env::new(neg.board, &neg.grid, &neg.soft, &neg.cong, tn);
     let plain = route_with_cost(&env, plan.net, &plan.src, &plan.dst)
         .or_else(|| route_with_cost(&env, plan.net, &plan.dst, &plan.src));
@@ -476,7 +485,22 @@ pub(crate) fn route_goal(
             cands.extend(shapes.par_iter().filter_map(|&s| try_shape(neg, plan, s, false, 2)).collect::<Vec<_>>());
         }
     }
-    let best = cands.into_iter().min_by(|a, b| score(a).total_cmp(&score(b)))?;
+    let mut best = cands.into_iter().min_by(|a, b| score(a).total_cmp(&score(b)))?;
+    if best.full > plan.hi && plan.pf_scale > MIN_DELAY_PRIORITY {
+        // Every candidate overshoots: members with priority pushed this one around. An
+        // overshoot would raise the whole group's target, which is worse than any one
+        // shortfall, so its plain route takes top priority instead.
+        tn.pf_scale = MIN_DELAY_PRIORITY;
+        let env = Env::new(neg.board, &neg.grid, &neg.soft, &neg.cong, tn);
+        let plain = route_with_cost(&env, plan.net, &plan.src, &plan.dst)
+            .or_else(|| route_with_cost(&env, plan.net, &plan.dst, &plan.src));
+        if let Some((path, cost)) = plain {
+            let full = plan.offset + plan.copper.delay_with(neg.board, &path);
+            if full < best.full {
+                best = Candidate { path, full, cost, shape: None };
+            }
+        }
+    }
     Some((best.path, best.shape))
 }
 
@@ -592,6 +616,7 @@ fn detour(neg: &Negotiation<'_>, plan: &Plan, wps: &[Point], strict: bool) -> Op
         // Legs are local: a small search budget makes hopeless candidates fail fast.
         let mut tn = neg.tune;
         tn.budget = (neg.tune.budget / 16).max(1);
+        tn.pf_scale = plan.pf_scale;
         let mut env = Env::new(board, &neg.grid, &neg.soft, &neg.cong, tn);
         if i > 0 {
             env.avoid = avoid_list(&legs, wps[i - 1], plan.r0);

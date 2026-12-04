@@ -104,11 +104,12 @@ fn tuner_shoves_neighbours_to_make_room() {
     tp(&mut b, "R1", mm(2.0, 3.0), r);
     tp(&mut b, "R2", mm(28.0, 3.0), r);
     poly(&mut b, r, &[mm(2.0, 3.0), mm(2.0, 2.0), mm(28.0, 2.0), mm(28.0, 3.0)]);
-    // Below T: a keepout. Above T: two nested U-shaped nets 0.45 mm apart.
+    // Below T: a keepout too close for even the lowest bump. Above T: two nested U-shaped
+    // nets 0.45 mm apart.
     let layers = b.stackup().all();
     b.add_keepout(Keepout {
         name: None,
-        shape: Shape::rect(Rect::new(mm(0.5, 8.5), mm(29.5, 9.6))),
+        shape: Shape::rect(Rect::new(mm(0.5, 8.5), mm(29.5, 9.75))),
         layers,
         kind: KeepoutKind::All,
     })
@@ -155,4 +156,66 @@ fn tuner_shoves_neighbours_to_make_room() {
     for w in xs.windows(2) {
         assert!(w[1] - w[0] >= 4 * 150 * UM, "leg pitch {}", w[1] - w[0]);
     }
+}
+
+#[test]
+fn tuner_nests_a_bump_inside_a_neighbours_bump() {
+    use router_core::board::{Keepout, KeepoutKind, MatchGroup};
+    use router_engine::{TuneOptions, net_delay, tune_match_groups};
+    let mut b = board();
+    let (t, r, n) = (b.add_net("T", None).unwrap(), b.add_net("R", None).unwrap(), b.add_net("N", None).unwrap());
+    // T: a straight 26 mm run; R: 4 mm longer (the reference).
+    tp(&mut b, "T1", mm(2.0, 10.0), t);
+    tp(&mut b, "T2", mm(28.0, 10.0), t);
+    poly(&mut b, t, &[mm(2.0, 10.0), mm(28.0, 10.0)]);
+    tp(&mut b, "R1", mm(2.0, 3.0), r);
+    tp(&mut b, "R2", mm(28.0, 3.0), r);
+    poly(&mut b, r, &[mm(2.0, 3.0), mm(2.0, 1.0), mm(28.0, 1.0), mm(28.0, 3.0)]);
+    // No room below T; above it, N runs 0.5 mm away except for one tall bump of its own,
+    // whose 2 mm opening faces T, well away from the middle of T's run.
+    let layers = b.stackup().all();
+    b.add_keepout(Keepout {
+        name: None,
+        shape: Shape::rect(Rect::new(mm(0.5, 8.5), mm(29.5, 9.75))),
+        layers,
+        kind: KeepoutKind::All,
+    })
+    .unwrap();
+    tp(&mut b, "N1", mm(3.0, 16.0), n);
+    tp(&mut b, "N2", mm(27.0, 16.0), n);
+    let n_path = [
+        mm(3.0, 16.0),
+        mm(3.0, 10.5),
+        mm(8.0, 10.5),
+        mm(8.0, 14.5),
+        mm(10.0, 14.5),
+        mm(10.0, 10.5),
+        mm(27.0, 10.5),
+        mm(27.0, 16.0),
+    ];
+    poly(&mut b, n, &n_path);
+    assert!(drc::check(&b).is_clean(), "{:#?}", drc::check(&b).violations);
+    b.match_groups.push(MatchGroup {
+        name: "G".into(),
+        reference: Some(r),
+        nets: vec![t],
+        tolerance_ps: 1.0,
+        meander_gap_multiplier: 3.0,
+    });
+    assert!(net_delay(&b, r).total_ps() - net_delay(&b, t).total_ps() > 20.0);
+    let n_before: Vec<_> = b.tracks().filter(|(_, x)| x.net == n).map(|(_, x)| x.seg).collect();
+
+    // No shoving: the only room is inside N's bump.
+    let rep = tune_match_groups(&mut b, &TuneOptions { shove: false, ..TuneOptions::default() });
+    let g = &rep.groups[0];
+    assert!(g.within, "{g:#?}");
+    let check = drc::check(&b);
+    assert!(check.is_clean(), "{:#?}", check.violations);
+    assert!(octilinear(&b));
+    assert_eq!(router_core::connectivity::ratsnest(&b).incomplete_nets, 0);
+    let n_after: Vec<_> = b.tracks().filter(|(_, x)| x.net == n).map(|(_, x)| x.seg).collect();
+    assert_eq!(n_before, n_after, "N did not move");
+    // T rises inside N's bump (between its legs at x = 8 and 10 mm, above N's run).
+    let inside = |p: Point| p.x > mm(8.0, 0.0).x && p.x < mm(10.0, 0.0).x && p.y > mm(0.0, 11.5).y;
+    assert!(b.tracks().any(|(_, x)| x.net == t && (inside(x.seg.a) || inside(x.seg.b))));
 }
