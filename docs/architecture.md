@@ -109,9 +109,14 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
      only settle through layer choice. *Plan:* price congestion from other pair jobs only.
    * Delay detours during routing only lengthen single-ended match-group members; a pair
      that ends up the short member of its group is lengthened by the tuner afterwards,
-     which needs a straight coupled section. On the synthetic board, DQS0's phase bumps
-     cover most of its run, so it stays 16 ps short, the only member there outside
-     tolerance. *Plan:* give pair jobs delay goals too, and compact phase compensation.
+     which needs a straight coupled section. On the synthetic board, DQS0 needs 12.5 ps of
+     phase compensation, and a neighbour 0.5 mm above its shorter leg keeps the phase
+     bumps low, so six of them cover most of its run; it stays 16 ps short, the only
+     member there outside tolerance. Tried and dropped (see `docs/algorithms.md` §E):
+     ribbon detours through ellipse waypoints, negotiated or conflict-free, and denser
+     (rectangular) phase bumps. *Plan:* let pairs claim tuning room before the corridor
+     fills (route short pairs' detours first, or reserve room beside them), or a ribbon
+     search that targets a length instead of passing a waypoint.
    * Delay detours are single long loops (often with a layer change) where a designer
      would use serpentines, and cost vias. *Plan:* nested bump planning per bundle.
    Comparing up to three layers per pair route costs time (the probes are searched in

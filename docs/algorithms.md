@@ -444,6 +444,22 @@ tolerance** in total (from 122): byte lane 1 at 2.6 ps spread and address / comm
 (16 ps short). The cost is 33 more vias (161 → 194; detours change layer to reach free
 room). Routing takes 14.4 s.
 
+**Pair detours, tried and dropped.** The ribbon search can pass a waypoint (a visited
+flag in the search state, goals accepted only after it), so short pairs were given
+detours through waypoints on an ellipse around their ends, as single-ended members are:
+* *Negotiated* (each pass the cheapest of the plain ribbon and 8 waypoint candidates):
+  pairs already pay 0.3 of the overlap price, and with the delay priority on top they
+  pushed through the corridor. The delay stage stopped converging, the address group lost
+  A10's detour (8.8 → 76 ps spread), and routing took 42 s instead of 14 s. CLK0, 83 ps
+  short, never needed it: the tuner's pair accordions reach its target.
+* *Greedy, conflict-free* (after the other stages): on the synthetic board every DQS0
+  candidate overlapped 14 to 30 other items, and the detours overshot badly (aiming
+  for 129 ps, they came in at 150 to 200 ps): a 0.6 mm wide ribbon weaves a long way to
+  reach a waypoint in a dense corridor.
+* *Denser phase bumps* (chamfered rectangles: 1.5× the gain in under 2/3 of the run of a
+  trapezoid): DQS0's are held low by a neighbour 0.5 mm away, so it still needed six, and
+  no benchmark number moved.
+
 **Limits.** DQS0 is a pair, and pairs get no delay goals while routing. Its phase bumps
 (each at most 3 widths high, so about seven of them) cover most of its coupled run, which
 leaves no straight coupled section long enough for the tuner's pair accordion. Next steps:
