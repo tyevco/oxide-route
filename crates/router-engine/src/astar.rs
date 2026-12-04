@@ -19,7 +19,6 @@
 //! Fixed copper (pads, escapes, keepouts, locked wiring) and the board-edge clearance are
 //! hard obstacles. Off-lattice start / end points are joined with two-segment doglegs.
 
-use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
@@ -118,7 +117,6 @@ pub(crate) struct Env<'a> {
     pub delay: Vec<f64>,
     pub bias: Vec<Bias>,
     neck: Vec<Polygon>,
-    edge_cache: RefCell<FxMap<(Point, Coord), bool>>,
     /// Extra tentative copper not (yet) in the soft index (e.g. the other leg of a pair).
     pub extra: Vec<SoftItem>,
     /// Restricts the search to lattice nodes inside this rectangle (pair breakouts).
@@ -141,6 +139,9 @@ pub(crate) struct Env<'a> {
     /// Pair jobs: the layer the last coupled route used, and layers whose ribbon failed
     /// in earlier passes.
     pub ribbon_memory: (Option<LayerId>, LayerSet),
+    /// Pair jobs: breakouts verified in earlier searches of this job (see
+    /// [`crate::pair::BreakoutCache`]).
+    pub breakouts: Option<&'a crate::pair::BreakoutCache>,
     /// Multiplier of the ribbon search budget (the coupling recovery pass searches longer).
     pub ribbon_boost: usize,
     /// Connections at least this long (straight line) use a guide heuristic when `masks`
@@ -183,7 +184,6 @@ impl<'a> Env<'a> {
             delay,
             bias,
             neck,
-            edge_cache: RefCell::new(FxMap::default()),
             extra: Vec::new(),
             bounds: None,
             avoid: Vec::new(),
@@ -194,6 +194,7 @@ impl<'a> Env<'a> {
             ribbons: true,
             masks: None,
             ribbon_memory: (None, LayerSet::EMPTY),
+            breakouts: None,
             ribbon_boost: 1,
             guide_span: GUIDE_MIN_SPAN,
         }
@@ -211,7 +212,6 @@ impl<'a> Env<'a> {
             delay: self.delay.clone(),
             bias: self.bias.clone(),
             neck: self.neck.clone(),
-            edge_cache: RefCell::new(FxMap::default()),
             extra,
             bounds: self.bounds,
             avoid: self.avoid.clone(),
@@ -222,6 +222,7 @@ impl<'a> Env<'a> {
             ribbons: self.ribbons,
             masks: self.masks,
             ribbon_memory: self.ribbon_memory,
+            breakouts: self.breakouts,
             ribbon_boost: self.ribbon_boost,
             guide_span: self.guide_span,
         }
@@ -272,7 +273,7 @@ impl<'a> Env<'a> {
 
     fn edge_ok(&self, p: Point, half: Coord) -> bool {
         let clear = self.board.rules.edge_clearance + half;
-        *self.edge_cache.borrow_mut().entry((p, clear)).or_insert_with(|| edge_ok(self.board, p, clear))
+        edge_ok(self.board, p, clear)
     }
 
     /// `Some((width, overlaps))` if a track `a → b` clears all fixed copper and the edge.
@@ -452,6 +453,22 @@ pub(crate) fn route(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Access]) -
 /// [`route`], also returning the search cost of the path found (length weighted by layer
 /// delay and direction bias, congestion and overlap terms, vias).
 pub(crate) fn route_with_cost(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Access]) -> Option<(Path, f64)> {
+    route_search(env, net, src, dst).ok()
+}
+
+/// Why a search found no path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoRoute {
+    /// The search budget ran out (the outcome depends on congestion, which orders the
+    /// search).
+    Budget,
+    /// Every reachable state was expanded: no path exists whatever the congestion
+    /// (congestion only prices moves; it never forbids one).
+    Exhausted,
+}
+
+/// [`route_with_cost`], telling a budget stop from a proof that no path exists.
+pub(crate) fn route_search(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Access]) -> Result<(Path, f64), NoRoute> {
     let grid = env.grid;
     let r = env.tune.landing_radius;
     let via_ps = env.via_padstack(net);
@@ -479,7 +496,7 @@ pub(crate) fn route_with_cost(env: &Env<'_>, net: NetId, src: &[Access], dst: &[
         .map(|a| (a, env.layer_index(a.layer)))
         .collect();
     if goals.is_empty() && areas.is_empty() {
-        return None;
+        return Err(NoRoute::Exhausted);
     }
     let targets: Vec<Point> = dst.iter().filter(|t| t.area.is_none()).map(|t| t.point).collect();
     let min_delay = env.delay.iter().copied().fold(f64::INFINITY, f64::min);
@@ -554,7 +571,7 @@ pub(crate) fn route_with_cost(env: &Env<'_>, net: NetId, src: &[Access], dst: &[
                 continue;
             }
             if !a.via_drop && ali == Some(li) {
-                return Some((build(env, net, st, &parent, vec![here]), gc));
+                return Ok((build(env, net, st, &parent, vec![here]), gc));
             }
             if a.via_drop {
                 // A via here reaches the plane layer; it must clear everything else.
@@ -562,7 +579,7 @@ pub(crate) fn route_with_cost(env: &Env<'_>, net: NetId, src: &[Access], dst: &[
                     if env.via_eval(net, ps, here).is_some_and(|ov| ov == 0) {
                         let mut path = build(env, net, st, &parent, vec![here]);
                         path.vias.push(ViaAt { at: here, padstack: ps });
-                        return Some((path, gc + env.tune.via_cost));
+                        return Ok((path, gc + env.tune.via_cost));
                     }
                 }
             }
@@ -579,12 +596,12 @@ pub(crate) fn route_with_cost(env: &Env<'_>, net: NetId, src: &[Access], dst: &[
                 }
             }
             if let Some((poly, c)) = best {
-                return Some((build(env, net, st, &parent, poly), gc + c));
+                return Ok((build(env, net, st, &parent, poly), gc + c));
             }
         }
         expanded += 1;
         if expanded > env.tune.budget {
-            return None;
+            return Err(NoRoute::Budget);
         }
         // Planar moves.
         for (d, &(di, dj)) in DIRS.iter().enumerate() {
@@ -642,7 +659,7 @@ pub(crate) fn route_with_cost(env: &Env<'_>, net: NetId, src: &[Access], dst: &[
             }
         }
     }
-    None
+    Err(NoRoute::Exhausted)
 }
 
 /// Reconstructs the path ending in state `last` followed by the landing `tail`.

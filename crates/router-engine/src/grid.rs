@@ -4,9 +4,6 @@
 //! component origins on round coordinates land exactly on nodes; anything else is reached
 //! with a two-segment octilinear "dogleg".
 
-use std::cmp::Ordering;
-
-use router_core::geom::segment::point_segment_dist_cmp;
 use router_core::units::Coord;
 use router_core::{Board, Point, Rect};
 
@@ -105,8 +102,7 @@ pub(crate) fn doglegs(a: Point, b: Point) -> Vec<Vec<Point>> {
 
 /// Edge-clearance test: `p` is inside the outline and at least `clear` from every edge.
 pub(crate) fn edge_ok(board: &Board, p: Point, clear: Coord) -> bool {
-    let outline = board.outline();
-    outline.contains(p) && outline.edges().all(|e| point_segment_dist_cmp(p, &e, clear) != Ordering::Less)
+    board.edge_ok(p, clear)
 }
 
 #[cfg(test)]

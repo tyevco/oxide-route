@@ -442,7 +442,7 @@ With both changes and the skyline tuner (§D), the full board ends at **11 ps ou
 tolerance** in total (from 122): byte lane 1 at 2.6 ps spread and address / command at
 8.8 ps spread are within tolerance, and byte lane 0 is within except for its DQS0 pair
 (16 ps short). The cost is 33 more vias (161 → 194; detours change layer to reach free
-room) and routing takes 16.6 s instead of 14.5 s.
+room). Routing takes 14.4 s.
 
 **Limits.** DQS0 is a pair, and pairs get no delay goals while routing. Its phase bumps
 (each at most 3 widths high, so about seven of them) cover most of its coupled run, which

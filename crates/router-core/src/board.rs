@@ -468,6 +468,8 @@ pub struct Board {
     pub match_groups: Vec<MatchGroup>,
     stackup: Stackup,
     outline: Polygon,
+    /// Edge index of the outline (shared by clones: the outline never changes).
+    outline_index: std::sync::Arc<crate::geom::EdgeIndex>,
     nets: SlotMap<NetId, Net>,
     net_by_name: HashMap<String, NetId>,
     padstacks: SlotMap<PadstackId, Padstack>,
@@ -499,6 +501,7 @@ impl Board {
             rules,
             match_groups: Vec::new(),
             stackup,
+            outline_index: std::sync::Arc::new(crate::geom::EdgeIndex::new(&outline)),
             outline,
             nets: SlotMap::with_key(),
             net_by_name: HashMap::new(),
@@ -535,6 +538,12 @@ impl Board {
     #[inline]
     pub fn outline(&self) -> &Polygon {
         &self.outline
+    }
+
+    /// `true` if `p` is inside the outline and at least `clear` from every outline edge
+    /// (exact; indexed, so cheap enough for every lattice node of a search).
+    pub fn edge_ok(&self, p: Point, clear: Coord) -> bool {
+        self.outline_index.clear_of_edges(p, clear)
     }
 
     /// Bounding box of the outline.

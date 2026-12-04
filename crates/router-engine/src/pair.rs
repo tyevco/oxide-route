@@ -26,6 +26,8 @@
 //! octilinear trapezoid bumps on the shorter leg, starting at the BGA (escape) end.
 
 use std::cmp::Reverse;
+
+use rayon::prelude::*;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use router_core::board::ProbeKind;
@@ -34,7 +36,7 @@ use router_core::units::{Coord, MM, UM};
 use router_core::{Board, FixedState, LayerId, LayerSet, Point, Shape};
 
 use crate::access::{Access, Conn};
-use crate::astar::{Env, F, Path, Seg, route};
+use crate::astar::{Env, F, NoRoute, Path, Seg, route, route_search};
 use crate::fx::{FxMap, FxSet};
 use crate::grid::{DIRS, dir_of, octile, turn};
 use crate::pathfinder::{JobRoute, PairReport, RouteOptions};
@@ -206,6 +208,14 @@ pub(crate) fn offset_polyline(pts: &[Point], dist: f64, snap: Coord) -> Vec<Poin
 /// (node i, node j, direction, P-on-left).
 type RState = (i64, i64, usize, bool);
 
+/// Ribbon ends of one pair job, by (ribbon layer, end state, arriving), proven to have no
+/// breakouts (see [`BreakoutCtx::route`]), kept for the whole routing run: such a failure
+/// comes from fixed copper, the board edge and the end itself (congestion only prices
+/// moves), so it stays a failure. Verifying ends is most of the cost of a pair search,
+/// negotiation re-routes the same pairs pass after pass, and about half the
+/// verifications were ends that had failed before.
+pub(crate) type BreakoutCache = std::sync::Mutex<FxSet<(LayerId, RState, bool)>>;
+
 struct Ribbon<'e, 'a> {
     env: &'e Env<'a>,
     pj: &'e PairJob,
@@ -344,7 +354,19 @@ fn ribbon_on(env: &Env<'_>, pj: &PairJob, layer: LayerId, budget: usize, offset_
         } else {
             [(pt.clone(), at(lp)), (nt.clone(), at(ln))]
         };
-        let paths = bo.route(&jobs, &stubs, &[])?;
+        let key = (layer, st, arriving);
+        if env.breakouts.is_some_and(|c| c.lock().expect("breakout cache").contains(&key)) {
+            return None;
+        }
+        let paths = match bo.route(&jobs, &stubs, &[]) {
+            Ok(p) => p,
+            Err(proven) => {
+                if let (true, Some(c)) = (proven, env.breakouts) {
+                    c.lock().expect("breakout cache").insert(key);
+                }
+                return None;
+            }
+        };
         let len = |p: &Path| p.segs.iter().map(|s| (s.b - s.a).length()).sum::<f64>();
         let (lp, ln) = (len(&paths[0]), len(&paths[1]));
         let vias = (paths[0].vias.len() + paths[1].vias.len()) as f64;
@@ -623,17 +645,22 @@ impl<'e, 'a> BreakoutCtx<'e, 'a> {
     /// blocked one fails the end instead of wandering off past max_uncoupled_length. The
     /// first breakout can wall off its partner (e.g. by crossing its pad), so a blocked end
     /// is retried in the other order.
+    ///
+    /// On failure, `Err(true)` means no breakout exists whatever the congestion: in both
+    /// orders the first breakout, which depends only on fixed copper and the end, ran out
+    /// of states (not of budget).
     fn route(
         &self,
         jobs: &[(Access, Access); 2],
         copper: &[Vec<(LayerId, Shape)>; 2],
         extra: &[SoftItem],
-    ) -> Option<[Path; 2]> {
+    ) -> Result<[Path; 2], bool> {
+        let mut proven = true;
         for order in [[0usize, 1], [1, 0]] {
             let mut cu = copper.clone();
             let mut ex = extra.to_vec();
             let mut got: [Option<Path>; 2] = Default::default();
-            for &k in &order {
+            for (step, &k) in order.iter().enumerate() {
                 let (from, to) = &jobs[k];
                 let net = self.nets[k];
                 let mut e = self.env.with_extra(ex.clone());
@@ -641,8 +668,12 @@ impl<'e, 'a> BreakoutCtx<'e, 'a> {
                 e.bounds = router_core::Rect::from_points([from.point, to.point]).map(|r| r.inflate(self.local));
                 e.avoid = cu[1 - k].clone();
                 e.avoid_gaps = self.pair_clear.clone();
-                let Some(path) = route(&e, net, std::slice::from_ref(from), std::slice::from_ref(to)) else {
-                    break;
+                let path = match route_search(&e, net, std::slice::from_ref(from), std::slice::from_ref(to)) {
+                    Ok((path, _)) => path,
+                    Err(why) => {
+                        proven &= step == 0 && why == NoRoute::Exhausted;
+                        break;
+                    }
                 };
                 for (l, sh) in self.copper(&path) {
                     ex.push(SoftItem { net, conn: usize::MAX, layer: l, shape: sh.clone() });
@@ -651,10 +682,10 @@ impl<'e, 'a> BreakoutCtx<'e, 'a> {
                 got[k] = Some(path);
             }
             if let [Some(p), Some(n)] = got {
-                return Some([p, n]);
+                return Ok([p, n]);
             }
         }
-        None
+        Err(proven)
     }
 }
 
@@ -720,7 +751,7 @@ fn finish(
             .filter(|[p, n]| bo.clear_of(p, &copper[1]) && bo.clear_of(n, &copper[0]));
         let found = match cached {
             Some(paths) => paths,
-            None => bo.route(jobs, &copper, &extra).ok_or("breakout blocked")?,
+            None => bo.route(jobs, &copper, &extra).map_err(|_| "breakout blocked")?,
         };
         for (k, p) in found.into_iter().enumerate() {
             let net = bo.nets[k];
@@ -782,15 +813,18 @@ fn finish(
 
 /// Soft overlaps of a pair route's copper with other nets' tentative copper.
 pub(crate) fn route_overlaps(env: &Env<'_>, r: &PairRoute) -> usize {
+    r.paths().into_iter().map(|(net, p)| path_overlaps(env, net, p)).sum()
+}
+
+/// Overlaps of one path of `net` with other nets' tentative copper.
+fn path_overlaps(env: &Env<'_>, net: NetId, p: &Path) -> usize {
     let mut n = 0;
-    for (net, p) in r.paths() {
-        for s in &p.segs {
-            n += env.overlaps(&Shape::track(s.a, s.b, s.width), s.layer, net);
-        }
-        for v in &p.vias {
-            for (l, sh) in &env.board.padstack(v.padstack).shapes {
-                n += env.overlaps(&sh.translated(v.at), *l, net);
-            }
+    for s in &p.segs {
+        n += env.overlaps(&Shape::track(s.a, s.b, s.width), s.layer, net);
+    }
+    for v in &p.vias {
+        for (l, sh) in &env.board.padstack(v.padstack).shapes {
+            n += env.overlaps(&sh.translated(v.at), *l, net);
         }
     }
     n
@@ -831,10 +865,28 @@ pub(crate) fn route_pair(env: &Env<'_>, pj: &PairJob) -> Result<PairRoute, Strin
     let offset_ps = d[&pj.p.net].total_ps() - d[&pj.n.net].total_ps();
     let mut found = 0;
     let budget = env.tune.budget.min(RIBBON_BUDGET) * env.ribbon_boost;
-    for l in layers {
+    // Probes are independent searches with the same budget, so once a route is in hand the
+    // next layers are searched ahead in parallel batches; the loop below still takes them
+    // in order and stops where it would have stopped, so the result is the same.
+    let mut ahead: Vec<(LayerId, Result<PairRoute, String>)> = Vec::new();
+    for (idx, &l) in layers.iter().enumerate() {
         // Once a route is in hand, other layers only get a short probe.
         let b = if found == 0 { budget } else { budget / 4 };
-        match ribbon_on(env, pj, l, b, offset_ps) {
+        let result = if found == 0 {
+            ribbon_on(env, pj, l, b, offset_ps)
+        } else {
+            if ahead.is_empty() {
+                let batch = rayon::current_num_threads().max(1);
+                let next: Vec<LayerId> = layers[idx..].iter().copied().take(batch).collect();
+                ahead = next.par_iter().map(|&nl| (nl, ribbon_on(env, pj, nl, b, offset_ps))).collect();
+                ahead.reverse();
+            }
+            match ahead.pop() {
+                Some((al, r)) if al == l => r,
+                _ => ribbon_on(env, pj, l, b, offset_ps),
+            }
+        };
+        match result {
             Ok(mut r) => {
                 let skew = offset_ps + path_ps(board, &r.p) - path_ps(board, &r.n);
                 r.cost += SKEW_WEIGHT

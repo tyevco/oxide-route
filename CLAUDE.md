@@ -170,6 +170,10 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   are exact whole-net delays (escapes and via spans), and detour corners are pre-chamfered.
   Members further short get priority (lower present-overlap price, `tolerance / shortfall`);
   a member that would overshoot its ceiling takes top priority for its plain route.
+- Board-edge tests use `Board::edge_ok` (exact, indexed outline). Caches that live across
+  negotiation passes may only remember outcomes congestion cannot change (e.g. a search
+  that ran out of states, never one that ran out of budget), so speed-ups keep results
+  identical; check with `bench` that every board's numbers are unchanged.
 - The tuner fills free room with variable-height (skyline) bumps first, uniform accordions
   (with shove) only as a fallback; members are tuned largest need first, and a member left
   short by under half the lowest bump's gain is not bumped (it would overshoot more).

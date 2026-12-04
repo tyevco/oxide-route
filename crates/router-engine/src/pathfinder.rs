@@ -339,6 +339,8 @@ pub(crate) struct Negotiation<'b> {
     pub frozen: Vec<bool>,
     /// Pair jobs that fell back to uncoupled routing (ribbons are not retried).
     pub uncoupled: Vec<bool>,
+    /// Pair jobs: ribbon ends whose breakouts failed in earlier passes.
+    breakouts: Vec<crate::pair::BreakoutCache>,
     /// Search-guide masks (fixed copper only, so valid for the whole run).
     pub masks: crate::guide::Masks,
     /// Pair jobs: last coupled layer, layers whose ribbon failed (see `Env::ribbon_memory`).
@@ -363,6 +365,7 @@ impl Negotiation<'_> {
             tn.pf_scale = PAIR_PRIORITY;
             let mut env = Env::new(board, &self.grid, &self.soft, &self.cong, tn);
             env.masks = Some(&self.masks);
+            env.breakouts = Some(&self.breakouts[k]);
             env.ribbon_boost = 3;
             let fresh = crate::pair::route_pair(&env, pj)
                 .ok()
@@ -437,6 +440,7 @@ impl Negotiation<'_> {
                         env.guide_span = 0;
                     }
                     env.ribbon_memory = self.ribbon_memory[k];
+                    env.breakouts = Some(&self.breakouts[k]);
                     match &self.jobs[k] {
                         Job::Single(c) => {
                             let (from, to) = if self.reverse[k] { (&c.dst, &c.src) } else { (&c.src, &c.dst) };
@@ -570,6 +574,7 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         goals: vec![None; jobs.len()],
         shapes: vec![None; jobs.len()],
         frozen: vec![false; jobs.len()],
+        breakouts: (0..jobs.len()).map(|_| Default::default()).collect(),
         uncoupled: vec![false; jobs.len()],
         masks: crate::guide::Masks::new(board),
         ribbon_memory: vec![(None, LayerSet::EMPTY); jobs.len()],

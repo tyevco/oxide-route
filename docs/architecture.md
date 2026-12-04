@@ -56,18 +56,32 @@ scratch (`load --strip-routing --route --optimize`, release build):
 
 | Board | Layers | Connections | Open nets | DRC | Vias (orig → ours) | Track length mm (orig → ours) | Time |
 |---|---|---|---|---|---|---|---|
-| dial-me-spinner main (209 parts) | 4 | 332/332 | 0/120 | clean | 366 → 294 | 2570 → 2127 | 3 s |
+| dial-me-spinner main (209 parts) | 4 | 332/332 | 0/120 | clean | 366 → 294 | 2570 → 2127 | 2 s |
 | dial-me-spinner bench_display | 2 | 83/83 | 0/31 | clean | 277 → 96 | 1315 → 943 | 0.7 s |
 | dial-me-spinner base | 4 | 39/39 | 0/15 | clean | 123 → 44 | 665 → 464 | 0.1 s |
 | dial-me-spinner bench_nfc_base | 2 | 13/13 | 0/6 | clean | 121 → 0 | 92 → 54 | < 0.1 s |
-| caliper slider (135 parts) | 4 | 262/262 | 0/82 | clean¹ | 553 → 424 | 3423 → 2713 | 9 s |
-| kvm bridge | 6 | 158/158 | 0/34 | clean¹ | 718 → 211 | 3347 → 2532 | 68 s |
-| kvm bridge-hop | 6 | 158/158 | 0/34 | clean¹ | 1337 → 206 | 9747 → 8993 | 114 s |
+| caliper slider (135 parts) | 4 | 262/262 | 0/82 | clean¹ | 553 → 424 | 3423 → 2713 | 8 s |
+| kvm bridge | 6 | 158/158 | 0/34 | clean¹ | 718 → 211 | 3347 → 2532 | 39 s |
+| kvm bridge-hop | 6 | 158/158 | 0/34 | clean¹ | 1337 → 206 | 9747 → 8993 | 66 s |
 
 ¹ Plus the original's own intentional edge pads (card-edge fingers, mounting holes).
 The KVM boards' differential pairs route coupled (9 of 11 on bridge, 8 of 11 on
 bridge-hop) with breakout vias to inner layers at both connectors, phase-matched to under
 1 ps.
+
+**Search speed.** Profiling the KVM bridge (callgrind) showed 85 % of a pass inside pair
+searches, three quarters of that verifying ribbon ends (routing their breakouts), and 30 %
+in board-edge tests that scanned every outline edge (a card edge with fingers has many).
+Three changes leave every result identical and cut the run from 66 s to 39 s:
+* `Board::edge_ok` answers "inside the outline and at least `d` from every edge" from an
+  exact index (`geom::EdgeIndex`: edges per row for the winding test, edges near each cell
+  for the clearance);
+* ribbon ends proven to have no breakouts (the first breakout ran out of states, not of
+  budget, in both orders; congestion only prices moves) are remembered per pair job for
+  the run (`pair::BreakoutCache`), since negotiation re-routes the same pairs every pass.
+  Caching every failure, or reusing breakouts that still cleared, changed the results;
+* once a pair has a route, the probes of further layers run in parallel, and the layer
+  loop still stops where it would have.
 
 The via counts are not like for like: the originals include GND stitching fields, which
 oxide-route does not generate (only per-class stitching next to signal vias). The table is
@@ -100,16 +114,20 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
      tolerance. *Plan:* give pair jobs delay goals too, and compact phase compensation.
    * Delay detours are single long loops (often with a layer change) where a designer
      would use serpentines, and cost vias. *Plan:* nested bump planning per bundle.
-   Comparing up to three layers per pair route also makes routing slower on the synthetic
-   BGA board (11 → 19 s). *Plan:* compare layers once per pair and on conflict, if that
-   can be made stable (a first attempt shifted the match-group results).
+   Comparing up to three layers per pair route costs time (the probes are searched in
+   parallel now). Probing only when a pair overlaps another pair did not converge on the
+   KVM bridge: a pair that ignores single-ended overlaps can pin a net that has nowhere
+   else to go.
 2. **Negotiation on long, dense buses is slow and may not converge.** The KVM boards are
    two 1 mm-pitch edge connectors joined pin for pin; bridge-hop has them 264 mm apart.
-   Guides (above) stop the searches from flooding pin fields, but runs still take
-   2 minutes, and some long single-ended routes (and pair fallbacks) exhaust their
-   budgets. *Plan:* a coarse global pass (channel assignment on the guide grid, like the
-   BGA MCMF escape) whose corridors bound the detailed A*; job-level parallelism with
-   `rayon` on board snapshots; better ordering of hard jobs.
+   Guides (above) stop the searches from flooding pin fields. Runs take 39 s and 66 s
+   (from 66 s and 111 s, with identical results; see "Search speed" below), and some long
+   single-ended routes (and pair fallbacks) exhaust their budgets. Nearly all the time goes
+   into the 11 pairs, which contend with each other for breakout spots and layers and are
+   re-routed in almost every one of the 11 passes. *Plan:* settle pair-vs-pair contention
+   (price it at the ends, or assign layers to a bus up front); a coarse global pass
+   (channel assignment on the guide grid, like the BGA MCMF escape) whose corridors bound
+   the detailed A*; job-level parallelism with `rayon` on board snapshots.
 3. **Fixed 0.2 mm lattice.** Off-lattice pins are reached with doglegs. That works down to
    0.4 mm-pitch QFNs on these boards, but very fine pitch (0.35 mm BGAs, 0.3 mm WLCSP) will
    need pad-aligned or adaptive grids, and eventually gridless detail routing near pins.

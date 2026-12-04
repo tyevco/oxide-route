@@ -30,8 +30,8 @@
     "vias": 194,
     "length_mm": 2542.20386745939,
     "converged": true,
-    "route_s": 26.364377326,
-    "total_s": 26.446003628,
+    "route_s": 14.376655003,
+    "total_s": 14.440416948,
     "error": null
   },
   {
@@ -55,8 +55,8 @@
     "vias": 14,
     "length_mm": 162.79613480108813,
     "converged": true,
-    "route_s": 0.939981164,
-    "total_s": 0.954627364,
+    "route_s": 0.428783285,
+    "total_s": 0.442381438,
     "error": null
   },
   {
@@ -80,8 +80,8 @@
     "vias": 26,
     "length_mm": 257.72483001974797,
     "converged": true,
-    "route_s": 2.469153954,
-    "total_s": 2.473944729,
+    "route_s": 1.225120146,
+    "total_s": 1.229427879,
     "error": null
   },
   {
@@ -99,8 +99,8 @@
     "vias": 3,
     "length_mm": 18.022539674441617,
     "converged": true,
-    "route_s": 0.00054378,
-    "total_s": 0.000878972,
+    "route_s": 0.000454504,
+    "total_s": 0.001082737,
     "error": null
   },
   {
@@ -118,8 +118,8 @@
     "vias": 44,
     "length_mm": 463.5087812403578,
     "converged": true,
-    "route_s": 0.097708162,
-    "total_s": 0.106318121,
+    "route_s": 0.060265559,
+    "total_s": 0.068575323,
     "error": null
   },
   {
@@ -137,8 +137,8 @@
     "vias": 96,
     "length_mm": 943.2767825043812,
     "converged": true,
-    "route_s": 0.777609302,
-    "total_s": 0.78978809,
+    "route_s": 0.540426142,
+    "total_s": 0.551620671,
     "error": null
   },
   {
@@ -156,8 +156,8 @@
     "vias": 0,
     "length_mm": 53.64904723680626,
     "converged": true,
-    "route_s": 0.004472823,
-    "total_s": 0.01134267,
+    "route_s": 0.000952116,
+    "total_s": 0.00499656,
     "error": null
   },
   {
@@ -175,8 +175,8 @@
     "vias": 0,
     "length_mm": 0.0,
     "converged": true,
-    "route_s": 0.00006281,
-    "total_s": 0.010497108,
+    "route_s": 0.000028039,
+    "total_s": 0.00679226,
     "error": null
   },
   {
@@ -194,8 +194,8 @@
     "vias": 294,
     "length_mm": 2126.5715624008963,
     "converged": true,
-    "route_s": 2.559665168,
-    "total_s": 2.645349246,
+    "route_s": 1.723705264,
+    "total_s": 1.773000243,
     "error": null
   },
   {
@@ -213,8 +213,8 @@
     "vias": 0,
     "length_mm": 0.0,
     "converged": true,
-    "route_s": 0.000034014,
-    "total_s": 0.000831292,
+    "route_s": 0.000021089,
+    "total_s": 0.001388618,
     "error": null
   },
   {
@@ -232,8 +232,8 @@
     "vias": 424,
     "length_mm": 2712.5663912643927,
     "converged": true,
-    "route_s": 10.375921122,
-    "total_s": 10.432231736,
+    "route_s": 6.949439455,
+    "total_s": 6.997264139,
     "error": null
   },
   {
@@ -251,8 +251,8 @@
     "vias": 211,
     "length_mm": 2553.2922667552207,
     "converged": true,
-    "route_s": 66.166132769,
-    "total_s": 66.18399866,
+    "route_s": 38.729266715,
+    "total_s": 38.745891506,
     "error": null
   },
   {
@@ -270,8 +270,8 @@
     "vias": 206,
     "length_mm": 9019.643062456207,
     "converged": true,
-    "route_s": 111.063241843,
-    "total_s": 111.090035831,
+    "route_s": 66.878000635,
+    "total_s": 66.902932699,
     "error": null
   }
 ]
