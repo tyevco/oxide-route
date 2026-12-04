@@ -331,6 +331,25 @@ fn snap_to(p: Point, pitch: Coord) -> Point {
 /// Waypoints of a bump shape, if they are inside the board and outside the zone.
 fn waypoints(neg: &Negotiation<'_>, plan: &Plan, s: &BumpShape) -> Option<Vec<Point>> {
     let pitch = neg.grid.pitch;
+    let inner = neg.board.outline().bbox().inflate(-MM);
+    if s.bumps == 0 {
+        // One waypoint on the ellipse with the free ends as foci: every point of it adds
+        // the same length (`h`) to the straight run, so the angle (`side` of
+        // `ELLIPSE_STEPS`) only chooses where the detour goes, e.g. into free board space
+        // beside a packed corridor.
+        if s.h < 2.0 * pitch as f64 {
+            return None;
+        }
+        let d = plan.v.length();
+        let (a, half) = ((d + s.h) / 2.0, d / 2.0);
+        let b = (a * a - half * half).max(0.0).sqrt();
+        let phi = (s.side as f64 + 0.5) * std::f64::consts::TAU / ELLIPSE_STEPS as f64;
+        let (ux, uy) = (plan.v.x as f64 / d, plan.v.y as f64 / d);
+        let (x, y) = (a * phi.cos(), b * phi.sin());
+        let c = plan.e1 + Point::new(plan.v.x / 2, plan.v.y / 2);
+        let p = snap_to(c + Point::new((x * ux - y * uy).round() as Coord, (x * uy + y * ux).round() as Coord), pitch);
+        return (inner.contains(p) && !neg.zone.iter().any(|z| z.contains(p))).then(|| vec![p]);
+    }
     let inset = s.inset_mm * MM as f64 / plan.v.length();
     if inset > 0.35 || s.h < 2.0 * pitch as f64 {
         return None;
@@ -349,8 +368,18 @@ fn waypoints(neg: &Negotiation<'_>, plan: &Plan, s: &BumpShape) -> Option<Vec<Po
         let (t0, t1) = (2.0 * b as f64 / parts, (2 * b + 1) as f64 / parts);
         wps.extend([at(t0), at(t0) + off, at(t1) + off, at(t1)].map(|p| snap_to(p, pitch)));
     }
-    let inner = neg.board.outline().bbox().inflate(-MM);
     wps.iter().all(|p| inner.contains(*p) && !neg.zone.iter().any(|z| z.contains(*p))).then_some(wps)
+}
+
+/// Waypoint angles tried around a detour's ellipse.
+const ELLIPSE_STEPS: usize = 8;
+
+/// Single-waypoint detours on the free ends' ellipse, one per angle, sized for the plan's
+/// aim (see [`waypoints`]): they reach free space in any direction, where bumps on the
+/// straight run must find it beside the run.
+fn ellipse_shapes(plan: &Plan) -> Vec<BumpShape> {
+    let h = plan.extra0 + (plan.aim - plan.full0) / plan.ps_per_nm;
+    (0..ELLIPSE_STEPS).map(|side| BumpShape { inset_mm: 0.0, bumps: 0, side, h }).collect()
 }
 
 /// Bump height that should land on the plan's aim with `bumps` bumps (from the length
@@ -442,7 +471,8 @@ pub(crate) fn route_goal(
     match cached_ok {
         Some(c) if !full => cands.push(c),
         _ => {
-            let shapes: Vec<BumpShape> = [1.0, 2.0].iter().flat_map(|&i| shapes_at(plan, i)).collect();
+            let shapes: Vec<BumpShape> =
+                [1.0, 2.0].iter().flat_map(|&i| shapes_at(plan, i)).chain(ellipse_shapes(plan)).collect();
             cands.extend(shapes.par_iter().filter_map(|&s| try_shape(neg, plan, s, false, 2)).collect::<Vec<_>>());
         }
     }
@@ -489,10 +519,12 @@ pub(crate) fn elongate(neg: &mut Negotiation<'_>) -> usize {
             }
             neg.soft.remove_conn(k);
             let mut best: Option<Candidate> = None;
-            for inset_mm in [1.0, 1.8, 2.6] {
+            // Bumps at three insets, then waypoints around the ellipse (`None` below).
+            for inset_mm in [Some(1.0), Some(1.8), Some(2.6), None] {
+                let shapes = inset_mm.map_or_else(|| ellipse_shapes(&plan), |i| shapes_at(&plan, i));
                 let found: Vec<Candidate> = {
                     let n: &Negotiation<'_> = neg;
-                    shapes_at(&plan, inset_mm).par_iter().filter_map(|&s| try_shape(n, &plan, s, true, 3)).collect()
+                    shapes.par_iter().filter_map(|&s| try_shape(n, &plan, s, true, 3)).collect()
                 };
                 for c in found {
                     if c.full > plan.full0 + 0.2 * plan.short0 && best.as_ref().is_none_or(|b| c.full > b.full) {

@@ -485,7 +485,7 @@ fn split_to_partner(board: &mut Board, class: router_core::ids::NetClassId, a: N
 
 /// Lengthens a differential pair by about `need_ps` with coupled accordions on its
 /// coupled straight sections. Returns (ps added to the P leg, cycles).
-fn tune_pair(board: &mut Board, cx: &Ctx<'_>, p: NetId, n: NetId, mut need_ps: f64) -> (f64, usize) {
+fn tune_pair(board: &mut Board, cx: &Ctx<'_>, p: NetId, n: NetId, mut need_ps: f64, tol: f64) -> (f64, usize) {
     let (mut added, mut cycles) = (0.0, 0);
     let mut tried: Vec<(Point, Point)> = Vec::new();
     let class = board.diff_pair_of(p).and_then(|id| board.diff_pair(id).class).unwrap_or(board.net(p).class);
@@ -586,34 +586,43 @@ fn tune_pair(board: &mut Board, cx: &Ctx<'_>, p: NetId, n: NetId, mut need_ps: f
         let anchors = [pt.seg.a, pt.seg.b, na, nb];
         let skip = [pid, nid];
         let mut placed = None;
-        'search: for &cap in &caps {
-            let k = (1..=n_max).find(|&k| h_for(k) <= cap).unwrap_or(n_max);
-            let h = cx.up(h_for(k).max(h_min)).min(cap);
-            let lo = f0 + lead;
-            let spare = f1 - lead - 2 * s * k as Coord - lo;
-            let mut leads = vec![lo + cx.down(spare / 2), lo, lo + cx.down(spare)];
-            leads.dedup();
-            for left in [true, false] {
-                let Some((u, o)) = frame(ca, cb, left) else { continue };
-                for &at in &leads {
-                    let centre = accordion(ca, cb, u, o, at, k, h, s, c);
-                    let dp = kp as f64 * unit_len;
-                    let dn = (k_steps - kp) as f64 * unit_len;
-                    let (Some(mut lp), Some(mut ln)) =
-                        (offset_exact(&centre, -n_side, dp, cx.snap), offset_exact(&centre, n_side, dn, cx.snap))
-                    else {
-                        continue;
-                    };
-                    let (lp_len, ln_len) = (lp.len(), ln.len());
-                    lp[0] = pt.seg.a;
-                    lp[lp_len - 1] = pt.seg.b;
-                    ln[0] = na;
-                    ln[ln_len - 1] = nb;
-                    if poly_clear(board, p, pt.layer, w, &lp, &skip, gap, &[p, n], &anchors)
-                        && poly_clear(board, n, pt.layer, nt.width, &ln, &skip, gap, &[p, n], &anchors)
-                    {
-                        placed = Some((lp, ln, k));
-                        break 'search;
+        // An accordion's step is coarse (minimum height, grid rounding): first only one that
+        // lands within target + tolerance / 2 (as shoves for meanders), else one within
+        // target + tolerance (still matched).
+        let base_len = (pt.seg.b - pt.seg.a).length();
+        'tier: for over in [0.5 * tol, tol] {
+            for &cap in &caps {
+                let k = (1..=n_max).find(|&k| h_for(k) <= cap).unwrap_or(n_max);
+                let h = cx.up(h_for(k).max(h_min)).min(cap);
+                let lo = f0 + lead;
+                let spare = f1 - lead - 2 * s * k as Coord - lo;
+                let mut leads = vec![lo + cx.down(spare / 2), lo, lo + cx.down(spare)];
+                leads.dedup();
+                for left in [true, false] {
+                    let Some((u, o)) = frame(ca, cb, left) else { continue };
+                    for &at in &leads {
+                        let centre = accordion(ca, cb, u, o, at, k, h, s, c);
+                        let dp = kp as f64 * unit_len;
+                        let dn = (k_steps - kp) as f64 * unit_len;
+                        let (Some(mut lp), Some(mut ln)) =
+                            (offset_exact(&centre, -n_side, dp, cx.snap), offset_exact(&centre, n_side, dn, cx.snap))
+                        else {
+                            continue;
+                        };
+                        let (lp_len, ln_len) = (lp.len(), ln.len());
+                        lp[0] = pt.seg.a;
+                        lp[lp_len - 1] = pt.seg.b;
+                        ln[0] = na;
+                        ln[ln_len - 1] = nb;
+                        if (poly_len(&lp) - base_len) * ps_per_nm > need_ps + over {
+                            continue;
+                        }
+                        if poly_clear(board, p, pt.layer, w, &lp, &skip, gap, &[p, n], &anchors)
+                            && poly_clear(board, n, pt.layer, nt.width, &ln, &skip, gap, &[p, n], &anchors)
+                        {
+                            placed = Some((lp, ln, k));
+                            break 'tier;
+                        }
                     }
                 }
             }
@@ -690,7 +699,7 @@ pub fn tune_match_groups(board: &mut Board, opts: &TuneOptions) -> TuneReport {
                     .collect();
                 let c = match u {
                     Unit::Single(n) => tune_single(board, &cx, n, need, &guard).1,
-                    Unit::Pair(p, n) => tune_pair(board, &cx, p, n, need).1,
+                    Unit::Pair(p, n) => tune_pair(board, &cx, p, n, need, g.tolerance_ps.max(0.0)).1,
                 };
                 cycles[k] += c;
                 progressed |= c > 0;

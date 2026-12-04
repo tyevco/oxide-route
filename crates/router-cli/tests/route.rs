@@ -73,7 +73,12 @@ fn fixture_byte_lane_is_delay_matched() {
     for n in g["nets"].as_array().unwrap().iter().filter(|n| n["pair"] == false) {
         assert!(n["before_ps"].as_f64().unwrap() >= target - 2.0 * tol, "{n:#}");
     }
-    assert!(g["spread_after_ps"].as_f64().unwrap() <= g["tolerance_ps"].as_f64().unwrap());
+    // Every member ends within tolerance of the target (the spec; a pair accordion may land
+    // a little above it, a member with no room for a meander a little below).
+    assert_eq!(g["within"], true, "{g:#}");
+    for n in g["nets"].as_array().unwrap() {
+        assert!((n["after_ps"].as_f64().unwrap() - target).abs() <= tol, "{n:#}");
+    }
     // The pair stays phase-matched pin to pin.
     assert!(j["route"]["pairs"][0]["skew_ps"].as_f64().unwrap().abs() <= 0.5);
     let svg = std::fs::read_to_string(dir.join("synthetic_bga256_ddr4.svg")).unwrap();

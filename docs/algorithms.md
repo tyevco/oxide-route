@@ -349,7 +349,11 @@ against 17.5 mm direct). The DQ members are 108–180 ps. Via barrels add 0–22
 member depending on the layers used, and inner layers cost 15 % more per mm.
 
 **Detours.** A short member's route outside the component courtyards (`E1 → E2`) is
-replaced by 1–3 rectangular bumps on either side, inset from both ends. Their height
+replaced by 1–3 rectangular bumps on either side, inset from both ends, or by a single
+waypoint on the ellipse with foci `E1` and `E2` (8 angles). Every point of that ellipse
+adds the same length, so the waypoints reach free board space in any direction, where bumps
+must find it right beside the run. A member short by tens of ps needs 10 mm or more of extra
+track, which bumps can only find inside a packed corridor. Their height
 starts from the length the shortfall is worth at the member's ps/mm and is refined from the
 measured result (obstacles and vias make legs longer than planned). Each leg between
 waypoints is an ordinary A* search that keeps `meander_gap_multiplier` widths from the
@@ -369,8 +373,8 @@ whole group.
    the address target jumped from 177 to 237 ps. Shapes are cached per member, with a full
    shape search every fourth pass. If the stage cannot converge it is abandoned.
 2. Members still short try conflict-free detours, largest shortfall first, for up to three
-   rounds, with several insets and partial heights so a bump can nest inside a
-   neighbour's. Candidate shapes are evaluated in parallel (`rayon`); results are
+   rounds: bumps at several insets and partial heights (so a bump can nest inside a
+   neighbour's), then the ellipse waypoints. Candidate shapes are evaluated in parallel (`rayon`); results are
    deterministic.
 
 When phase bumps no longer fit next to a pair's fanout exit (other members' detours may
@@ -396,12 +400,22 @@ All pairs stay at 0.00 ps skew and the board stays DRC-clean, but routing takes 
 instead of 3.3 s (release). Byte lane 0 routed on its own lands within tolerance during
 routing (53.7 → 2.3 ps spread, 0.5 ps after the tuner).
 
+With ellipse waypoints (and the pair-aware fanout, which removed the DQS1 detour), the
+full board ends at 122 ps outside tolerance in total, down from 339: byte lane 1 is
+within tolerance (2.6 ps spread), byte lane 0 is at 43 ps and address / command at 78 ps,
+in 14 s.
+
 **Limits.** Not every group ends within tolerance on the dense board. The members left
-over sit mid-bundle with no free space in reach. Lane 0 loses ground because other groups'
-detours take room its tuner used. Next steps: plan bumps for a whole bundle together
-(nested, ordered from the outside in); choose the DRAM escape side by where each net goes,
-which would remove the DQS1 detour behind lane 1's high target; and prioritise between
-groups.
+over (DQ6, A10, A4) sit mid-bundle: free space is in reach, but only across their own
+group's other members on every layer, so no conflict-free detour exists and the negotiated
+stage prices crossing them too high. Next steps: order a bundle's tracks so the members
+needing the most length run on its outside, next to the free space (track ordering);
+plan bumps for a whole bundle together (nested, from the outside in); give pair jobs delay
+goals; and prioritise between groups.
+
+The tuner's pair accordions first only accept a size that lands within target +
+tolerance/2 (the same guard as shoves made for meanders), then one within target +
+tolerance: their step is coarse (minimum height, grid rounding).
 
 ## F. Search guides (`router-engine/src/guide.rs`)
 

@@ -96,6 +96,10 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
    * Delay detours during routing only lengthen single-ended match-group members; a pair
      that ends up the short member of its group is lengthened by the tuner afterwards.
      *Plan:* give pair jobs delay goals too.
+   * Length matching on dense boards: a member that needs a lot of length but runs
+     mid-bundle cannot reach free space without crossing its own group (synthetic board:
+     DQ6, A10). *Plan:* track ordering inside a bundle (members needing most length on the
+     outside), then nested bump planning per bundle.
    Comparing up to three layers per pair route also makes routing slower on the synthetic
    BGA board (11 → 19 s). *Plan:* compare layers once per pair and on conflict, if that
    can be made stable (a first attempt shifted the match-group results).

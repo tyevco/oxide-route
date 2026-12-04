@@ -309,36 +309,48 @@ fn measure(
     }
 }
 
-/// Quality regressions of `new` against `old` (same case), as readable reasons. Times are
-/// not compared: they depend on the machine.
+/// Quality changes of `new` against `old` (same case), as readable reasons:
+/// (regressions, improvements). Times are not compared: they depend on the machine.
+pub fn compare(new: &Metrics, old: &Metrics) -> (Vec<String>, Vec<String>) {
+    let (mut worse, mut better) = (Vec::new(), Vec::new());
+    match (&new.error, &old.error) {
+        (Some(e), None) => return (vec![format!("fails: {e}")], better),
+        (None, Some(_)) => return (worse, vec!["runs again".into()]),
+        (Some(_), Some(_)) => return (worse, better),
+        (None, None) => {}
+    }
+    // Lower is better for each (name, old, new, slack, format); counts use slack 0.
+    let checks: [(&str, f64, f64, f64, usize); 6] = [
+        ("routed", -(old.routed as f64), -(new.routed as f64), 0.0, 0),
+        ("open nets", old.open_nets as f64, new.open_nets as f64, 0.0, 0),
+        ("router DRC", old.router_drc as f64, new.router_drc as f64, 0.0, 0),
+        ("pairs coupled", -(old.pairs_coupled as f64), -(new.pairs_coupled as f64), 0.0, 0),
+        ("worst skew", old.worst_skew_ps, new.worst_skew_ps, SKEW_SLACK_PS, 2),
+        ("outside tolerance", old.outside_ps, new.outside_ps, OUTSIDE_SLACK_PS, 0),
+    ];
+    for (name, o, n, slack, digits) in checks {
+        // Counts stored negated (higher is better) print as their real values.
+        let show = |v: f64| if o < 0.0 || n < 0.0 { format!("{:.0}", v.abs()) } else { format!("{v:.digits$}") };
+        let unit = if name == "worst skew" || name == "outside tolerance" { " ps" } else { "" };
+        // Skew is judged against at least the slack (tiny skews are all fine).
+        let (o_eff, n_eff) = if name == "worst skew" { (o.max(slack), n.max(slack)) } else { (o, n) };
+        if n_eff > o_eff + slack {
+            worse.push(format!("{name} {} → {}{unit}", show(o), show(n)));
+        } else if n_eff + slack < o_eff {
+            better.push(format!("{name} {} → {}{unit}", show(o), show(n)));
+        }
+    }
+    match (old.converged, new.converged) {
+        (true, false) => worse.push("no longer converges".into()),
+        (false, true) => better.push("converges".into()),
+        _ => {}
+    }
+    (worse, better)
+}
+
+/// Quality regressions of `new` against `old` (see [`compare`]).
 pub fn regressions(new: &Metrics, old: &Metrics) -> Vec<String> {
-    let mut out = Vec::new();
-    if new.error.is_some() && old.error.is_none() {
-        out.push(format!("fails: {}", new.error.as_deref().unwrap_or_default()));
-        return out;
-    }
-    if new.routed < old.routed {
-        out.push(format!("routed {} → {}", old.routed, new.routed));
-    }
-    if new.open_nets > old.open_nets {
-        out.push(format!("open nets {} → {}", old.open_nets, new.open_nets));
-    }
-    if new.router_drc > old.router_drc {
-        out.push(format!("router DRC {} → {}", old.router_drc, new.router_drc));
-    }
-    if new.pairs_coupled < old.pairs_coupled {
-        out.push(format!("pairs coupled {} → {}", old.pairs_coupled, new.pairs_coupled));
-    }
-    if new.worst_skew_ps > (old.worst_skew_ps + SKEW_SLACK_PS).max(SKEW_SLACK_PS) {
-        out.push(format!("worst skew {:.2} → {:.2} ps", old.worst_skew_ps, new.worst_skew_ps));
-    }
-    if new.outside_ps > old.outside_ps + OUTSIDE_SLACK_PS {
-        out.push(format!("outside tolerance {:.0} → {:.0} ps", old.outside_ps, new.outside_ps));
-    }
-    if old.converged && !new.converged {
-        out.push("no longer converges".into());
-    }
-    out
+    compare(new, old).0
 }
 
 /// Times vary from run to run: a change shows only past 25 % and half a second.
@@ -404,8 +416,7 @@ pub fn table(results: &[Metrics], baseline: Option<&[Metrics]>) -> String {
             let verdict = match old {
                 None => "new".to_string(),
                 Some(o) => {
-                    let worse = regressions(m, o);
-                    let better = regressions(o, m);
+                    let (worse, better) = compare(m, o);
                     match (worse.is_empty(), better.is_empty()) {
                         (true, true) => "=".into(),
                         (true, false) => format!("✓ {}", better.join("; ")),
@@ -449,7 +460,7 @@ mod tests {
         let t = table(std::slice::from_ref(&worse), Some(std::slice::from_ref(&old)));
         assert!(t.contains("10/10 → 9/10") && t.contains("✗ routed 10 → 9"), "{t}");
         let t = table(std::slice::from_ref(&old), Some(&[worse]));
-        assert!(t.contains("✓"), "{t}");
+        assert!(t.contains("✓ routed 9 → 10; outside tolerance 30 → 10 ps"), "{t}");
         assert!(table(&[old], None).lines().count() == 3);
     }
 
