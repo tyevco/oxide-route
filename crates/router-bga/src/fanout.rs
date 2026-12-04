@@ -25,7 +25,7 @@
 //! Everything placed is [`FixedState::EscapeLocked`]; the end of each escape is reported as
 //! a [`Terminal`] for Phase 3 to route from.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use router_core::board::{FixedState, Padstack, ProbeKind};
 use router_core::geom::{Point, Shape};
@@ -233,6 +233,22 @@ struct ViaEscape {
 }
 const DIAG: [(i64, i64); 4] = [(1, -1), (-1, -1), (1, 1), (-1, 1)];
 
+/// A via site: a lattice node (half pitches).
+type Site = (i64, i64);
+
+/// A differential pair's second escape should end within this many lattice steps (half
+/// pitches) of the first one's end.
+const PAIR_RADIUS: i64 = 2;
+
+/// A routed escape.
+struct Escaped {
+    layer: LayerId,
+    tracks: Vec<TrackId>,
+    terminal: Option<Terminal>,
+    /// End node on the lattice.
+    end: (i64, i64),
+}
+
 /// Plane layer carrying `net`.
 fn plane_layer(board: &Board, net: NetId) -> Option<LayerId> {
     let name = &board.net(net).name;
@@ -264,6 +280,46 @@ fn ensure_microvia(board: &mut Board, ball: Coord) -> PadstackId {
     board.add_padstack(Padstack::through(name, all, Shape::circle(Point::ORIGIN, d / 2), drill))
 }
 
+/// For each signal ball, the ball carrying the other net of its differential pair, when
+/// that ball is in the same array.
+fn pair_partners(board: &Board, a: &BgaArray) -> Vec<Option<usize>> {
+    let by_net: HashMap<NetId, usize> = a
+        .balls
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.role == BallRole::Signal)
+        .filter_map(|(k, b)| b.net.map(|n| (n, k)))
+        .collect();
+    a.balls
+        .iter()
+        .map(|b| {
+            let net = b.net.filter(|_| b.role == BallRole::Signal)?;
+            let d = board.diff_pair(board.diff_pair_of(net)?);
+            let other = if d.p == net { d.n } else { d.p };
+            by_net.get(&other).copied()
+        })
+        .collect()
+}
+
+/// Direction from ball `k` to the centroid of its net's pads on other parts (where its
+/// connection goes), if there are any.
+fn far_end(board: &Board, a: &BgaArray, k: usize) -> Option<Point> {
+    let b = &a.balls[k];
+    let pads: Vec<Point> = board
+        .net(b.net?)
+        .pads
+        .iter()
+        .map(|&p| board.pad(p))
+        .filter(|p| p.component != a.component)
+        .map(|p| p.position)
+        .collect();
+    let n = pads.len() as i64;
+    (n > 0).then(|| {
+        let s = pads.iter().fold(Point::ORIGIN, |acc, &p| acc + p);
+        Point::new(s.x / n - b.position.x, s.y / n - b.position.y)
+    })
+}
+
 /// Lateral distance of a ball from the centre of its escape side, in half pitches.
 fn lateral(lat: &Lattice<'_>, a: &BgaArray, row: usize, col: usize, side: Side) -> i64 {
     match lat.towards(side) {
@@ -278,12 +334,137 @@ struct Ctx<'a> {
     surface: LayerId,
     neck: bool,
     opts: &'a FanoutOptions,
+    /// Escape side per ball (the detected side, except that both balls of a differential
+    /// pair share one).
+    sides: Vec<Side>,
+    /// The other ball of a differential pair, for balls whose partner is in the array.
+    partner: Vec<Option<usize>>,
 }
 
 impl Ctx<'_> {
     fn node(&self, k: usize) -> (i64, i64) {
         let b = &self.a.balls[k];
         (2 * b.col as i64, 2 * b.row as i64)
+    }
+
+    fn side(&self, k: usize) -> Side {
+        self.sides[k]
+    }
+
+    /// Lateral distance of ball `k` from the centre of its escape side, in half pitches.
+    fn lateral(&self, k: usize) -> i64 {
+        let b = &self.a.balls[k];
+        lateral(&self.lat, self.a, b.row, b.col, self.side(k))
+    }
+
+    /// Lattice steps from ball `k` to the outside line of `side`.
+    fn depth(&self, k: usize, side: Side) -> i64 {
+        let (i, j) = self.node(k);
+        match self.lat.goal_line(side) {
+            (true, v) => (i - v).abs(),
+            (false, v) => (j - v).abs(),
+        }
+    }
+
+    /// `order` with each pair partner moved right behind the first ball of its pair, so the
+    /// second escape can follow the first.
+    fn pairs_together(&self, order: Vec<usize>) -> Vec<usize> {
+        let set: HashSet<usize> = order.iter().copied().collect();
+        let mut done = HashSet::new();
+        let mut out = Vec::with_capacity(order.len());
+        for k in order {
+            if !done.insert(k) {
+                continue;
+            }
+            out.push(k);
+            if let Some(m) = self.partner[k].filter(|m| set.contains(m) && !done.contains(m)) {
+                done.insert(m);
+                out.push(m);
+            }
+        }
+        out
+    }
+
+    /// Re-picks the via sites of differential pairs (both balls in `needs`) so their escapes
+    /// can run side by side: both sites outward, one pitch apart across the escape
+    /// direction and level along it, dog-bones not crossing. Sites other balls were given
+    /// are left alone; a pair keeps its sites when nothing better is free.
+    fn pair_sites(
+        &self,
+        board: &Board,
+        needs: &[usize],
+        sites: &mut [Option<(i64, i64)>],
+        via_ps: PadstackId,
+        taken: &HashSet<(i64, i64)>,
+    ) {
+        let pos: HashMap<usize, usize> = needs.iter().enumerate().map(|(n, &k)| (k, n)).collect();
+        for (n, &k) in needs.iter().enumerate() {
+            let Some(&nm) = self.partner[k].and_then(|m| pos.get(&m)).filter(|&&nm| nm > n) else { continue };
+            let m = needs[nm];
+            let (Some(pk), Some(pm)) = (self.a.balls[k].net, self.a.balls[m].net) else { continue };
+            let busy: HashSet<(i64, i64)> = sites
+                .iter()
+                .enumerate()
+                .filter(|&(x, _)| x != n && x != nm)
+                .filter_map(|(_, s)| *s)
+                .chain(taken.iter().copied())
+                .collect();
+            let (di, dj) = self.lat.towards(self.side(k));
+            let candidates = |b: usize, net: NetId| -> Vec<(i64, i64)> {
+                let (i, j) = self.node(b);
+                let widths = Widths::for_net(board, net, self.surface, self.neck);
+                DIAG.iter()
+                    .map(|&(si, sj)| (i + si, j + sj))
+                    .filter(|&s| self.lat.contains(s.0, s.1) && !busy.contains(&s))
+                    .filter(|&s| {
+                        let p = self.lat.pt(s.0, s.1);
+                        via_clear(board, via_ps, None, p, net)
+                            && segment_clear(board, self.surface, net, &widths, self.a.balls[b].position, p)
+                    })
+                    .collect()
+            };
+            let clear = board.required_clearance(self.surface, Some(pk), Some(pm));
+            let w = |net: NetId| Widths::for_net(board, net, self.surface, self.neck);
+            let cost = |sk: (i64, i64), sm: (i64, i64)| -> Option<i64> {
+                if sk == sm {
+                    return None;
+                }
+                // The two dog-bones (different nets) must keep the pair clearance.
+                let (bk, bm) = (self.a.balls[k].position, self.a.balls[m].position);
+                let (ek, em) = (self.lat.pt(sk.0, sk.1), self.lat.pt(sm.0, sm.1));
+                let tk = Shape::track(bk, ek, w(pk).of(board, bk, ek));
+                let tm = Shape::track(bm, em, w(pm).of(board, bm, em));
+                if !tk.clearance_ok(&tm, clear) {
+                    return None;
+                }
+                let (ci, cj) = (self.node(k), self.node(m));
+                let out_k = (sk.0 - ci.0) * di + (sk.1 - ci.1) * dj > 0;
+                let out_m = (sm.0 - cj.0) * di + (sm.1 - cj.1) * dj > 0;
+                let (dx, dy) = (sm.0 - sk.0, sm.1 - sk.1);
+                let along = (dx * di + dy * dj).abs();
+                let across = (dx * dj - dy * di).abs();
+                // One behind the other in the same channel blocks the rear escape.
+                let channel = if across == 0 { 20 } else { 3 * (across - 2).abs() };
+                Some(8 * i64::from(!out_k) + 8 * i64::from(!out_m) + 2 * along + channel)
+            };
+            let current = match (sites[n], sites[nm]) {
+                (Some(a), Some(b)) => cost(a, b).unwrap_or(i64::MAX),
+                _ => i64::MAX,
+            };
+            let mut best: Option<(i64, Site, Site)> = None;
+            for sk in candidates(k, pk) {
+                for sm in candidates(m, pm) {
+                    if let Some(c) = cost(sk, sm).filter(|&c| best.is_none_or(|(b, _, _)| c < b)) {
+                        best = Some((c, sk, sm));
+                    }
+                }
+            }
+            if let Some((c, sk, sm)) = best.filter(|&(c, _, _)| c < current) {
+                let _ = c;
+                sites[n] = Some(sk);
+                sites[nm] = Some(sm);
+            }
+        }
     }
 
     /// Min-cost-flow assignment of interstitial via sites to `needs` (ball indices).
@@ -307,7 +488,7 @@ impl Ctx<'_> {
                 continue;
             }
             let (i, j) = self.node(k);
-            let (di, dj) = self.lat.towards(b.side);
+            let (di, dj) = self.lat.towards(self.side(k));
             let escapes_on_surface = surface.contains(&k);
             if escapes_on_surface && b.ring == 0 {
                 continue;
@@ -336,10 +517,10 @@ impl Ctx<'_> {
             let power = b.role != BallRole::Signal;
             g.add_edge(s, bn, 1, if power { -1_000 } else { -500 });
             let (i, j) = self.node(k);
-            let (di, dj) = self.lat.towards(b.side);
+            let (di, dj) = self.lat.towards(self.side(k));
             let widths = Widths::for_net(board, net, self.surface, self.neck);
             let fan = {
-                let l = lateral(&self.lat, a, b.row, b.col, b.side);
+                let l = self.lateral(k);
                 let centre_sign = match (di, dj) {
                     (0, _) => (2 * b.col as i64 - (a.cols as i64 - 1)).signum(),
                     _ => (2 * b.row as i64 - (a.rows as i64 - 1)).signum(),
@@ -407,10 +588,11 @@ impl Ctx<'_> {
             let en = g.add_node();
             g.add_edge(s, en, 1, 0);
             let pref = b.ring.saturating_sub(self.opts.surface_rings) % n_layers;
+            let side = self.side(k);
             for rank in 0..n_layers {
-                let sn = *slot.entry((rank, b.side)).or_insert_with(|| {
+                let sn = *slot.entry((rank, side)).or_insert_with(|| {
                     let v = g.add_node();
-                    let cap = match self.lat.towards(b.side) {
+                    let cap = match self.lat.towards(side) {
                         (0, _) => a.cols,
                         _ => a.rows,
                     };
@@ -456,7 +638,10 @@ impl Ctx<'_> {
         (tracks, pts.last().map(|&point| Terminal { point, layer }))
     }
 
-    /// Routes an escape from lattice node `start` on the given layers (in order).
+    /// Routes an escape from lattice node `start` on the given layers (in order). `near` is
+    /// the end node of the partner's escape (differential pairs): on each layer the escape
+    /// first tries to end beside it, then anywhere on its side, then on any side. Returns
+    /// the layer, the tracks, the terminal and the end node.
     fn escape(
         &self,
         board: &mut Board,
@@ -464,9 +649,18 @@ impl Ctx<'_> {
         start: (i64, i64),
         layers: &[LayerId],
         origin: Option<Point>,
-    ) -> Option<(LayerId, Vec<TrackId>, Option<Terminal>)> {
+        near: Option<(i64, i64)>,
+    ) -> Option<Escaped> {
         let b = &self.a.balls[k];
         let net = b.net?;
+        let side = self.side(k);
+        // Beside the partner: within one pitch along the side's outside line, if the
+        // partner ended on that line.
+        let beside = near.and_then(|(i, j)| match self.lat.goal_line(side) {
+            (true, v) if i == v => Some(Goal::Near { side, along: j, radius: PAIR_RADIUS }),
+            (false, v) if j == v => Some(Goal::Near { side, along: i, radius: PAIR_RADIUS }),
+            _ => None,
+        });
         for &layer in layers {
             let req = Request {
                 layer,
@@ -474,11 +668,14 @@ impl Ctx<'_> {
                 widths: Widths::for_net(board, net, layer, self.neck),
                 budget: self.opts.search_budget,
             };
-            let found = search(board, &self.lat, &req, start, Goal::Side(b.side))
+            let found = beside
+                .and_then(|g| search(board, &self.lat, &req, start, g))
+                .or_else(|| search(board, &self.lat, &req, start, Goal::Side(side)))
                 .or_else(|| search(board, &self.lat, &req, start, Goal::Any));
             if let Some(path) = found {
-                let (tracks, term) = self.commit_path(board, net, layer, &path, origin);
-                return Some((layer, tracks, term));
+                let end = *path.last().expect("non-empty path");
+                let (tracks, terminal) = self.commit_path(board, net, layer, &path, origin);
+                return Some(Escaped { layer, tracks, terminal, end });
             }
         }
         None
@@ -582,17 +779,51 @@ fn fanout_array(board: &mut Board, a: &BgaArray, opts: &FanoutOptions) -> ArrayF
             vippo = false;
         }
     }
-    let ctx = Ctx { a, lat: Lattice::new(a), surface, neck, opts };
-    let idx = |pred: &dyn Fn(&crate::detect::Ball) -> bool| -> Vec<usize> {
-        a.balls.iter().enumerate().filter(|(_, b)| pred(b)).map(|(k, _)| k).collect()
+    let mut ctx = Ctx {
+        a,
+        lat: Lattice::new(a),
+        surface,
+        neck,
+        opts,
+        sides: a.balls.iter().map(|b| b.side).collect(),
+        partner: pair_partners(board, a),
     };
-    let power = idx(&|b| matches!(b.role, BallRole::Ground | BallRole::Power));
-    let inner = idx(&|b| b.role == BallRole::Signal && b.ring >= opts.surface_rings);
-    let mut surf = idx(&|b| b.role == BallRole::Signal && b.ring < opts.surface_rings);
+    // Both balls of a differential pair escape to one side: of the two balls' sides, the
+    // one facing where the pair goes (its pads on other parts), else the one closer for both.
+    for k in 0..a.balls.len() {
+        let Some(m) = ctx.partner[k].filter(|&m| m > k) else { continue };
+        let (sk, sm) = (ctx.sides[k], ctx.sides[m]);
+        if sk != sm {
+            // Cosine between the side and the direction to the far end, in percent.
+            let facing = |s: Side| {
+                far_end(board, a, k).map_or(0, |d| {
+                    let (vx, vy) = s.vector();
+                    ((vx as f64 * d.x as f64 + vy as f64 * d.y as f64) / (d.x as f64).hypot(d.y as f64) * 100.0) as i64
+                })
+            };
+            let key = |s: Side| (-facing(s), ctx.depth(k, s) + ctx.depth(m, s));
+            let s = if key(sm) < key(sk) { sm } else { sk };
+            ctx.sides[k] = s;
+            ctx.sides[m] = s;
+        }
+    }
+    let ctx = ctx;
+    let idx = |pred: &dyn Fn(usize, &crate::detect::Ball) -> bool| -> Vec<usize> {
+        a.balls.iter().enumerate().filter(|&(k, b)| pred(k, b)).map(|(k, _)| k).collect()
+    };
+    // A pair escapes the same way: through vias when either ball is past the surface rings.
+    let deep = |k: usize| {
+        let ring = |k: usize| a.balls[k].ring;
+        ring(k) >= opts.surface_rings || ctx.partner[k].is_some_and(|m| ring(m) >= opts.surface_rings)
+    };
+    let power = idx(&|_, b| matches!(b.role, BallRole::Ground | BallRole::Power));
+    let inner = idx(&|k, b| b.role == BallRole::Signal && deep(k));
+    let mut surf = idx(&|k, b| b.role == BallRole::Signal && !deep(k));
     surf.sort_by_key(|&k| {
         let b = &a.balls[k];
-        (b.ring, lateral(&ctx.lat, a, b.row, b.col, b.side), b.row, b.col)
+        (b.ring, ctx.lateral(k), b.row, b.col)
     });
+    let surf = ctx.pairs_together(surf);
 
     // Via escapes: (ball, start node, vias, exact start point).
     let mut via_escapes: Vec<ViaEscape> = Vec::new();
@@ -626,7 +857,8 @@ fn fanout_array(board: &mut Board, a: &BgaArray, opts: &FanoutOptions) -> ArrayF
     } else if let Some(via_ps) = via_ps {
         // 2. Sites for power first, then inner signals.
         let needs: Vec<usize> = power.iter().chain(&inner).copied().collect();
-        let sites = ctx.assign_sites(board, &needs, &surf, via_ps, &taken);
+        let mut sites = ctx.assign_sites(board, &needs, &surf, via_ps, &taken);
+        ctx.pair_sites(board, &needs, &mut sites, via_ps, &taken);
         // 3. Plane drops, then signal dog-bones.
         for (&k, site) in needs.iter().zip(sites) {
             let b = &a.balls[k];
@@ -662,14 +894,18 @@ fn fanout_array(board: &mut Board, a: &BgaArray, opts: &FanoutOptions) -> ArrayF
         }
     }
 
-    // 4. Surface escapes; failures fall back to dog-bones.
+    // 4. Surface escapes; failures fall back to dog-bones. A pair's second escape ends
+    // beside the first.
+    let mut ends: HashMap<usize, (i64, i64)> = HashMap::new();
     let mut fallback = Vec::new();
     for &k in &surf {
-        match ctx.escape(board, k, ctx.node(k), &[surface], None) {
-            Some((_, tracks, terminal)) => {
+        let near = ctx.partner[k].and_then(|m| ends.get(&m).copied());
+        match ctx.escape(board, k, ctx.node(k), &[surface], None, near) {
+            Some(e) => {
+                ends.insert(k, e.end);
                 out.escapes[k].kind = EscapeKind::Surface;
-                out.escapes[k].tracks = tracks;
-                out.escapes[k].terminal = terminal;
+                out.escapes[k].tracks = e.tracks;
+                out.escapes[k].terminal = e.terminal;
             }
             None => fallback.push(k),
         }
@@ -724,13 +960,28 @@ fn fanout_array(board: &mut Board, a: &BgaArray, opts: &FanoutOptions) -> ArrayF
                 })
                 .collect()
         } else {
-            ctx.assign_layers(&entries, layers.len())
+            let mut ranks = ctx.assign_layers(&entries, layers.len());
+            // Both balls of a pair escape on one layer (the shallower of their two).
+            let at: HashMap<usize, usize> = entries.iter().enumerate().map(|(n, &k)| (k, n)).collect();
+            for (n, &k) in entries.iter().enumerate() {
+                if let Some(&nm) = ctx.partner[k].and_then(|m| at.get(&m)) {
+                    let r = ranks[n].min(ranks[nm]);
+                    ranks[n] = r;
+                    ranks[nm] = r;
+                }
+            }
+            ranks
         };
-        let mut order: Vec<usize> = (0..via_escapes.len()).collect();
-        order.sort_by_key(|&n| {
-            let b = &a.balls[via_escapes[n].ball];
-            (ranks[n], b.ring, lateral(&ctx.lat, a, b.row, b.col, b.side), b.row, b.col)
+        let mut by_ball: Vec<usize> = via_escapes.iter().map(|e| e.ball).collect();
+        let rank_of: HashMap<usize, usize> = via_escapes.iter().zip(&ranks).map(|(e, &r)| (e.ball, r)).collect();
+        by_ball.sort_by_key(|&k| {
+            let b = &a.balls[k];
+            (rank_of[&k], b.ring, ctx.lateral(k), b.row, b.col)
         });
+        let index: HashMap<usize, usize> = via_escapes.iter().enumerate().map(|(n, e)| (e.ball, n)).collect();
+        let order: Vec<usize> = ctx.pairs_together(by_ball).into_iter().map(|k| index[&k]).collect();
+        // Layer each pair's first escape actually took, so the second follows it.
+        let mut escaped_on: HashMap<usize, LayerId> = HashMap::new();
         for n in order {
             let ViaEscape { ball: k, start, ref vias, origin } = via_escapes[n];
             let mut try_layers: Vec<LayerId> = Vec::new();
@@ -746,8 +997,18 @@ fn fanout_array(board: &mut Board, a: &BgaArray, opts: &FanoutOptions) -> ArrayF
                 try_layers.push(layers[pref]);
                 try_layers.extend(others.into_iter().map(|r| layers[r]));
             }
-            match ctx.escape(board, k, start, &try_layers, origin) {
-                Some((layer, tracks, terminal)) => {
+            let partner = ctx.partner[k];
+            if let Some(l) = partner.and_then(|m| escaped_on.get(&m).copied()) {
+                if let Some(pos) = try_layers.iter().position(|&x| x == l) {
+                    try_layers.remove(pos);
+                    try_layers.insert(0, l);
+                }
+            }
+            let near = partner.and_then(|m| ends.get(&m).copied());
+            match ctx.escape(board, k, start, &try_layers, origin, near) {
+                Some(Escaped { layer, tracks, terminal, end }) => {
+                    ends.insert(k, end);
+                    escaped_on.insert(k, layer);
                     out.escapes[k].tracks.extend(tracks);
                     out.escapes[k].terminal = terminal;
                     out.escapes[k].kind = if vippo {
@@ -765,6 +1026,9 @@ fn fanout_array(board: &mut Board, a: &BgaArray, opts: &FanoutOptions) -> ArrayF
                 }
             }
         }
+    }
+    for (k, e) in out.escapes.iter_mut().enumerate() {
+        e.side = ctx.side(k);
     }
     let failed =
         out.escapes.iter().filter(|e| matches!(e.kind, EscapeKind::Failed(_) | EscapeKind::ViaOnly { .. })).count();

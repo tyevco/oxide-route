@@ -149,7 +149,9 @@ const SKEW_WEIGHT: f64 = 2.0;
 /// Cost weight (per nm) of breakout length beyond max_uncoupled_length.
 const UNCOUPLED_WEIGHT: f64 = 25.0;
 /// Breakout length beyond max_uncoupled_length is compared between layers in these steps.
-const UNCOUPLED_STEP: Coord = 50 * UM;
+const UNCOUPLED_STEP: Coord = 250 * UM;
+/// Pin-to-pin skew is compared between layers in these steps (ps).
+const SKEW_STEP_PS: f64 = 10.0;
 /// Pin-to-pin skew (ps) above which the uncoupled fallback also tries the other leg first.
 const UNCOUPLED_RETRY_PS: f64 = 20.0;
 /// Extra end cost (nm) of a ribbon end whose legs are crossed relative to the terminals.
@@ -822,7 +824,7 @@ pub(crate) fn route_pair(env: &Env<'_>, pj: &PairJob) -> Result<PairRoute, Strin
     // max_uncoupled_length, may be better elsewhere: then a few more layers are tried and
     // the cheapest wins (so a pair in conflict can change layer).
     let mut failed_layers = LayerSet::EMPTY;
-    let mut best: Option<((u32, bool), PairRoute)> = None;
+    let mut best: Option<(u32, PairRoute)> = None;
     let max_unc = board.rules.class(pj.class).max_uncoupled_length;
     // Skew already on the board (escapes): routes are compared on pin-to-pin skew.
     let d = crate::delay::net_delays(board, &[pj.p.net, pj.n.net]);
@@ -840,12 +842,15 @@ pub(crate) fn route_pair(env: &Env<'_>, pj: &PairJob) -> Result<PairRoute, Strin
                     * nm_per_ps(board)
                     * env.delay.iter().copied().fold(f64::INFINITY, f64::min);
                 found += 1;
-                // The least breakout length beyond max_uncoupled_length first (a rule; in
-                // steps, so a few µm do not outweigh everything else), then routes without
-                // overlaps (negotiation can still resolve those), then the cheapest.
+                // Rank: flaws first, in coarse steps, then cost (which already prices
+                // overlaps, excess and skew). Flaws are breakout length beyond
+                // max_uncoupled_length (a rule; a fraction of a millimetre must not buy a far
+                // longer route) and large pin-to-pin skew (phase bumps for it may not fit). A
+                // route that breaks the rule or overlaps other copper is compared with a
+                // couple more layers.
                 let excess = max_unc.map_or(0.0, |m| r.breakout[0].max(r.breakout[1]) - m as f64);
-                let flaws = ((excess / UNCOUPLED_STEP as f64).max(0.0) as u32, route_overlaps(env, &r) > 0);
-                let clean = flaws == (0, false);
+                let flaws = (excess / UNCOUPLED_STEP as f64).max(0.0) as u32 + (skew.abs() / SKEW_STEP_PS) as u32;
+                let clean = excess <= 0.0 && route_overlaps(env, &r) == 0;
                 if best.as_ref().is_none_or(|(bf, b)| (flaws, r.cost) < (*bf, b.cost)) {
                     best = Some((flaws, r));
                 }
@@ -935,14 +940,15 @@ fn phase_match(
     let mut remaining = need_ps;
     let mut bumps = 0;
     let mut added_ps = 0.0;
-    // Work list of (segment, outward direction), longest first; after a bump the rest of
-    // the segment goes back on the list so long segments can take several bumps.
+    // Work list of (segment, outward direction) in path order from the escape (BGA) end:
+    // bumps go right after the fanout exit, which leaves the long coupled sections whole
+    // for the group tuner's accordions. After a bump the rest of the segment goes back on
+    // the list, so a segment can take several bumps.
     let mut work: Vec<(Point, Point, (f64, f64))> = (0..leg.len().saturating_sub(1))
         .filter_map(|k| {
             partner.get(k).map(|&q| (leg[k], leg[k + 1], ((leg[k].x - q.x) as f64, (leg[k].y - q.y) as f64)))
         })
         .collect();
-    work.sort_by_key(|&(a, b, _)| std::cmp::Reverse((b - a).norm2()));
     let mut guard = 0;
     while let Some((a, b, away)) = (!work.is_empty()).then(|| work.remove(0)) {
         guard += 1;

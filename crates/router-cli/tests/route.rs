@@ -66,9 +66,13 @@ fn fixture_byte_lane_is_delay_matched() {
     let detours = j["route"]["detours"].as_array().unwrap();
     assert!(detours.len() >= 6, "{detours:#?}");
     assert!(detours.iter().all(|d| d["added_ps"].as_f64().unwrap() <= d["short_ps"].as_f64().unwrap()));
-    // Routing alone lands the lane near its target (within twice the tolerance: the last
-    // few ps depend on where the DQS pair's breakouts leave room), the tuner finishes it.
-    assert!(g["spread_before_ps"].as_f64().unwrap() <= 2.0 * g["tolerance_ps"].as_f64().unwrap(), "{g:#}");
+    // Routing alone lands the single-ended members near the target (within twice the
+    // tolerance); delay detours do not lengthen the DQS pair, the tuner does (with coupled
+    // accordions), and finishes the lane.
+    let (target, tol) = (g["target_ps"].as_f64().unwrap(), g["tolerance_ps"].as_f64().unwrap());
+    for n in g["nets"].as_array().unwrap().iter().filter(|n| n["pair"] == false) {
+        assert!(n["before_ps"].as_f64().unwrap() >= target - 2.0 * tol, "{n:#}");
+    }
     assert!(g["spread_after_ps"].as_f64().unwrap() <= g["tolerance_ps"].as_f64().unwrap());
     // The pair stays phase-matched pin to pin.
     assert!(j["route"]["pairs"][0]["skew_ps"].as_f64().unwrap().abs() <= 0.5);

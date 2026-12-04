@@ -80,6 +80,20 @@ make DRC-clean by construction and leaves the tile solver as a drop-in upgrade:
   against the live board with the same neck-down rule DRC uses (`Board::effective_clearance`).
   Escapes are committed one at a time (outer rings first, side centre outwards), so later ones
   see earlier ones and nothing can cross.
+* **Differential pairs escape together.** When both nets of a pair have balls in the
+  array:
+  * They share one side: of the two balls' detected sides, the one facing the pair's far
+    end (its pads on other parts), else the one closer for both.
+  * They share one kind of escape: through vias if either ball is past the surface rings,
+    so a ring-1 / ring-2 pair no longer splits into a surface trace and an inner one.
+  * After the site flow, their via sites are re-picked from what is still free: both
+    outward, one pitch apart across the escape direction, level along it, dog-bones
+    keeping the pair clearance.
+  * They share a layer (the shallower of the two assigned), and are routed back to back.
+    The second escape first tries to end within one pitch of the first on the side's
+    outside line (`Goal::Near`), then anywhere on the side.
+  The router then picks the pair up on the escape layer with short breakouts and little
+  skew.
 * **Via-in-pad** (≤ 0.5 mm pitch, when the rules allow it): stacked span-limited microvias
   (`L1→L2`, `L2→L3`, …) at the ball centre down to the escape layer (signals) or the plane
   (power). Because each stack stops at its own layer, deeper layers stay free under it.
@@ -92,8 +106,9 @@ completely, and the 0.5 mm via-in-pad variant escapes everything through 272 mic
 all DRC-clean.
 
 Known limits: one track per channel (half-pitch lattice) even where neck-down would allow two;
-diff pairs break out uncoupled (coupling is Milestone 4); escapes need the courtyard to extend
-at least half a pitch beyond the outer balls for neck-down to cover the terminal.
+pair escapes run side by side but uncoupled (coupling starts at the terminals); escapes need
+the courtyard to extend at least half a pitch beyond the outer balls for neck-down to cover
+the terminal.
 
 ## B. Coupled differential-pair ribbon A* (`router-engine`)
 
@@ -167,8 +182,10 @@ at least half a pitch beyond the outer balls for neck-down to cover the terminal
   * Layers are tried in this order: those both source terminals share (no breakout vias),
     then inner, then outer (BGA surface escapes leave little room for phase bumps). A
     route whose breakouts exceed `max_uncoupled_length` or that overlaps other copper is
-    compared with up to two more layers. The ranking is the least excess (in 50 µm
-    steps), then no overlaps, then cost with skew priced in.
+    compared with up to two more layers. The ranking is flaws first, in coarse steps
+    (each 250 µm beyond `max_uncoupled_length`, each 10 ps of pin-to-pin skew, which phase
+    bumps may not be able to remove), then cost (which prices overlaps, excess and skew).
+    Ranking "no overlaps" or tiny excesses first used to buy routes three times longer.
   * A coarse guide (`guide.rs`) gives the ribbon search a cost-to-go around cutouts, key
     slots and congested pin fields (§F).
   * Leg offsets carry one output-grid step of cushion, so rounding mitred diagonal
@@ -178,8 +195,12 @@ at least half a pitch beyond the outer balls for neck-down to cover the terminal
     (`Board::required_clearance`).
 * **Phase matching** happens after commit, on the shorter leg, against the *pin-to-pin*
   skew of the two nets (BGA escapes and via barrels included, see §C): octilinear trapezoid
-  bumps (`u`, `u + o`, `u`, `u − o` steps) adding `2q(|u+o| − |u|)` each, tallest on the
-  longest segments, retried at half / quarter height where space is tight. A pair that
+  bumps (`u`, `u + o`, `u`, `u − o` steps) adding `2q(|u+o| − |u|)` each, placed from the
+  escape end of the legs onwards (right after the fanout exit, leaving the long coupled
+  sections whole for the group tuner), retried at half / quarter height where space is
+  tight. The tuner cuts each leg where the partner's straight segments start and end, so a
+  stretch where both legs run straight is a coupled section it can put an accordion on,
+  even when bumps broke one leg's run. A pair that
   had to route uncoupled is matched with single-ended serpentines (§D) on its shorter net.
 * **Stitching.** Every router via of a class with `require_stitching_via_radius` gets a GND
   via within that radius at the nearest clear lattice node, when none is there.

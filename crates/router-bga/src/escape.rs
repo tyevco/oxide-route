@@ -10,7 +10,8 @@
 //!   neck-down courtyard, else the class width on that layer — clears the live board
 //!   ([`Board::clearance_conflicts`], which applies the same neck-down rule as DRC);
 //! * the goal is the first lattice line outside the ball grid on the requested side
-//!   (or any side), where Phase 3 picks the connection up.
+//!   (or any side), where Phase 3 picks the connection up; a differential pair's second
+//!   escape may be required to end next to its partner's ([`Goal::Near`]).
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -102,6 +103,16 @@ pub(crate) enum Goal {
     Side(Side),
     /// The outside line of any side.
     Any,
+    /// The outside line of one side, within `radius` lattice steps of `along` (the other
+    /// coordinate): the second escape of a differential pair, ending beside the first.
+    Near {
+        /// Side whose outside line ends the escape.
+        side: Side,
+        /// Lattice coordinate along that line to end near.
+        along: i64,
+        /// Allowed distance from `along`, in lattice steps.
+        radius: i64,
+    },
 }
 
 /// Width rule for escape tracks.
@@ -168,12 +179,30 @@ pub(crate) fn search(
     let half_i = lat.vec[0].x.abs().max(lat.vec[0].y.abs());
     let half_j = lat.vec[2].x.abs().max(lat.vec[2].y.abs());
     let lines: Vec<(bool, i64)> = match goal {
-        Goal::Side(s) => vec![lat.goal_line(s)],
+        Goal::Side(s) | Goal::Near { side: s, .. } => vec![lat.goal_line(s)],
         Goal::Any => Side::ALL.iter().map(|&s| lat.goal_line(s)).collect(),
     };
-    let reached = |i: i64, j: i64| lines.iter().any(|&(ax, v)| if ax { i == v } else { j == v });
+    // Window along the line (Near only): the other coordinate's allowed range.
+    let window = match goal {
+        Goal::Near { along, radius, .. } => Some((along - radius, along + radius)),
+        _ => None,
+    };
+    let outside = |c: i64| window.map_or(0, |(lo, hi)| (lo - c).max(c - hi).max(0));
+    let reached = |i: i64, j: i64| {
+        lines.iter().any(|&(ax, v)| if ax { i == v && outside(j) == 0 } else { j == v && outside(i) == 0 })
+    };
     let h = |i: i64, j: i64| -> i64 {
-        lines.iter().map(|&(ax, v)| if ax { (i - v).abs() * half_i } else { (j - v).abs() * half_j }).min().unwrap_or(0)
+        lines
+            .iter()
+            .map(|&(ax, v)| {
+                if ax {
+                    (i - v).abs() * half_i + outside(j) * half_j
+                } else {
+                    (j - v).abs() * half_j + outside(i) * half_i
+                }
+            })
+            .min()
+            .unwrap_or(0)
     };
     let len: [i64; 8] = lat.vec.map(|v| ((v.x as f64).hypot(v.y as f64)).round() as i64);
     let turn_penalty = half_i.min(half_j) / 4;

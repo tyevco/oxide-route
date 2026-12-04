@@ -125,7 +125,9 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
 - Clearance probes and DRC share one rule (`Board::effective_clearance`, neck-down aware);
   routers must probe with `Board::clearance_conflicts` so anything they place is DRC-clean.
 - Everything the fanout places is `FixedState::EscapeLocked`; Phase 3 routes from the
-  reported `Terminal`s. Escape bends never exceed 45° (interior angle ≥ 135°).
+  reported `Terminal`s. Escape bends never exceed 45° (interior angle ≥ 135°). Both balls
+  of a differential pair in one array escape to one side, on one layer, the same way
+  (vias if either is past the surface rings), ending within one pitch of each other.
 - Vias spanning one dielectric (not through) are microvias and use the microvia fab limits.
 - The two nets of a differential pair only need the pair's `diff_pair_gap` between them
   (`Board::required_clearance`); every other pair of nets needs the class clearance.

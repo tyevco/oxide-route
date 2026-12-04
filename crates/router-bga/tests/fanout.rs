@@ -319,3 +319,33 @@ fn dsn_fixture_fanout_round_trips_through_ses() {
     assert_eq!(undirected(key(&fresh.board)), undirected(key(&lb.board)));
     assert_eq!(fresh.board.via_count(), lb.board.via_count());
 }
+
+/// Both balls of a differential pair escape together: one side, one layer, the same kind
+/// of escape (through vias if either ball is past the surface rings), ending side by side
+/// (within one pitch on the side's outside line). On the synthetic board the DRAM's pairs
+/// mix ring-1 and ring-2 balls, and its DQS1 pair straddles two sides.
+#[test]
+fn diff_pairs_escape_side_by_side() {
+    let mut fx = fixtures::bga_ddr_fixture(&BgaFixtureSpec::default());
+    let det = detect_bgas(&fx.board, &DetectOptions::default());
+    let fo = fanout(&mut fx.board, &det.arrays, &FanoutOptions::default());
+    let b = &fx.board;
+    let mut checked = 0;
+    for (a, arr) in fo.iter().zip(&det.arrays) {
+        let pitch = arr.pitch_x.max(arr.pitch_y);
+        let by_net: std::collections::HashMap<_, _> = a.escapes.iter().filter_map(|e| e.net.map(|n| (n, e))).collect();
+        for (_, d) in b.diff_pairs() {
+            let (Some(p), Some(n)) = (by_net.get(&d.p), by_net.get(&d.n)) else { continue };
+            let (tp, tn) = (p.terminal.expect("P escaped"), n.terminal.expect("N escaped"));
+            assert_eq!(p.side, n.side, "{} {}: one side", a.refdes, d.name);
+            assert_eq!(tp.layer, tn.layer, "{} {}: one layer", a.refdes, d.name);
+            let kind = |e: &BallEscape| matches!(e.kind, EscapeKind::Surface);
+            assert_eq!(kind(p), kind(n), "{} {}: one kind of escape", a.refdes, d.name);
+            let gap = (tp.point - tn.point).length();
+            assert!(gap > 0.0 && gap <= pitch as f64 + 1.0, "{} {}: terminals {gap} nm apart", a.refdes, d.name);
+            checked += 1;
+        }
+    }
+    // DQS0, DQS1, CLK0 at both ends, plus USB at the BGA.
+    assert_eq!(checked, 7);
+}

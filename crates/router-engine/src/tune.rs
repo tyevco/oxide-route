@@ -431,12 +431,69 @@ fn tune_single(board: &mut Board, cx: &Ctx<'_>, net: NetId, mut need_ps: f64, gu
     (added, cycles)
 }
 
+/// Splits `a`'s unfixed straight tracks at the projections of the ends of `b`'s parallel
+/// tracks running beside them at the pair spacing (collinear pieces, on the `snap` grid).
+fn split_to_partner(board: &mut Board, class: router_core::ids::NetClassId, a: NetId, b: NetId, snap: Coord) {
+    let snap = snap.max(1);
+    let tracks: Vec<(TrackId, router_core::board::Track)> = board
+        .tracks()
+        .filter(|(_, t)| t.net == a && t.fixed == FixedState::Unfixed)
+        .map(|(id, t)| (id, t.clone()))
+        .collect();
+    for (tid, t) in tracks {
+        let Some(d) = dir_of(t.seg.b - t.seg.a) else { continue };
+        let rule = board.rules.class(class).rule(t.layer);
+        let Some(gap) = rule.diff_pair_gap else { continue };
+        let pitch = (rule.trace_width.max(board.rules.limits.min_trace_width) + gap) as f64;
+        let (ux, uy) = crate::grid::DIRS[d];
+        // Position along the track in lattice steps of `u` (exact for octilinear points).
+        let along = |q: Point| ((q - t.seg.a).x * ux + (q - t.seg.a).y * uy) / (ux * ux + uy * uy);
+        let total = along(t.seg.b);
+        let mut cuts: Vec<Coord> = Vec::new();
+        for (_, o) in board.tracks().filter(|(_, o)| o.net == b && o.layer == t.layer) {
+            let Some(od) = dir_of(o.seg.b - o.seg.a) else { continue };
+            if od != d && od != (d + 4) % 8 {
+                continue;
+            }
+            if (t.seg.dist_to_segment(&o.seg) - pitch).abs() > 4.0 * snap as f64 + 10.0 {
+                continue;
+            }
+            for q in [o.seg.a, o.seg.b] {
+                let s = along(q) / snap * snap;
+                if s > snap && s < total - snap {
+                    cuts.push(s);
+                }
+            }
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        if cuts.is_empty() {
+            continue;
+        }
+        let pt = |s: Coord| Point::new(t.seg.a.x + ux * s, t.seg.a.y + uy * s);
+        board.remove_track(tid);
+        let mut prev = t.seg.a;
+        for s in cuts.into_iter().chain(std::iter::once(total)) {
+            let q = if s == total { t.seg.b } else { pt(s) };
+            if q != prev {
+                let _ = board.add_track(a, t.layer, prev, q, t.width, FixedState::Unfixed);
+                prev = q;
+            }
+        }
+    }
+}
+
 /// Lengthens a differential pair by about `need_ps` with coupled accordions on its
 /// coupled straight sections. Returns (ps added to the P leg, cycles).
 fn tune_pair(board: &mut Board, cx: &Ctx<'_>, p: NetId, n: NetId, mut need_ps: f64) -> (f64, usize) {
     let (mut added, mut cycles) = (0.0, 0);
     let mut tried: Vec<(Point, Point)> = Vec::new();
     let class = board.diff_pair_of(p).and_then(|id| board.diff_pair(id).class).unwrap_or(board.net(p).class);
+    // Phase bumps (or a breakout) break one leg's straight run where the other's is whole:
+    // cut each leg where the partner's straight segments start and end, so every stretch
+    // where both legs run straight is a coupled section of matching segments.
+    split_to_partner(board, class, p, n, cx.snap);
+    split_to_partner(board, class, n, p, cx.snap);
     loop {
         if need_ps <= 0.02 {
             break;

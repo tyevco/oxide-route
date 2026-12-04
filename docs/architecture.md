@@ -61,14 +61,13 @@ scratch (`load --strip-routing --route --optimize`, release build):
 | dial-me-spinner base | 4 | 39/39 | 0/15 | clean | 123 → 44 | 665 → 464 | 0.1 s |
 | dial-me-spinner bench_nfc_base | 2 | 13/13 | 0/6 | clean | 121 → 0 | 92 → 54 | < 0.1 s |
 | caliper slider (135 parts) | 4 | 262/262 | 0/82 | clean¹ | 553 → 424 | 3423 → 2713 | 9 s |
-| kvm bridge | 6 | 158/158 | 0/34 | 1 short¹ ² | 718 → 215 | 3347 → 2504 | 112 s |
-| kvm bridge-hop | 6 | 154/158 | 4/34 | clean¹ | 1337 → 193 | 9747 → 7824 | 130 s |
+| kvm bridge | 6 | 158/158 | 0/34 | clean¹ | 718 → 211 | 3347 → 2532 | 68 s |
+| kvm bridge-hop | 6 | 158/158 | 0/34 | clean¹ | 1337 → 206 | 9747 → 8993 | 114 s |
 
 ¹ Plus the original's own intentional edge pads (card-edge fingers, mounting holes).
-² Two pairs whose card-edge fingers sit back to back (one on each side of the board)
-compete for the same breakout-via spot; negotiation does not settle it in 30 passes, and
-the run reports itself as not converged. 10 of the 11 pairs route coupled (8 of 11 on
-bridge-hop), with breakout vias to inner layers at both connectors.
+The KVM boards' differential pairs route coupled (9 of 11 on bridge, 8 of 11 on
+bridge-hop) with breakout vias to inner layers at both connectors, phase-matched to under
+1 ps.
 
 The via counts are not like for like: the originals include GND stitching fields, which
 oxide-route does not generate (only per-class stitching next to signal vias). The bench is
@@ -90,10 +89,13 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
      vias at a spacing that clears both, mirrored legs, optional GND return vias).
    * Ends are priced without congestion, so that single-ended nets make way for pairs.
      Two pairs competing for one breakout spot (back-to-back fingers on the KVM bridge)
-     therefore do not negotiate it. *Plan:* price congestion from other pair jobs only.
-   Comparing up to three layers per pair route also roughly doubles routing time on the
-   synthetic BGA board (11 → 21 s). *Plan:* compare layers once per pair and on
-   conflict, if that can be made stable (a first attempt shifted the match-group results).
+     only settle through layer choice. *Plan:* price congestion from other pair jobs only.
+   * Delay detours during routing only lengthen single-ended match-group members; a pair
+     that ends up the short member of its group is lengthened by the tuner afterwards.
+     *Plan:* give pair jobs delay goals too.
+   Comparing up to three layers per pair route also makes routing slower on the synthetic
+   BGA board (11 → 19 s). *Plan:* compare layers once per pair and on conflict, if that
+   can be made stable (a first attempt shifted the match-group results).
 2. **Negotiation on long, dense buses is slow and may not converge.** The KVM boards are
    two 1 mm-pitch edge connectors joined pin for pin; bridge-hop has them 264 mm apart.
    Guides (above) stop the searches from flooding pin fields, but runs still take
@@ -134,3 +136,5 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
   with vias at the DRC pair clearance, verified ribbon ends, guides for the ribbon search.
 * Runs reported as converged with shorts left → the final repair counts every violation
   of router copper.
+* BGA pairs split across surface and inner escapes (different layers, sides, stacked
+  terminals) → pair-aware fanout: one side, one layer, side-by-side terminals.
