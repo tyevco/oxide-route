@@ -38,7 +38,7 @@ from oxbench import constraints as constraints_mod  # noqa: E402
 from oxbench import corpus as corpus_mod  # noqa: E402
 from oxbench import manifest as manifest_mod  # noqa: E402
 from oxbench.drc import DrcFailed, run_drc  # noqa: E402
-from oxbench.kicad import Kicad, KicadNotFound, find_kicad  # noqa: E402
+from oxbench.kicad import Kicad, KicadNotFound, config_label, find_kicad  # noqa: E402
 from oxbench.metrics import board_state  # noqa: E402
 from oxbench.worker import WorkerFailed, run_worker  # noqa: E402
 
@@ -87,6 +87,8 @@ def up_to_date(fx: Path, original_sha: str, kicad: Kicad, want_template: bool) -
         return False
     if data.get("tools", {}).get("kicad_version") != kicad.version:
         return False
+    if data.get("tools", {}).get("kicad_config") != config_label():
+        return False
     fixture = data.get("fixture", {})
     needed = [fixture.get(k) for k in ("reference_pcb", "unrouted_pcb", "dsn") if fixture.get(k)]
     if want_template and not fixture.get("constraints_template"):
@@ -106,6 +108,7 @@ def prepare_kicad(
     router_args: dict,
     lenient: bool,
     timeout: float,
+    drc_timeout: float = 600,
     log=print,
 ) -> dict:
     """Builds one KiCad fixture; returns the baseline (also written to ``baseline.json``)."""
@@ -133,7 +136,7 @@ def prepare_kicad(
     copy_sidecars(src, reference, (".kicad_dru",))
 
     log("  reference: kicad-cli pcb drc")
-    drc, drc_s = run_drc(kicad, reference, fx / "reference_drc.json", timeout=timeout)
+    drc, drc_s = run_drc(kicad, reference, fx / "reference_drc.json", timeout=min(timeout, drc_timeout))
 
     log("  unrouted: strip routing, export DSN")
     unr = run_worker(
@@ -160,6 +163,7 @@ def prepare_kicad(
         },
         "tools": {
             "kicad_version": kicad.version,
+            "kicad_config": config_label(),
             "platform": platform.platform(),
             "prepared": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "seconds": {
@@ -219,6 +223,7 @@ def prepare_dsn_only(*, board_id: str, meta: dict, original: Path, fx: Path, rou
         },
         "tools": {
             "kicad_version": None,
+            "kicad_config": None,
             "platform": platform.platform(),
             "prepared": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "seconds": {},
@@ -271,6 +276,8 @@ def main(argv=None) -> int:
     p.add_argument("--no-refill", action="store_true", help="keep the reference board's stored zone fills")
     p.add_argument("--force", action="store_true", help="rebuild fixtures that are up to date")
     p.add_argument("--timeout", type=float, default=3600, help="seconds per KiCad step (default 3600)")
+    p.add_argument("--drc-timeout", type=float, default=600,
+                   help="seconds per kicad-cli DRC attempt; a stalled run is retried twice (default 600)")
     a = p.parse_args(argv)
 
     jobs: list[dict] = []
@@ -363,6 +370,7 @@ def main(argv=None) -> int:
                     board_id=j["id"], meta=j["meta"], original=j["original"], fx=fx, kicad=kicad,
                     refill=not a.no_refill, want_template=a.constraints_template,
                     router_args=j["router_args"], lenient=j["lenient"], timeout=a.timeout,
+                    drc_timeout=a.drc_timeout,
                 )
         except (WorkerFailed, DrcFailed, OSError) as e:
             print(f"FAIL  {j['id']}: {e}", file=sys.stderr)

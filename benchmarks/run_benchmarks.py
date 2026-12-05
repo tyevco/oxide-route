@@ -42,7 +42,7 @@ from oxbench import FIXTURES_DIR, REPORT_SCHEMA_VERSION, RESULTS_DIR  # noqa: E4
 from oxbench import compare as compare_mod  # noqa: E402
 from oxbench import proc  # noqa: E402
 from oxbench.drc import DrcFailed, run_drc  # noqa: E402
-from oxbench.kicad import Kicad, KicadNotFound, find_kicad  # noqa: E402
+from oxbench.kicad import Kicad, KicadNotFound, config_label, find_kicad  # noqa: E402
 from oxbench.metrics import board_state, groups_of  # noqa: E402
 from oxbench.worker import WorkerFailed, run_worker  # noqa: E402
 
@@ -191,6 +191,7 @@ def run_case(
     results_dir: Path,
     timeout: float,
     kicad_timeout: float,
+    drc_timeout: float = 600,
     extra_args: list[str],
     lenient: bool,
     use_constraints: bool,
@@ -304,7 +305,7 @@ def run_case(
 
     log("  kicad-cli pcb drc")
     try:
-        drc, drc_s = run_drc(kicad, routed, out / "drc.json", timeout=kicad_timeout)
+        drc, drc_s = run_drc(kicad, routed, out / "drc.json", timeout=drc_timeout)
     except DrcFailed as e:
         return fail("drc_error", str(e))
     result["harness_s"]["drc"] = round(drc_s, 3)
@@ -329,6 +330,8 @@ def main(argv=None) -> int:
     p.add_argument("--tier", action="append", help="only these tiers (comma-separated or repeated)")
     p.add_argument("--board", action="append", help="only boards whose id contains one of these")
     p.add_argument("--timeout", type=float, default=1800, help="seconds per oxide-route run (default 1800)")
+    p.add_argument("--drc-timeout", type=float, default=600,
+                   help="seconds per kicad-cli DRC attempt; a stalled run is retried twice (default 600)")
     p.add_argument("--kicad-timeout", type=float, default=3600, help="seconds per KiCad step (default 3600)")
     p.add_argument("--router-arg", action="append", default=[], metavar="ARG",
                    help="extra oxide-route argument, repeatable (e.g. --router-arg=--fanout)")
@@ -431,7 +434,8 @@ def main(argv=None) -> int:
             t0 = time.perf_counter()
             r = run_case(
                 fx=fx, baseline=baseline, mode=mode, router=router, kicad=kicad, results_dir=a.results_dir,
-                timeout=a.timeout, kicad_timeout=a.kicad_timeout, extra_args=a.router_arg, lenient=a.lenient,
+                timeout=a.timeout, kicad_timeout=a.kicad_timeout, drc_timeout=a.drc_timeout, extra_args=a.router_arg,
+                lenient=a.lenient,
                 use_constraints=a.use_constraints, threads=a.router_threads, keep_per_net=a.per_net,
                 reuse_routes=a.reuse_routes,
                 log=lambda m: print(m, file=sys.stderr),
@@ -451,6 +455,7 @@ def main(argv=None) -> int:
             "oxide_route_version": version,
             "oxide_route_sha256": digest,
             "kicad_version": kicad.version if kicad else None,
+            "kicad_config": config_label() if kicad else None,
             "platform": platform.platform(),
             "python": platform.python_version(),
         },

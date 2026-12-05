@@ -115,15 +115,20 @@ def run_drc(
     *,
     refill_zones: bool = False,
     all_track_errors: bool = True,
-    timeout: float = 1800,
+    timeout: float = 600,
+    attempts: int = 3,
 ) -> tuple[dict, float]:
-    """Runs KiCad's DRC on ``board``; returns ``(summary, seconds)``.
+    """Runs KiCad's DRC on ``board``; returns ``(summary, seconds of the run that worked)``.
 
     Errors and warnings are reported (exclusions are not). With ``refill_zones`` the zones
     are refilled in memory first (the board file is not rewritten).
+
+    A run that exceeds ``timeout`` is killed and tried again, up to ``attempts`` times.
+    ``kicad-cli pcb drc`` loads every installed footprint library (well over 1 GB) for its
+    library-parity checks, and on a busy machine that step was seen to stall for minutes at
+    no CPU use in one run and take seconds in the next.
     """
     out_json = Path(out_json)
-    out_json.unlink(missing_ok=True)
     cmd = [kicad.cli, "pcb", "drc", "--format", "json", "--severity-error", "--severity-warning", "--units", "mm"]
     if all_track_errors:
         cmd.append("--all-track-errors")
@@ -131,9 +136,13 @@ def run_drc(
         cmd.append("--refill-zones")
     cmd += ["--output", str(out_json), str(board)]
     log = out_json.with_suffix(".log")
-    r = proc.run(cmd, timeout=timeout, env=worker_env(), stdout_path=log, stderr_path=log)
-    if r.timed_out:
-        raise DrcFailed(f"kicad-cli pcb drc timed out after {timeout:.0f} s on {board}")
+    for _ in range(max(1, attempts)):
+        out_json.unlink(missing_ok=True)
+        r = proc.run(cmd, timeout=timeout, env=worker_env(), stdout_path=log, stderr_path=log)
+        if not r.timed_out:
+            break
+    else:
+        raise DrcFailed(f"kicad-cli pcb drc timed out after {timeout:.0f} s, {max(1, attempts)} times, on {board}")
     if not out_json.is_file():
         raise DrcFailed(f"kicad-cli pcb drc wrote no report for {board} (exit {r.exit_code}): {proc.tail(log, 5)}")
     with open(out_json, encoding="utf-8") as f:

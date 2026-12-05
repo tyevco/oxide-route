@@ -40,6 +40,20 @@
             }
           ]
         },
+        "kicad_config": {
+          "anyOf": [
+            {
+              "enum": [
+                "private",
+                "user",
+                "custom"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "platform": {
           "type": "string"
         },
@@ -48,6 +62,7 @@
         }
       },
       "required": [
+        "kicad_config",
         "kicad_version",
         "oxide_route_sha256",
         "oxide_route_version",

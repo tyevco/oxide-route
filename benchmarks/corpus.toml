@@ -174,6 +174,7 @@ pcb = "bm1.routed.kicad_pcb"
 dsn = "DAC2020_bm01.unrouted.dsn"
 files = ["bm1.routed.kicad_pcb", "bm1.unrouted.kicad_pcb", "DAC2020_bm01.unrouted.dsn"]
 licence = "none stated (published as benchmarks)"
+layers = 2
 
 [[board]]
 id = "dac2020-bm02"
@@ -187,6 +188,7 @@ pcb = "bm2.routed.kicad_pcb"
 dsn = "DAC2020_bm02.unrouted.dsn"
 files = ["bm2.routed.kicad_pcb", "bm2.unrouted.kicad_pcb", "DAC2020_bm02.unrouted.dsn"]
 licence = "none stated (published as benchmarks)"
+layers = 2
 
 [[board]]
 id = "dac2020-bm04"
@@ -200,6 +202,7 @@ pcb = "bm4.routed.kicad_pcb"
 dsn = "DAC2020_bm04.unrouted.dsn"
 files = ["bm4.routed.kicad_pcb", "bm4.unrouted.kicad_pcb", "DAC2020_bm04.unrouted.dsn"]
 licence = "none stated (published as benchmarks)"
+layers = 16
 
 [[board]]
 id = "dac2020-bm05"
@@ -213,6 +216,7 @@ pcb = "bm5.routed.kicad_pcb"
 dsn = "DAC2020_bm05.unrouted.dsn"
 files = ["bm5.routed.kicad_pcb", "bm5.unrouted.kicad_pcb", "DAC2020_bm05.unrouted.dsn"]
 licence = "none stated (published as benchmarks)"
+layers = 2
 
 [[board]]
 id = "dac2020-bm06"
@@ -226,6 +230,7 @@ pcb = "bm6.routed.kicad_pcb"
 dsn = "DAC2020_bm06.unrouted.dsn"
 files = ["bm6.routed.kicad_pcb", "bm6.unrouted.kicad_pcb", "DAC2020_bm06.unrouted.dsn"]
 licence = "none stated (published as benchmarks)"
+layers = 2
 
 [[board]]
 id = "dac2020-bm07"
@@ -239,6 +244,7 @@ pcb = "bm7.routed.kicad_pcb"
 dsn = "DAC2020_bm07.unrouted.dsn"
 files = ["bm7.routed.kicad_pcb", "bm7.unrouted.kicad_pcb", "DAC2020_bm07.unrouted.dsn"]
 licence = "none stated (published as benchmarks)"
+layers = 2
 
 [[board]]
 id = "dac2020-bm08"
@@ -252,6 +258,7 @@ pcb = "bm8.routed.kicad_pcb"
 dsn = "DAC2020_bm08.unrouted.dsn"
 files = ["bm8.routed.kicad_pcb", "bm8.unrouted.kicad_pcb", "DAC2020_bm08.unrouted.dsn"]
 licence = "none stated (published as benchmarks)"
+layers = 2
 
 [[board]]
 id = "dac2020-bm09"
@@ -265,6 +272,7 @@ pcb = "bm9.routed.kicad_pcb"
 dsn = "DAC2020_bm09.unrouted.dsn"
 files = ["bm9.routed.kicad_pcb", "bm9.unrouted.kicad_pcb", "DAC2020_bm09.unrouted.dsn"]
 licence = "none stated (published as benchmarks)"
+layers = 16
 
 [[board]]
 id = "dac2020-bm10"
@@ -278,6 +286,7 @@ pcb = "bm10.routed.kicad_pcb"
 dsn = "DAC2020_bm10.unrouted.dsn"
 files = ["bm10.routed.kicad_pcb", "bm10.unrouted.kicad_pcb", "DAC2020_bm10.unrouted.dsn"]
 licence = "none stated (published as benchmarks)"
+layers = 4
 
 [[board]]
 id = "dac2020-bm11"
@@ -291,6 +300,7 @@ pcb = "bm11.routed.kicad_pcb"
 dsn = "DAC2020_bm11.unrouted.dsn"
 files = ["bm11.routed.kicad_pcb", "bm11.unrouted.kicad_pcb", "DAC2020_bm11.unrouted.dsn"]
 licence = "none stated (published as benchmarks)"
+layers = 4
 
 # Reference fixtures from the Freerouting repository (GPL-3.0). These are Specctra designs
 # without a KiCad board, so KiCad cannot judge them: the runner routes them in DSN mode and
@@ -372,6 +382,7 @@ base = "demos/interf_u"
 pcb = "interf_u.kicad_pcb"
 files = ["interf_u.kicad_pcb", "interf_u.kicad_pro"]
 licence = "GPL-3.0-or-later"
+layers = 2
 redistributable = true
 
 [[board]]
@@ -387,6 +398,7 @@ base = "demos/pic_programmer"
 pcb = "pic_programmer.kicad_pcb"
 files = ["pic_programmer.kicad_pcb", "pic_programmer.kicad_pro"]
 licence = "GPL-3.0-or-later"
+layers = 2
 redistributable = true
 
 [[board]]
@@ -402,6 +414,7 @@ base = "demos/complex_hierarchy"
 pcb = "complex_hierarchy.kicad_pcb"
 files = ["complex_hierarchy.kicad_pcb", "complex_hierarchy.kicad_pro"]
 licence = "GPL-3.0-or-later"
+layers = 2
 redistributable = true
 
 [[board]]
@@ -417,6 +430,7 @@ base = "demos/sonde xilinx"
 pcb = "sonde xilinx.kicad_pcb"
 files = ["sonde xilinx.kicad_pcb", "sonde xilinx.kicad_pro"]
 licence = "GPL-3.0-or-later"
+layers = 2
 redistributable = true
 
 [[board]]
@@ -432,6 +446,7 @@ base = "demos/stickhub"
 pcb = "StickHub.kicad_pcb"
 files = ["StickHub.kicad_pcb", "StickHub.kicad_pro"]
 licence = "GPL-3.0-or-later"
+layers = 2
 redistributable = true
 
 [[board]]
@@ -447,6 +462,7 @@ base = "demos/kit-dev-coldfire-xilinx_5213"
 pcb = "kit-dev-coldfire-xilinx_5213.kicad_pcb"
 files = ["kit-dev-coldfire-xilinx_5213.kicad_pcb", "kit-dev-coldfire-xilinx_5213.kicad_pro"]
 licence = "GPL-3.0-or-later"
+layers = 4
 redistributable = true
 
 [[board]]
@@ -462,4 +478,5 @@ base = "demos/video"
 pcb = "video.kicad_pcb"
 files = ["video.kicad_pcb", "video.kicad_pro"]
 licence = "GPL-3.0-or-later"
+layers = 4
 redistributable = true

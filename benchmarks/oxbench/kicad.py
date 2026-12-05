@@ -176,8 +176,45 @@ def have_kicad() -> bool:
         return False
 
 
+def config_home() -> Path | None:
+    """The KiCad configuration directory the harness runs KiCad with (``None``: the user's).
+
+    By default KiCad's tools get a private, initially empty configuration
+    (``benchmarks/.kicad-config``, git-ignored) through ``KICAD_CONFIG_HOME``:
+
+    * results do not depend on the user's library tables and settings, and the user's
+      settings are not rewritten by every ``kicad-cli`` run;
+    * with no global footprint library table, ``kicad-cli pcb drc`` does not load the
+      installed libraries for its library-parity checks. That load takes over 1 GB and was
+      seen to stall for minutes; without it a DRC of a small board takes half a second.
+      The parity checks then report every footprint's library as missing, on the reference
+      and on the routed board alike, so they cancel in every comparison.
+
+    ``OXBENCH_KICAD_CONFIG=user`` uses the user's own configuration instead, and
+    ``OXBENCH_KICAD_CONFIG=<dir>`` another directory. A ``KICAD_CONFIG_HOME`` already set
+    in the environment is respected.
+    """
+    choice = os.environ.get("OXBENCH_KICAD_CONFIG", "")
+    if choice == "user":
+        return None
+    if choice:
+        return Path(choice)
+    if os.environ.get("KICAD_CONFIG_HOME"):
+        return None
+    return Path(__file__).resolve().parent.parent / ".kicad-config"
+
+
+def config_label() -> str:
+    """``private``, ``user`` or ``custom``: which configuration KiCad runs with."""
+    home = config_home()
+    if home is None:
+        return "user"
+    return "custom" if os.environ.get("OXBENCH_KICAD_CONFIG") else "private"
+
+
 def worker_env() -> dict:
-    """Environment for KiCad subprocesses: no user site-packages, UTF-8 output.
+    """Environment for KiCad subprocesses: private KiCad configuration (see
+    :func:`config_home`), no user site-packages, UTF-8 output.
 
     ``PYTHONPATH`` is kept (source builds of KiCad are found through it); ``PYTHONHOME``
     is dropped because it would point KiCad's bundled interpreter at another Python.
@@ -186,6 +223,10 @@ def worker_env() -> dict:
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONNOUSERSITE"] = "1"
     env.pop("PYTHONHOME", None)
+    home = config_home()
+    if home is not None:
+        home.mkdir(parents=True, exist_ok=True)
+        env["KICAD_CONFIG_HOME"] = str(home)
     return env
 
 

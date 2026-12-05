@@ -96,7 +96,7 @@ def make_baseline(ref_errors=None) -> dict:
             "id": "demo", "kind": "kicad", "title": "Demo", "tier": 2, "status": "local", "source": "", "commit": "",
             "licence": "", "original_file": "demo.kicad_pcb", "original_sha256": "0" * 64,
         },
-        "tools": {"kicad_version": "10.0.8", "platform": "test", "prepared": "2026-01-01T00:00:00", "seconds": {}},
+        "tools": {"kicad_version": "10.0.8", "kicad_config": "private", "platform": "test", "prepared": "2026-01-01T00:00:00", "seconds": {}},
         "fixture": {
             "reference_pcb": "demo_reference.kicad_pcb", "unrouted_pcb": "demo_unrouted.kicad_pcb", "dsn": "demo.dsn",
             "dsn_export": {"ok": True}, "constraints_template": None, "zones_refilled": True,
@@ -132,7 +132,7 @@ def make_result(baseline: dict, nets: dict, *, errors=None, open_nets=(), mode="
 def make_report(results: list[dict]) -> dict:
     return {
         "schema_version": 1, "generated": "2026-01-01T00:00:00",
-        "tools": {"oxide_route_version": "x", "oxide_route_sha256": "0" * 64, "kicad_version": "10.0.8", "platform": "t", "python": "3"},
+        "tools": {"oxide_route_version": "x", "oxide_route_sha256": "0" * 64, "kicad_version": "10.0.8", "kicad_config": "private", "platform": "t", "python": "3"},
         "options": {"modes": ["dsn"], "timeout_s": 10.0, "router_args": [], "router_threads": None, "lenient": False, "use_constraints": False},
         "thresholds": compare_mod.load_thresholds(None).to_dict(),
         "results": results, "regressions": None,
@@ -336,6 +336,47 @@ class DrcTests(unittest.TestCase):
         self.assertEqual(drc_mod.item_net("Track [/cpu/D[3]] on F.Cu, length 1.2 mm"), "/cpu/D[3]")
         self.assertEqual(drc_mod.item_net("Via [Net-(U1-Pad3)] on F.Cu - B.Cu"), "Net-(U1-Pad3)")
         self.assertIsNone(drc_mod.item_net("Footprint R1"))
+
+
+class DrcRetryTests(unittest.TestCase):
+    """A stalled kicad-cli run is killed and tried again."""
+
+    def run_with(self, outcomes: list[str], attempts: int = 3):
+        from unittest import mock
+
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            outcome = outcomes[len(calls)]
+            calls.append(cmd)
+            out = Path(cmd[cmd.index("--output") + 1])
+            if outcome == "ok":
+                out.write_text((DATA / "drc_mini.json").read_text(encoding="utf-8"), encoding="utf-8")
+            return proc.ProcResult(exit_code=None if outcome == "stall" else 0, wall_s=1.5, peak_rss_bytes=1, timed_out=outcome == "stall")
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(drc_mod.proc, "run", fake_run):
+            kicad = kicad_mod.Kicad(cli="kicad-cli", python="python", version="10.0.8")
+            try:
+                return drc_mod.run_drc(kicad, Path(d) / "b.kicad_pcb", Path(d) / "drc.json", timeout=5, attempts=attempts), calls
+            except drc_mod.DrcFailed as e:
+                return e, calls
+
+    def test_retry_after_stall(self):
+        (summary, seconds), calls = self.run_with(["stall", "stall", "ok"])
+        self.assertEqual((summary["unconnected"], seconds, len(calls)), (3, 1.5, 3))
+        self.assertIn("--all-track-errors", calls[0])
+        self.assertEqual(calls[0][1:3], ["pcb", "drc"])
+
+    def test_gives_up_after_the_last_attempt(self):
+        error, calls = self.run_with(["stall", "stall"], attempts=2)
+        self.assertIsInstance(error, drc_mod.DrcFailed)
+        self.assertIn("timed out", str(error))
+        self.assertEqual(len(calls), 2)
+
+    def test_missing_report_is_an_error_not_a_retry(self):
+        error, calls = self.run_with(["no report"])
+        self.assertIsInstance(error, drc_mod.DrcFailed)
+        self.assertEqual(len(calls), 1)
 
 
 class NameTests(unittest.TestCase):
@@ -675,6 +716,23 @@ class DiscoveryTests(unittest.TestCase):
         env = kicad_mod.worker_env()
         self.assertEqual(env["PYTHONNOUSERSITE"], "1")
         self.assertNotIn("PYTHONHOME", env)
+
+    def test_kicad_runs_with_a_private_configuration_by_default(self):
+        with environ(OXBENCH_KICAD_CONFIG=None, KICAD_CONFIG_HOME=None):
+            env = kicad_mod.worker_env()
+            self.assertEqual(Path(env["KICAD_CONFIG_HOME"]), BENCH / ".kicad-config")
+            self.assertEqual(kicad_mod.config_label(), "private")
+        with environ(OXBENCH_KICAD_CONFIG="user", KICAD_CONFIG_HOME=None):
+            self.assertNotIn("KICAD_CONFIG_HOME", kicad_mod.worker_env())
+            self.assertEqual(kicad_mod.config_label(), "user")
+        with tempfile.TemporaryDirectory() as d:
+            with environ(OXBENCH_KICAD_CONFIG=d, KICAD_CONFIG_HOME=None):
+                self.assertEqual(kicad_mod.worker_env()["KICAD_CONFIG_HOME"], d)
+                self.assertEqual(kicad_mod.config_label(), "custom")
+            # A configuration the caller chose already is left alone.
+            with environ(OXBENCH_KICAD_CONFIG=None, KICAD_CONFIG_HOME=d):
+                self.assertEqual(kicad_mod.worker_env()["KICAD_CONFIG_HOME"], d)
+                self.assertEqual(kicad_mod.config_label(), "user")
 
     def test_router_binary_must_be_named(self):
         import run_benchmarks

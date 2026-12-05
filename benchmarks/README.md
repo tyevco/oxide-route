@@ -62,6 +62,27 @@ Two KiCad quirks the worker works around (both seen with KiCad 10.0.8 on Windows
   (legacy project migration). The fixture's private copy of a board therefore gets only
   `.kicad_pro` and `.kicad_dru` sidecars; KiCad 4/5 keep their rules in the board file.
 
+### KiCad runs with a private configuration
+
+By default the harness gives KiCad's tools their own, initially empty configuration
+directory (`benchmarks/.kicad-config`, git-ignored) through `KICAD_CONFIG_HOME`:
+
+* results do not depend on your library tables and settings, and your settings are not
+  rewritten by every `kicad-cli` run;
+* with your global footprint library table, `kicad-cli pcb drc` loads every installed
+  footprint library for its library-parity checks (1.4 to 1.8 GB of memory with the stock
+  KiCad 10 libraries). On a busy machine that step was seen to stall for minutes at no CPU
+  use in one run and finish in seconds in the next. With the private configuration there
+  is no table to load and the DRC of a small board takes half a second. The parity checks
+  then flag every footprint's library as missing (`lib_footprint_issues`, a warning), on
+  the reference and on the routed board alike, so they cancel in every comparison.
+
+`OXBENCH_KICAD_CONFIG=user` runs KiCad with your own configuration instead,
+`OXBENCH_KICAD_CONFIG=<dir>` with another directory, and a `KICAD_CONFIG_HOME` that is
+already set is respected. `baseline.json` and `report.json` record which was used; fixtures
+are rebuilt when it changes. Independently, a DRC run that exceeds `--drc-timeout` seconds
+(default 600) is killed and tried again, up to three times.
+
 ## 1. Fetch the corpus
 
 ```bash
@@ -222,7 +243,7 @@ benchmarks/
     pcb_worker.py                    the only file that imports pcbnew
   schemas/baseline.schema.json  schemas/report.schema.json
   tests/
-  corpus/  fixtures/  results/       git-ignored
+  corpus/  fixtures/  results/  .kicad-config/     git-ignored
 ```
 
 ## Limits worth knowing

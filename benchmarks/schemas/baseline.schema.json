@@ -85,6 +85,21 @@
             }
           ]
         },
+        "kicad_config": {
+          "anyOf": [
+            {
+              "enum": [
+                "private",
+                "user",
+                "custom"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "KiCad configuration the tools ran with (private: the harness's own, empty one)."
+        },
         "platform": {
           "type": "string"
         },
@@ -100,6 +115,7 @@
         }
       },
       "required": [
+        "kicad_config",
         "kicad_version",
         "platform",
         "prepared",

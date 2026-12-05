@@ -8,3 +8,4 @@
 /benchmarks/fixtures/
 /benchmarks/results/
 __pycache__/
+/benchmarks/.kicad-config/
