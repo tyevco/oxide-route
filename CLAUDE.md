@@ -174,7 +174,8 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   step) so `.ses` output reproduces it exactly. Shove, tuner and optimiser keep every
   vertex on that grid too (exact integer intersections; no float rounding of offsets).
 - Delays are always compared in ps from `router_engine::net_delays` (layer `ps/mm` plus
-  via barrels between the layers actually used, from `Stackup::layer_z`), never raw length;
+  via barrels between the layers actually used, clipped to each via's own span so a
+  stacked microvia counts once, from `Stackup::layer_z`), never raw length;
   intra-pair skew is pin-to-pin (escapes included).
 - Push-and-shove only moves `Unfixed` single-ended tracks (never diff-pair legs, pads, vias
   or locked copper), stays octilinear, and runs on a board clone (transactional).

@@ -278,4 +278,25 @@ fn net_delay_counts_trace_dk_and_only_the_used_via_span() {
     assert!((d.via_ps - st.via_delay_ps(LayerId(0), LayerId(1))).abs() < 1e-9);
     assert!(d.via_ps < st.via_delay_ps(LayerId(0), LayerId(3)));
     assert!((d.total_ps() - trace - d.via_ps).abs() < 1e-9);
+
+    // A stack of two microvias from F.Cu to In2.Cu (via-in-pad): together they are one
+    // barrel from F.Cu to In2.Cu, each counting its own dielectric, not two such barrels.
+    let stacked = b.add_net("T", None).unwrap();
+    for (top, bottom) in [(0, 1), (1, 2)] {
+        let set: router_core::LayerSet = [LayerId(top), LayerId(bottom)].into_iter().collect();
+        let micro = b.add_padstack(Padstack::through(
+            format!("micro{top}"),
+            set,
+            Shape::circle(Point::ORIGIN, 125 * UM),
+            100 * UM,
+        ));
+        b.add_via(stacked, mm(15.0, 15.0), micro, None, FixedState::Unfixed).unwrap();
+    }
+    b.add_track(stacked, LayerId(0), mm(5.0, 15.0), mm(15.0, 15.0), 150 * UM, FixedState::Unfixed).unwrap();
+    b.add_track(stacked, LayerId(2), mm(15.0, 15.0), mm(25.0, 15.0), 150 * UM, FixedState::Unfixed).unwrap();
+    let st = b.stackup();
+    let d = net_delay(&b, stacked);
+    assert_eq!(d.vias, 2);
+    assert!((d.via_ps - st.via_delay_ps(LayerId(0), LayerId(2))).abs() < 1e-9, "{}", d.via_ps);
+    assert!((d.via_mm * 1e6 - (st.layer_z(LayerId(2)) - st.layer_z(LayerId(0))) as f64).abs() < 1.0);
 }

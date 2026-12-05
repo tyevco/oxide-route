@@ -867,13 +867,7 @@ fn path_ps(board: &Board, p: &Path) -> f64 {
     let mut ps: f64 = p.segs.iter().map(|s| st.trace_delay_ps(s.layer, (s.b - s.a).length())).sum();
     for v in &p.vias {
         let used = p.segs.iter().filter(|s| s.a == v.at || s.b == v.at).map(|s| s.layer);
-        let (lo, hi) = used.fold((None::<LayerId>, None::<LayerId>), |(lo, hi), l| {
-            (
-                Some(lo.map_or(l, |x| if l.0 < x.0 { l } else { x })),
-                Some(hi.map_or(l, |x| if l.0 > x.0 { l } else { x })),
-            )
-        });
-        if let (Some(lo), Some(hi)) = (lo, hi) {
+        if let Some((lo, hi)) = crate::delay::traversed(used, board.padstack(v.padstack).layers()) {
             ps += st.via_delay_ps(lo, hi);
         }
     }
@@ -906,10 +900,9 @@ fn path_nm(board: &Board, p: &Path) -> f64 {
     let st = board.stackup();
     let mut len: f64 = p.segs.iter().map(|s| (s.b - s.a).length()).sum();
     for v in &p.vias {
-        let z = p.segs.iter().filter(|s| s.a == v.at || s.b == v.at).map(|s| st.layer_z(s.layer));
-        let (lo, hi) = z.fold((Coord::MAX, Coord::MIN), |(lo, hi), z| (lo.min(z), hi.max(z)));
-        if hi > lo {
-            len += (hi - lo) as f64;
+        let used = p.segs.iter().filter(|s| s.a == v.at || s.b == v.at).map(|s| s.layer);
+        if let Some((lo, hi)) = crate::delay::traversed(used, board.padstack(v.padstack).layers()) {
+            len += (st.layer_z(hi) - st.layer_z(lo)).abs() as f64;
         }
     }
     len

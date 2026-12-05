@@ -131,22 +131,16 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
    a ribbon can change layer mid-route through a pair via (see "Closed"). What remains:
    * Delay detours during routing only lengthen single-ended match-group members; a pair
      that ends up the short member of its group is lengthened by the tuner afterwards,
-     which needs a straight coupled section. This is now what every remaining byte-lane
-     miss in the bench comes down to: the lane's target is set by its longest single-ended
-     member (DM0), the single-ended members are detoured up to it during routing, and the
-     DQS0 pair stays at its natural delay with no room left beside it (0.4 mm lane: 37 ps
-     short with no accordion at all; 0.65 mm lane: 12 ps short after one cycle). Tried and
-     dropped (see `docs/algorithms.md` §E): ribbon detours through ellipse waypoints,
-     negotiated or conflict-free; denser (rectangular) phase bumps; and lengthening short
-     pairs first (phase-match and accordion the pair on a scratch board without the
-     single-ended routes, take that as its route, re-negotiate what it overlaps). The last
-     showed where the limit is: at 0.4 mm the pair cannot be lengthened even on an empty
-     board, because its escapes leave 12.6 ps of skew and the phase bumps for it take up
-     the whole coupled run; at 0.65 mm it gained one cycle and the board did not settle
-     around it. *Plan:* take the skew out where it arises (equal-length pair escapes in
-     the fanout) so the run stays free for an accordion, and stop one long member from
-     setting the target for everyone (on the 0.4 mm lane DM0 is 37 ps slower than the
-     pair before any detour: three vias and deep balls at both ends).
+     which needs a straight coupled section. On the 0.65 mm byte lane DQS0, now coupled,
+     ends 12 ps short of the lane's target after one accordion cycle. Tried and dropped
+     (see `docs/algorithms.md` §E): ribbon detours through ellipse waypoints, negotiated or
+     conflict-free; denser (rectangular) phase bumps; and lengthening short pairs first
+     (phase-match and accordion the pair on a scratch board without the single-ended
+     routes, take that as its route, re-negotiate what it overlaps: at 0.65 mm it gained
+     one cycle and the board did not settle around it; where the escapes leave a lot of
+     skew, the phase bumps take up the whole coupled run and no accordion fits even on an
+     empty board). *Plan:* take the skew out where it arises (equal-length pair escapes in
+     the fanout), so the coupled run stays free for an accordion.
    * Delay detours are single long loops (often with a layer change) where a designer
      would use serpentines, and cost vias. *Plan:* nested bump planning per bundle.
    * Pair vias carry no return vias of their own: stitching is per class
@@ -245,6 +239,10 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
   pair's span: 11/11 on both boards. The explanation given here before ("topologically
   tight": eleven interleaved intervals that no ribbon can leave) described the
   single-layer router, not the board.
+* Stacked microvias (via-in-pad) each charged the whole stack's barrel in the delay model,
+  so nets with deep balls looked up to 44 ps slower than they are and set their group's
+  target → a via counts the part of its own span the net uses (`delay::traversed`). The
+  0.4 mm byte lane goes from 32 ps outside tolerance to 0, with 50 mm less copper.
 * Nets of a coarser array trapped behind its own perimeter power vias when the routing
   lattice is aligned to a finer array (0.65 mm SoC + 0.8 mm DRAM: one connection unrouted,
   DQS0 never coupled) → the fanout probes the routing lattice and continues such escapes

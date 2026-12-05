@@ -140,8 +140,9 @@ vias in pads allowed, everything else as at 0.8 mm):
 
 Routing takes 16 s at 0.8 mm, about 80 s at 0.65 mm and 2 minutes at 0.5 mm (Linux; the
 finer lattice multiplies the nodes, and half the time is the delay-detour stage). The bench
-tracks the byte lane at 0.65, 0.5 and 0.4 mm. All route DRC-clean. Open: the 0.4 mm lane
-ends 32 ps outside tolerance.
+tracks the byte lane at 0.65, 0.5 and 0.4 mm. All route DRC-clean, and the 0.5 and 0.4 mm
+lanes end within tolerance (the 0.4 mm lane's former 32 ps miss was the via-barrel
+over-count of §C, not the routing).
 
 **A second array on a foreign lattice.** The routing lattice is aligned to the finest
 array, so a coarser one elsewhere (the 0.8 mm DRAM beside a 0.65 mm SoC) is reached through
@@ -380,9 +381,13 @@ via is 10.9 ps, an F.Cu→In2.Cu transition 3.2 ps — as much as 0.5 mm of stri
 
 **Net delay** (`router_engine::net_delays`) sums every track of the net at its layer's
 `ps/mm`, plus, per via, only the barrel between the outermost layers the net actually uses
-at that via (tracks ending there, pads covering it). The stub below the last used layer is
-not on the signal path. Matching and phase matching always compare these delays, never
-raw length, so a stripline millimetre and a microstrip millimetre are not confused.
+at that via (tracks ending there, pads covering it), clipped to the via's own span
+(`delay::traversed`). The stub below the last used layer is not on the signal path, and a
+microvia in a via-in-pad stack counts its own dielectric: before the clip a five-high stack
+was charged five whole barrels (about 44 ps too many), which made a net with a deep ball
+look far slower than it is, set its match group's target, and sent the other members on
+detours after it. Matching and phase matching always compare these delays, never raw
+length, so a stripline millimetre and a microstrip millimetre are not confused.
 
 ## D. Phase 4: push-and-shove, length matching, clean-up (Milestone 5)
 

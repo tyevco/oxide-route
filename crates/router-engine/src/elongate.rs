@@ -127,7 +127,8 @@ fn shortfalls(board: &Board, routes: &[Option<JobRoute>], frac: f64) -> Vec<Shor
 /// whole-net delay can be computed exactly as [`crate::delay::net_delays`] would.
 pub(crate) struct NetCopper {
     tracks: Vec<(LayerId, Point, Point)>,
-    vias: Vec<Point>,
+    /// Position and layer span.
+    vias: Vec<(Point, router_core::LayerSet)>,
     pads: Vec<(LayerId, Shape)>,
 }
 
@@ -135,7 +136,7 @@ impl NetCopper {
     fn of(board: &Board, net: NetId) -> Self {
         NetCopper {
             tracks: board.tracks().filter(|(_, t)| t.net == net).map(|(_, t)| (t.layer, t.seg.a, t.seg.b)).collect(),
-            vias: board.vias().filter(|(_, v)| v.net == net).map(|(_, v)| v.position).collect(),
+            vias: board.vias().filter(|(_, v)| v.net == net).map(|(_, v)| (v.position, v.layers)).collect(),
             pads: board
                 .net(net)
                 .pads
@@ -159,18 +160,14 @@ impl NetCopper {
             .vias
             .iter()
             .copied()
-            .chain(path.vias.iter().map(|v| v.at))
-            .map(|p| {
-                let ls: Vec<LayerId> = tracks
+            .chain(path.vias.iter().map(|v| (v.at, board.padstack(v.padstack).layers())))
+            .map(|(p, span)| {
+                let used = tracks
                     .iter()
                     .filter(|t| t.1 == p || t.2 == p)
                     .map(|t| t.0)
-                    .chain(self.pads.iter().filter(|(_, s)| s.contains_point(p)).map(|(l, _)| *l))
-                    .collect();
-                match (ls.iter().min_by_key(|l| l.0), ls.iter().max_by_key(|l| l.0)) {
-                    (Some(&lo), Some(&hi)) => st.via_delay_ps(lo, hi),
-                    _ => 0.0,
-                }
+                    .chain(self.pads.iter().filter(|(_, s)| s.contains_point(p)).map(|(l, _)| *l));
+                crate::delay::traversed(used, span).map_or(0.0, |(lo, hi)| st.via_delay_ps(lo, hi))
             })
             .sum();
         trace + vias

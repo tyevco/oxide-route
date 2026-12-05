@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use router_core::ids::NetId;
 use router_core::units::MM;
-use router_core::{Board, LayerId, Point};
+use router_core::{Board, LayerId, LayerSet, Point};
 
 /// Copper length and delay of one net.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -38,6 +38,19 @@ impl NetDelay {
     }
 }
 
+/// The layers a via's barrel is traversed between: the outermost layers the net uses at
+/// the via (`used`: tracks ending there, pads covering it), clipped to the via's own
+/// `span`. A through via between F.Cu and In2 counts that part of its barrel only; a
+/// microvia in a stack counts its own dielectric, not the whole stack's (a five-high stack
+/// used to be charged five full barrels, which made every via-in-pad net look far slower
+/// than it is and inflated its match group's target).
+pub(crate) fn traversed(used: impl Iterator<Item = LayerId>, span: LayerSet) -> Option<(LayerId, LayerId)> {
+    let (first, last) = (span.first()?, span.last()?);
+    let (lo, hi) = used.fold((u8::MAX, u8::MIN), |(lo, hi), l| (lo.min(l.0), hi.max(l.0)));
+    let (lo, hi) = (lo.max(first.0), hi.min(last.0));
+    (lo < hi).then_some((LayerId(lo), LayerId(hi)))
+}
+
 /// Delays of the given nets (all tracks and vias of each net, any lock state).
 pub fn net_delays(board: &Board, nets: &[NetId]) -> HashMap<NetId, NetDelay> {
     let st = board.stackup();
@@ -64,9 +77,9 @@ pub fn net_delays(board: &Board, nets: &[NetId]) -> HashMap<NetId, NetDelay> {
                 }
             }
         }
-        if let (Some(lo), Some(hi)) = (layers.iter().min_by_key(|l| l.0), layers.iter().max_by_key(|l| l.0)) {
-            d.via_ps += st.via_delay_ps(*lo, *hi);
-            d.via_mm += (st.layer_z(*hi) - st.layer_z(*lo)).abs() as f64 / MM as f64;
+        if let Some((lo, hi)) = traversed(layers.into_iter(), v.layers) {
+            d.via_ps += st.via_delay_ps(lo, hi);
+            d.via_mm += (st.layer_z(hi) - st.layer_z(lo)).abs() as f64 / MM as f64;
         }
     }
     out
