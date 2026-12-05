@@ -121,6 +121,9 @@ def prepare_kicad(
         d.mkdir(parents=True, exist_ok=True)
     for stale in list(fx.glob(f"{board_id}_reference.*")) + list(fx.glob(f"{board_id}_unrouted.*")):
         stale.unlink()
+    # baseline.json is what makes a directory a fixture: gone until this build succeeds, so
+    # an interrupted or failed build is never picked up by the runner.
+    (fx / "baseline.json").unlink(missing_ok=True)
     # KiCad only ever opens this private copy, never the cached original.
     src = src_dir / f"{board_id}.kicad_pcb"
     shutil.copyfile(original, src)
