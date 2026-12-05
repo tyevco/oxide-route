@@ -196,15 +196,18 @@ def run_case(
     use_constraints: bool,
     threads: int | None,
     keep_per_net: bool,
+    reuse_routes: bool = False,
     log=print,
 ) -> dict:
     board = baseline["board"]
     bid, kind = board["id"], board.get("kind", "kicad")
     fixture = baseline["fixture"]
     out = results_dir / bid / mode
-    if out.exists():
+    saved = out / "router.json"
+    reusing = reuse_routes and saved.is_file()
+    if out.exists() and not reusing:
         shutil.rmtree(out)
-    out.mkdir(parents=True)
+    out.mkdir(parents=True, exist_ok=True)
     result = {
         "board": bid,
         "title": board.get("title", ""),
@@ -247,8 +250,20 @@ def run_case(
         cmd = base_cmd + [str(fx / fixture["unrouted_pcb"]), "--route", "--optimize", "--kicad-out", str(raw)]
     cmd += ["--out-dir", str(out / "render")] + args
 
-    log(f"  route ({mode})")
-    record, summary, error = run_router(cmd, out, timeout, threads)
+    if reusing:
+        # The route of an earlier run stands; only KiCad's judgement is redone.
+        log(f"  route ({mode}): reusing the saved run")
+        with open(saved, encoding="utf-8") as f:
+            kept = json.load(f)
+        record, error, summary = kept["record"], kept["error"], None
+        if not error:
+            with open(out / "router.stdout.json", encoding="utf-8") as f:
+                summary = json.load(f)
+    else:
+        log(f"  route ({mode})")
+        record, summary, error = run_router(cmd, out, timeout, threads)
+        with open(saved, "w", encoding="utf-8") as f:
+            json.dump({"record": record, "error": error}, f, indent=1)
     result["router"] = record
     if error:
         return fail("router_timeout" if record["timed_out"] else "router_error", error)
@@ -322,6 +337,9 @@ def main(argv=None) -> int:
     p.add_argument("--use-constraints", action="store_true",
                    help="pass a fixture's constraints.toml to oxide-route when it has one")
     p.add_argument("--per-net", action="store_true", help="keep per-net lengths of routed boards in the report")
+    p.add_argument("--reuse-routes", action="store_true",
+                   help="do not route boards whose router output is already in the results directory; "
+                        "redo only the KiCad import, zone fill, DRC and comparison")
     p.add_argument("--output", type=Path, help="report path (default <results-dir>/report.json)")
     p.add_argument("--strict", action="store_true", help="exit 3 when a board did not run to the end")
     p.add_argument("--render", type=Path, nargs="+", metavar="REPORT",
@@ -415,6 +433,7 @@ def main(argv=None) -> int:
                 fx=fx, baseline=baseline, mode=mode, router=router, kicad=kicad, results_dir=a.results_dir,
                 timeout=a.timeout, kicad_timeout=a.kicad_timeout, extra_args=a.router_arg, lenient=a.lenient,
                 use_constraints=a.use_constraints, threads=a.router_threads, keep_per_net=a.per_net,
+                reuse_routes=a.reuse_routes,
                 log=lambda m: print(m, file=sys.stderr),
             )
             r["harness_s"]["total"] = round(time.perf_counter() - t0, 3)

@@ -140,6 +140,10 @@ Then, for either mode: zones are refilled with `ZONE_FILLER`, the board is saved
 `results/<id>/<mode>/<id>_routed.kicad_pcb` with the fixture's project and custom rules
 beside it, and `kicad-cli pcb drc --format json` runs on it.
 
+`--reuse-routes` keeps the router output already in the results directory and redoes only
+KiCad's part (import, zone fill, DRC, comparison), which is what to use after changing the
+harness or the KiCad version.
+
 Routes run one at a time. `--timeout` bounds each `oxide-route` run (default 1800 s; the
 process tree is killed), `--router-threads N` sets `RAYON_NUM_THREADS` for it, and
 `--router-arg=--fanout` (repeatable) adds router options; per-board options come from
@@ -150,9 +154,10 @@ Output: a Markdown table on stdout (also `results/report.md`) and `results/repor
 ([schema](schemas/report.schema.json)). `--render a/report.json b/report.json` prints the
 merged table of saved reports without routing anything. Columns:
 
-* **Completion (KiCad)**: `1 - unconnected / connections`, where `connections` is the
-  ratsnest of the stripped board (zones unfilled) and `unconnected` is what KiCad's DRC
-  reports on the routed, refilled board.
+* **Completion (KiCad)**: `1 - unconnected / connections`, both with zones filled:
+  `connections` is the ratsnest of the stripped board after its zones are filled (what is
+  left for tracks to do), `unconnected` is what KiCad's DRC reports on the routed, refilled
+  board. An unrouted board scores 0 whatever its pours connect by themselves.
 * **Open per router**: connections oxide-route itself reports as unrouted. Where KiCad
   counts more, the router believed something connected (through a zone, usually) that
   KiCad's filled copper does not connect.

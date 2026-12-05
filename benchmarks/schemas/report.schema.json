@@ -558,7 +558,13 @@
       "properties": {
         "connections_total": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "description": "Connections left for tracks once the stripped board's zones are filled: the completion denominator."
+        },
+        "connections_all": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Ratsnest of the stripped board with zones unfilled."
         },
         "unconnected": {
           "type": "object",
@@ -1092,6 +1098,7 @@
         "bus_skew",
         "completion",
         "completion_reference",
+        "connections_all",
         "connections_total",
         "drc",
         "nets",

@@ -192,7 +192,8 @@ def prepare_kicad(
         "connections": {
             # Ratsnest of the stripped board, zones unfilled: every connection there is.
             "total": unr["unconnected"],
-            # What is left of it once the zones are filled (no tracks yet).
+            # What is left of it once the zones are filled (no tracks yet): the work a
+            # router has to do, and the denominator of the completion rate.
             "after_zone_fill": unr.get("unconnected_zones_filled"),
             "removed": unr["removed"],
         },

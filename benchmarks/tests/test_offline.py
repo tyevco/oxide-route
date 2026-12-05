@@ -402,10 +402,21 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(c["bus_skew"]["buses_routed"], 0)
         self.assertIsNone(c["vias"]["ratio"] if c["vias"]["reference"] == 0 else None)
 
+    def test_completion_counts_what_zones_leave_to_do(self):
+        base = copy.deepcopy(self.baseline)
+        base["connections"].update(total=25, after_zone_fill=10)
+        c = make_result(base, REF_NETS, open_nets=["D0", "D1", "D2"])["compare"]
+        self.assertEqual((c["connections_total"], c["connections_all"], c["completion"]), (10, 25, 0.7))
+        # Zone fill split by tracks can leave more open than there was to route: not below 0.
+        many = make_result(base, REF_NETS, open_nets=["D0"] * 12)["compare"]
+        self.assertEqual(many["completion"], 0.0)
+        base["connections"]["after_zone_fill"] = None
+        self.assertEqual(make_result(base, REF_NETS, open_nets=["D0"] * 5)["compare"]["completion"], 0.8)
+
     def test_zero_reference_gives_null_ratio(self):
         base = copy.deepcopy(self.baseline)
         base["reference"]["vias"] = {"total": 0, "through": 0, "blind_buried": 0, "micro": 0}
-        base["connections"]["total"] = 0
+        base["connections"].update(total=0, after_zone_fill=0)
         c = make_result(base, REF_NETS)["compare"]
         self.assertIsNone(c["vias"]["ratio"])
         self.assertEqual(c["completion"], 1.0)

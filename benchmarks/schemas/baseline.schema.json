@@ -294,7 +294,7 @@
             "total": {
               "type": "integer",
               "minimum": 0,
-              "description": "Ratsnest connections of the stripped board, zones unfilled: the completion denominator."
+              "description": "Ratsnest connections of the stripped board, zones unfilled."
             },
             "after_zone_fill": {
               "anyOf": [
@@ -305,7 +305,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Connections left once the zones are filled, before any track."
+              "description": "Connections left once the zones are filled, before any track: the completion denominator."
             },
             "removed": {
               "type": "object",

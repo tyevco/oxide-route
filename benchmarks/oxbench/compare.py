@@ -18,12 +18,17 @@ def _mean(values: list[float]) -> float:
 def compare(baseline: dict, routed: dict) -> dict:
     """Routed board state against the fixture's ``baseline.json``.
 
-    Completion is KiCad's: ``1 - unconnected / connections_total``, where the total is the
-    ratsnest of the stripped board (zones unfilled) and ``unconnected`` is what KiCad's DRC
-    reports on the routed board after its zones were refilled.
+    Completion is KiCad's: ``1 - unconnected / connections_total``. Both numbers are taken
+    with the zones filled: the total is the ratsnest of the stripped board once its zones
+    are filled (what is left for tracks to do), and ``unconnected`` is what KiCad's DRC
+    reports on the routed, refilled board. An unrouted board therefore scores 0, whatever
+    its pours connect by themselves. ``connections_all`` is the ratsnest with zones unfilled.
     """
     ref = baseline["reference"]
-    total = baseline["connections"]["total"]
+    everything = baseline["connections"]["total"]
+    total = baseline["connections"].get("after_zone_fill")
+    if total is None:
+        total = everything
     rdrc, xdrc = ref["drc"], routed["drc"]
 
     def completion(unconnected: int) -> float:
@@ -86,6 +91,7 @@ def compare(baseline: dict, routed: dict) -> dict:
 
     return {
         "connections_total": total,
+        "connections_all": everything,
         "unconnected": {"reference": rdrc["unconnected"], "routed": xdrc["unconnected"]},
         "completion": completion(xdrc["unconnected"]),
         "completion_reference": completion(rdrc["unconnected"]),

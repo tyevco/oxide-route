@@ -133,6 +133,16 @@ class KicadSmoke(unittest.TestCase):
         self.assertEqual(dsn["routed"]["segments"] + dsn["routed"]["vias"]["total"], dsn["harness_s"]["ses_tracks_imported"])
         self.assertIn("| mini |", out)
 
+        # --reuse-routes redoes KiCad's part only: the router record is the saved one.
+        code, out = quiet(run_benchmarks.main, args + ["--reuse-routes"])
+        self.assertEqual(code, 0, out)
+        self.assertIn("reusing the saved run", out)
+        with open(results / "report.json", encoding="utf-8") as f:
+            rejudged = json.load(f)
+        for old, new in zip(report["results"], rejudged["results"]):
+            self.assertEqual(old["router"], new["router"])
+            self.assertEqual(old["compare"], new["compare"])
+
         # Regression gate: the same report as baseline passes ...
         again = results / "again"
         code, out = quiet(run_benchmarks.main, args[:5] + [str(again)] + args[6:] + ["--baseline-report", str(results / "report.json")])
