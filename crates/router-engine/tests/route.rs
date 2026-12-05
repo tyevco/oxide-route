@@ -206,3 +206,33 @@ fn coupled_pair_changes_layer_mid_route() {
         assert!((620_000.0..=700_000.0).contains(&d), "via pitch {d}");
     }
 }
+
+/// A net with both ends in pockets whose mouths other nets run across. At a high present
+/// factor crossing them costs more than exploring the whole board, so its searches run
+/// out of budget from either end; without a route it conflicts with nothing and the nets
+/// across the mouths never move. The capped-price fallback routes it through them, and
+/// the conflict makes them give way.
+#[test]
+fn a_net_boxed_in_by_other_nets_is_not_given_up() {
+    let rules = Rules::new(NetClass::new("default", LayerRule::new(150 * UM, 150 * UM)));
+    let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, mm(60.0, 20.0)));
+    let mut b = Board::new("t", Stackup::kicad_signal(2), rules, outline);
+    let boxed = b.add_net("BOXED", None).unwrap();
+    for (k, x) in [(0, 3.0), (1, 54.0)] {
+        // A pocket open at the top (y = 8 mm), the boxed net's pad inside it.
+        keepout(&mut b, mm(x, 3.0), mm(x + 0.6, 8.0));
+        keepout(&mut b, mm(x + 2.4, 3.0), mm(x + 3.0, 8.0));
+        keepout(&mut b, mm(x, 3.0), mm(x + 3.0, 3.6));
+        tp(&mut b, &format!("B{k}"), mm(x + 1.4, 5.0), 300 * UM, boxed);
+        // A short net straight across the mouth; its pads leave no way past.
+        let lid = b.add_net(format!("LID{k}"), None).unwrap();
+        tp(&mut b, &format!("L{k}a"), mm(x - 0.6, 8.4), 300 * UM, lid);
+        tp(&mut b, &format!("L{k}b"), mm(x + 3.6, 8.4), 300 * UM, lid);
+    }
+    let opts = RouteOptions { present_factor: 1e6, budget: 1500, ..RouteOptions::default() };
+    let rep = route_board(&mut b, &opts);
+    assert!(rep.converged && rep.failed.is_empty(), "{:#?} {:#?}", rep.failed, rep.iterations);
+    assert_clean_and_connected(&b);
+    // It fails from both ends first; the fallback route then shows up as conflicts.
+    assert!(rep.iterations.len() >= 4 && rep.iterations.iter().any(|i| i.conflicts > 0), "{:#?}", rep.iterations);
+}

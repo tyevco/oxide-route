@@ -204,7 +204,17 @@ the terminal.
   each pass, history cost is added under every conflicting item, `pf` grows ×1.8 and only
   the conflicting jobs are re-routed. Pair jobs pay 0.3 × the overlap cost, so single-ended
   nets give way to them. Jobs that exhaust their search budget are retried from the other
-  end, then with 4× the budget (up to 16×). At commit, a segment lying exactly on a track
+  end, then with 4× the budget (up to 16×). A job without a route is in conflict with
+  nothing, so nothing moves for it: once the present factor has grown, one overlap costs
+  more than a trip around the board, and a job whose only way out is under other copper
+  (a card-edge finger behind a neighbour's via) floods the board instead of crossing it.
+  So a job that has failed from both ends is searched again at once at a capped present
+  factor (4, eight times the starting value): it crosses what blocks it, and the conflict
+  is negotiated like any other. It still counts as a failure for the retry ladder, so the
+  fallback bridges at most the passes of that ladder. Without the ladder step a job could
+  hold a fallback route in conflict for the rest of the run; with the fallback on the
+  first failure the synthetic board took another course and ended with two connections
+  deadlocked. At commit, a segment lying exactly on a track
   the net already has there (a breakout running back along its own locked escape) is
   skipped, so no copper is laid twice.
 * **Search.** Weighted A* (`w = 2`, cost ≤ 2× optimal) over a 0.2 mm lattice at absolute

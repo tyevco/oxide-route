@@ -61,9 +61,11 @@ scratch (`load --strip-routing --route --optimize`, release build):
 | dial-me-spinner bench_display | 2 | 83/83 | 0/31 | clean | 277 → 96 | 1315 → 941 | 0.5 s |
 | dial-me-spinner base | 4 | 39/39 | 0/15 | clean | 123 → 44 | 665 → 463 | 0.1 s |
 | dial-me-spinner bench_nfc_base | 2 | 13/13 | 0/6 | clean | 121 → 0 | 92 → 54 | < 0.1 s |
-| caliper slider (135 parts) | 4 | 262/262 | 0/82 | clean¹ | 553 → 424 | 3423 → 2705 | 7 s |
-| kvm bridge | 6 | 158/158 | 0/34 | clean¹ | 718 → 234 | 3347 → 2604 | 55 s |
-| kvm bridge-hop | 6 | 158/158 | 0/34 | clean¹ | 1337 → 238 | 9747 → 8927 | 56 s |
+| caliper slider (135 parts) | 4 | 262/262 | 0/82 | clean¹ | 553 → 423 | 3423 → 2714 | 6 s |
+| kvm bridge | 6 | 158/158 | 0/34 | clean¹ | 718 → 234 | 3347 → 2604 | 56 s |
+| kvm bridge, planes kept (`--infer-planes`) | 3 | 161/161 | 0/34 | clean¹ | 718 → 274 | 3347 → 2762 | 65 s |
+| kvm bridge-hop | 6 | 158/158 | 0/34 | clean¹ | 1337 → 238 | 9747 → 8907 | 80 s |
+| kvm bridge-hop, planes kept | 3 | 161/161 | 0/34 | clean¹ | 1337 → 268 | 9747 → 9103 | 48 s |
 
 ¹ Plus the original's own intentional edge pads (card-edge fingers, mounting holes).
 The KVM boards' differential pairs all route coupled (11 of 11 on both boards, from 9 and
@@ -77,10 +79,14 @@ best.
 **Reference planes on the KVM boards.** The project's scripts keep In1, In2 and In4 as
 solid GND, but the board file declares them `signal` layers under GND zones, so the table
 above routes on all six layers. `--infer-planes` takes such layers (one board-sized zone,
-no tracks in the design) as planes, which leaves three routing layers: bridge then couples
-10 of 11 pairs with 4 connections unrouted (the H1_D0 pair, H1_SCL, H2_HPD), and
-bridge-hop 11 of 11 with 1 unrouted (H2_HPD). That is the honest problem and it is not
-solved yet, so the inference is opt-in.
+no tracks in the design) as planes, which leaves three routing layers, the problem the
+original routing solved. Both boards route completely that way too: 161/161 connections
+(the GND fingers now drop to the planes) and 11/11 pairs coupled, in 65 s and 48 s. The
+bench routes them as extra cases (`<board>+planes`). Before the budget fallback
+(`docs/algorithms.md` §B, PathFinder) the bridge left 4 connections open and bridge-hop
+1: connections whose finger exit was under a neighbour's via ran out of search budget,
+held no route, and so nothing ever moved for them. The inference stays opt-in until it
+has been tried on more designs.
 
 **Search speed.** Profiling the KVM bridge (callgrind) showed 85 % of a pass inside pair
 searches, three quarters of that verifying ribbon ends (routing their breakouts), and 30 %
@@ -130,22 +136,21 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
      skew and length windows) and are not read (gap 7), so on KiCad boards
      `max_uncoupled_length` and the skew limit are not the design's own.
    * Inner layers a design keeps as solid reference planes are often declared `signal`
-     with a board-sized zone. They are routable unless `--infer-planes` is given (see the
-     scorecard for what that costs on the KVM boards). *Plan:* make it the default once
-     results with it are good enough, and model splits (return-path cost) instead of all
-     or nothing.
+     with a board-sized zone. They are routable unless `--infer-planes` is given. The KVM
+     boards route completely either way (see the scorecard). *Plan:* make the inference
+     the default once it has been tried on more designs, and model splits (return-path
+     cost) instead of all or nothing.
    Comparing up to three layers per pair route costs time (the probes are searched in
    parallel now). Probing only when a pair overlaps another pair did not converge on the
    KVM bridge: a pair that ignores single-ended overlaps can pin a net that has nowhere
    else to go.
 2. **Negotiation on long, dense buses is slow and may not converge.** The KVM boards are
    two 1 mm-pitch edge connectors joined pin for pin; bridge-hop has them 264 mm apart.
-   Guides (above) stop the searches from flooding pin fields. Runs take about 55 s each
-   (pair vias cost search time on the bridge and save passes on bridge-hop), and some long
-   single-ended routes (and pair fallbacks) exhaust their budgets. Nearly all the time goes
-   into the 11 pairs, which contend with each other for breakout spots and layers and are
-   re-routed in almost every one of the 11 passes. *Plan:* settle pair-vs-pair contention
-   (price it at the ends, or assign layers to a bus up front); a coarse global pass
+   Guides (above) stop the searches from flooding pin fields. Runs take 50 to 80 s over
+   15 to 25 passes. Long single-ended routes still exhaust their budgets in the crowded
+   passes; the capped-price fallback keeps them routed, but every such search is paid for
+   twice. Most of the time goes into the 11 pairs, which are re-routed in most passes.
+   *Plan:* a coarse global pass
    (channel assignment on the guide grid, like the BGA MCMF escape) whose corridors bound
    the detailed A*; job-level parallelism with `rayon` on board snapshots.
 3. **One uniform lattice.** The lattice is now aligned to the finest BGA (its pitch divides
@@ -203,6 +208,10 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
   pair's span: 11/11 on both boards. The explanation given here before ("topologically
   tight": eleven interleaved intervals that no ribbon can leave) described the
   single-layer router, not the board.
+* Connections given up for good after running out of search budget in a crowded pin
+  field (no route, so no conflict, so nothing moved for them) → a job that has failed from
+  both ends is routed at a capped present factor, crosses what blocks it, and the conflict
+  is negotiated. KVM boards with planes inferred: 157/161 and 160/161 → 161/161 on both.
 * The router laying a segment exactly on a track the net already had (a breakout running
   back along its own escape; doubled copper in the output and in length totals) → skipped
   at commit.

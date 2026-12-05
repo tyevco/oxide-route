@@ -46,6 +46,8 @@ pub enum Source {
     Kicad {
         /// The `.kicad_pcb` (rules from the `.kicad_pro` beside it).
         path: PathBuf,
+        /// Take zone-covered inner layers as planes (`KicadOptions::infer_planes`).
+        infer_planes: bool,
     },
 }
 
@@ -185,11 +187,27 @@ pub fn default_cases(fixtures: &Path, boards: &[PathBuf]) -> Vec<Case> {
     }
     let mini = fixtures.join("kicad/mini.kicad_pcb");
     if mini.exists() {
-        cases.push(Case { name: "kicad-mini".into(), source: Source::Kicad { path: mini } });
+        cases.push(Case { name: "kicad-mini".into(), source: Source::Kicad { path: mini, infer_planes: false } });
     }
     for b in boards {
         let name = b.file_stem().map_or_else(|| b.display().to_string(), |s| s.to_string_lossy().into_owned());
-        cases.push(Case { name, source: Source::Kicad { path: b.clone() } });
+        // A board whose zone-covered inner layers would be taken as planes is also routed
+        // that way (fewer routing layers: the harder, more faithful problem).
+        let planes = |infer_planes| {
+            let opts = router_dsn::KicadOptions { strip_routing: true, infer_planes };
+            router_dsn::read_kicad_file(b, &opts).ok().map(|kb| {
+                let st = kb.board.stackup();
+                st.ids().filter(|&l| st.layer(l).kind == router_core::layer::LayerKind::Plane).count()
+            })
+        };
+        let inferred = planes(true) != planes(false);
+        cases.push(Case { name: name.clone(), source: Source::Kicad { path: b.clone(), infer_planes: false } });
+        if inferred {
+            cases.push(Case {
+                name: format!("{name}+planes"),
+                source: Source::Kicad { path: b.clone(), infer_planes: true },
+            });
+        }
     }
     cases
 }
@@ -259,10 +277,10 @@ fn prepare(source: &Source) -> anyhow::Result<Prepared> {
             let snap = lb.context.resolution.nm_per_count().unwrap_or(1);
             (lb.board, snap, None, None)
         }
-        Source::Kicad { path } => {
+        Source::Kicad { path, infer_planes } => {
             let mut kb = router_dsn::read_kicad_file(
                 path,
-                &router_dsn::KicadOptions { strip_routing: true, ..Default::default() },
+                &router_dsn::KicadOptions { strip_routing: true, infer_planes: *infer_planes },
             )
             .with_context(|| format!("loading {}", path.display()))?;
             kb.board.infer_diff_pairs();
@@ -517,7 +535,7 @@ mod tests {
     fn kicad_mini_case_runs() {
         let case = Case {
             name: "kicad-mini".into(),
-            source: Source::Kicad { path: repo_fixtures().join("kicad/mini.kicad_pcb") },
+            source: Source::Kicad { path: repo_fixtures().join("kicad/mini.kicad_pcb"), infer_planes: false },
         };
         let m = run_case(&case);
         assert!(m.error.is_none(), "{m:?}");

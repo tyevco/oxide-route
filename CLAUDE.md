@@ -159,6 +159,9 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   so it never starves the single-layer search. Breakout overlaps are priced against other
   *pairs'* copper only (single-ended nets make way). `--no-pair-vias` turns the move off.
 - `commit` never lays a segment exactly on a track the net already has (no doubled copper).
+- A job whose searches ran out of budget from both ends is routed at once at a capped
+  present factor (`FALLBACK_PF`), so it holds a route and its blockers see a conflict; it
+  still steps the retry ladder (other end, more budget), which bounds the fallback.
 - Search guides (`router_engine::guide`) use only fixed copper and the outline (cached per
   run) plus per-pass history; single-ended searches use them only after failing from both
   ends (they overestimate, so they cost path quality).

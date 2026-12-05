@@ -362,6 +362,14 @@ pub(crate) struct Negotiation<'b> {
 }
 
 const MAX_BOOST: usize = 16;
+/// A job whose searches ran out of budget from both ends (boost at least this) is routed
+/// at the capped present factor `FALLBACK_PF` instead of being left without a route.
+const FALLBACK_BOOST: usize = 4;
+/// Eight times the starting present factor: enough to prefer free room where there is
+/// some, low enough that the search crosses a blocker before it floods the board. Measured
+/// on the KVM boards with planes inferred, retrying given-up jobs after convergence: at 8
+/// and above they ran out of budget again, at 2 and below they ploughed through the bus.
+const FALLBACK_PF: f64 = 4.0;
 
 impl Negotiation<'_> {
     /// After convergence, pairs that fell back to uncoupled routing get one more, longer
@@ -421,7 +429,14 @@ impl Negotiation<'_> {
                     continue;
                 }
                 self.soft.remove_conn(k);
+                // Out of retries and in conflict again: given up.
+                if self.boost[k] > MAX_BOOST {
+                    self.routes[k] = None;
+                    self.errors[k].get_or_insert_with(|| "no path".to_owned());
+                    continue;
+                }
                 let mut shape = None;
+                let mut escalate = false;
                 let result = if let (Some(plan), Job::Single(c)) = (&self.goals[k], &self.jobs[k]) {
                     // A member with a delay goal: plain route or detour, whichever is cheaper
                     // with the shortfall priced in; a full shape search every fourth pass.
@@ -433,37 +448,56 @@ impl Negotiation<'_> {
                         })
                         .ok_or_else(|| "no path".to_owned())
                 } else {
-                    let mut tn = self.tune;
-                    tn.budget = self.tune.budget.saturating_mul(self.boost[k]);
-                    // Differential pairs suffer most from detours: they pay less for
-                    // overlapping, so single-ended nets are the ones that move.
-                    if matches!(self.jobs[k], Job::Pair(_)) {
-                        tn.pf_scale = PAIR_PRIORITY;
-                    }
-                    let mut env = Env::new(board, &self.grid, &self.soft, &self.cong, tn);
-                    if let Job::Single(c) = &self.jobs[k] {
-                        let ends: Vec<&crate::access::Access> = c.src.iter().chain(&c.dst).collect();
-                        env.pin_necks = crate::access::pin_necks(board, c.net, &ends);
-                    }
-                    // A pair that already fell back to uncoupled routing does not retry the
-                    // ribbon search every pass.
-                    env.ribbons = !self.uncoupled[k];
-                    env.masks = Some(&self.masks);
-                    // A job that failed twice (from both ends) is guided whatever its length.
-                    if self.boost[k] >= 4 {
-                        env.guide_span = 0;
-                    }
-                    env.ribbon_memory = self.ribbon_memory[k];
-                    env.breakouts = Some(&self.breakouts[k]);
-                    env.pair_jobs = Some(&self.pair_jobs);
-                    match &self.jobs[k] {
-                        Job::Single(c) => {
-                            let (from, to) = if self.reverse[k] { (&c.dst, &c.src) } else { (&c.src, &c.dst) };
-                            route(&env, c.net, from, to)
-                                .map(|p| JobRoute::Single(c.net, p))
-                                .ok_or_else(|| "no path".to_owned())
+                    let attempt = |capped: bool| {
+                        let mut tn = self.tune;
+                        tn.budget = self.tune.budget.saturating_mul(self.boost[k]);
+                        // Differential pairs suffer most from detours: they pay less for
+                        // overlapping, so single-ended nets are the ones that move.
+                        if matches!(self.jobs[k], Job::Pair(_)) {
+                            tn.pf_scale = PAIR_PRIORITY;
                         }
-                        Job::Pair(pj) => route_pair(&env, pj).map(JobRoute::Pair),
+                        if capped {
+                            tn.pf_scale = tn.pf_scale.min(FALLBACK_PF / self.cong.pf);
+                        }
+                        let mut env = Env::new(board, &self.grid, &self.soft, &self.cong, tn);
+                        if let Job::Single(c) = &self.jobs[k] {
+                            let ends: Vec<&crate::access::Access> = c.src.iter().chain(&c.dst).collect();
+                            env.pin_necks = crate::access::pin_necks(board, c.net, &ends);
+                        }
+                        // A pair that already fell back to uncoupled routing does not retry the
+                        // ribbon search every pass.
+                        env.ribbons = !self.uncoupled[k];
+                        env.masks = Some(&self.masks);
+                        // A job that failed twice (from both ends) is guided whatever its length.
+                        if self.boost[k] >= 4 {
+                            env.guide_span = 0;
+                        }
+                        env.ribbon_memory = self.ribbon_memory[k];
+                        env.breakouts = Some(&self.breakouts[k]);
+                        env.pair_jobs = Some(&self.pair_jobs);
+                        match &self.jobs[k] {
+                            Job::Single(c) => {
+                                let (from, to) = if self.reverse[k] { (&c.dst, &c.src) } else { (&c.src, &c.dst) };
+                                route(&env, c.net, from, to)
+                                    .map(|p| JobRoute::Single(c.net, p))
+                                    .ok_or_else(|| "no path".to_owned())
+                            }
+                            Job::Pair(pj) => route_pair(&env, pj).map(JobRoute::Pair),
+                        }
+                    };
+                    // A search that ran out of budget from both ends leaves the job without
+                    // a route, so nothing is in conflict with it and nothing moves for it:
+                    // by then an overlap costs more than a trip around the board, and a job
+                    // whose way out is under other copper floods instead of crossing it. It
+                    // is searched again at once at a capped present factor, crosses what
+                    // blocks it, and the conflict is negotiated like any other. It still
+                    // counts as a failure for the retry ladder (other end, more budget).
+                    let first = attempt(false);
+                    if first.is_err() && self.boost[k] >= FALLBACK_BOOST {
+                        escalate = true;
+                        attempt(true)
+                    } else {
+                        first
                     }
                 };
                 if self.goals[k].is_some() {
@@ -488,10 +522,13 @@ impl Negotiation<'_> {
                     Err(e) => {
                         self.routes[k] = None;
                         self.errors[k] = Some(e);
-                        self.reverse[k] = !self.reverse[k];
-                        if !self.reverse[k] {
-                            self.boost[k] = self.boost[k].saturating_mul(4);
-                        }
+                        escalate = true;
+                    }
+                }
+                if escalate {
+                    self.reverse[k] = !self.reverse[k];
+                    if !self.reverse[k] {
+                        self.boost[k] = self.boost[k].saturating_mul(4);
                     }
                 }
             }
