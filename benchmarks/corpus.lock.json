@@ -1,0 +1,245 @@
+{
+ "schema_version": 1,
+ "files": {
+  "dac2020-bm01/DAC2020_bm01.unrouted.dsn": {
+   "sha256": "64cbfe19c3f2512a2bb444b853f7ea0aee91f7cbde28e5628c4849d05a1cf241",
+   "size": 31254
+  },
+  "dac2020-bm01/bm1.routed.kicad_pcb": {
+   "sha256": "88a1472ac3e24a8fb213ea1342c294c644b2ef5f658090818102367854f3f328",
+   "size": 461297
+  },
+  "dac2020-bm01/bm1.unrouted.kicad_pcb": {
+   "sha256": "5e6b686f21ddab2518282caa1eefa3371cd446b202faff7cc5f4d0d09be56004",
+   "size": 151649
+  },
+  "dac2020-bm02/DAC2020_bm02.unrouted.dsn": {
+   "sha256": "790f6c3b3d0f049da318cc3dcd0f46a8c5104445a4237f91680f7c1089ee7830",
+   "size": 81601
+  },
+  "dac2020-bm02/bm2.routed.kicad_pcb": {
+   "sha256": "f81a4f8f680df4b7d5ee6c0c912a44865cdff741fc41621e70dde4315cfd012b",
+   "size": 170133
+  },
+  "dac2020-bm02/bm2.unrouted.kicad_pcb": {
+   "sha256": "6befa59f6842d38c1d8b279b6820ac9cbb12fded74799eb2e2f1f2f0baa67581",
+   "size": 139364
+  },
+  "dac2020-bm04/DAC2020_bm04.unrouted.dsn": {
+   "sha256": "06331e05d3aba8be2def3009a7a10652b776d043e6863a36fad8e7f4bf23f63a",
+   "size": 27693
+  },
+  "dac2020-bm04/bm4.routed.kicad_pcb": {
+   "sha256": "517b63c8a1c169a5ab529e116b695ea2d6b12097ebfffb493e286606f7116fa0",
+   "size": 261507
+  },
+  "dac2020-bm04/bm4.unrouted.kicad_pcb": {
+   "sha256": "48d6373c2a288747cd5783943004756bb8fd82e352bd8610ec76b3077b5a8706",
+   "size": 137692
+  },
+  "dac2020-bm05/DAC2020_bm05.unrouted.dsn": {
+   "sha256": "5687f460e64f43bc1b87bb489944cc2bddb70c9167d89a77a952b60eae0b50c0",
+   "size": 17179
+  },
+  "dac2020-bm05/bm5.routed.kicad_pcb": {
+   "sha256": "029e99bd4f3c82b7e28344dd64444a08f2b1eafe024ace438630d5af274cb4cf",
+   "size": 185214
+  },
+  "dac2020-bm05/bm5.unrouted.kicad_pcb": {
+   "sha256": "0ab8d79d6adb2e1f6ef43d920c753a943cd87affaf5cd4729712551efcfa0ac5",
+   "size": 108625
+  },
+  "dac2020-bm06/DAC2020_bm06.unrouted.dsn": {
+   "sha256": "dfae232323918295532653c58158ed84285678cfb4e8b77958e95ece390e3e48",
+   "size": 23413
+  },
+  "dac2020-bm06/bm6.routed.kicad_pcb": {
+   "sha256": "0d26fad1d447dfe0323d3750f8a7acc5dcabf73fe8951432aae8fb0e9719b156",
+   "size": 151551
+  },
+  "dac2020-bm06/bm6.unrouted.kicad_pcb": {
+   "sha256": "f550be179979f177a3de7a78e3704574e1377732a2ff1d6136365bf0cdfc88c5",
+   "size": 90087
+  },
+  "dac2020-bm07/DAC2020_bm07.unrouted.dsn": {
+   "sha256": "2124e6dc82750faaafe89075b4f19c460bf351ad50feba97531f6388e0d19172",
+   "size": 15248
+  },
+  "dac2020-bm07/bm7.routed.kicad_pcb": {
+   "sha256": "1c21ce3fa501c65ce8d913cce93ef2149703371c1eaeee4f1d3601f420f5dbb8",
+   "size": 138898
+  },
+  "dac2020-bm07/bm7.unrouted.kicad_pcb": {
+   "sha256": "ba72b1651e45d898d28e10531a57ef46c2ef74df83a1e59f8de07cb3e9c94b06",
+   "size": 77674
+  },
+  "dac2020-bm08/DAC2020_bm08.unrouted.dsn": {
+   "sha256": "c0e0abfebef4fed1a525a76871f8bd72926e1164ee1d514c5df748ecfd1caeb3",
+   "size": 5673
+  },
+  "dac2020-bm08/bm8.routed.kicad_pcb": {
+   "sha256": "b9f84ba5f9c5fc474ce8ac9989cc6c9c9a66e209679c926fa7c2f12af61ad7a1",
+   "size": 37619
+  },
+  "dac2020-bm08/bm8.unrouted.kicad_pcb": {
+   "sha256": "4e8e3ce8b078a3c4ba5ae7dd00e8cc2ca0618df8f4e52777ea1955860282fc60",
+   "size": 22949
+  },
+  "dac2020-bm09/DAC2020_bm09.unrouted.dsn": {
+   "sha256": "e8f924f7ce0477cb9ac57044c0b0907d5dce8c5b6440725b4411d9cb48183fcc",
+   "size": 25667
+  },
+  "dac2020-bm09/bm9.routed.kicad_pcb": {
+   "sha256": "9e8918c12a7dbc36aa1fdda4f537e5d65e68428b7017fd68f98aebe35e6b26d1",
+   "size": 174953
+  },
+  "dac2020-bm09/bm9.unrouted.kicad_pcb": {
+   "sha256": "544973dfa6d2bc4ada8d8c559ad78ac3d5c2d61fba4ca87ed03bd7ee6082424b",
+   "size": 105502
+  },
+  "dac2020-bm10/DAC2020_bm10.unrouted.dsn": {
+   "sha256": "530bc3518ee0e065db45818ce8f1cda3935799d0308456b65e1c99ed3e5c9066",
+   "size": 32083
+  },
+  "dac2020-bm10/bm10.routed.kicad_pcb": {
+   "sha256": "8f462f46d306f261798a38087d870fecebd2e4383eb6ceb2b3d719c66c48c93f",
+   "size": 517769
+  },
+  "dac2020-bm10/bm10.unrouted.kicad_pcb": {
+   "sha256": "164c7b0486907c2daa73b9d888d0f1aa3b1a6594646b9025f02336e37b28eb38",
+   "size": 297578
+  },
+  "dac2020-bm11/DAC2020_bm11.unrouted.dsn": {
+   "sha256": "3c5d5af01b11fafcaea42d1dc5b178669c1bf782cffc2a7c410ed9860bd17de4",
+   "size": 26862
+  },
+  "dac2020-bm11/bm11.routed.kicad_pcb": {
+   "sha256": "910eba91f4c13afea7b31ea578d730cfbe2e1d037d6374174f19e9552e1ca4fb",
+   "size": 452117
+  },
+  "dac2020-bm11/bm11.unrouted.kicad_pcb": {
+   "sha256": "c4c588978015df2a36a5bb8fdb93d943eabb7dae02e824a2988386b236a6b151",
+   "size": 318224
+  },
+  "freerouting-bga-escape-hard/BGA_Escape_Test_HARD_v2.dsn": {
+   "sha256": "91a2a13dbce4689da839d4b8828e7959fbaf7b1ed333205f8383b1d44ca4a132",
+   "size": 184214
+  },
+  "freerouting-issue006-lpc18xx/Issue006-LPC18XX_43XX_SCH.dsn": {
+   "sha256": "b3f7e85697f3bf62624447f4bb6dfe5b633bf83d49d5288936bdcd8ef20220ad",
+   "size": 267264
+  },
+  "freerouting-issue1000-imsai/Issue1000-IMSAI_CP-A_Rev-5.dsn": {
+   "sha256": "344b4dd1112f45e0385eb5fbaeadb388611f5330317f7f87ef666dd7bc04ca27",
+   "size": 236170
+  },
+  "freerouting-issue102-mars64/Issue102-Mars-64-revE-rot00.dsn": {
+   "sha256": "3a7066d3ff441d495afb18f17a967c60a774a3d4fd7baf6438d727bdeb9c0dc5",
+   "size": 49787
+  },
+  "kicad-demo-coldfire-xilinx/kit-dev-coldfire-xilinx_5213.kicad_pcb": {
+   "sha256": "454cca80798a8e44ec5edc8f8045f0c0092241462305d901d58180ddc7638f70",
+   "size": 2731941
+  },
+  "kicad-demo-coldfire-xilinx/kit-dev-coldfire-xilinx_5213.kicad_pro": {
+   "sha256": "239797d8c9863de7a8d6f10cdab8b2ebeda00d4ae3ee0ebbcdc79a5111690cb0",
+   "size": 18976
+  },
+  "kicad-demo-complex-hierarchy/complex_hierarchy.kicad_pcb": {
+   "sha256": "49e8e21ede3c360a85b789d99adb78000042649c1113118ce3b24c05148c635c",
+   "size": 898996
+  },
+  "kicad-demo-complex-hierarchy/complex_hierarchy.kicad_pro": {
+   "sha256": "ea3ff5029aacd7a97536a96341fee71903f4ea2d369031508d5af2b49fec94e3",
+   "size": 18966
+  },
+  "kicad-demo-interf-u/interf_u.kicad_pcb": {
+   "sha256": "a740ce7fde77ab6af191e23ece21e57d36bb3c29325879248520dcd9ab47b57e",
+   "size": 622284
+  },
+  "kicad-demo-interf-u/interf_u.kicad_pro": {
+   "sha256": "b9908a96e6113e6e51f488482108dc87aa5d9bcd838f9e3345c85e0db09bffa9",
+   "size": 16229
+  },
+  "kicad-demo-pic-programmer/pic_programmer.kicad_pcb": {
+   "sha256": "1ca70b620506818eb0227e2863bbd573d1fec1672072dc43d0dbe8475e69c8fb",
+   "size": 643403
+  },
+  "kicad-demo-pic-programmer/pic_programmer.kicad_pro": {
+   "sha256": "6030132b7fdb0cf9c00967e173359fb2aeb735b9b6e6ea392fcea84e14c787a3",
+   "size": 17885
+  },
+  "kicad-demo-sonde-xilinx/sonde xilinx.kicad_pcb": {
+   "sha256": "d0dee876715fcdd3f656dd6a77cc1141c39bec4d6f8492a3784d38edd6b9a998",
+   "size": 336473
+  },
+  "kicad-demo-sonde-xilinx/sonde xilinx.kicad_pro": {
+   "sha256": "ee60a96f93cc36549b52da9b3eea9547d5ea1e83a671c449668987edfb73a901",
+   "size": 15502
+  },
+  "kicad-demo-stickhub/StickHub.kicad_pcb": {
+   "sha256": "cee5a90f8803791cc55498d2576ed1f3416060d37701a02d4ec2937073c76051",
+   "size": 1063630
+  },
+  "kicad-demo-stickhub/StickHub.kicad_pro": {
+   "sha256": "6aab11fbfb87800e24865f043716eb881e06b7ba6f20aac97192098e6afbd1b7",
+   "size": 18350
+  },
+  "kicad-demo-video/video.kicad_pcb": {
+   "sha256": "b8ff7a949e6b744da59b48f0a8455f61d3f36990d632e9c76e83c2cd5db9e6d9",
+   "size": 5818113
+  },
+  "kicad-demo-video/video.kicad_pro": {
+   "sha256": "3ae869985688e410f7c8501cc310db5eaa35cb591f33d272d478ac33d7fbdca9",
+   "size": 18976
+  },
+  "olimex-a64-olinuxino/A64-OlinuXino_Rev_H.kicad_pcb": {
+   "sha256": "3acf7af7d39d54ba87343845d78851b0245a6290841cb463c42c7e41696404f4",
+   "size": 5621693
+  },
+  "olimex-a64-olinuxino/A64-OlinuXino_Rev_H.pro": {
+   "sha256": "7d7caf850de195383a5f604c9c23bcfff6aa884ae33ee9640b52ce54ef81e764",
+   "size": 4322
+  },
+  "olimex-ice40hx1k-evb/LICENSE": {
+   "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1",
+   "size": 11357
+  },
+  "olimex-ice40hx1k-evb/iCE40HX1K-EVB_Rev_B.kicad_pcb": {
+   "sha256": "18407352cb5c31bc5c93804af764220f158017b8d2e7f2da5585a5155d188ca1",
+   "size": 859725
+  },
+  "olimex-ice40hx1k-evb/iCE40HX1K-EVB_Rev_B.pro": {
+   "sha256": "727dd69270e1f722ac1a61ef06b9515cafa7ad9cf57bee61cc1e8b5974652c21",
+   "size": 1223
+  },
+  "stm32l475-protoboard/LICENSE": {
+   "sha256": "41003d4a74749c0220e33dd415042164b5a1093ed401f36277234f772d22d3d0",
+   "size": 19347
+  },
+  "stm32l475-protoboard/STM32L475-protoboard.kicad_pcb": {
+   "sha256": "4b424368605436fb231ead3b7914d0f86e9fdadb163f9acd0e0d335340cb747b",
+   "size": 1802594
+  },
+  "stm32l475-protoboard/STM32L475-protoboard.kicad_pro": {
+   "sha256": "d3ded28c27cad9a5659d983c71aa2d4b955bfb7b61129258a0f4fc06a06077ae",
+   "size": 11714
+  },
+  "zynqpcb-dftboard/DFTBoard.dsn": {
+   "sha256": "0c166139fe2b90edeea154f79d1c4144ec4fde499e88c9b416a443ecedfa443f",
+   "size": 119401
+  },
+  "zynqpcb-dftboard/DFTBoard.kicad_pcb": {
+   "sha256": "47de818404869c9907b4abd017d671519739c747d1cd0543d7c4bc5f8279d892",
+   "size": 6712973
+  },
+  "zynqpcb-dftboard/DFTBoard.pro": {
+   "sha256": "61b45108705f9646a55b97b3fbb6c0272c0a859a0659697d32d8dbc852063c14",
+   "size": 5205
+  },
+  "zynqpcb-dftboard/LICENSE": {
+   "sha256": "099208fb16fcc2befc8d44ada8072d39b44c635417f9bf464dc6df7d70264b9d",
+   "size": 1072
+  }
+ }
+}

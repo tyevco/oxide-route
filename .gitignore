@@ -1,3 +1,10 @@
 /target
 /out
 *.svg.png
+
+# External KiCad validation harness: downloaded third-party boards, prepared fixtures
+# and results are never committed.
+/benchmarks/corpus/
+/benchmarks/fixtures/
+/benchmarks/results/
+__pycache__/
