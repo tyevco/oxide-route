@@ -360,6 +360,9 @@ pub struct Zone {
     pub outline: Polygon,
     /// Fill priority (higher fills first where zones overlap).
     pub priority: u32,
+    /// Cut-outs: no copper of the zone inside them.
+    #[serde(default)]
+    pub holes: Vec<Polygon>,
 }
 
 /// A copper area of one net on one layer: an explicit [`Zone`], or the whole-board fill of
@@ -374,6 +377,21 @@ pub struct CopperArea {
     pub layer: LayerId,
     /// Outline.
     pub outline: Polygon,
+    /// Cut-outs inside the outline (a zone's holes; none for a plane layer).
+    pub holes: Vec<Polygon>,
+}
+
+impl CopperArea {
+    /// `true` if `p` is in the area: inside the outline and in no cut-out.
+    pub fn contains(&self, p: Point) -> bool {
+        self.outline.contains(p) && !self.holes.iter().any(|h| h.contains(p))
+    }
+
+    /// `true` if `shape` touches the area's copper: it meets the outline's region and does
+    /// not lie wholly inside a cut-out.
+    pub fn touches(&self, shape: &Shape) -> bool {
+        Shape::polygon(self.outline.clone()).intersects(shape) && !self.holes.iter().any(|h| shape.within(h, 0))
+    }
 }
 
 /// A keepout region.
@@ -387,6 +405,18 @@ pub struct Keepout {
     pub layers: LayerSet,
     /// What it forbids.
     pub kind: KeepoutKind,
+    /// Cut-outs of a region shape: copper wholly inside one is allowed (a rule area drawn
+    /// as a ring).
+    #[serde(default)]
+    pub holes: Vec<Polygon>,
+}
+
+impl Keepout {
+    /// `true` if `shape` is in the forbidden region: it meets the keepout's shape and does
+    /// not lie wholly inside a cut-out.
+    pub fn blocks(&self, shape: &Shape) -> bool {
+        self.shape.intersects(shape) && !self.holes.iter().any(|h| shape.within(h, 0))
+    }
 }
 
 /// A coupled differential pair.
@@ -1020,7 +1050,13 @@ impl Board {
         let mut out: Vec<CopperArea> = self
             .zones
             .iter()
-            .map(|(id, z)| CopperArea { zone: Some(id), net: z.net, layer: z.layer, outline: z.outline.clone() })
+            .map(|(id, z)| CopperArea {
+                zone: Some(id),
+                net: z.net,
+                layer: z.layer,
+                outline: z.outline.clone(),
+                holes: z.holes.clone(),
+            })
             .collect();
         for l in self.stackup.ids() {
             let layer = self.stackup.layer(l);
@@ -1028,7 +1064,7 @@ impl Board {
                 continue;
             }
             if let Some(net) = layer.plane_net.as_deref().and_then(|n| self.net_by_name(n)) {
-                out.push(CopperArea { zone: None, net, layer: l, outline: self.outline.clone() });
+                out.push(CopperArea { zone: None, net, layer: l, outline: self.outline.clone(), holes: Vec::new() });
             }
         }
         out
@@ -1281,7 +1317,7 @@ impl Board {
                     KeepoutKind::Track => kind == ProbeKind::Track,
                     KeepoutKind::Via => kind == ProbeKind::Via,
                 };
-                return applies && shape.intersects(&other);
+                return applies && self.keepouts[k].blocks(shape);
             }
             let other_net = self.item_net(item);
             if net.is_some() && other_net == net {
@@ -1487,6 +1523,7 @@ mod tests {
             shape: Shape::rect(Rect::new(Point::new(MM, 5 * MM), Point::new(3 * MM, 7 * MM))),
             layers: LayerSet::single(LayerId(0)),
             kind: KeepoutKind::Via,
+            holes: Vec::new(),
         })
         .unwrap();
         // Parallel track of net C, 150 µm centerline distance => 50 µm gap < 100 µm.

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use slotmap::SecondaryMap;
 
 use crate::board::{Board, CopperArea};
-use crate::geom::{Point, Shape};
+use crate::geom::Point;
 use crate::ids::{ItemRef, NetId};
 
 /// An unrouted connection between two copper islands of the same net.
@@ -109,10 +109,9 @@ pub fn net_islands(board: &Board, items: &[ItemRef]) -> Vec<Island> {
     // Item each area attaches to (all items touching an area join one island).
     let mut area_item: Vec<Option<usize>> = vec![None; areas.len()];
     for (a, area) in areas.iter().enumerate() {
-        let shape = Shape::polygon(area.outline.clone());
         for other in board.query_rect(area.layer, area.outline.bbox()) {
             let Some(&j) = local.get(&other) else { continue };
-            if board.item_shape(other, area.layer).is_some_and(|os| shape.intersects(&os)) {
+            if board.item_shape(other, area.layer).is_some_and(|os| area.touches(&os)) {
                 match area_item[a] {
                     None => area_item[a] = Some(j),
                     Some(f) => uf.union(f, j),

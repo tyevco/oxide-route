@@ -64,11 +64,18 @@ pub(crate) fn pin_necks(board: &Board, net: NetId, accesses: &[&Access]) -> Vec<
 pub(crate) struct AreaTarget {
     pub layer: LayerId,
     pub outline: Polygon,
+    /// Cut-outs of the area: a route cannot end inside one.
+    pub holes: Vec<Polygon>,
     /// The layer is not routable: the route ends with a via inside the outline.
     pub via_drop: bool,
 }
 
 impl AreaTarget {
+    /// `true` if `p` is on the area's copper: inside the outline and in no cut-out.
+    pub fn contains(&self, p: Point) -> bool {
+        self.outline.bbox().contains(p) && self.outline.contains(p) && !self.holes.iter().any(|h| h.contains(p))
+    }
+
     /// Lower bound of the distance from `p` to the area (distance to its bounding box).
     pub fn bound(&self, p: Point) -> (Coord, Coord) {
         let b = self.outline.bbox();
@@ -176,6 +183,7 @@ fn access_of(board: &Board, island: &Island) -> Vec<Access> {
             area: Some(Arc::new(AreaTarget {
                 layer: a.layer,
                 outline: a.outline.clone(),
+                holes: a.holes.clone(),
                 via_drop: !routable.contains(a.layer),
             })),
         });

@@ -200,7 +200,8 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   re-negotiates a settled board, is transactional: kept only if no connection or coupled
   pair is lost and the over-length shrinks.
 - Zones are copper areas (connectivity, never obstacles); plane layers are whole-board
-  areas. Nets with areas are routed: islands not touching an area connect to it (via drop
+  areas. Cut-outs live on the area (`Zone::holes`, `Keepout::holes`), never in a `Shape`:
+  use `CopperArea::contains` / `touches` and `Keepout::blocks`, not the outline alone. Nets with areas are routed: islands not touching an area connect to it (via drop
   on plane layers). Pads linked inside a part (`Board::link_pads`) need no copper.
 - See `docs/architecture.md` for the layering and the ranked list of known gaps; update it
   when one closes.

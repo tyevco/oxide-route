@@ -144,7 +144,7 @@ fn check_occurrence(board: &Board, item: ItemRef, layer: LayerId, reach: Coord) 
                 _ => false,
             };
             pairs += 1;
-            if applies && shape.intersects(&oshape) {
+            if applies && ko.blocks(&shape) {
                 out.push(Violation {
                     kind: ViolationKind::Keepout,
                     layer: Some(layer),
@@ -451,6 +451,7 @@ mod tests {
             shape: Shape::circle(Point::new(15 * MM, 15 * MM), MM),
             layers: LayerSet::all(2),
             kind: crate::board::KeepoutKind::All,
+            holes: Vec::new(),
         })
         .unwrap();
         b.add_track(

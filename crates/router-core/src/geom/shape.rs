@@ -150,6 +150,21 @@ impl Shape {
         core_dist(&self.core, &other.core) - (self.inflate + other.inflate) as f64
     }
 
+    /// `true` when the whole shape lies inside `poly`, its surface at least `margin` from
+    /// the boundary (exact: one point of the core is inside and the core keeps
+    /// `inflate + margin` from every edge, so it cannot cross out).
+    pub fn within(&self, poly: &Polygon, margin: Coord) -> bool {
+        let anchor = match &self.core {
+            Core::Point(p) => *p,
+            Core::Segment(s) => s.a,
+            Core::Polygon(p) => p.points()[0],
+        };
+        poly.contains(anchor)
+            && poly
+                .edges()
+                .all(|e| core_dist_cmp(&self.core, &Core::Segment(e), self.inflate + margin) != Ordering::Less)
+    }
+
     /// Exact test whether `p` is inside (or on the boundary of) the shape.
     pub fn contains_point(&self, p: Point) -> bool {
         core_dist_cmp(&Core::Point(p), &self.core, self.inflate) != Ordering::Greater
@@ -251,6 +266,21 @@ mod tests {
 
     fn p(x: i64, y: i64) -> Point {
         Point::new(x, y)
+    }
+
+    #[test]
+    fn within_a_polygon_is_exact_and_counts_the_inflation() {
+        let hole = Polygon::from_rect(&Rect::new(p(0, 0), p(10 * MM, 10 * MM)));
+        // A 0.2 mm track 0.1 mm from the left edge: its surface touches the boundary.
+        let t = Shape::track(p(200 * UM, 5 * MM), p(5 * MM, 5 * MM), 200 * UM);
+        assert!(t.within(&hole, 100 * UM));
+        assert!(!t.within(&hole, 100 * UM + 1));
+        // Crossing the boundary, or outside altogether.
+        assert!(!Shape::track(p(-MM, 5 * MM), p(5 * MM, 5 * MM), 200 * UM).within(&hole, 0));
+        assert!(!Shape::circle(p(20 * MM, 5 * MM), 100 * UM).within(&hole, 0));
+        // A polygon core.
+        let pad = Shape::rect(Rect::new(p(MM, MM), p(2 * MM, 2 * MM)));
+        assert!(pad.within(&hole, MM) && !pad.within(&hole, MM + 1));
     }
 
     #[test]

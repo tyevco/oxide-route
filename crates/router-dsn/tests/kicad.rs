@@ -203,3 +203,44 @@ fn zone_covered_inner_layers_can_be_taken_as_planes() {
     let (stripped, _) = kinds(&KicadOptions { infer_planes: true, strip_routing: true });
     assert_eq!(stripped[1].0, Plane);
 }
+
+/// KiCad stores a zone's cut-outs as further polygons after the outline. They are read as
+/// holes of the zone, and a rule area with a cut-out that is not the board-edge ring
+/// becomes a keepout with a hole instead of being skipped.
+#[test]
+fn zone_and_rule_area_cut_outs_are_read() {
+    let text = std::fs::read_to_string(fixture("mini.kicad_pcb"))
+        .unwrap()
+        .replace(
+            "(name \"GND_POUR\") (priority 1) (polygon (pts (xy 101 118) (xy 112 118) (xy 112 124) (xy 101 124)))",
+            "(name \"GND_POUR\") (priority 1) (polygon (pts (xy 101 118) (xy 112 118) (xy 112 124) (xy 101 124))) \
+             (polygon (pts (xy 104 120) (xy 108 120) (xy 108 122) (xy 104 122)))",
+        )
+        .replace(
+            "(polygon (pts (xy 122 120) (xy 126 120) (xy 126 123) (xy 122 123))))",
+            "(polygon (pts (xy 122 120) (xy 126 120) (xy 126 123) (xy 122 123))) \
+             (polygon (pts (xy 123 121) (xy 125 121) (xy 125 122) (xy 123 122))))",
+        );
+    let kb = router_dsn::read_kicad(&text, None, &KicadOptions::default()).unwrap();
+    let b = &kb.board;
+    // The pour is on two layers: both zones carry the cut-out.
+    let pours: Vec<_> = b.zones().filter(|(_, z)| z.name.as_deref() == Some("GND_POUR")).collect();
+    assert_eq!(pours.len(), 2);
+    for (_, z) in &pours {
+        assert_eq!(z.holes.len(), 1);
+        assert_eq!(z.holes[0].bbox(), router_core::Rect::new(kc(104.0, 122.0), kc(108.0, 120.0)));
+    }
+    let area = b.copper_areas().into_iter().find(|a| a.zone == Some(pours[0].0)).unwrap();
+    assert!(area.contains(kc(102.0, 119.0)) && !area.contains(kc(106.0, 121.0)));
+    // The plane zone has none.
+    assert!(b.zones().filter(|(_, z)| z.name.as_deref() == Some("GND_PLANE")).all(|(_, z)| z.holes.is_empty()));
+    // The holed rule area is a keepout with a hole, and no longer a "skipped" warning.
+    let (_, ko) = b.keepouts().find(|(_, k)| k.name.as_deref() == Some("NO_TRACKS")).expect("keepout");
+    assert_eq!(ko.holes.len(), 1);
+    let track = |a: Point, c: Point| router_core::Shape::track(a, c, 100 * UM);
+    assert!(ko.blocks(&track(kc(122.2, 120.3), kc(122.6, 120.3))));
+    assert!(!ko.blocks(&track(kc(123.5, 121.5), kc(124.5, 121.5))));
+    assert!(!kb.warnings.iter().any(|w| w.message.contains("with holes skipped")));
+    // The edge ring is still an edge clearance, not a keepout.
+    assert!(b.keepouts().all(|(_, k)| k.name.as_deref() != Some("EDGE_KEEPOUT")));
+}

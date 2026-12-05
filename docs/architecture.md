@@ -34,6 +34,7 @@ constraints.toml┘     pads, tracks, vias, zones, keepouts    delay detours (op
 
 | Concept | Where | Notes |
 |---|---|---|
+| Cut-outs | `Zone::holes`, `Keepout::holes`, `Shape::within` | Zones and rule areas with holes, as KiCad stores them (further polygons after the outline). Kept at the area level so every copper shape stays one inflated simple core. |
 | Copper zones | `Board::add_zone`, `Board::copper_areas` | Pours and plane areas of one net on one layer. They are connectivity, not obstacles (the EDA tool refills them). A whole-layer plane (`Layer::plane_net`) is one big area. |
 | Zone-aware connectivity | `connectivity::net_islands` | Items touching an area of their net join one island; areas nobody touches are islands of their own. |
 | Area targets | `access::AreaTarget`, A* goals | A connection to a zone may end anywhere inside it: on a routing layer by reaching it, on a plane layer by dropping a via inside it. Nets with zones or planes are routed like any other. |
@@ -192,11 +193,13 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
    delay stage. Pins off the lattice (QFNs, parts not on the aligned grid) are reached with
    doglegs, which works down to 0.4 mm-pitch QFNs on the KiCad boards; 0.35 mm BGAs and
    0.3 mm WLCSP are untested.
-4. **Polygons have no holes.** `Shape` cores are simple polygons. Rule areas with holes are
-   approximated: a ring hugging the board edge becomes an edge clearance, other holed rule
-   areas are skipped with a warning, and zone holes are ignored (connectivity is
-   optimistic there). *Plan:* decompose holed polygons into simple pieces at import, or
-   add hole lists to keepouts and zones.
+4. **Holes are per area, not per shape.** Zones, copper areas and keepouts carry a list
+   of cut-outs (`Zone::holes`, `Keepout::holes`): a pad inside a zone's cut-out is not
+   connected by the zone, a route cannot end there, and copper wholly inside a rule area's
+   cut-out is allowed (`Shape::within`, exact). `Shape` cores themselves are still simple
+   polygons, which is all copper needs. A cut-out that is not a simple polygon is ignored
+   with a warning, and a Specctra `(keepout … (window …))` is not read. A rule-area ring
+   hugging the board edge is still applied as an edge clearance (indexed, exact).
 5. **Zones are outlines, not fills.** Connectivity assumes a zone reaches everything of its
    net inside its outline: no thermal-relief starvation, no islands cut off by other nets'
    copper. *Plan:* a fill pass (outline minus other copper inflated by clearance) once
@@ -239,6 +242,9 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
   pair's span: 11/11 on both boards. The explanation given here before ("topologically
   tight": eleven interleaved intervals that no ribbon can leave) described the
   single-layer router, not the board.
+* Zone holes ignored (connectivity optimistic inside them) and holed rule areas skipped →
+  cut-outs on zones, copper areas and keepouts, read from KiCad, respected by
+  connectivity, the router's area targets, clearance probes and DRC, and drawn in the SVG.
 * Stacked microvias (via-in-pad) each charged the whole stack's barrel in the delay model,
   so nets with deep balls looked up to 44 ps slower than they are and set their group's
   target → a via counts the part of its own span the net uses (`delay::traversed`). The

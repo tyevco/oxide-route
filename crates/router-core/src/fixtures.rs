@@ -605,6 +605,7 @@ pub fn bga_ddr_fixture(spec: &BgaFixtureSpec) -> BgaFixture {
             shape: Shape::circle(Point::new(cx, cy), mm(3.0)),
             layers: b.stackup().all(),
             kind: KeepoutKind::All,
+            holes: Vec::new(),
         })
         .expect("keepout");
     }
@@ -813,6 +814,7 @@ pub fn primitives_showcase() -> Board {
         ])),
         layers: all,
         kind: KeepoutKind::All,
+        holes: Vec::new(),
     })
     .expect("keepout");
     b

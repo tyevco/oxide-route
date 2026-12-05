@@ -43,7 +43,14 @@ fn tp(b: &mut Board, name: &str, at: Point, r: i64, net: NetId) {
 
 fn keepout(b: &mut Board, a: Point, c: Point) {
     let layers = b.stackup().all();
-    b.add_keepout(Keepout { name: None, shape: Shape::rect(Rect::new(a, c)), layers, kind: KeepoutKind::All }).unwrap();
+    b.add_keepout(Keepout {
+        name: None,
+        shape: Shape::rect(Rect::new(a, c)),
+        layers,
+        kind: KeepoutKind::All,
+        holes: Vec::new(),
+    })
+    .unwrap();
 }
 
 fn assert_clean_and_connected(b: &Board) {
@@ -165,6 +172,7 @@ fn coupled_pair_changes_layer_mid_route() {
             shape: Shape::rect(Rect::new(mm(x0, 0.0), mm(x1, 20.0))),
             layers: LayerSet::single(LayerId(1)),
             kind: KeepoutKind::All,
+            holes: Vec::new(),
         })
         .unwrap();
     }

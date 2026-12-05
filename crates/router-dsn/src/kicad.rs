@@ -285,6 +285,7 @@ pub fn read_kicad_with_rules(
                         shape,
                         layers: all_copper,
                         kind: KeepoutKind::All,
+                        holes: Vec::new(),
                     });
                 }
                 continue;
@@ -399,6 +400,7 @@ pub fn read_kicad_with_rules(
             shape: Shape { inflate: board.rules.edge_clearance, ..Shape::polygon(c) },
             layers: all_copper,
             kind: KeepoutKind::All,
+            holes: Vec::new(),
         });
     }
 
@@ -571,6 +573,7 @@ fn add_copper_obstacle(board: &mut Board, layer: LayerId, pts: &[Point], width: 
         shape: Shape { inflate: shape.inflate + clearance, ..shape },
         layers: LayerSet::single(layer),
         kind: KeepoutKind::All,
+        holes: Vec::new(),
     });
 }
 
@@ -822,6 +825,19 @@ impl Reader<'_> {
         }
     }
 
+    /// The cut-outs of a zone or rule area (its polygons after the first). One that is not
+    /// a simple polygon is left out with a warning: the area is then solid there.
+    fn holes(&mut self, z: &List<'_>, rings: &[Vec<Point>], what: &str) -> Vec<Polygon> {
+        let mut out = Vec::new();
+        for ring in rings {
+            match Polygon::try_new(ring.clone()) {
+                Some(p) => out.push(p),
+                None => self.warn(Some(z), format!("{what} cut-out is not a simple polygon: ignored")),
+            }
+        }
+        out
+    }
+
     /// `(pts (xy …) (arc (start …) (mid …) (end …)) …)`.
     fn pts(&self, pts: &List<'_>) -> Vec<Point> {
         let mut out = Vec::new();
@@ -1037,19 +1053,20 @@ impl Reader<'_> {
                             ),
                         );
                     }
-                } else {
-                    self.warn(Some(z), format!("rule area `{}` with holes skipped", name.as_deref().unwrap_or("")));
+                    return;
                 }
-                return;
             }
-            let _ = board.add_keepout(Keepout { name, shape: Shape::polygon(outline), layers, kind });
+            let holes = self.holes(z, &rings[1..], "rule area");
+            let _ = board.add_keepout(Keepout { name, shape: Shape::polygon(outline), layers, kind, holes });
             return;
         }
         let Some(net) = net_name(z).and_then(|n| net_id(board, &n)) else { return };
         let priority = z.child("priority").and_then(|p| p.atom(0)).and_then(|a| a.text.parse().ok()).unwrap_or(0);
+        let holes = self.holes(z, &rings[1..], "zone");
         for layer in layers.iter() {
-            if let Err(e) = board.add_zone(Zone { name: name.clone(), net, layer, outline: outline.clone(), priority })
-            {
+            let zone =
+                Zone { name: name.clone(), net, layer, outline: outline.clone(), priority, holes: holes.clone() };
+            if let Err(e) = board.add_zone(zone) {
                 self.warn(Some(z), e.to_string());
             }
         }

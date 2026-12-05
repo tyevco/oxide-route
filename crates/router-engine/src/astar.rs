@@ -580,7 +580,7 @@ pub(crate) fn route_search(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Acc
         let (i, j, li, dir) = st;
         let here = grid.pt(i, j);
         for &(a, ali) in &areas {
-            if !a.outline.bbox().contains(here) || !a.outline.contains(here) {
+            if !a.contains(here) {
                 continue;
             }
             if !a.via_drop && ali == Some(li) {

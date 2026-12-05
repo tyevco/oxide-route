@@ -206,6 +206,18 @@ fn points_attr(pts: &[Point]) -> String {
     pts.iter().map(|p| format!("{},{}", n(p.x), ny(p.y))).collect::<Vec<_>>().join(" ")
 }
 
+/// Path data of an outline with cut-outs, for `fill-rule="evenodd"`.
+fn rings_attr(outline: &router_core::Polygon, holes: &[router_core::Polygon]) -> String {
+    std::iter::once(outline)
+        .chain(holes)
+        .map(|ring| {
+            let pts: Vec<String> = ring.points().iter().map(|p| format!("{},{}", n(p.x), ny(p.y))).collect();
+            format!("M{}Z", pts.join(" L"))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// SVG element for a shape filled with `color`; `extra` is appended verbatim inside the tag
 /// and `title` becomes a tooltip.
 fn shape_el(shape: &Shape, color: &str, class: &str, extra: &str, title: Option<&str>) -> String {
@@ -321,10 +333,14 @@ pub fn render(board: &Board, opts: &SvgOptions) -> String {
             continue;
         }
         let color = layer_color(board, z.layer);
+        let (tag, geometry) = if z.holes.is_empty() {
+            ("polygon", format!(r#"points="{}""#, points_attr(z.outline.points())))
+        } else {
+            ("path", format!(r#"d="{}" fill-rule="evenodd""#, rings_attr(&z.outline, &z.holes)))
+        };
         let _ = writeln!(
             s,
-            r#"<polygon points="{}" fill="{color}" fill-opacity="0.12" stroke="{color}" stroke-opacity="0.7" stroke-width="1" stroke-dasharray="6 3" vector-effect="non-scaling-stroke"><title>zone {} ({}) on {}</title></polygon>"#,
-            points_attr(z.outline.points()),
+            r#"<{tag} {geometry} fill="{color}" fill-opacity="0.12" stroke="{color}" stroke-opacity="0.7" stroke-width="1" stroke-dasharray="6 3" vector-effect="non-scaling-stroke"><title>zone {} ({}) on {}</title></{tag}>"#,
             esc(z.name.as_deref().unwrap_or("")),
             esc(&board.net(z.net).name),
             esc(&board.stackup().layer(z.layer).name)
@@ -344,8 +360,17 @@ pub fn render(board: &Board, opts: &SvgOptions) -> String {
             KeepoutKind::Via => "vias",
         };
         let title = format!("keepout {} ({kind})", k.name.as_deref().unwrap_or(""));
-        let el =
-            shape_el(&k.shape, "url(#hatch)", "keepout", r#" stroke-opacity="0.9" fill-opacity="1""#, Some(&title));
+        let el = match &k.shape.core {
+            // A region with cut-outs: one path, so the hatch leaves them open.
+            Core::Polygon(p) if !k.holes.is_empty() && k.shape.inflate == 0 => format!(
+                r#"<path class="keepout" d="{}" fill-rule="evenodd" fill="url(#hatch)" stroke-opacity="0.9" fill-opacity="1"><title>{}</title></path>"#,
+                rings_attr(p, &k.holes),
+                esc(&title)
+            ),
+            _ => {
+                shape_el(&k.shape, "url(#hatch)", "keepout", r#" stroke-opacity="0.9" fill-opacity="1""#, Some(&title))
+            }
+        };
         // Outline drawn separately with a dashed non-scaling stroke.
         s.push_str(&el);
         s.push('\n');
