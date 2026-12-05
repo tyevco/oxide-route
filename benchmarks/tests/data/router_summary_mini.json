@@ -1,0 +1,81 @@
+{
+ "command": "load",
+ "board_name": "kicad",
+ "board": {
+  "layers": 4,
+  "components": 3,
+  "pads": 7,
+  "connected_pads": 7,
+  "nets": 3,
+  "net_classes": 2,
+  "tracks": 6,
+  "vias": 3,
+  "keepouts": 3,
+  "zones": 3,
+  "diff_pairs": 0,
+  "match_groups": 0,
+  "index_entries": 40
+ },
+ "drc": {
+  "clean": true,
+  "violations": 0,
+  "by_kind": {},
+  "samples": [],
+  "items_checked": 31,
+  "pairs_checked": 1,
+  "elapsed_ms": 0.9289
+ },
+ "ratsnest": {
+  "airwires": 0,
+  "routable_nets": 3,
+  "incomplete_nets": 0
+ },
+ "input": {
+  "dsn": "mini_unrouted.kicad_pcb",
+  "resolution": "um 10",
+  "unit": "um",
+  "warnings": [
+   "172:3: custom pad approximated by the convex hull of its primitives",
+   "444:2: rule area `EDGE_KEEPOUT` along the board edge applied as a 0.500 mm edge clearance"
+  ],
+  "constraint_warnings": [],
+  "class_members": {},
+  "inferred_pairs": 0
+ },
+ "route": {
+  "converged": true,
+  "iterations": [
+   [
+    1,
+    5,
+    0,
+    0.7229
+   ]
+  ],
+  "routed": 5,
+  "failed": [],
+  "pairs": [],
+  "stitching_vias": 0,
+  "stitching_missing": 0,
+  "shoves": 0,
+  "detours": [],
+  "tracks": 6,
+  "vias": 3,
+  "length_mm": 17.963961030678927,
+  "elapsed_ms": 0.8882
+ },
+ "optimize": {
+  "corners_mitred": 0,
+  "corners_kept": 0,
+  "vias_removed": 0,
+  "elapsed_ms": 0.0155
+ },
+ "kicad": {
+  "path": "mini_router.kicad_pcb",
+  "segments": 6,
+  "vias": 3,
+  "replaced": 0
+ },
+ "outputs": [],
+ "elapsed_ms": 9.9071
+}
