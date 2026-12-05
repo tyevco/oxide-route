@@ -163,6 +163,8 @@ const UNCOUPLED_WEIGHT: f64 = 25.0;
 const UNCOUPLED_STEP: Coord = 250 * UM;
 /// Pin-to-pin skew is compared between layers in these steps (ps).
 const SKEW_STEP_PS: f64 = 10.0;
+/// Kept free under a length window's maximum when it bounds a pair's search.
+const LENGTH_MARGIN: Coord = MM / 2;
 /// How far a breakout may be searched from its terminal when the pad geometry needs no
 /// more, whatever `max_uncoupled_length` allows.
 const LOCAL_REACH: Coord = 2 * MM;
@@ -330,7 +332,19 @@ type Key = (RState, usize);
 /// Tries a coupled ribbon starting and ending on `layer` (it may change layer in between
 /// through pair vias, see [`PairVia`]). `offset_ps` is the pair's skew (P − N) from copper
 /// already on the board (e.g. unequal BGA escapes), which the breakouts should not add to.
-fn ribbon_on(env: &Env<'_>, pj: &PairJob, layer: LayerId, budget: usize, offset_ps: f64) -> Result<PairRoute, String> {
+///
+/// `cap` bounds the new copper of either leg (nm): centre-line states that cannot reach the
+/// target under it are not expanded, and a finished route is checked exactly. The bound is
+/// a resource on top of the cost search (a state keeps the length of its cheapest arrival
+/// only), so it can miss a route that exists; the caller falls back to an unbounded search.
+fn ribbon_on(
+    env: &Env<'_>,
+    pj: &PairJob,
+    layer: LayerId,
+    budget: usize,
+    offset_ps: f64,
+    cap: Option<f64>,
+) -> Result<PairRoute, String> {
     let board = env.board;
     let li = env.layer_index(layer).ok_or("layer not routable")?;
     let rule = board.rules.class(pj.class).rule(layer);
@@ -505,6 +519,9 @@ fn ribbon_on(env: &Env<'_>, pj: &PairJob, layer: LayerId, budget: usize, offset_
         return Err("no room for the ribbon near the terminals".into());
     }
     let dst_mid = Point::new((pd.point.x + nd.point.x) / 2, (pd.point.y + nd.point.y) / 2);
+    // Least centre-line length still to go from a point: to the edge of the goal region.
+    let goal_radius = goals.keys().map(|s| octile(grid.pt(s.0, s.1), dst_mid)).fold(0.0, f64::max);
+    let to_goal = |p: Point| (octile(p, dst_mid) - goal_radius).max(0.0);
     // Cost-to-go: around large obstacles (cutouts, key slots, pad rows) when a guide is
     // available, else the straight-line distance.
     // Goal cells are seeded with their breakout estimate (per leg, as `h` counts two legs),
@@ -544,6 +561,8 @@ fn ribbon_on(env: &Env<'_>, pj: &PairJob, layer: LayerId, budget: usize, offset_
     const VIA: u8 = 7;
     let mut finals: FxMap<u64, PairRoute> = FxMap::default();
     let mut g: FxMap<Key, f64> = FxMap::default();
+    // Centre-line length of the cheapest arrival at each state (for `cap`).
+    let mut glen: FxMap<Key, f64> = FxMap::default();
     let mut parent: FxMap<Key, Key> = FxMap::default();
     let mut is_start: FxSet<RState> = FxSet::default();
     let mut goal_cost: FxMap<RState, Option<f64>> = FxMap::default();
@@ -642,6 +661,9 @@ fn ribbon_on(env: &Env<'_>, pj: &PairJob, layer: LayerId, budget: usize, offset_
                     }
                     chain.reverse();
                     match finish(env, &ribs, li, pair_via.as_ref(), &bo, pj, &chain, (&ps, &ns), (&pd, &nd), max_unc) {
+                        Ok(r) if cap.is_some_and(|c| path_nm(board, &r.p).max(path_nm(board, &r.n)) > c) => {
+                            last_err = "longer than the pair's length window allows".into();
+                        }
                         Ok(mut r) => {
                             // The ends were priced on their own skew; the legs' share (the
                             // outer leg gains on every turn) is only known now. Skew the
@@ -715,8 +737,13 @@ fn ribbon_on(env: &Env<'_>, pj: &PairJob, layer: LayerId, budget: usize, offset_
                     + 2.0 * env.move_cost(aux, m, b, ov_new, nb)
                     + env.tune.via_cost * (2.0 + env.cong.pf * env.tune.pf_scale * ov_via as f64);
                 let nkey = ((nb.0, nb.1, dir, p_left), aux);
+                let nlen = glen.get(&key).copied().unwrap_or(0.0) + octile(a, b);
+                if cap.is_some_and(|c| nlen + to_goal(b) > c) {
+                    continue;
+                }
                 if g.get(&nkey).is_none_or(|&old| ng < old) {
                     g.insert(nkey, ng);
+                    glen.insert(nkey, nlen);
                     parent.insert(nkey, key);
                     tick += 1;
                     heap.push(Reverse((F(ng + h(b, aux)), tick, nkey, NODE, 0)));
@@ -748,6 +775,7 @@ fn ribbon_on(env: &Env<'_>, pj: &PairJob, layer: LayerId, budget: usize, offset_
         // breakouts (the via's fan-in) were built for that heading.
         let via_in = parent.get(&key).is_some_and(|p| p.1 != lk);
         let straight = via_in || (lk == li && is_start.contains(&st));
+        let len_here = glen.get(&key).copied().unwrap_or(0.0);
         for (d, &(di, dj)) in DIRS.iter().enumerate() {
             let tn = turn(dir, d);
             if tn > 1 || (straight && d != dir) {
@@ -766,8 +794,13 @@ fn ribbon_on(env: &Env<'_>, pj: &PairJob, layer: LayerId, budget: usize, offset_
             let ng = gc + 2.0 * env.move_cost(lk, a, b, ov, (i, j)) + if tn > 0 { 0.5 * pitch } else { 0.0 };
             let ns = (ni, nj, d, p_left);
             let nkey = (ns, lk);
+            let nlen = len_here + octile(a, b);
+            if cap.is_some_and(|c| nlen + to_goal(b) > c) {
+                continue;
+            }
             if g.get(&nkey).is_none_or(|&old| ng < old) {
                 g.insert(nkey, ng);
+                glen.insert(nkey, nlen);
                 parent.insert(nkey, key);
                 tick += 1;
                 heap.push(Reverse((F(ng + h(b, lk)), tick, nkey, NODE, 0)));
@@ -845,6 +878,41 @@ fn path_ps(board: &Board, p: &Path) -> f64 {
         }
     }
     ps
+}
+
+/// New copper either leg of the pair may still get under its length window's maximum (nm):
+/// the smallest maximum of a window with one of its nets, less the copper already on the
+/// board. `None` without such a window.
+pub(crate) fn length_room(board: &Board, pj: &PairJob) -> Option<f64> {
+    let max = board
+        .length_windows
+        .iter()
+        .filter(|w| w.nets.contains(&pj.p.net) || w.nets.contains(&pj.n.net))
+        .filter_map(|w| w.max)
+        .min()?;
+    let d = crate::delay::net_delays(board, &[pj.p.net, pj.n.net]);
+    Some(max as f64 - d[&pj.p.net].routed_mm().max(d[&pj.n.net].routed_mm()) * MM as f64)
+}
+
+/// How far a pair's route runs over its length window's maximum (nm; 0 when inside or
+/// without a window).
+pub(crate) fn over_window(board: &Board, pj: &PairJob, r: &PairRoute) -> f64 {
+    length_room(board, pj).map_or(0.0, |room| (path_nm(board, &r.p).max(path_nm(board, &r.n)) - room).max(0.0))
+}
+
+/// Length of a path (nm): its segments plus the via barrels between the layers it uses at
+/// each via (what a length rule measures).
+fn path_nm(board: &Board, p: &Path) -> f64 {
+    let st = board.stackup();
+    let mut len: f64 = p.segs.iter().map(|s| (s.b - s.a).length()).sum();
+    for v in &p.vias {
+        let z = p.segs.iter().filter(|s| s.a == v.at || s.b == v.at).map(|s| st.layer_z(s.layer));
+        let (lo, hi) = z.fold((Coord::MAX, Coord::MIN), |(lo, hi), z| (lo.min(z), hi.max(z)));
+        if hi > lo {
+            len += (hi - lo) as f64;
+        }
+    }
+    len
 }
 
 /// Trace length (nm) on the fastest routable layer per ps of delay.
@@ -1203,60 +1271,71 @@ pub(crate) fn route_pair(env: &Env<'_>, pj: &PairJob) -> Result<PairRoute, Strin
     let span = octile(centroid(&pj.p.src), centroid(&pj.p.dst));
     let reach = (1 + (span / RIBBON_BUDGET_SPAN as f64) as usize).min(RIBBON_BUDGET_MAX);
     let budget = env.tune.budget.min(RIBBON_BUDGET * env.tune.lattice_scale) * reach * env.ribbon_boost;
-    // Probes are independent searches with the same budget, so once a route is in hand the
-    // next layers are searched ahead in parallel batches; the loop below still takes them
-    // in order and stops where it would have stopped, so the result is the same.
-    let mut ahead: Vec<(LayerId, Result<PairRoute, String>)> = Vec::new();
-    for (idx, &l) in layers.iter().enumerate() {
-        // Once a route is in hand, other layers only get a short probe.
-        let b = if found == 0 { budget } else { budget / 4 };
-        let result = if found == 0 {
-            ribbon_on(env, pj, l, b, offset_ps)
-        } else {
-            if ahead.is_empty() {
-                let batch = rayon::current_num_threads().max(1);
-                let next: Vec<LayerId> = layers[idx..].iter().copied().take(batch).collect();
-                ahead = next.par_iter().map(|&nl| (nl, ribbon_on(env, pj, nl, b, offset_ps))).collect();
-                ahead.reverse();
-            }
-            match ahead.pop() {
-                Some((al, r)) if al == l => r,
-                _ => ribbon_on(env, pj, l, b, offset_ps),
-            }
-        };
-        match result {
-            Ok(mut r) => {
-                let skew = offset_ps + path_ps(board, &r.p) - path_ps(board, &r.n);
-                r.cost += SKEW_WEIGHT
-                    * skew.abs()
-                    * nm_per_ps(board)
-                    * env.delay.iter().copied().fold(f64::INFINITY, f64::min);
-                // Ends are chosen without congestion (single-ended nets make way), but a
-                // start layer whose breakouts sit in another pair's copper (the vias of a
-                // pair on the far side of the same fingers) must lose to one whose do
-                // not: each such overlap costs like a via under the present factor.
-                r.cost += env.tune.via_cost * env.cong.pf * r.breakout_overlaps as f64;
-                found += 1;
-                // Rank: flaws first, in coarse steps, then cost (which already prices
-                // overlaps, excess and skew). Flaws are breakout length beyond
-                // max_uncoupled_length (a rule; a fraction of a millimetre must not buy a far
-                // longer route) and large pin-to-pin skew (phase bumps for it may not fit). A
-                // route that breaks the rule or overlaps other copper is compared with a
-                // couple more layers.
-                let excess = max_unc.map_or(0.0, |m| r.breakout[0].max(r.breakout[1]) - m as f64);
-                let flaws = (excess / UNCOUPLED_STEP as f64).max(0.0) as u32 + (skew.abs() / SKEW_STEP_PS) as u32;
-                let clean = excess <= 0.0 && route_overlaps(env, &r) == 0;
-                if best.as_ref().is_none_or(|(bf, b)| (flaws, r.cost) < (*bf, b.cost)) {
-                    best = Some((flaws, r));
+    // When asked to (the length repair of `route_board`), the search is bounded by the
+    // pair's length window, less a margin for phase bumps and barrels the estimate misses.
+    // When nothing fits under the bound the pair is routed without it.
+    let cap = length_room(board, pj).map(|room| room - LENGTH_MARGIN as f64).filter(|_| env.ribbons && env.length_cap);
+    let caps: &[Option<f64>] = if cap.is_some() { &[cap, None] } else { &[None] };
+    for &cap in caps {
+        failed_layers = LayerSet::EMPTY;
+        // Probes are independent searches with the same budget, so once a route is in hand the
+        // next layers are searched ahead in parallel batches; the loop below still takes them
+        // in order and stops where it would have stopped, so the result is the same.
+        let mut ahead: Vec<(LayerId, Result<PairRoute, String>)> = Vec::new();
+        for (idx, &l) in layers.iter().enumerate() {
+            // Once a route is in hand, other layers only get a short probe.
+            let b = if found == 0 { budget } else { budget / 4 };
+            let result = if found == 0 {
+                ribbon_on(env, pj, l, b, offset_ps, cap)
+            } else {
+                if ahead.is_empty() {
+                    let batch = rayon::current_num_threads().max(1);
+                    let next: Vec<LayerId> = layers[idx..].iter().copied().take(batch).collect();
+                    ahead = next.par_iter().map(|&nl| (nl, ribbon_on(env, pj, nl, b, offset_ps, cap))).collect();
+                    ahead.reverse();
                 }
-                if clean || found >= LAYER_CHOICES {
-                    break;
+                match ahead.pop() {
+                    Some((al, r)) if al == l => r,
+                    _ => ribbon_on(env, pj, l, b, offset_ps, cap),
+                }
+            };
+            match result {
+                Ok(mut r) => {
+                    let skew = offset_ps + path_ps(board, &r.p) - path_ps(board, &r.n);
+                    r.cost += SKEW_WEIGHT
+                        * skew.abs()
+                        * nm_per_ps(board)
+                        * env.delay.iter().copied().fold(f64::INFINITY, f64::min);
+                    // Ends are chosen without congestion (single-ended nets make way), but a
+                    // start layer whose breakouts sit in another pair's copper (the vias of a
+                    // pair on the far side of the same fingers) must lose to one whose do
+                    // not: each such overlap costs like a via under the present factor.
+                    r.cost += env.tune.via_cost * env.cong.pf * r.breakout_overlaps as f64;
+                    found += 1;
+                    // Rank: flaws first, in coarse steps, then cost (which already prices
+                    // overlaps, excess and skew). Flaws are breakout length beyond
+                    // max_uncoupled_length (a rule; a fraction of a millimetre must not buy a far
+                    // longer route) and large pin-to-pin skew (phase bumps for it may not fit). A
+                    // route that breaks the rule or overlaps other copper is compared with a
+                    // couple more layers.
+                    let excess = max_unc.map_or(0.0, |m| r.breakout[0].max(r.breakout[1]) - m as f64);
+                    let flaws = (excess / UNCOUPLED_STEP as f64).max(0.0) as u32 + (skew.abs() / SKEW_STEP_PS) as u32;
+                    let clean = excess <= 0.0 && route_overlaps(env, &r) == 0;
+                    if best.as_ref().is_none_or(|(bf, b)| (flaws, r.cost) < (*bf, b.cost)) {
+                        best = Some((flaws, r));
+                    }
+                    if clean || found >= LAYER_CHOICES {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    failed_layers.insert(l);
+                    reasons.push(format!("{}: {e}", board.stackup().layer(l).name));
                 }
             }
-            Err(e) => {
-                failed_layers.insert(l);
-                reasons.push(format!("{}: {e}", board.stackup().layer(l).name));
-            }
+        }
+        if best.is_some() {
+            break;
         }
     }
     if let Some((_, mut r)) = best {

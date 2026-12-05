@@ -149,6 +149,8 @@ pub(crate) struct Env<'a> {
     pub breakouts: Option<&'a crate::pair::BreakoutCache>,
     /// Per job (soft-index connection): whether it routes a differential pair.
     pub pair_jobs: Option<&'a [bool]>,
+    /// The pair being routed searches under its length window's maximum first.
+    pub length_cap: bool,
     /// Multiplier of the ribbon search budget (the coupling recovery pass searches longer).
     pub ribbon_boost: usize,
     /// Connections at least this long (straight line) use a guide heuristic when `masks`
@@ -203,6 +205,7 @@ impl<'a> Env<'a> {
             ribbon_memory: (None, LayerSet::EMPTY),
             breakouts: None,
             pair_jobs: None,
+            length_cap: false,
             ribbon_boost: 1,
             guide_span: GUIDE_MIN_SPAN,
         }
@@ -232,6 +235,7 @@ impl<'a> Env<'a> {
             ribbon_memory: self.ribbon_memory,
             breakouts: self.breakouts,
             pair_jobs: self.pair_jobs,
+            length_cap: self.length_cap,
             ribbon_boost: self.ribbon_boost,
             guide_span: self.guide_span,
         }

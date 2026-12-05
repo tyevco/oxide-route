@@ -207,6 +207,45 @@ fn coupled_pair_changes_layer_mid_route() {
     }
 }
 
+/// A pair whose terminals are on F.Cu takes the first clean route there, however long: a
+/// wall leaves only a way round its end. With a length window shorter than that detour the
+/// length repair bounds the pair's search, and it crosses under the wall on another layer.
+#[test]
+fn a_pair_over_its_length_window_is_rerouted_under_it() {
+    use router_core::board::LengthWindow;
+    let build = |window: bool| {
+        let mut b = board(4, true);
+        let diff = b.rules.add_class(NetClass::new("DIFF", LayerRule::diff(100 * UM, 120 * UM, 200 * UM)));
+        let (p, n) = (b.add_net("CLK_P", Some(diff)).unwrap(), b.add_net("CLK_N", Some(diff)).unwrap());
+        b.add_diff_pair("CLK", p, n, Some(diff)).unwrap();
+        tp(&mut b, "P1", mm(2.0, 10.2), 125 * UM, p);
+        tp(&mut b, "N1", mm(2.0, 9.8), 125 * UM, n);
+        tp(&mut b, "P2", mm(18.0, 10.2), 125 * UM, p);
+        tp(&mut b, "N2", mm(18.0, 9.8), 125 * UM, n);
+        let wall = b.add_net("WALL", None).unwrap();
+        b.add_track(wall, LayerId(0), mm(10.0, 2.0), mm(10.0, 19.5), 300 * UM, FixedState::UserFixed).unwrap();
+        if window {
+            b.length_windows.push(LengthWindow {
+                name: "lane".into(),
+                nets: vec![p, n],
+                min: None,
+                max: Some(20_000 * UM),
+            });
+        }
+        // No mid-route layer changes: the F.Cu ribbon can only go round the wall.
+        let rep = route_board(&mut b, &RouteOptions { pair_vias: false, ..RouteOptions::default() });
+        assert!(rep.converged && rep.failed.is_empty() && rep.pairs[0].coupled, "{rep:#?}");
+        assert_clean_and_connected(&b);
+        let longest = [p, n].iter().map(|&x| router_engine::net_delay(&b, x).routed_mm()).fold(0.0, f64::max);
+        (longest, rep.pairs[0].layer.clone(), router_engine::length_windows(&b))
+    };
+    let (free, layer, _) = build(false);
+    assert!(free > 22.0 && layer.as_deref() == Some("F.Cu"), "round the wall on F.Cu: {free} mm on {layer:?}");
+    let (bounded, layer, windows) = build(true);
+    assert!(bounded <= 20.0 && layer.as_deref() != Some("F.Cu"), "{bounded} mm on {layer:?}");
+    assert!(windows[0].nets.iter().all(|x| x.off_mm == 0.0), "{windows:#?}");
+}
+
 /// A net with both ends in pockets whose mouths other nets run across. At a high present
 /// factor crossing them costs more than exploring the whole board, so its searches run
 /// out of budget from either end; without a route it conflicts with nothing and the nets

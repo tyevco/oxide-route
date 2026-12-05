@@ -355,6 +355,15 @@ pub(crate) struct Negotiation<'b> {
     breakouts: Vec<crate::pair::BreakoutCache>,
     /// Per job: routes a differential pair.
     pair_jobs: Vec<bool>,
+    /// Per job: a pair that searches under its length window's maximum first (set by the
+    /// length repair for pairs that came out over it).
+    bounded: Vec<bool>,
+    /// The present factor bounded pairs pay while the length repair runs (infinite
+    /// otherwise: the normal price).
+    bound_pf: f64,
+    /// `run` stops (not converged) once more jobs than this have been given up: a
+    /// transactional stage that may not lose a connection has then failed.
+    max_lost: Option<usize>,
     /// Search-guide masks (fixed copper only, so valid for the whole run).
     pub masks: crate::guide::Masks,
     /// Pair jobs: last coupled layer, layers whose ribbon failed (see `Env::ribbon_memory`).
@@ -362,6 +371,14 @@ pub(crate) struct Negotiation<'b> {
 }
 
 const MAX_BOOST: usize = 16;
+/// Rounds of the length repair (each bounds the pairs still over their window) and the
+/// negotiation passes one round may take.
+/// Present factor bounded pairs pay, per round. On the KVM boards with planes kept: 16
+/// converges and helps a little, 8 and 4 help more where they do not lose a connection
+/// (then the round is rolled back); the starting factor for everyone made both boards
+/// worse.
+const LENGTH_REPAIR_PF: [f64; 3] = [16.0, 8.0, 4.0];
+const LENGTH_REPAIR_PASSES: usize = 16;
 /// A job whose searches ran out of budget from both ends (boost at least this) is routed
 /// at the capped present factor `FALLBACK_PF` instead of being left without a route.
 const FALLBACK_BOOST: usize = 4;
@@ -459,6 +476,9 @@ impl Negotiation<'_> {
                         if capped {
                             tn.pf_scale = tn.pf_scale.min(FALLBACK_PF / self.cong.pf);
                         }
+                        if self.bounded[k] {
+                            tn.pf_scale = tn.pf_scale.min(self.bound_pf / self.cong.pf);
+                        }
                         let mut env = Env::new(board, &self.grid, &self.soft, &self.cong, tn);
                         if let Job::Single(c) = &self.jobs[k] {
                             let ends: Vec<&crate::access::Access> = c.src.iter().chain(&c.dst).collect();
@@ -475,6 +495,7 @@ impl Negotiation<'_> {
                         env.ribbon_memory = self.ribbon_memory[k];
                         env.breakouts = Some(&self.breakouts[k]);
                         env.pair_jobs = Some(&self.pair_jobs);
+                        env.length_cap = self.bounded[k];
                         match &self.jobs[k] {
                             Job::Single(c) => {
                                 let (from, to) = if self.reverse[k] { (&c.dst, &c.src) } else { (&c.src, &c.dst) };
@@ -545,6 +566,10 @@ impl Negotiation<'_> {
             });
             if conflicts.is_empty() && retry.is_empty() {
                 return true;
+            }
+            let lost = (0..n).filter(|&k| self.routes[k].is_none() && self.boost[k] > MAX_BOOST).count();
+            if self.max_lost.is_some_and(|m| lost > m) {
+                return false;
             }
             let layer_index = |l: LayerId| board.stackup().routable().iter().position(|x| x == l);
             for id in items {
@@ -680,11 +705,69 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         frozen: vec![false; jobs.len()],
         breakouts: (0..jobs.len()).map(|_| Default::default()).collect(),
         pair_jobs: jobs.iter().map(|j| matches!(j, Job::Pair(_))).collect(),
+        bounded: vec![false; jobs.len()],
+        bound_pf: f64::INFINITY,
+        max_lost: None,
         uncoupled: vec![false; jobs.len()],
         masks: crate::guide::Masks::new(board),
         ribbon_memory: vec![(None, LayerSet::EMPTY); jobs.len()],
     };
     report.converged = neg.run((0..jobs.len()).collect(), opts.max_iterations.max(1), opts, &mut report);
+    // Length repair. A pair that came out over its length window's maximum cannot be
+    // fixed afterwards (the tuner only adds length). Bounding every pair's search from the
+    // start packs them onto the same short corridors and someone loses (on the KVM bridge:
+    // more nets outside, pairs uncoupled). So the bound is applied after the board has
+    // settled, to the pairs that need it, and the negotiation that follows is kept only
+    // if the board is strictly better: no fewer connections or coupled pairs, and less
+    // over-length. A bounded pair pays a capped present factor (at the settled one it
+    // cannot afford to cross anything), in rounds of falling price: a gentle round often
+    // helps a little and converges, a cheap one helps more where it converges at all. A
+    // round stops as soon as it gives a connection up.
+    if report.converged && !board.length_windows.is_empty() {
+        let over = |neg: &Negotiation<'_>| -> Vec<(usize, f64)> {
+            (0..jobs.len())
+                .filter_map(|k| match (&jobs[k], &neg.routes[k]) {
+                    (Job::Pair(pj), Some(JobRoute::Pair(r))) => {
+                        Some((k, crate::pair::over_window(board, pj, r))).filter(|x| x.1 > 0.0)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let score = |neg: &Negotiation<'_>| {
+            let o = over(neg);
+            (
+                neg.routes.iter().filter(|r| r.is_none()).count(),
+                neg.uncoupled.iter().filter(|u| **u).count(),
+                o.len(),
+                o.iter().map(|x| x.1).sum::<f64>().round() as i64,
+            )
+        };
+        for &price in &LENGTH_REPAIR_PF {
+            let todo: Vec<usize> = over(&neg).into_iter().map(|x| x.0).collect();
+            if todo.is_empty() {
+                break;
+            }
+            let settled =
+                (neg.routes.clone(), neg.errors.clone(), neg.uncoupled.clone(), neg.cong.clone(), neg.bounded.clone());
+            let retries = (neg.boost.clone(), neg.reverse.clone(), neg.ribbon_memory.clone());
+            let (passes, before) = (report.iterations.len(), score(&neg));
+            for &k in &todo {
+                neg.bounded[k] = true;
+            }
+            neg.bound_pf = price;
+            neg.max_lost = Some(before.0);
+            let ok = neg.run(todo, LENGTH_REPAIR_PASSES, opts, &mut report);
+            if !ok || score(&neg) >= before {
+                (neg.routes, neg.errors, neg.uncoupled, neg.cong, neg.bounded) = settled;
+                (neg.boost, neg.reverse, neg.ribbon_memory) = retries;
+                neg.reregister();
+                report.iterations.truncate(passes);
+            }
+        }
+        neg.bound_pf = f64::INFINITY;
+        neg.max_lost = None;
+    }
     if report.converged {
         neg.recouple();
     }

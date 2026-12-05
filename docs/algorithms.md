@@ -266,6 +266,19 @@ the terminal.
     budget of its own: sharing one budget took expansions from the single-layer search and
     left DQS1 uncoupled on the synthetic board. The guide field is built per layer, on
     first use.
+  * **Length repair.** A pair that comes out over its length window's maximum cannot be
+    fixed afterwards (the tuner only adds length). Once the main negotiation has settled,
+    the pairs still over are re-routed with a bounded search: the ribbon search carries
+    the centre-line length of each state's cheapest arrival, does not expand a state that
+    cannot reach the target under the bound, and checks a finished route exactly (legs,
+    breakouts and via barrels, less 0.5 mm for phase bumps); when nothing fits, the pair
+    is routed unbounded as before. The bound is a resource on top of the cost search, so
+    it can miss a route. A bounded pair pays a capped present factor (at the settled one
+    it cannot afford to cross anything), in up to three rounds at 16, 8 and 4. Each round
+    is a negotiation of its own and is kept only if the board is strictly better: no
+    fewer connections or coupled pairs, fewer pairs over or less over-length. A round
+    stops as soon as it gives a connection up. Bounding every pair from the first pass was
+    tried first and is worse (see `docs/architecture.md`, gap 1).
   * The ribbon budget grows with the distance between the pair's ends (one more base
     budget per 30 mm, up to 4×). A flat 40 000 expansions is right for a BGA-to-DRAM pair
     10–17 mm long and too little for a 64 mm run between two connectors; a flat 80 000
@@ -445,7 +458,7 @@ more than it leaves short; a window has room above its minimum, so a net left sh
 asked for more (2×, 4×, 8× on a board clone) and the result kept when the net lands inside
 the window (on the KVM bridge this brought the last pair in, 86.4 → 88.4 mm for a 87.1 mm
 minimum). A net over its maximum is left alone and reported; only routing can shorten it
-(see `docs/architecture.md`, gap 1).
+(pairs: the length repair of §B).
 
 ### Post-route optimisation (`router-engine/src/optimize.rs`)
 
