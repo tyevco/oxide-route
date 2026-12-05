@@ -19,10 +19,18 @@ use winnow::combinator::{alt, cut_err, eof, opt, preceded, repeat, terminated};
 use winnow::error::{StrContext, StrContextValue};
 use winnow::prelude::*;
 use winnow::stream::{LocatingSlice, Stateful};
-use winnow::token::{take, take_till, take_while};
+use winnow::token::{any, take, take_till, take_while};
 
 /// Parser input: the text plus the current quote character.
-type Input<'a> = Stateful<LocatingSlice<&'a str>, char>;
+/// Parser state: the quote character (`(string_quote …)` can change it) and whether a
+/// backslash escapes the next character inside a quoted string.
+#[derive(Clone, Copy, Debug)]
+struct Lex {
+    quote: char,
+    escapes: bool,
+}
+
+type Input<'a> = Stateful<LocatingSlice<&'a str>, Lex>;
 
 /// Byte range of a node in the source text.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -190,16 +198,27 @@ fn is_delimiter(c: char, quote: char) -> bool {
 }
 
 fn bare<'a>(i: &mut Input<'a>) -> ModalResult<&'a str> {
-    let q = i.state;
+    let q = i.state.quote;
     take_while(1.., move |c: char| !is_delimiter(c, q)).parse_next(i)
 }
 
+/// A quoted string, without its quotes. With escapes (KiCad), `\"` does not end the
+/// string and the text is returned as written, backslashes included; without (Specctra),
+/// a backslash is an ordinary character (`"C:\dir\"` ends at its last quote).
 fn quoted<'a>(i: &mut Input<'a>) -> ModalResult<&'a str> {
-    let q = i.state;
+    let Lex { quote: q, escapes } = i.state;
+    let body = move |i: &mut Input<'a>| -> ModalResult<&'a str> {
+        if escapes {
+            repeat::<_, _, (), _, _>(0.., alt((('\\', any).void(), take_till(1.., [q, '\\']).void())))
+                .take()
+                .parse_next(i)
+        } else {
+            take_till(0.., q).parse_next(i)
+        }
+    };
     preceded(
         q,
-        cut_err(terminated(take_till(0.., q), q))
-            .context(StrContext::Expected(StrContextValue::Description("closing quote"))),
+        cut_err(terminated(body, q)).context(StrContext::Expected(StrContextValue::Description("closing quote"))),
     )
     .parse_next(i)
 }
@@ -230,7 +249,7 @@ fn list_items<'a>(i: &mut Input<'a>) -> ModalResult<Vec<Node<'a>>> {
                 .with_span()
                 .parse_next(i)?;
             if let Some(c) = text.chars().next() {
-                i.state = c;
+                i.state.quote = c;
             }
             items.push(Node::Atom(Atom { text, quoted: false, span: r.into() }));
             continue;
@@ -249,11 +268,23 @@ fn node<'a>(i: &mut Input<'a>) -> ModalResult<Node<'a>> {
 }
 
 /// Parses a complete document consisting of exactly one top-level list (a leading UTF-8
-/// byte-order mark is ignored).
+/// byte-order mark is ignored). Specctra rules: a quoted string ends at the next quote
+/// character, and a backslash is an ordinary character.
 pub fn parse(src: &str) -> Result<List<'_>, SyntaxError> {
+    parse_with(src, false)
+}
+
+/// [`parse`] with KiCad's string rules: inside a quoted string a backslash escapes the
+/// next character, so `\"` does not end it (footprint descriptions such as
+/// `"Pin pitch:0.1\""`). Atom text is the source slice, escapes left as written.
+pub fn parse_kicad(src: &str) -> Result<List<'_>, SyntaxError> {
+    parse_with(src, true)
+}
+
+fn parse_with(src: &str, escapes: bool) -> Result<List<'_>, SyntaxError> {
     let body = src.strip_prefix('\u{feff}').unwrap_or(src);
     let bom = src.len() - body.len();
-    let input = Stateful { input: LocatingSlice::new(body), state: '"' };
+    let input = Stateful { input: LocatingSlice::new(body), state: Lex { quote: '"', escapes } };
     let mut doc = (
         skip_ws,
         cut_err(list).context(StrContext::Expected(StrContextValue::CharLiteral('('))),
@@ -300,6 +331,26 @@ mod tests {
 
     fn texts<'a>(l: &'a List<'_>) -> Vec<&'a str> {
         l.atoms().map(|a| a.text).collect()
+    }
+
+    #[test]
+    fn kicad_strings_escape_quotes_and_specctra_strings_do_not() {
+        // KiCad: `\"` is part of the string (a footprint description in inches), and so
+        // is an escaped backslash right before the closing quote.
+        let src = r#"(fp (descr "Pin pitch:0.1\" (2.54mm)") (path "C:\\lib\\") (pad 1))"#;
+        let doc = parse_kicad(src).unwrap();
+        assert_eq!(doc.child("descr").unwrap().atom(0).unwrap().text, r#"Pin pitch:0.1\" (2.54mm)"#);
+        assert_eq!(doc.child("path").unwrap().atom(0).unwrap().text, r"C:\\lib\\");
+        assert!(doc.child("pad").is_some(), "the list after the string is still parsed");
+        // Read with Specctra rules, the same text ends its string at the escaped quote and
+        // what follows no longer parses: this is how footprints went missing.
+        assert!(parse(src).is_err() || parse(src).unwrap().child("pad").is_none());
+        // Specctra: a backslash is an ordinary character, also right before the quote.
+        let doc = parse(r#"(pcb "C:\dir\" (unit um))"#).unwrap();
+        assert_eq!(doc.atom(0).unwrap().text, r"C:\dir\");
+        assert!(doc.child("unit").is_some());
+        // An unterminated KiCad string is still an error.
+        assert!(parse_kicad(r#"(a "b\")"#).is_err());
     }
 
     #[test]

@@ -138,7 +138,12 @@ fn parse_keepout(r: &Reader<'_>, l: &List<'_>) -> Res<KeepoutSpec> {
         _ => KeepoutKind::All,
     };
     let name = l.atom(0).map(|a| a.text.to_owned()).filter(|s| !s.is_empty());
-    Ok(KeepoutSpec { name, kind, shape: r.find_shape(l)? })
+    Ok(KeepoutSpec { name, kind, shape: r.find_shape(l)?, windows: windows(r, l)? })
+}
+
+/// The `(window SHAPE)` cut-outs of a keepout or plane.
+fn windows(r: &Reader<'_>, l: &List<'_>) -> Res<Vec<crate::model::LayerShape>> {
+    l.children("window").map(|w| r.find_shape(w)).collect()
 }
 
 fn is_keepout(head: &str) -> bool {
@@ -167,7 +172,11 @@ fn parse_structure(r: &Reader<'_>, s: &List<'_>, d: &mut Design) -> Res<()> {
             }
             "boundary" => d.boundaries.push(r.find_shape(l)?),
             h if is_keepout(h) => d.keepouts.push(parse_keepout(r, l)?),
-            "plane" => d.planes.push(PlaneSpec { net: r.text(l, 0, "net name")?, shape: r.find_shape(l)? }),
+            "plane" => d.planes.push(PlaneSpec {
+                net: r.text(l, 0, "net name")?,
+                shape: r.find_shape(l)?,
+                windows: windows(r, l)?,
+            }),
             "via" => d.vias.extend(l.atoms().map(|a| a.text.to_owned())),
             "rule" => d.rule = parse_rule(r, l)?,
             _ => {}
