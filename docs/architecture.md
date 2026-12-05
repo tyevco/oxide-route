@@ -137,10 +137,16 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
      DQS0 pair stays at its natural delay with no room left beside it (0.4 mm lane: 37 ps
      short with no accordion at all; 0.65 mm lane: 12 ps short after one cycle). Tried and
      dropped (see `docs/algorithms.md` §E): ribbon detours through ellipse waypoints,
-     negotiated or conflict-free, and denser (rectangular) phase bumps. *Plan:* lengthen
-     short pairs first, before the single-ended detours are negotiated: phase-match and
-     accordion the pair on a scratch board with fixed copper only, take the result as the
-     pair's route, and let the single-ended members negotiate around it.
+     negotiated or conflict-free; denser (rectangular) phase bumps; and lengthening short
+     pairs first (phase-match and accordion the pair on a scratch board without the
+     single-ended routes, take that as its route, re-negotiate what it overlaps). The last
+     showed where the limit is: at 0.4 mm the pair cannot be lengthened even on an empty
+     board, because its escapes leave 12.6 ps of skew and the phase bumps for it take up
+     the whole coupled run; at 0.65 mm it gained one cycle and the board did not settle
+     around it. *Plan:* take the skew out where it arises (equal-length pair escapes in
+     the fanout) so the run stays free for an accordion, and stop one long member from
+     setting the target for everyone (on the 0.4 mm lane DM0 is 37 ps slower than the
+     pair before any detour: three vias and deep balls at both ends).
    * Delay detours are single long loops (often with a layer change) where a designer
      would use serpentines, and cost vias. *Plan:* nested bump planning per bundle.
    * Pair vias carry no return vias of their own: stitching is per class
