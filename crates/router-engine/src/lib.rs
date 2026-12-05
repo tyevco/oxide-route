@@ -28,11 +28,11 @@ mod soft;
 mod stitch;
 mod tune;
 
-pub use delay::{NetDelay, net_delay, net_delays};
+pub use delay::{NetDelay, WindowNet, WindowReport, length_windows, net_delay, net_delays};
 pub use elongate::DetourReport;
 pub use optimize::{OptimizeReport, optimize};
 pub use pathfinder::{ConnReport, IterationReport, PairReport, RouteOptions, RouteReport, route_board};
-pub use tune::{GroupTune, NetTune, TuneOptions, TuneReport, tune_match_groups};
+pub use tune::{GroupTune, NetTune, TuneOptions, TuneReport, WindowTune, tune_length_windows, tune_match_groups};
 
 /// Shoves track `id` towards `side` (an integer step perpendicular to it) by at least
 /// `need` nm, recursively pushing other nets' unfixed tracks up to `depth` levels. Applied

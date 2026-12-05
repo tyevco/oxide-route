@@ -71,18 +71,31 @@ pub struct KicadBoard {
     pub original_vias: usize,
 }
 
-/// Reads a `.kicad_pcb` file and, when present, the `.kicad_pro` next to it.
+/// Reads a `.kicad_pcb` file and, when present, the `.kicad_pro` (rules, net classes) and
+/// `.kicad_dru` (custom rules) next to it.
 pub fn read_kicad_file(path: impl AsRef<Path>, opts: &KicadOptions) -> Result<KicadBoard, DsnError> {
     let path = path.as_ref();
     let io = |p: &Path, e| DsnError::Io { path: p.to_path_buf(), source: e };
     let src = std::fs::read_to_string(path).map_err(|e| io(path, e))?;
     let pro_path: PathBuf = path.with_extension("kicad_pro");
     let pro = std::fs::read_to_string(&pro_path).ok();
-    read_kicad(&src, pro.as_deref(), opts)
+    let dru = std::fs::read_to_string(path.with_extension("kicad_dru")).ok();
+    read_kicad_with_rules(&src, pro.as_deref(), dru.as_deref(), opts)
 }
 
 /// Reads `.kicad_pcb` text with optional `.kicad_pro` JSON.
 pub fn read_kicad(src: &str, pro: Option<&str>, opts: &KicadOptions) -> Result<KicadBoard, DsnError> {
+    read_kicad_with_rules(src, pro, None, opts)
+}
+
+/// Reads `.kicad_pcb` text with optional `.kicad_pro` JSON and `.kicad_dru` custom rules
+/// (see [`crate::kicad_dru`] for what is applied; the rest becomes warnings).
+pub fn read_kicad_with_rules(
+    src: &str,
+    pro: Option<&str>,
+    dru: Option<&str>,
+    opts: &KicadOptions,
+) -> Result<KicadBoard, DsnError> {
     let root = sexpr::parse(src)?;
     let lines = LineIndex::new(src);
     let mut r = Reader { lines: &lines, warnings: Vec::new() };
@@ -528,6 +541,11 @@ pub fn read_kicad(src: &str, pro: Option<&str>, opts: &KicadOptions) -> Result<K
         }
     }
     board.infer_diff_pairs();
+    if let Some(text) = dru {
+        let custom = crate::kicad_dru::parse_custom_rules(text);
+        r.warnings.extend(custom.warnings.iter().cloned());
+        r.warnings.extend(crate::kicad_dru::apply_custom_rules(&mut board, &custom));
+    }
 
     Ok(KicadBoard { board, context: ctx, warnings: r.warnings, original_tracks, original_vias })
 }

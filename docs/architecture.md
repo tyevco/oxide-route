@@ -62,10 +62,10 @@ scratch (`load --strip-routing --route --optimize`, release build):
 | dial-me-spinner base | 4 | 39/39 | 0/15 | clean | 123 → 44 | 665 → 463 | 0.1 s |
 | dial-me-spinner bench_nfc_base | 2 | 13/13 | 0/6 | clean | 121 → 0 | 92 → 54 | < 0.1 s |
 | caliper slider (135 parts) | 4 | 262/262 | 0/82 | clean¹ | 553 → 423 | 3423 → 2714 | 6 s |
-| kvm bridge | 6 | 158/158 | 0/34 | clean¹ | 718 → 234 | 3347 → 2604 | 56 s |
-| kvm bridge, planes kept (`--infer-planes`) | 3 | 161/161 | 0/34 | clean¹ | 718 → 274 | 3347 → 2762 | 65 s |
-| kvm bridge-hop | 6 | 158/158 | 0/34 | clean¹ | 1337 → 238 | 9747 → 8907 | 80 s |
-| kvm bridge-hop, planes kept | 3 | 161/161 | 0/34 | clean¹ | 1337 → 268 | 9747 → 9103 | 48 s |
+| kvm bridge | 6 | 158/158 | 0/34 | clean¹ | 718 → 234 | 3347 → 2655 | 60 s |
+| kvm bridge, planes kept (`--infer-planes`) | 3 | 161/161 | 0/34 | clean¹ | 718 → 274 | 3347 → 2777 | 59 s |
+| kvm bridge-hop | 6 | 158/158 | 0/34 | clean¹ | 1337 → 238 | 9747 → 8967 | 79 s |
+| kvm bridge-hop, planes kept | 3 | 161/161 | 0/34 | clean¹ | 1337 → 268 | 9747 → 9122 | 52 s |
 
 ¹ Plus the original's own intentional edge pads (card-edge fingers, mounting holes).
 The KVM boards' differential pairs all route coupled (11 of 11 on both boards, from 9 and
@@ -81,12 +81,21 @@ solid GND, but the board file declares them `signal` layers under GND zones, so 
 above routes on all six layers. `--infer-planes` takes such layers (one board-sized zone,
 no tracks in the design) as planes, which leaves three routing layers, the problem the
 original routing solved. Both boards route completely that way too: 161/161 connections
-(the GND fingers now drop to the planes) and 11/11 pairs coupled, in 65 s and 48 s. The
+(the GND fingers now drop to the planes) and 11/11 pairs coupled, in 59 s and 52 s. The
 bench routes them as extra cases (`<board>+planes`). Before the budget fallback
 (`docs/algorithms.md` §B, PathFinder) the bridge left 4 connections open and bridge-hop
 1: connections whose finger exit was under a neighbour's via ran out of search budget,
 held no route, and so nothing ever moved for them. The inference stays opt-in until it
 has been tried on more designs.
+
+**The KVM boards' own rules.** Both carry a `.kicad_dru`: per pair a gap range, a 48 mm
+uncoupled limit and a 0.05 mm skew limit, and a length window per HDMI lane group
+(13.2 mm wide). They are applied (gap 7 lists what is read): pairs are phase-matched to
+the rule's skew (0.05 mm is 0.30 ps on the fastest layer; the worst pair ends at 0.35 ps
+on the bridge, 0.18 ps on bridge-hop, 0.07 and 0.00 ps with the planes kept), and the 16
+lane nets are measured against their windows after the tuner has lengthened the short ones. On six layers 1 net
+(bridge, 0.4 mm over its maximum) and 0 nets (bridge-hop) end outside; with the planes
+kept, 10 and 4 do, nearly all too long (gap 1).
 
 **Search speed.** Profiling the KVM bridge (callgrind) showed 85 % of a pass inside pair
 searches, three quarters of that verifying ribbon ends (routing their breakouts), and 30 %
@@ -132,9 +141,18 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
    * Pair vias carry no return vias of their own: stitching is per class
      (`require_stitching_via_radius`), as for any router via. Changes are taken on
      axis-aligned headings only, and a ribbon still starts and ends on one chosen layer.
-   * KiCad pair rules live in `.kicad_dru` (`diff_pair_gap` ranges, `diff_pair_uncoupled`,
-     skew and length windows) and are not read (gap 7), so on KiCad boards
-     `max_uncoupled_length` and the skew limit are not the design's own.
+   * Length windows (KiCad `length` rules) are read, measured and met from below: the
+     tuner lengthens nets and coupled pairs to their minimum. Nothing shortens a route
+     that comes out over its maximum, and routing has no notion of a length ceiling. On
+     the KVM boards 1 of 16 lane nets (bridge, 0.4 mm over) and 0 of 16 (bridge-hop) end
+     outside their windows on six layers. With the planes kept it is 10 of 16 (all too
+     long, by up to 23 mm: three layers force long climbs) and 4 of 16 (two too long, one
+     pair 2 mm short with no room left to lengthen it). Tried and
+     dropped: ranking a pair's candidate layers on length over the ceiling (like breakout
+     excess). It moved one net inside and cost bridge-hop with planes kept a connection and
+     two coupled pairs, because a length flaw outranked overlap cost. *Plan:* a length bound in the
+     ribbon search itself (prune states that cannot finish under the ceiling), or
+     re-routing over-length pairs with priority after convergence.
    * Inner layers a design keeps as solid reference planes are often declared `signal`
      with a board-sized zone. They are routable unless `--infer-planes` is given. The KVM
      boards route completely either way (see the scorecard). *Plan:* make the inference
@@ -176,9 +194,13 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
    holed polygons exist; it would also let DRC check pour connectivity.
 6. **Arcs.** Imported arcs become polylines and are written back as segments. The router
    is octilinear only.
-7. **Rules coverage.** KiCad custom rules (`.kicad_dru`), hole-to-hole and hole-to-copper
-   clearances, and courtyard overlaps are not read or checked. Diff-pair *width*
-   (separate from track width in KiCad) is not used.
+7. **Rules coverage.** Of KiCad's custom rules (`.kicad_dru`) only net-selecting
+   conditions (`A.inDiffPair`, `A.NetName ==`, `A.NetClass ==`, joined by `||`) with
+   `diff_pair_gap`, `diff_pair_uncoupled`, `skew … within_diff_pairs` and `length` are
+   applied; every other rule is named in a warning and left alone (clearance and width
+   rules between classes, layer conditions, group skew). Hole-to-hole and hole-to-copper
+   clearances and courtyard overlaps are not read or checked. Diff-pair *width* (separate
+   from track width in KiCad) is not used.
 8. **Return paths on imported boards.** KiCad has no stitching-via requirement per net
    class, so none are added, and stitching fences or via shields are not generated.
 9. **Writer scope.** The KiCad writer replaces all routing (imported arcs come back as
@@ -208,6 +230,10 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
   pair's span: 11/11 on both boards. The explanation given here before ("topologically
   tight": eleven interleaved intervals that no ribbon can leave) described the
   single-layer router, not the board.
+* KiCad pair rules ignored (pairs routed to our defaults) → `.kicad_dru` reader
+  (`router_dsn::kicad_dru`): a pair's gap range, uncoupled limit and skew limit go into a
+  class derived from its own (`DiffPair::class`), `length` rules become
+  `Board::length_windows`, measured in every run and met from below by the tuner.
 * Connections given up for good after running out of search budget in a crowded pin
   field (no route, so no conflict, so nothing moved for them) → a job that has failed from
   both ends is routed at a capped present factor, crosses what blocks it, and the conflict

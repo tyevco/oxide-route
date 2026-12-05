@@ -96,6 +96,12 @@ pub struct Metrics {
     pub groups: Vec<GroupMetric>,
     /// How far members end up outside their group's tolerance, summed (ps).
     pub outside_ps: f64,
+    /// Nets with a length window (KiCad `length` rule).
+    #[serde(default)]
+    pub window_nets: usize,
+    /// Of those, nets routed outside their window.
+    #[serde(default)]
+    pub window_misses: usize,
     /// Router vias on the finished board.
     pub vias: usize,
     /// Router track length on the finished board (mm).
@@ -314,6 +320,14 @@ fn measure(
             &router_engine::TuneOptions { snap, groups, ..router_engine::TuneOptions::default() },
         )
     });
+    // Length windows: nets under their minimum are lengthened.
+    if !board.length_windows.is_empty() {
+        router_engine::tune_length_windows(
+            board,
+            &router_engine::TuneOptions { snap, ..router_engine::TuneOptions::default() },
+        );
+    }
+    let windows = router_engine::length_windows(board);
     // Open nets: of the routed subset when the case routes one, else of the whole board.
     let rn = ratsnest(board);
     let (open_nets, routable_nets) = match &net_ids {
@@ -343,6 +357,8 @@ fn measure(
         worst_skew_ps: rep.pairs.iter().map(|p| p.skew_ps.abs()).fold(0.0, f64::max),
         groups: groups_out,
         outside_ps: outside,
+        window_nets: windows.iter().map(|w| w.nets.len()).sum(),
+        window_misses: windows.iter().flat_map(|w| &w.nets).filter(|n| n.off_mm != 0.0).count(),
         vias: board.vias().filter(|(_, v)| v.fixed == FixedState::Unfixed).count(),
         length_mm: board
             .tracks()
@@ -368,13 +384,14 @@ pub fn compare(new: &Metrics, old: &Metrics) -> (Vec<String>, Vec<String>) {
         (None, None) => {}
     }
     // Lower is better for each (name, old, new, slack, format); counts use slack 0.
-    let checks: [(&str, f64, f64, f64, usize); 6] = [
+    let checks: [(&str, f64, f64, f64, usize); 7] = [
         ("routed", -(old.routed as f64), -(new.routed as f64), 0.0, 0),
         ("open nets", old.open_nets as f64, new.open_nets as f64, 0.0, 0),
         ("router DRC", old.router_drc as f64, new.router_drc as f64, 0.0, 0),
         ("pairs coupled", -(old.pairs_coupled as f64), -(new.pairs_coupled as f64), 0.0, 0),
         ("worst skew", old.worst_skew_ps, new.worst_skew_ps, SKEW_SLACK_PS, 2),
         ("outside tolerance", old.outside_ps, new.outside_ps, OUTSIDE_SLACK_PS, 0),
+        ("outside length windows", old.window_misses as f64, new.window_misses as f64, 0.0, 0),
     ];
     for (name, o, n, slack, digits) in checks {
         // Counts stored negated (higher is better) print as their real values.

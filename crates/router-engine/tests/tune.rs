@@ -1,12 +1,14 @@
 //! Phase 4 on small boards: delay-matching a coupled pair and several single-ended nets,
 //! and the post-route optimiser.
 
-use router_core::board::{Footprint, FootprintPin, MatchGroup, Padstack, Placement};
+use router_core::board::{Footprint, FootprintPin, LengthWindow, MatchGroup, Padstack, Placement};
 use router_core::connectivity::ratsnest;
 use router_core::rules::{LayerRule, NetClass, Rules};
 use router_core::units::UM;
 use router_core::{Board, FixedState, LayerId, NetId, Point, Polygon, Rect, Shape, Stackup, drc};
-use router_engine::{TuneOptions, net_delay, net_delays, optimize, tune_match_groups};
+use router_engine::{
+    TuneOptions, length_windows, net_delay, net_delays, optimize, tune_length_windows, tune_match_groups,
+};
 
 fn mm(x: f64, y: f64) -> Point {
     Point::new((x * 1e6).round() as i64, (y * 1e6).round() as i64)
@@ -143,6 +145,68 @@ fn single_ended_members_reach_the_slowest() {
     // Every meander corner is a 45° chamfer: the only 90° turns left are the 8 original
     // detour corners.
     assert_eq!(right_angles(&b), 8);
+}
+
+/// A length window (KiCad's `length` rule) is an absolute length: a coupled pair and a
+/// single net under the minimum are lengthened into it, a net already inside is left alone
+/// and one over the maximum is reported.
+#[test]
+fn nets_are_lengthened_into_their_length_window() {
+    let mut b = board();
+    let diff = b.rules.add_class(NetClass::new("diff", LayerRule::diff(150 * UM, 150 * UM, 200 * UM)));
+    let (p, n) = (b.add_net("CLK_P", Some(diff)).unwrap(), b.add_net("CLK_N", Some(diff)).unwrap());
+    b.add_diff_pair("CLK", p, n, None).unwrap();
+    tp(&mut b, "P1", mm(2.0, 9.5), p);
+    tp(&mut b, "P2", mm(38.0, 9.5), p);
+    tp(&mut b, "N1", mm(2.0, 10.8), n);
+    tp(&mut b, "N2", mm(38.0, 10.8), n);
+    poly(&mut b, p, 150 * UM, &[mm(2.0, 9.5), mm(2.5, 10.0), mm(37.5, 10.0), mm(38.0, 9.5)]);
+    poly(&mut b, n, 150 * UM, &[mm(2.0, 10.8), mm(2.5, 10.3), mm(37.5, 10.3), mm(38.0, 10.8)]);
+    let mut singles = Vec::new();
+    for (k, (y, dip)) in [(15.0, 0.0), (17.0, 2.5), (21.0, 6.0)].into_iter().enumerate() {
+        let net = b.add_net(format!("S{k}"), None).unwrap();
+        tp(&mut b, &format!("A{k}"), mm(2.0, y), net);
+        tp(&mut b, &format!("B{k}"), mm(38.0, y), net);
+        poly(&mut b, net, 150 * UM, &[mm(2.0, y), mm(2.0, y + dip), mm(38.0, y + dip), mm(38.0, y)]);
+        singles.push(net);
+    }
+    let rep = drc::check(&b);
+    assert!(rep.is_clean(), "{:#?}", rep.violations);
+    // 36 to 37 mm as drawn (S1 41 mm, S2 48 mm); the window is 40 to 44 mm.
+    let nets = vec![p, n, singles[0], singles[1], singles[2]];
+    b.length_windows.push(LengthWindow {
+        name: "lanes".into(),
+        nets: nets.clone(),
+        min: Some(40_000 * UM),
+        max: Some(44_000 * UM),
+    });
+    let before = length_windows(&b);
+    assert_eq!(before[0].nets.iter().filter(|x| x.off_mm < 0.0).count(), 3, "{before:#?}");
+    let skew = |b: &Board| {
+        let d = net_delays(b, &[p, n]);
+        d[&p].total_ps() - d[&n].total_ps()
+    };
+    let skew_before = skew(&b);
+
+    let tuned = tune_length_windows(&mut b, &TuneOptions::default());
+    assert_eq!(tuned.len(), 2, "the pair (once) and S0: {tuned:#?}");
+    assert!(tuned.iter().any(|t| t.pair && t.net == "CLK_P" && t.meanders > 0));
+    let after = &length_windows(&b)[0];
+    for (x, was) in after.nets.iter().zip(&before[0].nets) {
+        match x.net.as_str() {
+            // Brought just inside the minimum, not to the middle of the window.
+            "CLK_P" | "CLK_N" | "S0" => assert!(x.off_mm == 0.0 && x.length_mm < 41.0, "{x:?}"),
+            // Already inside: untouched.
+            "S1" => assert_eq!(x, was),
+            // Too long: only re-routing could shorten it.
+            _ => assert!(x.off_mm > 3.9 && x == was, "{x:?}"),
+        }
+    }
+    assert!((skew(&b) - skew_before).abs() < 0.05, "skew {} -> {}", skew_before, skew(&b));
+    let rep = drc::check(&b);
+    assert!(rep.is_clean(), "{:#?}", rep.violations);
+    assert!(octilinear(&b));
+    assert_eq!(ratsnest(&b).incomplete_nets, 0);
 }
 
 /// Count of 90° turns between consecutive tracks of a net.

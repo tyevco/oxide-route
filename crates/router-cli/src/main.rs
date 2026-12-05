@@ -703,7 +703,23 @@ fn run_post(
                 );
             }
         }
-        Some(TuneSummary::new(&r, t.elapsed().as_secs_f64() * 1e3))
+        // Length windows (KiCad `length` rules): nets under their minimum are lengthened.
+        let windows = router_engine::tune_length_windows(board, &opts);
+        for w in &windows {
+            info!(
+                phase = "tune",
+                window = %w.window,
+                net = %w.net,
+                pair = w.pair,
+                before_mm = w.before_mm,
+                after_mm = w.after_mm,
+                meanders = w.meanders,
+                "lengthened to its length window"
+            );
+        }
+        let mut summary = TuneSummary::new(&r, t.elapsed().as_secs_f64() * 1e3);
+        summary.windows = windows.iter().map(|w| (w.net.clone(), w.before_mm, w.after_mm, w.meanders)).collect();
+        Some(summary)
     } else {
         None
     };
@@ -1027,6 +1043,9 @@ fn bench(cli: &Cli, a: &BenchArgs) -> Result<bool> {
                 .map(|g| format!("{} {:.1} ps{}", g.name, g.spread_ps, if g.within { " ✓" } else { "" }))
                 .collect();
             println!("{} match groups (spread after tuning): {}", m.name, g.join(", "));
+        }
+        for m in results.iter().filter(|m| m.window_nets > 0) {
+            println!("{} length windows: {} of {} nets outside", m.name, m.window_misses, m.window_nets);
         }
     }
     let regressed = baseline.as_ref().is_some_and(|b| {

@@ -429,6 +429,24 @@ segments:
   legs, the pair's two nets count as its own copper, and the levelled bumps are offset to
   both legs before the exact check.
 
+### Length windows (`tune::tune_length_windows`)
+
+A KiCad `length` rule is an absolute window on routed length (copper plus the via barrels
+traversed), not a delay and not relative to a reference, so it is kept apart from match
+groups (`Board::length_windows`) and measured in millimetres (`delay::length_windows`).
+After the match groups, every net under its window's minimum is lengthened with the same
+accordions, pairs as pairs (both legs together, skew unchanged). The tuner works in delay,
+so the missing length is converted on the slowest layer the net runs on: the length added
+is then at least what is missing, and over by at most the layers' velocity ratio. The aim
+is a little inside the minimum (an eighth of the window, at most 0.25 mm), not the middle:
+copper is not added without a reason. A shove made for it may not push another window net
+past its maximum. The match-group tuner will not add a bump that overshoots its target by
+more than it leaves short; a window has room above its minimum, so a net left short is
+asked for more (2×, 4×, 8× on a board clone) and the result kept when the net lands inside
+the window (on the KVM bridge this brought the last pair in, 86.4 → 88.4 mm for a 87.1 mm
+minimum). A net over its maximum is left alone and reported; only routing can shorten it
+(see `docs/architecture.md`, gap 1).
+
 ### Post-route optimisation (`router-engine/src/optimize.rs`)
 
 * Unfixed vias that connect copper on at most one layer are removed (never ground or plane

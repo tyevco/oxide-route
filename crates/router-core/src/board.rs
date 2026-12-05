@@ -417,6 +417,21 @@ pub struct MatchGroup {
     pub meander_gap_multiplier: f64,
 }
 
+/// An absolute routed-length window for some nets (KiCad's `length` constraint): each
+/// net's copper, via barrels included, should be at least `min` and at most `max` long.
+/// Unlike a [`MatchGroup`] it is a length, not a delay, and it has no reference net.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LengthWindow {
+    /// Rule name.
+    pub name: String,
+    /// Nets it applies to.
+    pub nets: Vec<NetId>,
+    /// Shortest allowed length (nm).
+    pub min: Option<Coord>,
+    /// Longest allowed length (nm).
+    pub max: Option<Coord>,
+}
+
 /// What kind of new copper a clearance probe represents (keepouts apply selectively).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeKind {
@@ -466,6 +481,8 @@ pub struct Board {
     pub rules: Rules,
     /// Propagation-delay match groups.
     pub match_groups: Vec<MatchGroup>,
+    /// Absolute length windows.
+    pub length_windows: Vec<LengthWindow>,
     stackup: Stackup,
     outline: Polygon,
     /// Edge index of the outline (shared by clones: the outline never changes).
@@ -500,6 +517,7 @@ impl Board {
             name: name.into(),
             rules,
             match_groups: Vec::new(),
+            length_windows: Vec::new(),
             stackup,
             outline_index: std::sync::Arc::new(crate::geom::EdgeIndex::new(&outline)),
             outline,
@@ -1055,6 +1073,12 @@ impl Board {
     #[inline]
     pub fn diff_pair(&self, id: DiffPairId) -> &DiffPair {
         &self.diff_pairs[id]
+    }
+
+    /// Sets (or clears) a pair's class override: the rules its coupled routing follows
+    /// instead of the P net's class.
+    pub fn set_diff_pair_class(&mut self, id: DiffPairId, class: Option<NetClassId>) {
+        self.diff_pairs[id].class = class;
     }
 
     /// All differential pairs.

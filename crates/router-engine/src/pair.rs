@@ -163,6 +163,9 @@ const UNCOUPLED_WEIGHT: f64 = 25.0;
 const UNCOUPLED_STEP: Coord = 250 * UM;
 /// Pin-to-pin skew is compared between layers in these steps (ps).
 const SKEW_STEP_PS: f64 = 10.0;
+/// How far a breakout may be searched from its terminal when the pad geometry needs no
+/// more, whatever `max_uncoupled_length` allows.
+const LOCAL_REACH: Coord = 2 * MM;
 /// Pin-to-pin skew (ps) above which the uncoupled fallback also tries the other leg first.
 const UNCOUPLED_RETRY_PS: f64 = 20.0;
 /// Extra end cost (nm) of a ribbon end whose legs are crossed relative to the terminals.
@@ -367,7 +370,9 @@ fn ribbon_on(env: &Env<'_>, pj: &PairJob, layer: LayerId, budget: usize, offset_
         let on_layer = a.layers.contains(layer) && b.layers.contains(layer);
         let extent = pads.iter().map(|(_, s)| s.bbox().width().max(s.bbox().height()) / 2).max().unwrap_or(0);
         let need = if on_layer { 0 } else { via_r + clearance + w / 2 };
-        let reach = max_unc.unwrap_or(MM).max(2 * grid.pitch).max(extent + need + 3 * grid.pitch);
+        // A breakout is a local affair: a lax limit (KiCad's `diff_pair_uncoupled` allows
+        // tens of millimetres) is a ceiling, not an invitation to search that far.
+        let reach = max_unc.unwrap_or(MM).min(LOCAL_REACH).max(2 * grid.pitch).max(extent + need + 3 * grid.pitch);
         (pads, need, reach)
     };
     let (src_pads, src_need, src_reach) = end_info(&ps, &ns);

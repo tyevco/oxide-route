@@ -987,6 +987,136 @@ pub fn tune_match_groups(board: &mut Board, opts: &TuneOptions) -> TuneReport {
     report
 }
 
+/// One net (or pair) brought up to its length window's minimum.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowTune {
+    /// The window (rule name).
+    pub window: String,
+    /// Net (the P net for a pair).
+    pub net: String,
+    /// Lengthened as a differential pair.
+    pub pair: bool,
+    /// Routed length before, via barrels included (mm; the shorter leg of a pair).
+    pub before_mm: f64,
+    /// Routed length after (mm).
+    pub after_mm: f64,
+    /// Meander cycles inserted.
+    pub meanders: usize,
+}
+
+/// Lengthens every net shorter than its length window's minimum
+/// ([`router_core::board::LengthWindow`]) up to it, pairs as pairs. A window is a length,
+/// the tuner works in delay: the need is converted on the slowest layer the net runs on,
+/// so the length added is at least what is missing (and at most the layers' velocity
+/// ratio more). Nets over their maximum are left alone (see [`crate::length_windows`]
+/// for the result): only re-routing can shorten them.
+pub fn tune_length_windows(board: &mut Board, opts: &TuneOptions) -> Vec<WindowTune> {
+    let mut out = Vec::new();
+    let windows = board.length_windows.clone();
+    let slowest = |board: &Board, nets: &[NetId]| {
+        let st = board.stackup();
+        board
+            .tracks()
+            .filter(|(_, t)| nets.contains(&t.net) && t.fixed == FixedState::Unfixed)
+            .map(|(_, t)| st.layer(t.layer).ps_per_mm())
+            .fold(0.0, f64::max)
+    };
+    let fastest = {
+        let st = board.stackup();
+        st.routable().iter().map(|l| st.layer(l).ps_per_mm()).fold(f64::INFINITY, f64::min)
+    };
+    let cx = Ctx {
+        snap: opts.snap.max(1),
+        max_amp: opts.max_amplitude,
+        gap_mult: 3.0,
+        shove: opts.shove,
+        _board: std::marker::PhantomData,
+    };
+    for w in &windows {
+        let Some(min) = w.min else { continue };
+        let min_mm = min as f64 / MM as f64;
+        // Aim a little inside the window, never past its middle.
+        let margin = w.max.map_or(0.25, |max| ((max - min) as f64 / MM as f64 / 8.0).clamp(0.0, 0.25));
+        let mut units: Vec<Unit> = Vec::new();
+        for &net in &w.nets {
+            let unit = match board.diff_pair_of(net).map(|id| board.diff_pair(id)) {
+                Some(d) => Unit::Pair(d.p, d.n),
+                None => Unit::Single(net),
+            };
+            if !units.contains(&unit) {
+                units.push(unit);
+            }
+        }
+        let length_of = |board: &Board, u: Unit| -> f64 {
+            let d = net_delays(board, &u.nets());
+            u.nets().iter().map(|n| d[n].routed_mm()).fold(f64::MAX, f64::min)
+        };
+        // Largest need first, as for match groups.
+        let mut order: Vec<(usize, f64)> =
+            units.iter().enumerate().map(|(k, &u)| (k, min_mm - length_of(board, u))).filter(|x| x.1 > 0.0).collect();
+        order.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let max_mm = w.max.map(|m| m as f64 / MM as f64);
+        for (k, _) in order {
+            let u = units[k];
+            let before_mm = length_of(board, u);
+            let mut meanders = 0;
+            // The tuner does not add a bump that would overshoot what it is asked for by
+            // more than it leaves short (right for a match target). A window has room
+            // above its minimum, so when a net is left short the ask is raised, on a
+            // clone, and kept if the net then lands inside the window.
+            for ask in [1.0, 1.0, 2.0, 4.0, 8.0] {
+                let need_mm = min_mm + margin - length_of(board, u);
+                let ps_mm = slowest(board, &u.nets());
+                if need_mm <= margin / 2.0 || ps_mm <= 0.0 {
+                    break;
+                }
+                let need_mm = need_mm.max(margin) * ask;
+                let mut trial = board.clone();
+                // Making room must not push another window net past its maximum: a shove
+                // that adds less delay than its headroom on the fastest layer is safe.
+                let guard: Vec<(NetId, f64)> = windows
+                    .iter()
+                    .filter_map(|o| o.max.map(|max| (o, max as f64 / MM as f64)))
+                    .flat_map(|(o, max_mm)| o.nets.iter().map(move |&n| (n, max_mm)))
+                    .filter(|(n, _)| !u.nets().contains(n))
+                    .map(|(n, max_mm)| {
+                        let d = crate::delay::net_delay(&trial, n);
+                        (n, d.total_ps() + (max_mm - d.routed_mm()).max(0.0) * fastest)
+                    })
+                    .collect();
+                let c = match u {
+                    Unit::Single(n) => tune_single(&mut trial, &cx, n, need_mm * ps_mm, &guard).1,
+                    Unit::Pair(p, n) => {
+                        let class = trial
+                            .diff_pair_of(p)
+                            .and_then(|id| trial.diff_pair(id).class)
+                            .unwrap_or(trial.net(p).class);
+                        let tol = trial.rules.class(class).intra_pair_skew_tolerance_ps.unwrap_or(1.0);
+                        tune_pair(&mut trial, &cx, p, n, need_mm * ps_mm, tol).1
+                    }
+                };
+                let longest = {
+                    let d = net_delays(&trial, &u.nets());
+                    u.nets().iter().map(|n| d[n].routed_mm()).fold(f64::MIN, f64::max)
+                };
+                if c > 0 && max_mm.is_none_or(|m| longest <= m) {
+                    meanders += c;
+                    *board = trial;
+                }
+            }
+            out.push(WindowTune {
+                window: w.name.clone(),
+                net: board.net(u.nets()[0]).name.clone(),
+                pair: matches!(u, Unit::Pair(..)),
+                before_mm,
+                after_mm: length_of(board, u),
+                meanders,
+            });
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

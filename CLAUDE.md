@@ -183,6 +183,14 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   false`), holed rule areas hugging the edge become edge clearance. Layer kinds are taken
   as declared; `KicadOptions::infer_planes` (`--infer-planes`, off by default) also takes an
   inner signal layer under one board-sized zone, with no tracks in the design, as a plane.
+- KiCad custom rules (`.kicad_dru`, `router_dsn::kicad_dru`) never fail a load: what is not
+  understood becomes a warning. Pair rules land in a class derived from the pair's own
+  (`DiffPair::class`); the nets keep their class. KiCad's `diff_pair_uncoupled` is the whole
+  pair's, ours is per end (half of it), and it is a ceiling only: breakouts stay local
+  (`LOCAL_REACH`) however lax it is.
+- Length windows (`Board::length_windows`) are lengths in mm (copper plus via barrels), not
+  delays: measured with `router_engine::length_windows`, met from below by
+  `tune_length_windows` (after match groups). Nothing shortens a net over its maximum.
 - Zones are copper areas (connectivity, never obstacles); plane layers are whole-board
   areas. Nets with areas are routed: islands not touching an area connect to it (via drop
   on plane layers). Pads linked inside a part (`Board::link_pads`) need no copper.

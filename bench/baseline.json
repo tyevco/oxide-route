@@ -27,11 +27,13 @@
       }
     ],
     "outside_ps": 8.04439236866935,
+    "window_nets": 0,
+    "window_misses": 0,
     "vias": 192,
     "length_mm": 2559.2564815185506,
     "converged": true,
-    "route_s": 19.74412733,
-    "total_s": 19.791379003,
+    "route_s": 21.765346853,
+    "total_s": 21.820379868,
     "error": null
   },
   {
@@ -52,11 +54,13 @@
       }
     ],
     "outside_ps": 0.0,
+    "window_nets": 0,
+    "window_misses": 0,
     "vias": 14,
     "length_mm": 162.79613480108813,
     "converged": true,
-    "route_s": 0.570550548,
-    "total_s": 0.588989551,
+    "route_s": 0.631078716,
+    "total_s": 0.652248656,
     "error": null
   },
   {
@@ -77,11 +81,13 @@
       }
     ],
     "outside_ps": 0.0,
+    "window_nets": 0,
+    "window_misses": 0,
     "vias": 28,
     "length_mm": 177.48448952802198,
     "converged": true,
-    "route_s": 1.545862462,
-    "total_s": 1.565791501,
+    "route_s": 1.75680989,
+    "total_s": 1.778868895,
     "error": null
   },
   {
@@ -102,11 +108,13 @@
       }
     ],
     "outside_ps": 0.0,
+    "window_nets": 0,
+    "window_misses": 0,
     "vias": 22,
     "length_mm": 176.58451066616445,
     "converged": true,
-    "route_s": 4.539707401,
-    "total_s": 4.556694993,
+    "route_s": 4.944059586,
+    "total_s": 4.960869839,
     "error": null
   },
   {
@@ -127,11 +135,13 @@
       }
     ],
     "outside_ps": 32.21559244198684,
+    "window_nets": 0,
+    "window_misses": 0,
     "vias": 19,
     "length_mm": 210.01436848101736,
     "converged": true,
-    "route_s": 2.018065594,
-    "total_s": 2.037199266,
+    "route_s": 2.102072256,
+    "total_s": 2.120942372,
     "error": null
   },
   {
@@ -152,11 +162,13 @@
       }
     ],
     "outside_ps": 0.0,
+    "window_nets": 0,
+    "window_misses": 0,
     "vias": 28,
     "length_mm": 258.7014445805501,
     "converged": true,
-    "route_s": 1.224883715,
-    "total_s": 1.249367779,
+    "route_s": 1.394261367,
+    "total_s": 1.4420234330000001,
     "error": null
   },
   {
@@ -171,11 +183,13 @@
     "worst_skew_ps": 0.0,
     "groups": [],
     "outside_ps": 0.0,
+    "window_nets": 0,
+    "window_misses": 0,
     "vias": 3,
     "length_mm": 15.022539674441617,
     "converged": true,
-    "route_s": 0.000476098,
-    "total_s": 0.010691344,
+    "route_s": 0.001067024,
+    "total_s": 0.037640091,
     "error": null
   },
   {
@@ -190,11 +204,13 @@
     "worst_skew_ps": 0.0,
     "groups": [],
     "outside_ps": 0.0,
+    "window_nets": 0,
+    "window_misses": 0,
     "vias": 44,
     "length_mm": 462.68075392488277,
     "converged": true,
-    "route_s": 0.063940098,
-    "total_s": 0.083290993,
+    "route_s": 0.056074236,
+    "total_s": 0.106816891,
     "error": null
   },
   {
@@ -209,11 +225,13 @@
     "worst_skew_ps": 0.0,
     "groups": [],
     "outside_ps": 0.0,
+    "window_nets": 0,
+    "window_misses": 0,
     "vias": 96,
     "length_mm": 941.1480377654946,
     "converged": true,
-    "route_s": 0.502845729,
-    "total_s": 0.598914876,
+    "route_s": 0.485702992,
+    "total_s": 0.665586985,
     "error": null
   },
   {
@@ -228,11 +246,13 @@
     "worst_skew_ps": 0.0,
     "groups": [],
     "outside_ps": 0.0,
+    "window_nets": 0,
+    "window_misses": 0,
     "vias": 0,
     "length_mm": 53.64904723680626,
     "converged": true,
-    "route_s": 0.000942362,
-    "total_s": 0.013811994,
+    "route_s": 0.004310789,
+    "total_s": 0.076180373,
     "error": null
   },
   {
@@ -247,11 +267,13 @@
     "worst_skew_ps": 0.0,
     "groups": [],
     "outside_ps": 0.0,
+    "window_nets": 0,
+    "window_misses": 0,
     "vias": 0,
     "length_mm": 0.0,
     "converged": true,
-    "route_s": 0.000041388,
-    "total_s": 0.039769539,
+    "route_s": 0.000058651,
+    "total_s": 0.064757844,
     "error": null
   },
   {
@@ -266,11 +288,13 @@
     "worst_skew_ps": 0.0,
     "groups": [],
     "outside_ps": 0.0,
+    "window_nets": 0,
+    "window_misses": 0,
     "vias": 294,
     "length_mm": 2122.55379544793,
     "converged": true,
-    "route_s": 1.612376378,
-    "total_s": 1.713811661,
+    "route_s": 1.575506837,
+    "total_s": 1.7411310370000002,
     "error": null
   },
   {
@@ -285,11 +309,13 @@
     "worst_skew_ps": 0.3453368623311488,
     "groups": [],
     "outside_ps": 0.0,
+    "window_nets": 16,
+    "window_misses": 1,
     "vias": 234,
-    "length_mm": 2604.388008120051,
+    "length_mm": 2654.6034186018974,
     "converged": true,
-    "route_s": 56.029914036,
-    "total_s": 56.099082942,
+    "route_s": 59.885584051,
+    "total_s": 59.996419665,
     "error": null
   },
   {
@@ -301,14 +327,16 @@
     "router_drc": 0,
     "pairs_coupled": 11,
     "pairs": 11,
-    "worst_skew_ps": 0.7644380904440595,
+    "worst_skew_ps": 0.0726345947845175,
     "groups": [],
     "outside_ps": 0.0,
+    "window_nets": 16,
+    "window_misses": 10,
     "vias": 274,
-    "length_mm": 2761.8284741295006,
+    "length_mm": 2776.636181851132,
     "converged": true,
-    "route_s": 64.729014137,
-    "total_s": 64.95049441,
+    "route_s": 58.859044339,
+    "total_s": 59.029793653,
     "error": null
   },
   {
@@ -323,11 +351,13 @@
     "worst_skew_ps": 0.178399295628211,
     "groups": [],
     "outside_ps": 0.0,
+    "window_nets": 16,
+    "window_misses": 0,
     "vias": 238,
-    "length_mm": 8907.035144513366,
+    "length_mm": 8967.477670778342,
     "converged": true,
-    "route_s": 80.013660563,
-    "total_s": 80.091111835,
+    "route_s": 78.464492402,
+    "total_s": 78.638339278,
     "error": null
   },
   {
@@ -339,14 +369,16 @@
     "router_drc": 0,
     "pairs_coupled": 11,
     "pairs": 11,
-    "worst_skew_ps": 0.44740985687280954,
+    "worst_skew_ps": 0.0007938319475480071,
     "groups": [],
     "outside_ps": 0.0,
+    "window_nets": 16,
+    "window_misses": 4,
     "vias": 268,
-    "length_mm": 9102.54980485922,
+    "length_mm": 9122.076904445466,
     "converged": true,
-    "route_s": 48.33532816,
-    "total_s": 48.437043362,
+    "route_s": 51.55439166,
+    "total_s": 51.791415944,
     "error": null
   },
   {
@@ -361,11 +393,13 @@
     "worst_skew_ps": 0.0,
     "groups": [],
     "outside_ps": 0.0,
+    "window_nets": 0,
+    "window_misses": 0,
     "vias": 0,
     "length_mm": 0.0,
     "converged": true,
-    "route_s": 0.000038535,
-    "total_s": 0.035896222,
+    "route_s": 0.000046807,
+    "total_s": 0.039835862,
     "error": null
   },
   {
@@ -380,11 +414,13 @@
     "worst_skew_ps": 0.0,
     "groups": [],
     "outside_ps": 0.0,
+    "window_nets": 0,
+    "window_misses": 0,
     "vias": 423,
     "length_mm": 2713.860340181193,
     "converged": true,
-    "route_s": 6.090418552,
-    "total_s": 6.159323353,
+    "route_s": 6.098773756,
+    "total_s": 6.214572538,
     "error": null
   }
 ]

@@ -151,6 +151,9 @@ pub struct RunSummary {
     /// Routed KiCad board, when `--kicad-out` was given.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kicad: Option<KicadSummary>,
+    /// Length windows (KiCad `length` rules) against the copper on the board.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub length_windows: Vec<LengthWindowSummary>,
     /// Files written.
     pub outputs: Vec<String>,
     /// Total wall time (ms).
@@ -174,8 +177,37 @@ impl RunSummary {
             optimize: None,
             tune: None,
             kicad: None,
+            length_windows: router_engine::length_windows(board).iter().map(LengthWindowSummary::new).collect(),
             outputs: Vec::new(),
             elapsed_ms: 0.0,
+        }
+    }
+}
+
+/// A length window and how its nets came out.
+#[derive(Clone, Debug, Serialize)]
+pub struct LengthWindowSummary {
+    /// Rule name.
+    pub name: String,
+    /// Shortest allowed length (mm).
+    pub min_mm: Option<f64>,
+    /// Longest allowed length (mm).
+    pub max_mm: Option<f64>,
+    /// Nets outside the window.
+    pub outside: usize,
+    /// Per net: (name, routed length in mm, mm outside the window: negative = short).
+    pub nets: Vec<(String, f64, f64)>,
+}
+
+impl LengthWindowSummary {
+    /// Builds the summary from an engine report.
+    pub fn new(w: &router_engine::WindowReport) -> Self {
+        LengthWindowSummary {
+            name: w.name.clone(),
+            min_mm: w.min_mm,
+            max_mm: w.max_mm,
+            outside: w.nets.iter().filter(|n| n.off_mm != 0.0).count(),
+            nets: w.nets.iter().map(|n| (n.net.clone(), n.length_mm, n.off_mm)).collect(),
         }
     }
 }
@@ -465,6 +497,10 @@ pub struct TuneSummary {
     pub all_within: bool,
     /// Per match group.
     pub groups: Vec<TuneGroupSummary>,
+    /// Nets lengthened to their length window's minimum: (net, mm before, mm after,
+    /// meander cycles). The outcome per window is in the run's `length_windows`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<(String, f64, f64, usize)>,
     /// Wall time (ms).
     pub elapsed_ms: f64,
 }
@@ -531,6 +567,7 @@ impl TuneSummary {
                         .collect(),
                 })
                 .collect(),
+            windows: Vec::new(),
             elapsed_ms,
         }
     }
