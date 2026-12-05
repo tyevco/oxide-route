@@ -28,11 +28,16 @@ pub(crate) struct Access {
     pub area: Option<Arc<AreaTarget>>,
     /// For a pad: its smaller dimension (tracks may neck down to it near the pin).
     pub pad_width: Option<Coord>,
+    /// For a long pad: ways out along its long axis, as (direction index, distance from
+    /// `point` to a spot just past the pad's end where a track may turn). A pin in a
+    /// fine-pitch row that is off the routing lattice can only be left this way: any
+    /// dogleg from its centre to a lattice node cuts the corner of the next pad.
+    pub exits: Vec<(usize, Coord)>,
 }
 
 impl Access {
     pub fn at(point: Point, layers: LayerSet, escape: bool) -> Self {
-        Access { point, layers, escape, area: None, pad_width: None }
+        Access { point, layers, escape, area: None, pad_width: None, exits: Vec::new() }
     }
 }
 
@@ -145,6 +150,10 @@ pub(crate) fn island_access(board: &Board, items: &[ItemRef]) -> Vec<Access> {
                 for q in pad_points(board, id) {
                     let mut a = Access::at(q, layers, false);
                     a.pad_width = pad_width;
+                    // Exits are measured from the pad's own position.
+                    if q == p.position {
+                        a.exits = pad_exits(board, p);
+                    }
                     out.push(a);
                 }
             }
@@ -214,6 +223,45 @@ fn pad_points(board: &Board, id: router_core::ids::PadId) -> Vec<Point> {
     if out.is_empty() { vec![pad.position] } else { out }
 }
 
+/// The ways out of a long pad along its axis: both directions, each as far as the pad
+/// reaches from its position plus the room a track of the net needs to turn clear of the
+/// pads beside it (clearance and half a width, the largest over the pad's layers). Round
+/// pads, pads no longer than wide and pads whose axis is not octilinear have none.
+fn pad_exits(board: &Board, pad: &router_core::board::Pad) -> Vec<(usize, Coord)> {
+    use router_core::geom::Core;
+    let Some(net) = pad.net else { return Vec::new() };
+    let class = board.rules.class(board.net(net).class);
+    let mut room = 0;
+    let mut axis: Option<Point> = None;
+    let mut reach = [0f64; 2];
+    for (layer, shape) in &pad.shapes {
+        let pts: Vec<Point> = match &shape.core {
+            Core::Point(_) => return Vec::new(),
+            Core::Segment(s) => vec![s.a, s.b],
+            Core::Polygon(p) => p.points().to_vec(),
+        };
+        // The long axis: the longest edge of the core.
+        let n = pts.len();
+        let long = (0..n).map(|i| pts[(i + 1) % n] - pts[i]).max_by_key(|v| v.norm2()).unwrap_or(Point::ORIGIN);
+        let Some(d) = crate::grid::dir_of(long) else { return Vec::new() };
+        let (dx, dy) = crate::grid::DIRS[d];
+        let unit = (dx as f64).hypot(dy as f64);
+        let along = |v: Point| ((v.x - pad.position.x) * dx + (v.y - pad.position.y) * dy) as f64 / unit;
+        let across = |v: Point| ((v.x - pad.position.x) * -dy + (v.y - pad.position.y) * dx) as f64 / unit;
+        let (lo, hi) = pts.iter().fold((f64::MAX, f64::MIN), |(lo, hi), &v| (lo.min(along(v)), hi.max(along(v))));
+        let wide = pts.iter().fold(0f64, |w, &v| w.max(across(v).abs()));
+        if hi - lo <= 2.0 * wide * 1.2 || axis.is_some_and(|a| crate::grid::dir_of(a) != Some(d)) {
+            return Vec::new();
+        }
+        axis = Some(Point::new(dx, dy));
+        reach = [reach[0].max(hi + shape.inflate as f64), reach[1].max(-lo + shape.inflate as f64)];
+        let rule = class.rule(*layer);
+        room = room.max(rule.clearance + rule.trace_width / 2);
+    }
+    let Some(d) = axis.and_then(crate::grid::dir_of) else { return Vec::new() };
+    vec![(d, reach[0].ceil() as Coord + room), ((d + 4) % 8, reach[1].ceil() as Coord + room)]
+}
+
 /// Distance between two access points (an area counts as its bounding box; two areas are
 /// never joined directly).
 fn access_distance(x: &Access, y: &Access) -> f64 {
@@ -252,6 +300,7 @@ fn access_of(board: &Board, island: &Island) -> Vec<Access> {
             layers: LayerSet::single(a.layer),
             escape: false,
             pad_width: None,
+            exits: Vec::new(),
             area: Some(Arc::new(AreaTarget {
                 layer: a.layer,
                 outline: a.outline.clone(),

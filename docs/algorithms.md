@@ -248,8 +248,14 @@ the terminal.
   ≤ 90°, via moves, cost = length · `ps/mm` of the layer · direction bias (inner layers
   alternate H / V) · congestion, plus the via cost (0.8 mm) and a 2 mm stitching penalty for
   a via of a class with `require_stitching_via_radius` when no GND via is in reach.
-  Off-lattice pins are reached with two-segment octilinear doglegs; every segment is
-  probed with `Board::has_conflict` and the board-edge clearance.
+  Off-lattice pins are reached with two-segment octilinear doglegs to the lattice nodes
+  within two pitches; every segment is probed with `Board::has_conflict` and the
+  board-edge clearance. A long pad in a row too tight for any dogleg (the next pad is a
+  hard obstacle, so none is valid whatever the congestion) is left through its *exits*:
+  one straight segment along the pad's long axis, either way, to the pad's end plus a
+  clearance and half a width, where a track can turn along the row, and a dogleg from
+  there that does not turn back. Both ends of a search use them, and only for a pad with
+  no valid dogleg, so pads the lattice reaches route as before.
 * **Coupled pairs.** As blueprint B, with practical refinements:
   * The centre-line state also records which side the P leg is on, so the legs never swap.
     A route whose ends need the other order (e.g. a U between two connectors with the same
