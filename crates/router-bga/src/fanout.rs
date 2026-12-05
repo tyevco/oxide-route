@@ -41,8 +41,12 @@ use crate::mcmf::MinCostFlow;
 /// How inner balls reach the inner layers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FanoutStyle {
-    /// Short 45° trace to a via at an interstitial site.
+    /// Per array, from the geometry and the rules: dog-bones where a via fits at the
+    /// interstitial sites, else via-in-pad microvias when the rules allow vias in pads
+    /// (see [`choose_style`]).
     #[default]
+    Auto,
+    /// Short 45° trace to a via at an interstitial site.
     DogBone,
     /// Plated-over via in the pad, as stacked span-limited microvias (fine pitch only).
     ViaInPad,
@@ -71,7 +75,7 @@ impl Default for FanoutOptions {
     fn default() -> Self {
         FanoutOptions {
             surface_rings: 2,
-            style: FanoutStyle::DogBone,
+            style: FanoutStyle::Auto,
             via_padstack: None,
             microvia_padstack: None,
             vippo_max_pitch: 500 * UM,
@@ -682,6 +686,71 @@ impl Ctx<'_> {
     }
 }
 
+/// What an array's geometry leaves room for, from its pitch, ball size and the rules of
+/// its signal nets (necked down inside the courtyard when neck-down applies).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Room {
+    /// A trace fits between two adjacent balls (so ring 1 can escape on the surface).
+    pub channel: bool,
+    /// A dog-bone via fits at the interstitial sites: clear of the four balls around it,
+    /// with an escape trace's room between it and the via at the neighbouring site (inner
+    /// balls escape between the vias of the outer ones).
+    pub dogbone: bool,
+}
+
+/// [`Room`] of an array, for the via padstack `via_ps` (no via: no dog-bones). It is a
+/// conservative estimate for choosing a style; every placement is still checked exactly.
+pub fn room(board: &Board, a: &BgaArray, via_ps: Option<PadstackId>, neck: bool) -> Room {
+    let pitch = a.pitch_x.min(a.pitch_y) as f64;
+    let ball = a.ball_size as f64;
+    let Some(anchor) = a.balls.first().map(|b| b.position) else { return Room { channel: true, dogbone: true } };
+    let via_r = via_ps.map(|ps| {
+        board.padstack(ps).shapes.iter().map(|(_, s)| s.bbox().width().max(s.bbox().height())).max().unwrap_or(0) as f64
+            / 2.0
+    });
+    let mut seen = HashSet::new();
+    let mut out = Room { channel: true, dogbone: via_r.is_some() };
+    for net in a.balls.iter().filter(|b| b.role == BallRole::Signal).filter_map(|b| b.net) {
+        if !seen.insert(board.net(net).class) {
+            continue;
+        }
+        let w = Widths::for_net(board, net, a.surface, neck).of(board, anchor, anchor) as f64;
+        let c = board.effective_clearance(a.surface, Some(net), None, anchor, anchor) as f64;
+        out.channel &= pitch - ball >= w + 2.0 * c;
+        if let Some(r) = via_r {
+            let to_ball = pitch * std::f64::consts::FRAC_1_SQRT_2 - ball / 2.0 - r;
+            out.dogbone &= to_ball >= c && pitch - 2.0 * r >= w + 2.0 * c;
+        }
+    }
+    out
+}
+
+/// The style [`FanoutStyle::Auto`] picks for an array: dog-bones where a via fits between
+/// the balls, else via-in-pad microvias when the rules (or the ball padstack) allow vias
+/// in pads, else dog-bones anyway (with a diagnostic: many balls will fail).
+pub fn choose_style(board: &Board, a: &BgaArray, room: Room) -> (FanoutStyle, Option<String>) {
+    if room.dogbone {
+        return (FanoutStyle::DogBone, None);
+    }
+    let pad_ps = board.pad(a.balls[0].pad).padstack;
+    let pitch = a.pitch_x.min(a.pitch_y) / UM;
+    if board.rules.allow_via_in_pad || board.padstack(pad_ps).allow_via_in_pad {
+        (
+            FanoutStyle::ViaInPad,
+            Some(format!("{}: no room for dog-bone vias at {pitch} µm pitch; using via-in-pad", a.refdes)),
+        )
+    } else {
+        (
+            FanoutStyle::DogBone,
+            Some(format!(
+                "{}: no room for dog-bone vias at {pitch} µm pitch and via-in-pad is not allowed \
+                 (allow_via_in_pad); inner balls will fail",
+                a.refdes
+            )),
+        )
+    }
+}
+
 /// Places stacked span-limited vias from `from` to `to` at `p` (one per adjacent layer pair).
 fn add_stack(
     board: &mut Board,
@@ -762,8 +831,29 @@ fn fanout_array(board: &mut Board, a: &BgaArray, opts: &FanoutOptions) -> ArrayF
             .find(|(_, p)| p.drill.is_some() && p.layers().count() > 1 && p.name.to_ascii_lowercase().contains("via"))
             .map(|(id, _)| id)
     });
+    // Style and surface rings from what the geometry leaves room for: with no channel
+    // between balls only the perimeter can escape on the surface.
+    let fits = room(board, a, via_ps, neck);
+    let mut resolved = opts.clone();
+    if !fits.channel && resolved.surface_rings > 1 {
+        out.diagnostics.push(format!(
+            "{}: no trace fits between balls at {} µm pitch; only ring 0 escapes on the surface",
+            a.refdes,
+            a.pitch_x.min(a.pitch_y) / UM
+        ));
+        resolved.surface_rings = 1;
+    }
+    let auto = opts.style == FanoutStyle::Auto;
+    if auto {
+        let (style, note) = choose_style(board, a, fits);
+        resolved.style = style;
+        out.diagnostics.extend(note);
+    }
+    let opts = &resolved;
     let mut vippo = opts.style == FanoutStyle::ViaInPad;
-    if vippo && a.pitch_x.max(a.pitch_y) > opts.vippo_max_pitch {
+    // An explicit via-in-pad request is limited to fine pitch; one chosen automatically is
+    // already justified by the geometry.
+    if vippo && !auto && a.pitch_x.max(a.pitch_y) > opts.vippo_max_pitch {
         out.diagnostics.push(format!(
             "{}: pitch {} µm is above the via-in-pad limit {} µm; using dog-bones",
             a.refdes,
@@ -936,6 +1026,28 @@ fn fanout_array(board: &mut Board, a: &BgaArray, opts: &FanoutOptions) -> ArrayF
                         taken.insert(site);
                         out.escapes[k].tracks.push(t);
                         via_escapes.push(ViaEscape { ball: k, start: site, vias: vec![v], origin: None });
+                    }
+                }
+            }
+            (true, _) => {
+                // Via-in-pad: a microvia stack in the pad down to the inner layer its ring
+                // would get, then an inner escape like any other stack.
+                let micro = opts.microvia_padstack.unwrap_or_else(|| ensure_microvia(board, a.ball_size));
+                let ranks = ctx.assign_layers(&fallback, layers.len().max(1));
+                for (&k, rank) in fallback.iter().zip(ranks) {
+                    let b = &a.balls[k];
+                    let (Some(net), Some(&layer)) = (b.net, layers.get(rank)) else {
+                        out.escapes[k].kind = EscapeKind::Failed("surface escape blocked".into());
+                        continue;
+                    };
+                    match add_stack(board, micro, b.position, surface, layer, net) {
+                        Some(vias) => {
+                            via_escapes.push(ViaEscape { ball: k, start: ctx.node(k), vias, origin: Some(b.position) })
+                        }
+                        None => {
+                            out.escapes[k].kind =
+                                EscapeKind::Failed("surface escape blocked and microvia stack blocked".into())
+                        }
                     }
                 }
             }

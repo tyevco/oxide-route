@@ -24,7 +24,9 @@
 pub mod detect;
 mod escape;
 pub mod fanout;
+pub mod lattice;
 pub mod mcmf;
 
 pub use detect::{BallRole, BgaArray, DetectOptions, Detection, Side, detect_bgas};
 pub use fanout::{ArrayFanout, BallEscape, EscapeKind, FanoutOptions, FanoutStats, FanoutStyle, Terminal, fanout};
+pub use lattice::{board_lattice, routing_lattice};

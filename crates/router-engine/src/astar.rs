@@ -60,8 +60,7 @@ impl Congestion {
         for k in 0..=steps {
             let d = (b - a) * k;
             let p = a + Point::new(d.x / steps, d.y / steps);
-            let (i, j) =
-                ((p.x as f64 / grid.pitch as f64).round() as i64, (p.y as f64 / grid.pitch as f64).round() as i64);
+            let (i, j) = grid.nearest(p);
             *self.history.entry((li, i, j)).or_default() += amount;
         }
     }
@@ -96,7 +95,11 @@ pub(crate) struct Tune {
     pub via_cost: f64,
     pub stitch_penalty: f64,
     pub weight: f64,
+    /// Search budget in expansions, already scaled by `lattice_scale`.
     pub budget: usize,
+    /// Expansion budgets were tuned on a 0.2 mm lattice: a finer lattice multiplies them
+    /// by (0.2 mm / pitch)² (at least 1), so a search reaches as far in millimetres.
+    pub lattice_scale: usize,
     pub landing_radius: i64,
     /// Output grid (nm): computed off-lattice geometry is rounded to multiples of it.
     pub snap: Coord,
@@ -644,8 +647,8 @@ pub(crate) fn route_search(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Acc
                     cost += env.tune.stitch_penalty;
                 }
             }
-            for lj in 0..env.layers.len() {
-                if lj == li || !span.contains(env.layers[lj]) {
+            for (lj, &layer) in env.layers.iter().enumerate() {
+                if lj == li || !span.contains(layer) {
                     continue;
                 }
                 let ns = (i, j, lj, 8);

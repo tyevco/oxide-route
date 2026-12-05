@@ -30,8 +30,8 @@
     "vias": 194,
     "length_mm": 2542.20386745939,
     "converged": true,
-    "route_s": 14.376655003,
-    "total_s": 14.440416948,
+    "route_s": 16.308063843,
+    "total_s": 16.380028495,
     "error": null
   },
   {
@@ -55,8 +55,83 @@
     "vias": 14,
     "length_mm": 162.79613480108813,
     "converged": true,
-    "route_s": 0.428783285,
-    "total_s": 0.442381438,
+    "route_s": 0.483694819,
+    "total_s": 0.503982639,
+    "error": null
+  },
+  {
+    "name": "synthetic-byte-lane-0.65mm",
+    "routed": 11,
+    "connections": 11,
+    "open_nets": 0,
+    "routable_nets": 11,
+    "router_drc": 0,
+    "pairs_coupled": 0,
+    "pairs": 1,
+    "worst_skew_ps": 0.00009298429108817174,
+    "groups": [
+      {
+        "name": "DDR_BYTE_LANE_0",
+        "spread_ps": 1.153638363124628,
+        "within": true
+      }
+    ],
+    "outside_ps": 0.0,
+    "vias": 23,
+    "length_mm": 180.78140116761912,
+    "converged": true,
+    "route_s": 2.088673702,
+    "total_s": 2.111528036,
+    "error": null
+  },
+  {
+    "name": "synthetic-byte-lane-0.5mm",
+    "routed": 11,
+    "connections": 11,
+    "open_nets": 0,
+    "routable_nets": 11,
+    "router_drc": 0,
+    "pairs_coupled": 1,
+    "pairs": 1,
+    "worst_skew_ps": 10.448284821942632,
+    "groups": [
+      {
+        "name": "DDR_BYTE_LANE_0",
+        "spread_ps": 26.236229525060338,
+        "within": false
+      }
+    ],
+    "outside_ps": 21.235017138196895,
+    "vias": 26,
+    "length_mm": 201.63241046690746,
+    "converged": true,
+    "route_s": 4.778460529,
+    "total_s": 4.812480983,
+    "error": null
+  },
+  {
+    "name": "synthetic-byte-lane-0.4mm",
+    "routed": 11,
+    "connections": 11,
+    "open_nets": 0,
+    "routable_nets": 11,
+    "router_drc": 0,
+    "pairs_coupled": 1,
+    "pairs": 1,
+    "worst_skew_ps": 0.844730458642422,
+    "groups": [
+      {
+        "name": "DDR_BYTE_LANE_0",
+        "spread_ps": 36.64454958643866,
+        "within": false
+      }
+    ],
+    "outside_ps": 31.012504374085367,
+    "vias": 23,
+    "length_mm": 209.41608087992273,
+    "converged": true,
+    "route_s": 2.583973052,
+    "total_s": 2.604950781,
     "error": null
   },
   {
@@ -80,8 +155,8 @@
     "vias": 26,
     "length_mm": 257.72483001974797,
     "converged": true,
-    "route_s": 1.225120146,
-    "total_s": 1.229427879,
+    "route_s": 1.483258031,
+    "total_s": 1.508148925,
     "error": null
   },
   {
@@ -99,8 +174,8 @@
     "vias": 3,
     "length_mm": 18.022539674441617,
     "converged": true,
-    "route_s": 0.000454504,
-    "total_s": 0.001082737,
+    "route_s": 0.000486842,
+    "total_s": 0.017734121,
     "error": null
   },
   {
@@ -118,8 +193,8 @@
     "vias": 44,
     "length_mm": 463.5087812403578,
     "converged": true,
-    "route_s": 0.060265559,
-    "total_s": 0.068575323,
+    "route_s": 0.065187654,
+    "total_s": 0.091897648,
     "error": null
   },
   {
@@ -137,8 +212,8 @@
     "vias": 96,
     "length_mm": 943.2767825043812,
     "converged": true,
-    "route_s": 0.540426142,
-    "total_s": 0.551620671,
+    "route_s": 0.534141243,
+    "total_s": 0.556984751,
     "error": null
   },
   {
@@ -156,8 +231,8 @@
     "vias": 0,
     "length_mm": 53.64904723680626,
     "converged": true,
-    "route_s": 0.000952116,
-    "total_s": 0.00499656,
+    "route_s": 0.001138683,
+    "total_s": 0.027731516,
     "error": null
   },
   {
@@ -175,8 +250,8 @@
     "vias": 0,
     "length_mm": 0.0,
     "converged": true,
-    "route_s": 0.000028039,
-    "total_s": 0.00679226,
+    "route_s": 0.00003593,
+    "total_s": 0.029887072,
     "error": null
   },
   {
@@ -194,46 +269,8 @@
     "vias": 294,
     "length_mm": 2126.5715624008963,
     "converged": true,
-    "route_s": 1.723705264,
-    "total_s": 1.773000243,
-    "error": null
-  },
-  {
-    "name": "prettycool-caliper-scale",
-    "routed": 0,
-    "connections": 0,
-    "open_nets": 0,
-    "routable_nets": 0,
-    "router_drc": 0,
-    "pairs_coupled": 0,
-    "pairs": 0,
-    "worst_skew_ps": 0.0,
-    "groups": [],
-    "outside_ps": 0.0,
-    "vias": 0,
-    "length_mm": 0.0,
-    "converged": true,
-    "route_s": 0.000021089,
-    "total_s": 0.001388618,
-    "error": null
-  },
-  {
-    "name": "prettycool-caliper-slider",
-    "routed": 262,
-    "connections": 262,
-    "open_nets": 0,
-    "routable_nets": 82,
-    "router_drc": 0,
-    "pairs_coupled": 0,
-    "pairs": 0,
-    "worst_skew_ps": 0.0,
-    "groups": [],
-    "outside_ps": 0.0,
-    "vias": 424,
-    "length_mm": 2712.5663912643927,
-    "converged": true,
-    "route_s": 6.949439455,
-    "total_s": 6.997264139,
+    "route_s": 1.7826964539999999,
+    "total_s": 1.86670212,
     "error": null
   },
   {
@@ -251,8 +288,8 @@
     "vias": 211,
     "length_mm": 2553.2922667552207,
     "converged": true,
-    "route_s": 38.729266715,
-    "total_s": 38.745891506,
+    "route_s": 40.157517722,
+    "total_s": 40.186307569,
     "error": null
   },
   {
@@ -270,8 +307,46 @@
     "vias": 206,
     "length_mm": 9019.643062456207,
     "converged": true,
-    "route_s": 66.878000635,
-    "total_s": 66.902932699,
+    "route_s": 63.282174948,
+    "total_s": 63.348115495,
+    "error": null
+  },
+  {
+    "name": "prettycool-caliper-scale",
+    "routed": 0,
+    "connections": 0,
+    "open_nets": 0,
+    "routable_nets": 0,
+    "router_drc": 0,
+    "pairs_coupled": 0,
+    "pairs": 0,
+    "worst_skew_ps": 0.0,
+    "groups": [],
+    "outside_ps": 0.0,
+    "vias": 0,
+    "length_mm": 0.0,
+    "converged": true,
+    "route_s": 0.000027345,
+    "total_s": 0.025076024,
+    "error": null
+  },
+  {
+    "name": "prettycool-caliper-slider",
+    "routed": 262,
+    "connections": 262,
+    "open_nets": 0,
+    "routable_nets": 82,
+    "router_drc": 0,
+    "pairs_coupled": 0,
+    "pairs": 0,
+    "worst_skew_ps": 0.0,
+    "groups": [],
+    "outside_ps": 0.0,
+    "vias": 424,
+    "length_mm": 2712.5663912643927,
+    "converged": true,
+    "route_s": 6.705764314,
+    "total_s": 6.793412375,
     "error": null
   }
 ]

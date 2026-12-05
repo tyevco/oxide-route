@@ -52,7 +52,7 @@ reference_plane = "In4.Cu"
 [bga.default]
 auto_detect = true
 max_pitch_nm = 1_270_000          # Auto-detect area arrays <= 1.27 mm pitch
-fanout_style = "dogbone"          # "dogbone" | "vippo_microvia"
+fanout_style = "dogbone"          # "auto" (default) | "dogbone" | "vippo_microvia"
 via_padstack = "Via[0-5]_300:150_um"
 power_nets = ["GND", "VDD_DDR", "VDD_CORE", "VCC_IO"]
 power_first_plane_drop = true     # Drop GND/VDD balls to planes before signal fanout

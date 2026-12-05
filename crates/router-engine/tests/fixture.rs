@@ -177,3 +177,24 @@ fn dsn_fixture_full_flow_round_trips() {
     assert_eq!(fresh.board.via_count(), lb.board.via_count());
     assert!(drc::check(&fresh.board).is_clean());
 }
+
+/// Negotiation cut short (one pass on the full synthetic board, which needs about 30) never
+/// commits overlapping copper: connections still in conflict are dropped and reported, and
+/// the board stays DRC-clean.
+#[test]
+fn unconverged_routing_leaves_no_violations() {
+    let mut fx = fixtures::bga_ddr_fixture(&BgaFixtureSpec::default());
+    let det = detect_bgas(&fx.board, &DetectOptions::default());
+    fanout(&mut fx.board, &det.arrays, &FanoutOptions::default());
+    let rep = route_board(
+        &mut fx.board,
+        &RouteOptions { max_iterations: 1, delay_detours: false, ..RouteOptions::default() },
+    );
+    assert!(!rep.converged);
+    let dropped = rep.failed.iter().filter(|f| f.contains("dropped")).count();
+    assert!(dropped > 0, "{:#?}", rep.failed);
+    let r = drc::check(&fx.board);
+    assert!(r.is_clean(), "{:#?}", &r.violations[..r.violations.len().min(8)]);
+    // Every dropped connection is an open net, never a short.
+    assert!(ratsnest(&fx.board).incomplete_nets > 0);
+}

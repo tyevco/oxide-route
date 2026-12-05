@@ -182,6 +182,74 @@ fn via_in_pad_microvias_at_half_millimetre_pitch() {
     assert_eq!(res[0].stats(&fx.board).dogbone, 68);
 }
 
+/// The synthetic SoC at `pitch` (balls half the pitch), fanned out with the default
+/// (automatic) style; `vippo` allows vias in pads.
+fn auto_fanout(pitch_um: i64, vippo: bool) -> (Board, ArrayFanout) {
+    let spec = BgaFixtureSpec { pitch: pitch_um * UM, ball_diameter: pitch_um * UM / 2, ..BgaFixtureSpec::default() };
+    let mut fx = fixtures::bga_ddr_fixture(&spec);
+    fx.board.rules.allow_via_in_pad = vippo;
+    let det = detect_bgas(&fx.board, &DetectOptions { components: Some(vec![fx.soc]), ..DetectOptions::default() });
+    let res = fanout(&mut fx.board, &det.arrays, &FanoutOptions::default()).remove(0);
+    (fx.board, res)
+}
+
+#[test]
+fn automatic_style_follows_the_geometry() {
+    // 0.8 mm: vias fit between the balls with an escape channel: dog-bones, as before.
+    let (b, f) = auto_fanout(800, true);
+    let s = f.stats(&b);
+    assert_eq!((s.surface, s.dogbone, s.via_in_pad, s.failed), (98, 68, 0, 0));
+
+    // 0.5 mm: a dog-bone via would leave no escape channel between neighbouring vias, so
+    // the inner balls get via-in-pad microvia stacks; ring 1 still escapes on the surface.
+    let (b, f) = auto_fanout(500, true);
+    let s = f.stats(&b);
+    assert!(
+        complete(&f),
+        "{:?}",
+        f.escapes.iter().filter(|e| matches!(e.kind, EscapeKind::Failed(_))).collect::<Vec<_>>()
+    );
+    assert_eq!((s.surface, s.dogbone, s.via_in_pad), (98, 0, 68));
+    assert!(f.diagnostics.iter().any(|d| d.contains("using via-in-pad")), "{:?}", f.diagnostics);
+    let report = drc::check(&b);
+    assert!(report.is_clean(), "{:#?}", &report.violations[..report.violations.len().min(10)]);
+    for e in &f.escapes {
+        check_escape(&b, e);
+    }
+
+    // 0.4 mm: no trace fits between two balls, so only ring 0 escapes on the surface; every
+    // other signal ball goes through a microvia stack in its pad.
+    let (b, f) = auto_fanout(400, true);
+    let s = f.stats(&b);
+    assert!(complete(&f));
+    assert!(f.escapes.iter().filter(|e| matches!(e.kind, EscapeKind::Surface)).all(|e| e.ring == 0));
+    assert_eq!(s.surface + s.via_in_pad, 166);
+    assert!(f.diagnostics.iter().any(|d| d.contains("only ring 0")), "{:?}", f.diagnostics);
+    assert!(drc::check(&b).is_clean());
+
+    // 0.5 mm without via-in-pad: the fanout says why it cannot complete.
+    let (_, f) = auto_fanout(500, false);
+    assert!(f.diagnostics.iter().any(|d| d.contains("via-in-pad is not allowed")), "{:?}", f.diagnostics);
+}
+
+#[test]
+fn routing_lattice_divides_the_finest_half_pitch() {
+    // (array pitch µm, lattice pitch nm): the largest divisor of the half pitch ≤ 0.2 mm.
+    for (pitch, want) in [(800, 200_000), (650, 162_500), (500, 125_000), (400, 200_000)] {
+        let spec = BgaFixtureSpec { pitch: pitch * UM, ball_diameter: pitch * UM / 2, ..BgaFixtureSpec::default() };
+        let fx = fixtures::bga_ddr_fixture(&spec);
+        let det = detect_bgas(&fx.board, &DetectOptions::default());
+        let (g, origin) = router_bga::routing_lattice(&det.arrays, 200 * UM, 100).expect("lattice");
+        assert_eq!(g, want, "{pitch}");
+        // Every ball of the finest array (the SoC) is a lattice node.
+        let soc = det.arrays.iter().min_by_key(|a| a.pitch_x).unwrap();
+        for ball in &soc.balls {
+            let d = ball.position - origin;
+            assert!(d.x % g == 0 && d.y % g == 0, "{pitch}: {} off the lattice", ball.name);
+        }
+    }
+}
+
 /// 6×6 0.8 mm array whose balls each connect to a far-away test pad; the four corner
 /// balls share a GND net.
 fn small_board(placement: Placement) -> Board {

@@ -664,7 +664,7 @@ impl<'e, 'a> BreakoutCtx<'e, 'a> {
                 let (from, to) = &jobs[k];
                 let net = self.nets[k];
                 let mut e = self.env.with_extra(ex.clone());
-                e.tune.budget = 40_000;
+                e.tune.budget = 40_000 * self.env.tune.lattice_scale;
                 e.bounds = router_core::Rect::from_points([from.point, to.point]).map(|r| r.inflate(self.local));
                 e.avoid = cu[1 - k].clone();
                 e.avoid_gaps = self.pair_clear.clone();
@@ -864,7 +864,7 @@ pub(crate) fn route_pair(env: &Env<'_>, pj: &PairJob) -> Result<PairRoute, Strin
     let d = crate::delay::net_delays(board, &[pj.p.net, pj.n.net]);
     let offset_ps = d[&pj.p.net].total_ps() - d[&pj.n.net].total_ps();
     let mut found = 0;
-    let budget = env.tune.budget.min(RIBBON_BUDGET) * env.ribbon_boost;
+    let budget = env.tune.budget.min(RIBBON_BUDGET * env.tune.lattice_scale) * env.ribbon_boost;
     // Probes are independent searches with the same budget, so once a route is in hand the
     // next layers are searched ahead in parallel batches; the loop below still takes them
     // in order and stops where it would have stopped, so the result is the same.

@@ -27,8 +27,10 @@ fn boards() -> Vec<PathBuf> {
         }
     }
     let mut out = Vec::new();
-    for p in std::env::var("OXIDE_KICAD_BOARDS").unwrap_or_default().split(':').filter(|s| !s.is_empty()) {
-        walk(Path::new(p), &mut out);
+    // A path list: `:`-separated, `;` on Windows.
+    let list = std::env::var_os("OXIDE_KICAD_BOARDS").unwrap_or_default();
+    for p in std::env::split_paths(&list).filter(|p| !p.as_os_str().is_empty()) {
+        walk(&p, &mut out);
     }
     out
 }

@@ -28,10 +28,12 @@ pub(crate) fn turn(a: usize, b: usize) -> usize {
     d.min(8 - d)
 }
 
-/// The routing lattice.
+/// The routing lattice: nodes at `origin + (i, j) · pitch`.
 #[derive(Clone, Debug)]
 pub(crate) struct Grid {
     pub pitch: Coord,
+    /// A node; the lattice is aligned to it (e.g. to the finest BGA's ball grid).
+    pub origin: Point,
     pub i0: i64,
     pub i1: i64,
     pub j0: i64,
@@ -39,15 +41,23 @@ pub(crate) struct Grid {
 }
 
 impl Grid {
-    /// Lattice covering `area`.
+    /// Lattice covering `area`, with nodes at multiples of `pitch`.
+    #[cfg(test)]
     pub fn new(area: Rect, pitch: Coord) -> Self {
+        Grid::aligned(area, pitch, Point::ORIGIN)
+    }
+
+    /// Lattice covering `area`, with a node at `origin`.
+    pub fn aligned(area: Rect, pitch: Coord, origin: Point) -> Self {
+        let origin = Point::new(origin.x.rem_euclid(pitch), origin.y.rem_euclid(pitch));
         let lo = |v: Coord| v.div_euclid(pitch) + i64::from(v.rem_euclid(pitch) != 0);
         let hi = |v: Coord| v.div_euclid(pitch);
-        Grid { pitch, i0: lo(area.min.x), i1: hi(area.max.x), j0: lo(area.min.y), j1: hi(area.max.y) }
+        let (min, max) = (area.min - origin, area.max - origin);
+        Grid { pitch, origin, i0: lo(min.x), i1: hi(max.x), j0: lo(min.y), j1: hi(max.y) }
     }
 
     pub fn pt(&self, i: i64, j: i64) -> Point {
-        Point::new(i * self.pitch, j * self.pitch)
+        self.origin + Point::new(i * self.pitch, j * self.pitch)
     }
 
     pub fn contains(&self, i: i64, j: i64) -> bool {
@@ -56,15 +66,27 @@ impl Grid {
 
     /// Node exactly at `p`, if any.
     pub fn node_at(&self, p: Point) -> Option<(i64, i64)> {
-        (p.x.rem_euclid(self.pitch) == 0 && p.y.rem_euclid(self.pitch) == 0)
-            .then(|| (p.x.div_euclid(self.pitch), p.y.div_euclid(self.pitch)))
+        let q = p - self.origin;
+        (q.x.rem_euclid(self.pitch) == 0 && q.y.rem_euclid(self.pitch) == 0)
+            .then(|| (q.x.div_euclid(self.pitch), q.y.div_euclid(self.pitch)))
             .filter(|&(i, j)| self.contains(i, j))
+    }
+
+    /// Indices of the node nearest to `p` (it may lie outside the lattice).
+    pub fn nearest(&self, p: Point) -> (i64, i64) {
+        let q = p - self.origin;
+        ((q.x as f64 / self.pitch as f64).round() as i64, (q.y as f64 / self.pitch as f64).round() as i64)
+    }
+
+    /// The node position nearest to `p`.
+    pub fn snap(&self, p: Point) -> Point {
+        let (i, j) = self.nearest(p);
+        self.pt(i, j)
     }
 
     /// Nodes within `r` pitches of `p` (Chebyshev), nearest first.
     pub fn near(&self, p: Point, r: i64) -> Vec<(i64, i64)> {
-        let (ci, cj) =
-            ((p.x as f64 / self.pitch as f64).round() as i64, (p.y as f64 / self.pitch as f64).round() as i64);
+        let (ci, cj) = self.nearest(p);
         let mut out = Vec::new();
         for i in ci - r..=ci + r {
             for j in cj - r..=cj + r {
@@ -135,5 +157,22 @@ mod tests {
             ]
         );
         assert!((octile(a, Point::new(500, 200)) - (300.0 + 200.0 * std::f64::consts::SQRT_2)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn aligned_lattice() {
+        // Nodes at 125 + 250·k (a 0.5 mm BGA's half-pitch grid, in µm-like units).
+        let g = Grid::aligned(Rect::new(Point::new(0, 0), Point::new(1_000, 1_000)), 250, Point::new(2_125, -7_125));
+        assert_eq!(g.origin, Point::new(125, 125));
+        assert_eq!((g.i0, g.i1, g.j0, g.j1), (0, 3, 0, 3));
+        assert_eq!(g.pt(1, 2), Point::new(375, 625));
+        assert_eq!(g.node_at(Point::new(375, 625)), Some((1, 2)));
+        assert_eq!(g.node_at(Point::new(250, 625)), None);
+        assert_eq!(g.nearest(Point::new(380, 600)), (1, 2));
+        assert_eq!(g.snap(Point::new(380, 600)), Point::new(375, 625));
+        // Default origin: the same lattice as before.
+        let d = Grid::aligned(Rect::new(Point::new(-250, 150), Point::new(1_000, 1_050)), 200, Point::ORIGIN);
+        let n = Grid::new(Rect::new(Point::new(-250, 150), Point::new(1_000, 1_050)), 200);
+        assert_eq!((d.i0, d.i1, d.j0, d.j1, d.origin), (n.i0, n.i1, n.j0, n.j1, n.origin));
     }
 }

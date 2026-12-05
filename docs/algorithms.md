@@ -100,10 +100,49 @@ make DRC-clean by construction and leaves the tile solver as a drop-in upgrade:
   Microvias (one dielectric, not a through via) are checked against
   `min_microvia_drill/pad` rather than the mechanical via minimums.
 
+* **Style chosen from the geometry** (`FanoutStyle::Auto`, the default; `fanout::room`).
+  Per array, from its pitch, ball size and the rules of its signal nets (necked down when
+  neck-down applies):
+  * *channel*: does a trace fit between two adjacent balls (`pitch − ball ≥ w + 2c`)? If
+    not, only ring 0 escapes on the surface (ring 1 would have to pass between ring-0
+    balls).
+  * *dog-bone room*: does a via fit at the interstitial site clear of the four balls
+    around it, with an escape channel to the via at the next site
+    (`pitch − 2r ≥ w + 2c`; inner balls escape between the outer balls' vias)? If so,
+    dog-bones; else via-in-pad microvias when the rules (or the ball padstack) allow vias
+    in pads; else dog-bones anyway, with a diagnostic naming the missing permission.
+  * A surface escape that is blocked falls back to the inner style: a dog-bone, or a
+    microvia stack in its pad.
+  An explicit `dogbone` / `vippo_microvia` (CLI or `constraints.toml`) still wins.
+* **Routing lattice aligned to the finest array** (`router_bga::routing_lattice`). Escape
+  terminals sit on each array's half-pitch grid; a routing lattice that does not line up
+  with it reaches every terminal through a dogleg, and at fine pitch neighbouring doglegs
+  collide (the 0.2 mm lattice routed 0.8 and 0.4 mm arrays, not 0.65 or 0.5 mm ones). The
+  lattice pitch is the largest divisor of the finest array's half pitch that is at most
+  0.2 mm and on the design's resolution (0.2 / 0.1625 / 0.125 / 0.2 mm at 0.8 / 0.65 / 0.5 /
+  0.4 mm pitch), with a node on its ball grid. Search budgets, tuned on 0.2 mm, scale with
+  (0.2 mm / pitch)² so a search reaches as far in millimetres.
+
 Results on the fixtures: the synthetic 16×16 board escapes all 166 signal balls (98 surface,
 37 on In2, 31 on In3) and drops all 67 power/ground balls, the 96-ball DRAM escapes
 completely, and the 0.5 mm via-in-pad variant escapes everything through 272 microvias —
 all DRC-clean.
+
+Fine pitch, end to end (fanout + full routing of the synthetic board, balls half the pitch,
+vias in pads allowed, everything else as at 0.8 mm):
+
+| Pitch | Fanout (U1) | Before | After |
+|---|---|---|---|
+| 0.8 mm | dog-bones, complete | 185/185, clean | 185/185, clean |
+| 0.65 mm | dog-bones, complete | 185/185 with 4 clearance violations, not converged | 184/185, clean |
+| 0.5 mm | via-in-pad, complete | 178 balls failed, 144 violations | 185/185, clean |
+| 0.4 mm | via-in-pad, ring 0 surface | could not build (0.4 mm balls) | 185/185, clean |
+
+Routing takes 16 s at 0.8 mm, 30 s at 0.65 mm and 2 minutes at 0.5 mm (Linux; the finer
+lattice multiplies the nodes, and half the time is the delay-detour stage); the 0.65 mm
+board leaves one DQ net unrouted. The bench tracks the byte lane at 0.65, 0.5 and 0.4 mm:
+all route DRC-clean, but the DQS0 pair does not couple at 0.65 mm and its skew (10 ps at
+0.5 mm) and the lane's spread (26–37 ps) are not yet matched at fine pitch.
 
 Known limits: one track per channel (half-pitch lattice) even where neck-down would allow two;
 pair escapes run side by side but uncoupled (coupling starts at the terminals); escapes need

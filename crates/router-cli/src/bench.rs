@@ -18,6 +18,7 @@ use router_bga::{DetectOptions, FanoutOptions, FanoutStyle};
 use router_core::connectivity::ratsnest;
 use router_core::fixtures::{self, BgaFixtureSpec};
 use router_core::ids::ItemRef;
+use router_core::units::UM;
 use router_core::{Board, FixedState, drc};
 use router_dsn::constraints::{BgaConfig, FanoutStyle as SidecarStyle};
 
@@ -26,6 +27,9 @@ use router_dsn::constraints::{BgaConfig, FanoutStyle as SidecarStyle};
 pub enum Source {
     /// The synthetic BGA/DDR board (fanned out), optionally routing / tuning a subset.
     Synthetic {
+        /// SoC ball pitch in µm (balls half the pitch, vias in pads allowed); default: the
+        /// standard 0.8 mm part.
+        pitch_um: Option<i64>,
         /// Nets to route (default: all).
         nets: Option<Vec<String>>,
         /// Match groups to tune (default: all).
@@ -152,15 +156,28 @@ pub const LANE0: [&str; 11] = [
 /// external `boards` (named by file stem).
 pub fn default_cases(fixtures: &Path, boards: &[PathBuf]) -> Vec<Case> {
     let mut cases = vec![
-        Case { name: "synthetic-bga".into(), source: Source::Synthetic { nets: None, groups: None } },
+        Case { name: "synthetic-bga".into(), source: Source::Synthetic { pitch_um: None, nets: None, groups: None } },
         Case {
             name: "synthetic-byte-lane".into(),
             source: Source::Synthetic {
+                pitch_um: None,
                 nets: Some(LANE0.iter().map(|s| s.to_string()).collect()),
                 groups: Some(vec!["DDR_BYTE_LANE_0".into()]),
             },
         },
     ];
+    // Fine-pitch versions of the SoC (dog-bones at 0.65 mm, via-in-pad below), byte lane
+    // only: the whole board at fine pitch takes minutes.
+    for pitch_um in [650, 500, 400] {
+        cases.push(Case {
+            name: format!("synthetic-byte-lane-{}mm", pitch_um as f64 / 1000.0),
+            source: Source::Synthetic {
+                pitch_um: Some(pitch_um),
+                nets: Some(LANE0.iter().map(|s| s.to_string()).collect()),
+                groups: Some(vec!["DDR_BYTE_LANE_0".into()]),
+            },
+        });
+    }
     let dsn = fixtures.join("bga_ddr_fixture.dsn");
     if dsn.exists() {
         let constraints = Some(fixtures.join("constraints.toml")).filter(|c| c.exists());
@@ -193,7 +210,8 @@ fn fanout_board(board: &mut Board, cfg: &std::collections::BTreeMap<String, BgaC
         let c = cfg.get(&a.refdes).or(default);
         let style = match c.map(|c| c.fanout_style) {
             Some(SidecarStyle::VippoMicrovia) => FanoutStyle::ViaInPad,
-            _ => FanoutStyle::DogBone,
+            Some(SidecarStyle::Dogbone) => FanoutStyle::DogBone,
+            _ => FanoutStyle::Auto,
         };
         let opts = FanoutOptions { style, via_padstack: c.and_then(|c| c.via_padstack), ..FanoutOptions::default() };
         router_bga::fanout(board, std::slice::from_ref(a), &opts);
@@ -218,8 +236,14 @@ type Prepared = (Board, router_core::units::Coord, Option<Vec<String>>, Option<V
 fn prepare(source: &Source) -> anyhow::Result<Prepared> {
     use anyhow::Context;
     Ok(match source {
-        Source::Synthetic { nets, groups } => {
-            let mut fx = fixtures::bga_ddr_fixture(&BgaFixtureSpec::default());
+        Source::Synthetic { pitch_um, nets, groups } => {
+            let spec = match pitch_um {
+                Some(p) => BgaFixtureSpec { pitch: p * UM, ball_diameter: p * UM / 2, ..BgaFixtureSpec::default() },
+                None => BgaFixtureSpec::default(),
+            };
+            let mut fx = fixtures::bga_ddr_fixture(&spec);
+            // A fine-pitch design is an HDI board: vias in pads are allowed.
+            fx.board.rules.allow_via_in_pad |= pitch_um.is_some();
             fanout_board(&mut fx.board, &Default::default());
             (fx.board, 100, nets.clone(), groups.clone())
         }
@@ -254,9 +278,12 @@ fn measure(
 ) -> Metrics {
     let net_ids = nets.map(|ns| ns.iter().filter_map(|n| board.net_by_name(n)).collect::<Vec<_>>());
     let t = Instant::now();
+    let default = router_engine::RouteOptions::default();
+    let (pitch, grid_origin) =
+        router_bga::board_lattice(board, default.pitch, snap).unwrap_or((default.pitch, default.grid_origin));
     let rep = router_engine::route_board(
         board,
-        &router_engine::RouteOptions { nets: net_ids.clone(), snap, ..router_engine::RouteOptions::default() },
+        &router_engine::RouteOptions { nets: net_ids.clone(), snap, pitch, grid_origin, ..default },
     );
     let route_s = t.elapsed().as_secs_f64();
     router_engine::optimize(board, None, snap);
@@ -468,7 +495,19 @@ mod tests {
     fn cases_cover_the_fixtures() {
         let cases = default_cases(&repo_fixtures(), &[PathBuf::from("x/board.kicad_pcb")]);
         let names: Vec<&str> = cases.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, ["synthetic-bga", "synthetic-byte-lane", "dsn-fixture", "kicad-mini", "board"]);
+        assert_eq!(
+            names,
+            [
+                "synthetic-bga",
+                "synthetic-byte-lane",
+                "synthetic-byte-lane-0.65mm",
+                "synthetic-byte-lane-0.5mm",
+                "synthetic-byte-lane-0.4mm",
+                "dsn-fixture",
+                "kicad-mini",
+                "board"
+            ]
+        );
     }
 
     #[test]

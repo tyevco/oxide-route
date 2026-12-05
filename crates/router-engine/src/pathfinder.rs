@@ -13,7 +13,7 @@
 //! 4. The routes are committed to the board as `Unfixed` tracks and vias; GND stitching vias
 //!    and diff-pair phase bumps are added afterwards.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use router_core::connectivity::items_by_net;
@@ -32,6 +32,9 @@ use crate::soft::{SoftIndex, SoftItem};
 pub struct RouteOptions {
     /// Lattice pitch.
     pub pitch: Coord,
+    /// A lattice node: the lattice is aligned to it (see `router_bga::routing_lattice`,
+    /// which aligns it to the finest BGA's ball grid). Default: the origin.
+    pub grid_origin: Point,
     /// Maximum negotiation passes.
     pub max_iterations: usize,
     /// Cost of a via, as an equivalent length (mm).
@@ -74,6 +77,7 @@ impl Default for RouteOptions {
     fn default() -> Self {
         RouteOptions {
             pitch: 200 * UM,
+            grid_origin: Point::ORIGIN,
             max_iterations: 30,
             via_cost_mm: 0.8,
             stitch_penalty_mm: 2.0,
@@ -204,11 +208,14 @@ impl JobRoute {
 }
 
 pub(crate) fn tune(opts: &RouteOptions) -> Tune {
+    let ratio = RouteOptions::default().pitch as f64 / opts.pitch.max(1) as f64;
+    let lattice_scale = (ratio * ratio).round().max(1.0) as usize;
     Tune {
         via_cost: opts.via_cost_mm * MM as f64,
         stitch_penalty: opts.stitch_penalty_mm * MM as f64,
         weight: opts.heuristic_weight,
-        budget: opts.budget,
+        budget: opts.budget.saturating_mul(lattice_scale),
+        lattice_scale,
         landing_radius: 2,
         snap: opts.snap.max(1),
         pf_scale: 1.0,
@@ -514,6 +521,47 @@ impl Negotiation<'_> {
     }
 }
 
+/// Adds every route to the board as `Unfixed` copper. Returns (tracks, vias) added.
+fn commit(board: &mut Board, routes: &[Option<JobRoute>]) -> (usize, usize) {
+    let (mut tracks, mut vias) = (0, 0);
+    for r in routes.iter().flatten() {
+        for (net, p) in r.paths() {
+            for s in &p.segs {
+                tracks += usize::from(board.add_track(net, s.layer, s.a, s.b, s.width, FixedState::Unfixed).is_ok());
+            }
+            for v in &p.vias {
+                vias += usize::from(board.add_via(net, v.at, v.padstack, None, FixedState::Unfixed).is_ok());
+            }
+        }
+    }
+    (tracks, vias)
+}
+
+/// Drops connections from the soft index until no two conflict: each time the one with
+/// the most conflicting items (single-ended before pairs, later jobs, which are longer,
+/// before earlier ones on ties). Returns the dropped jobs.
+fn shed_conflicts(board: &Board, soft: &mut SoftIndex, jobs: &[Job]) -> Vec<usize> {
+    let mut dropped = Vec::new();
+    loop {
+        let (conns, items) = soft.conflict_set(board);
+        if conns.is_empty() {
+            return dropped;
+        }
+        let mut count: BTreeMap<usize, usize> = BTreeMap::new();
+        for id in items {
+            if let Some(it) = soft.item(id) {
+                *count.entry(it.conn).or_default() += 1;
+            }
+        }
+        let Some((&k, _)) = count.iter().max_by_key(|&(&k, &n)| (n, !matches!(jobs.get(k), Some(Job::Pair(_))), k))
+        else {
+            return dropped;
+        };
+        soft.remove_conn(k);
+        dropped.push(k);
+    }
+}
+
 /// Routes the board: negotiated congestion over all connections (or `opts.nets`), coupled
 /// differential pairs, then stitching vias and phase matching.
 pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
@@ -562,7 +610,7 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     let mut neg = Negotiation {
         board,
         jobs: &jobs,
-        grid: Grid::new(board.outline().bbox(), opts.pitch),
+        grid: Grid::aligned(board.outline().bbox(), opts.pitch, opts.grid_origin),
         soft: SoftIndex::new(board.stackup().len(), board.rules.max_clearance()),
         cong: Congestion { history: Default::default(), pf: opts.present_factor },
         tune: tune(opts),
@@ -617,30 +665,27 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         }
     }
 
-    let Negotiation { routes, errors, grid, .. } = neg;
+    let Negotiation { mut routes, mut errors, grid, mut soft, .. } = neg;
 
-    // Commit.
-    for (k, r) in routes.iter().enumerate() {
-        let Some(r) = r else { continue };
-        for (net, p) in r.paths() {
-            for s in &p.segs {
-                if board.add_track(net, s.layer, s.a, s.b, s.width, FixedState::Unfixed).is_ok() {
-                    report.tracks += 1;
-                }
-            }
-            for v in &p.vias {
-                if board.add_via(net, v.at, v.padstack, None, FixedState::Unfixed).is_ok() {
-                    report.vias += 1;
-                }
-            }
-        }
-        let _ = k;
-    }
-
-    // Residual conflicts after the last pass: shove before giving up.
-    if !report.converged {
+    // Commit. Residual conflicts after the last pass are shoved apart; whatever the shove
+    // cannot fix is never committed: the board is restored and the most conflicted
+    // connections are dropped (reported unrouted) until the rest is conflict-free, so the
+    // router never leaves shorts or clearance violations (an open net can be finished by
+    // hand, a short makes the board unusable).
+    let before = (!report.converged).then(|| board.clone());
+    (report.tracks, report.vias) = commit(board, &routes);
+    if let Some(before) = before {
         let (fixed, left) = crate::shove::shove_repair(board, opts.snap.max(1));
         report.shoves = fixed;
+        if left > 0 {
+            *board = before;
+            report.shoves = 0;
+            for k in shed_conflicts(board, &mut soft, &jobs) {
+                routes[k] = None;
+                errors[k] = Some("dropped: still in conflict when negotiation stopped".into());
+            }
+            (report.tracks, report.vias) = commit(board, &routes);
+        }
         report.converged = left == 0 && errors.iter().all(Option::is_none);
     }
 

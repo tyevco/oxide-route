@@ -56,7 +56,7 @@ enum Command {
     },
     /// Load a Specctra `.dsn` (plus an optional `constraints.toml`), run DRC, render SVG
     /// and optionally write the routing as a `.ses` session.
-    Load(LoadArgs),
+    Load(Box<LoadArgs>),
     /// Route the benchmark boards (repository fixtures plus external KiCad boards) and print
     /// per-board quality metrics, optionally against a saved baseline.
     Bench(BenchArgs),
@@ -65,7 +65,7 @@ enum Command {
 #[derive(Args, Debug)]
 struct BenchArgs {
     /// Extra KiCad boards: files or directories searched recursively for `.kicad_pcb`.
-    /// `$OXIDE_KICAD_BOARDS` (paths separated by `:`) is added to these.
+    /// `$OXIDE_KICAD_BOARDS` (a path list: `:`-separated, `;` on Windows) is added to these.
     #[arg(long, value_delimiter = ',')]
     boards: Vec<PathBuf>,
     /// Repository fixture directory (default: `tests/fixtures` of the source tree).
@@ -130,7 +130,7 @@ struct LoadArgs {
 #[derive(Subcommand, Debug)]
 enum FixtureKind {
     /// 16×16 0.8 mm BGA (depopulated centre) + DDR4 DRAM + I/O headers, 6 layers.
-    Bga(BgaArgs),
+    Bga(Box<BgaArgs>),
     /// Small board exercising every shape/via/keepout kind plus one deliberate DRC error.
     Primitives(RenderArgs),
 }
@@ -146,9 +146,9 @@ struct BgaArgs {
     /// Ball pitch in mm.
     #[arg(long, default_value_t = 0.8)]
     pitch_mm: f64,
-    /// Ball land diameter in mm.
-    #[arg(long, default_value_t = 0.4)]
-    ball_mm: f64,
+    /// Ball land diameter in mm (default: half the pitch, 0.4 mm at 0.8 mm pitch).
+    #[arg(long)]
+    ball_mm: Option<f64>,
     /// Side of the depopulated centre square, in balls (0 = full array).
     #[arg(long, default_value_t = 4)]
     center_depop: usize,
@@ -181,9 +181,10 @@ struct RouteArgs {
     /// Maximum negotiation passes.
     #[arg(long, default_value_t = 30)]
     max_iterations: usize,
-    /// Routing lattice pitch in mm.
-    #[arg(long, default_value_t = 0.2)]
-    grid_mm: f64,
+    /// Routing lattice pitch in mm (default: 0.2, or the largest pitch up to 0.2 that divides
+    /// the finest BGA's half pitch, aligned to its ball grid).
+    #[arg(long)]
+    grid_mm: Option<f64>,
     /// Do not detour match-group members that are short of their group's target delay
     /// (by default they are re-routed through bumps that land just under it).
     #[arg(long)]
@@ -217,7 +218,8 @@ struct FanoutArgs {
     /// Rings (from the perimeter) escaped on the surface layer without vias.
     #[arg(long, default_value_t = 2)]
     surface_rings: usize,
-    /// Fanout style (default: from constraints.toml, else dog-bone).
+    /// Fanout style (default: from constraints.toml, else auto: dog-bones where a via fits
+    /// between the balls, else via-in-pad when vias in pads are allowed).
     #[arg(long, value_enum)]
     fanout_style: Option<StyleArg>,
     /// Permit vias inside SMD pads (needed for `--fanout-style via-in-pad` unless the
@@ -228,6 +230,7 @@ struct FanoutArgs {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 enum StyleArg {
+    Auto,
     Dogbone,
     ViaInPad,
 }
@@ -467,7 +470,8 @@ fn run_fanout(
         let c = cfg.get(&a.refdes).or(default);
         let style = match (args.fanout_style, c.map(|c| c.fanout_style)) {
             (Some(StyleArg::ViaInPad), _) | (None, Some(SidecarStyle::VippoMicrovia)) => FanoutStyle::ViaInPad,
-            _ => FanoutStyle::DogBone,
+            (Some(StyleArg::Dogbone), _) | (None, Some(SidecarStyle::Dogbone)) => FanoutStyle::DogBone,
+            _ => FanoutStyle::Auto,
         };
         let opts = FanoutOptions {
             surface_rings: args.surface_rings,
@@ -551,13 +555,28 @@ fn run_route(board: &mut Board, args: &RouteArgs, snap: router_core::units::Coor
     if let Some(prefix) = &args.route_prefix {
         nets.extend(board.nets().filter(|(_, n)| n.name.starts_with(prefix.as_str())).map(|(id, _)| id));
     }
-    if args.grid_mm <= 0.0 {
-        bail!("--grid-mm must be positive");
-    }
+    let (pitch, grid_origin) = match args.grid_mm {
+        Some(g) if g <= 0.0 => bail!("--grid-mm must be positive"),
+        Some(g) => (mm(g), Point::ORIGIN),
+        None => {
+            let default = router_engine::RouteOptions::default().pitch;
+            let lattice = router_bga::board_lattice(board, default, snap);
+            if let Some((p, o)) = lattice {
+                info!(
+                    phase = "route",
+                    pitch_mm = p as f64 / MM as f64,
+                    origin = %format!("({:.4}, {:.4}) mm", o.x as f64 / MM as f64, o.y as f64 / MM as f64),
+                    "routing lattice aligned to the finest BGA"
+                );
+            }
+            lattice.unwrap_or((default, Point::ORIGIN))
+        }
+    };
     let opts = router_engine::RouteOptions {
         nets: (!nets.is_empty()).then_some(nets),
         max_iterations: args.max_iterations,
-        pitch: mm(args.grid_mm),
+        pitch,
+        grid_origin,
         snap,
         delay_detours: !args.no_detours,
         ..router_engine::RouteOptions::default()
@@ -887,7 +906,7 @@ fn run(cli: &Cli) -> Result<RunSummary> {
                     rows: a.rows,
                     cols: a.cols,
                     pitch: mm(a.pitch_mm),
-                    ball_diameter: mm(a.ball_mm),
+                    ball_diameter: mm(a.ball_mm.unwrap_or(a.pitch_mm / 2.0)),
                     center_depop: a.center_depop,
                     depopulate_corners: !a.keep_corners,
                 };
@@ -935,7 +954,7 @@ fn bench(cli: &Cli, a: &BenchArgs) -> Result<bool> {
     use router_cli::bench::{Metrics, default_cases, find_boards, regressions, repo_fixtures, run_case, table};
     let mut paths = a.boards.clone();
     if let Ok(env) = std::env::var("OXIDE_KICAD_BOARDS") {
-        paths.extend(env.split(':').filter(|s| !s.is_empty()).map(PathBuf::from));
+        paths.extend(std::env::split_paths(&env).filter(|p| !p.as_os_str().is_empty()));
     }
     let fixtures = a.fixtures.clone().unwrap_or_else(repo_fixtures);
     let mut cases = default_cases(&fixtures, &find_boards(&paths));

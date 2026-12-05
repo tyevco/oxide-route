@@ -97,7 +97,8 @@ cargo run -p router-cli --release -- fixture bga --fanout --route --optimize --t
 cargo test --release -p router-engine --test fixture -- --ignored
 # Per-board quality table against the committed baseline (fixtures, plus real KiCad boards
 # when OXIDE_KICAD_BOARDS lists them); run it before and after routing changes, and refresh
-# the baseline (--save bench/baseline.json) when a change is accepted:
+# the baseline (--save bench/baseline.json) when a change is accepted (OXIDE_KICAD_BOARDS is a
+# path list: `:`-separated, `;` on Windows; record baselines on Linux, where CI runs):
 OXIDE_KICAD_BOARDS=/path/to/boards cargo run -p router-cli --release -- bench \
     --baseline bench/baseline.json [--fail-on-regression] [--only kvm] [--jobs 4]
 # KiCad boards: load, route from scratch, write a routed .kicad_pcb:
@@ -133,6 +134,15 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   reported `Terminal`s. Escape bends never exceed 45° (interior angle ≥ 135°). Both balls
   of a differential pair in one array escape to one side, on one layer, the same way
   (vias if either is past the surface rings), ending within one pitch of each other.
+- Fanout style defaults to `Auto` (`fanout::room`): dog-bones only where a via and an
+  escape channel fit between balls, else via-in-pad when the rules allow it; no channel
+  between balls means only ring 0 escapes on the surface. Explicit styles still win.
+- The routing lattice is aligned to the finest BGA (`router_bga::routing_lattice`, ≤ 0.2 mm,
+  on the design's resolution) unless `--grid-mm` is given; grid code must go through
+  `Grid::pt` / `nearest` / `snap` (nodes are `origin + k·pitch`, not multiples of the pitch),
+  and node budgets are scaled by `Tune::lattice_scale`.
+- The router never commits conflicting copper: when negotiation does not converge,
+  conflicts the shove cannot fix are dropped (reported unrouted), so router DRC stays 0.
 - Vias spanning one dielectric (not through) are microvias and use the microvia fab limits.
 - The two nets of a differential pair only need the pair's `diff_pair_gap` between them
   (`Board::required_clearance`); every other pair of nets needs the class clearance.

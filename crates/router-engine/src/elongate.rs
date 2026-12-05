@@ -281,7 +281,7 @@ fn plan(neg: &Negotiation<'_>, k: usize, sf: &Shortfall) -> Option<Plan> {
     let pitch = neg.grid.pitch;
     let (Job::Single(conn), Some(JobRoute::Single(_, cur))) = (&neg.jobs[k], &neg.routes[k]) else { return None };
     let (e1, e2) = free_ends(cur, &neg.zone)?;
-    let (e1, e2) = (snap_to(e1, pitch), snap_to(e2, pitch));
+    let (e1, e2) = (neg.grid.snap(e1), neg.grid.snap(e2));
     let v = e2 - e1;
     if v.length() < (4 * pitch) as f64 {
         return None;
@@ -331,11 +331,6 @@ fn plan(neg: &Negotiation<'_>, k: usize, sf: &Shortfall) -> Option<Plan> {
     })
 }
 
-fn snap_to(p: Point, pitch: Coord) -> Point {
-    let r = |v: Coord| ((v as f64 / pitch as f64).round() as Coord) * pitch;
-    Point::new(r(p.x), r(p.y))
-}
-
 /// Waypoints of a bump shape, if they are inside the board and outside the zone.
 fn waypoints(neg: &Negotiation<'_>, plan: &Plan, s: &BumpShape) -> Option<Vec<Point>> {
     let pitch = neg.grid.pitch;
@@ -355,7 +350,7 @@ fn waypoints(neg: &Negotiation<'_>, plan: &Plan, s: &BumpShape) -> Option<Vec<Po
         let (ux, uy) = (plan.v.x as f64 / d, plan.v.y as f64 / d);
         let (x, y) = (a * phi.cos(), b * phi.sin());
         let c = plan.e1 + Point::new(plan.v.x / 2, plan.v.y / 2);
-        let p = snap_to(c + Point::new((x * ux - y * uy).round() as Coord, (x * uy + y * ux).round() as Coord), pitch);
+        let p = neg.grid.snap(c + Point::new((x * ux - y * uy).round() as Coord, (x * uy + y * ux).round() as Coord));
         return (inner.contains(p) && !neg.zone.iter().any(|z| z.contains(p))).then(|| vec![p]);
     }
     let inset = s.inset_mm * MM as f64 / plan.v.length();
@@ -374,7 +369,7 @@ fn waypoints(neg: &Negotiation<'_>, plan: &Plan, s: &BumpShape) -> Option<Vec<Po
     let mut wps = Vec::new();
     for b in 0..s.bumps {
         let (t0, t1) = (2.0 * b as f64 / parts, (2 * b + 1) as f64 / parts);
-        wps.extend([at(t0), at(t0) + off, at(t1) + off, at(t1)].map(|p| snap_to(p, pitch)));
+        wps.extend([at(t0), at(t0) + off, at(t1) + off, at(t1)].map(|p| neg.grid.snap(p)));
     }
     wps.iter().all(|p| inner.contains(*p) && !neg.zone.iter().any(|z| z.contains(*p))).then_some(wps)
 }

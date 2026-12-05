@@ -140,9 +140,17 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
    (price it at the ends, or assign layers to a bus up front); a coarse global pass
    (channel assignment on the guide grid, like the BGA MCMF escape) whose corridors bound
    the detailed A*; job-level parallelism with `rayon` on board snapshots.
-3. **Fixed 0.2 mm lattice.** Off-lattice pins are reached with doglegs. That works down to
-   0.4 mm-pitch QFNs on these boards, but very fine pitch (0.35 mm BGAs, 0.3 mm WLCSP) will
-   need pad-aligned or adaptive grids, and eventually gridless detail routing near pins.
+3. **One uniform lattice.** The lattice is now aligned to the finest BGA (its pitch divides
+   the array's half pitch, ≤ 0.2 mm; see `docs/algorithms.md` §A), which routes the
+   synthetic board at 0.8, 0.65, 0.5 and 0.4 mm pitch DRC-clean (184–185 of 185
+   connections). It is still one lattice for the whole board, so a fine lattice costs
+   search time everywhere: the 0.5 mm board takes 2 minutes, against 16 s at 0.8 mm. At
+   fine pitch the byte lane's DQS0 pair does not couple (0.65 mm) or phase-match (10 ps at
+   0.5 mm), and length matching leaves 26–37 ps of spread. *Plan:* a finer lattice
+   only around fine-pitch parts (or gridless detail routing near pins), and a cheaper
+   delay stage. Pins off the lattice (QFNs, parts not on the aligned grid) are reached with
+   doglegs, which works down to 0.4 mm-pitch QFNs on the KiCad boards; 0.35 mm BGAs and
+   0.3 mm WLCSP are untested.
 4. **Polygons have no holes.** `Shape` cores are simple polygons. Rule areas with holes are
    approximated: a ring hugging the board edge becomes an edge clearance, other holed rule
    areas are skipped with a warning, and zone holes are ignored (connectivity is
@@ -164,6 +172,11 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
 
 ## Closed
 
+* Fanout style picked by hand, failing silently at fine pitch → automatic style per array
+  (dog-bones where a via and an escape channel fit, via-in-pad below), blocked surface
+  escapes falling back to microvias, and diagnostics naming what is missing.
+* Unconverged routing committed overlapping copper (shorts) → conflicts the shove cannot
+  fix are dropped and reported unrouted; the router never leaves DRC violations.
 * Whole-layer planes only, plane nets never routed → zones as first-class copper areas.
 * DSN-only input → native KiCad 8/9/10 reader and routed-board writer.
 * Pads joined inside a part reported as unconnected → `Board::link_pads`.

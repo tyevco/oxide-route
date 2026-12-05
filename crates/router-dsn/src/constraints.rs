@@ -119,8 +119,11 @@ pub struct StackupLayer {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FanoutStyle {
-    /// Dog-bone: short trace from the ball to an offset via.
+    /// Chosen per array from the geometry and rules: dog-bones where a via fits between
+    /// the balls, else via-in-pad microvias when the rules allow vias in pads.
     #[default]
+    Auto,
+    /// Dog-bone: short trace from the ball to an offset via.
     Dogbone,
     /// Via-in-pad, plated over, with span-limited microvias.
     VippoMicrovia,
