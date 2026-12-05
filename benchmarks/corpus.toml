@@ -1,0 +1,482 @@
+# Benchmark corpus manifest: which open-source KiCad boards the external harness routes.
+#
+# status   resolved    the requested board, identified and checked (KiCad format, licence)
+#          stand-in    the request named a kind of board, not one design; this one fits the
+#                      description and was chosen for the harness (replace it freely)
+#          unresolved  could not be identified or has no public KiCad sources; not fetched
+#          excluded    identified, but it does not qualify (not a KiCad design); not fetched
+#
+# Git sources are pinned by full commit hash; archives by SHA-256. Each downloaded file's
+# SHA-256 is recorded in corpus.lock.json (`fetch_corpus.py --update-lock` after edits).
+# `files` are relative to `base` inside the repository or archive. Nothing fetched is ever
+# committed: corpus/ is git-ignored. `redistributable` records whether the licence would
+# allow shipping the files; the harness never does.
+
+schema_version = 1
+
+# ------------------------------------------------------------------------------------------
+# Tier 1: fine-pitch BGA, DDR3, high-speed pairs
+# ------------------------------------------------------------------------------------------
+
+[[board]]
+id = "olimex-a64-olinuxino"
+tier = 1
+status = "resolved"
+title = "OLIMEX A64-OLinuXino rev. H (Allwinner A64, DDR3L, HDMI, MIPI-DSI)"
+requested = "6-layer Allwinner A64 board (DDR3, HDMI/MIPI)"
+source = "https://github.com/OLIMEX/OLINUXINO"
+commit = "85eee9c17ee13af65617d73bdd94de7ec49cfb42"
+base = "HARDWARE/A64-OLinuXino/1. Latest hardware revision/A64-OLinuXino hardware revision H"
+pcb = "A64-OlinuXino_Rev_H.kicad_pcb"
+files = ["A64-OlinuXino_Rev_H.kicad_pcb", "A64-OlinuXino_Rev_H.pro"]
+licence = "CC-BY-SA-3.0-US"
+redistributable = true
+layers = 6
+router_args = ["--fanout"]
+notes = """Identified from the description: OLIMEX's A64 single-board computer is the open \
+KiCad A64 design with DDR3L, HDMI and MIPI-DSI on six layers. Hardware licence as stated in \
+the repository README (CC-BY-SA 3.0 US). Legacy KiCad file format with a .pro project."""
+
+[[board]]
+id = "olimex-t2-olinuxino-lime2"
+tier = 1
+status = "excluded"
+title = "OLIMEX T2/A20-OLinuXino-LIME2 (Allwinner T2/A20, 0.8 mm BGA, DDR3)"
+requested = "OLIMEX T2-OLinuXino-LIME2 (0.8 mm BGA, DDR3)"
+source = "https://github.com/OLIMEX/OLINUXINO"
+commit = "85eee9c17ee13af65617d73bdd94de7ec49cfb42"
+base = "HARDWARE/A20-OLinuXino-LIME2"
+licence = "CC-BY-SA-3.0-US"
+reason = """Not a KiCad design: every hardware revision (B to N) is published as an Eagle \
+binary .brd (pre-XML format, which KiCad cannot import either). The T2 board is the \
+industrial-grade build of the same A20-OLinuXino-LIME2 layout."""
+candidates = [
+  "https://github.com/OLIMEX/OLINUXINO/tree/master/HARDWARE/STMP157-OLinuXino-LIME2 (KiCad, STM32MP157 BGA + DDR3, same form factor; a different design)",
+]
+
+[[board]]
+id = "zynqpcb-dftboard"
+tier = 1
+status = "resolved"
+title = "zynqPCB \"DFTBoard\" (Xilinx Zynq-7000, DDR3, HDMI, USB; ships DFTBoard.dsn)"
+requested = "8-layer Xilinx Zynq SoC board (DDR3, HDMI, USB) that ships a reference .dsn"
+source = "https://github.com/juliancoy/zynqPCB"
+commit = "5cb7c703f831d22c567289728a168692498f59f9"
+pcb = "DFTBoard.kicad_pcb"
+dsn = "DFTBoard.dsn"
+files = ["DFTBoard.kicad_pcb", "DFTBoard.pro", "DFTBoard.dsn", "LICENSE"]
+licence = "MIT"
+redistributable = true
+layers = 8
+router_args = ["--fanout"]
+notes = """The repository describes itself as an 8-layer KiCad Zynq board with HDMI and DDR3 \
+and carries a Specctra DFTBoard.dsn beside the board. The shipped .dsn is kept as a \
+reference; the harness routes the DSN that KiCad exports from the stripped board."""
+
+[[board]]
+id = "cparti-artix7"
+tier = 1
+status = "resolved"
+title = "CPArti FPGA development board (Artix-7, SRAM, DAC, USB-C)"
+requested = "4-layer Artix-7 FPGA board (bidirectional buses, SRAM, USB-C)"
+source = "https://github.com/AAWO/CPArti-FPGA-Development-Board"
+commit = "67110ed708920872165c690dfe4bbd9827f5bd88"
+pcb = "CPArti FPGA dev board.kicad_pcb"
+files = ["CPArti FPGA dev board.kicad_pcb", "CPArti FPGA dev board.kicad_pro"]
+licence = "none stated"
+licence_ok = false
+redistributable = false
+layers = 4
+router_args = ["--fanout"]
+notes = """Matches the description word for word (4-layer Artix-7, bidirectional and \
+unidirectional high-speed signals, SRAM, USB-C). The repository has no licence file and \
+the README states none, so permission to download it for testing could not be confirmed; \
+it is fetched only with `fetch_corpus.py --allow-unlicensed`."""
+
+[[board]]
+id = "gameslab"
+tier = 1
+status = "unresolved"
+title = "Gameslab (Zynq XC7Z035 + DDR3 handheld) by Craig J. Bishop"
+requested = "Craig J. Bishop's Gameslab (Zynq XC7Z035 + DDR3)"
+reason = """No public KiCad PCB sources found. The author's GitHub account has the gateware, \
+firmware and software (gameslab-hw is a Vivado project, gameslab-smc, gameslab-sw, \
+gameslab-u-boot, gslinux, slabboy), and the project write-up \
+(craigjb.com/2019/11/26/gameslab-overview/) shows schematic images only. Supply the \
+repository URL if the board files are published somewhere else."""
+candidates = ["https://github.com/craigjb/gameslab-hw (FPGA design, no .kicad_pcb)"]
+
+# ------------------------------------------------------------------------------------------
+# Tier 2: 2-4 layers, mixed-signal, QFP, USB
+# ------------------------------------------------------------------------------------------
+
+[[board]]
+id = "olimex-ice40hx1k-evb"
+tier = 2
+status = "stand-in"
+title = "OLIMEX iCE40HX1K-EVB rev. B (iCE40HX1K VQ100 QFP, 256Kx16 SRAM bus, 34-pin bus header)"
+requested = "an FPGA QFP fanout/bus board"
+source = "https://github.com/OLIMEX/iCE40HX1K-EVB"
+commit = "91f3b5aff50258ddb40c021a21d4fd871633fc80"
+pcb = "iCE40HX1K-EVB_Rev_B.kicad_pcb"
+files = ["iCE40HX1K-EVB_Rev_B.kicad_pcb", "iCE40HX1K-EVB_Rev_B.pro", "LICENSE"]
+licence = "Apache-2.0"
+redistributable = true
+layers = 4
+notes = """The request did not name a design. This one is a QFP FPGA whose pins fan out to \
+a parallel SRAM and a bus connector (four copper layers; the inner two are named GND and \
+PWR). KiCad 4 file format with a legacy .pro project."""
+
+[[board]]
+id = "stm32l475-protoboard"
+tier = 2
+status = "stand-in"
+title = "STM32L475 protoboard (LQFP STM32L475, USB, microSD, SPI Ethernet header, ADC filters)"
+requested = "a 4-layer STM32 board with impedance-controlled USB pairs and an analog/digital split"
+source = "https://github.com/llatva/STM32L475-protoboard"
+commit = "31a6cca3b885d1d4e4240d1310cd68b53b7eb256"
+pcb = "STM32L475-protoboard.kicad_pcb"
+files = ["STM32L475-protoboard.kicad_pcb", "STM32L475-protoboard.kicad_pro", "LICENSE"]
+licence = "CC-BY-NC-4.0"
+redistributable = false
+layers = 4
+notes = """The request did not name a design. This is a four-layer STM32 board with a USB \
+pair and an analog front end; whether its USB pair is impedance-controlled and its grounds \
+are split as in the board the request had in mind was not verified. Non-commercial licence: \
+fine for local testing, not for redistribution in a commercial product."""
+
+# ------------------------------------------------------------------------------------------
+# Tier 3: standard autorouter suites
+# ------------------------------------------------------------------------------------------
+
+# The Freerouting "DAC 2000" set. The archive is the attachment of that name in Freerouting
+# discussion #508 (https://github.com/freerouting/freerouting/issues/508); despite the file
+# name the boards are the DAC 2020 PCB layout benchmarks
+# (https://github.com/DAC-2020-Submission-1703/PCB-Benchmarks, published "for automated
+# layout" with no licence file). There is no bm03 in the archive. The same boards are in the
+# Freerouting repository under fixtures/Issue508-DAC2020/.
+[[archive]]
+id = "freerouting-dac2020"
+url = "https://github.com/user-attachments/files/24556508/FRv1.9.0_vs_v2.1.0--DAC2000_benchmarks.zip"
+sha256 = "d01f55e6c935ad5c80397630534fdda76673d08e61590e98329224761b57fd62"
+licence = "none stated (published as benchmarks)"
+source = "https://github.com/freerouting/freerouting/issues/508"
+
+[[board]]
+id = "dac2020-bm01"
+tier = 3
+status = "resolved"
+title = "DAC 2020 PCB benchmark 1"
+requested = "Freerouting DAC 2000 benchmark set (FRv1.9.0_vs_v2.1.0--DAC2000_benchmarks.zip)"
+archive = "freerouting-dac2020"
+base = "FRv1.9.0_vs_v2.1.0--DAC2000_benchmarks/DAC2020_bm01"
+pcb = "bm1.routed.kicad_pcb"
+dsn = "DAC2020_bm01.unrouted.dsn"
+files = ["bm1.routed.kicad_pcb", "bm1.unrouted.kicad_pcb", "DAC2020_bm01.unrouted.dsn"]
+licence = "none stated (published as benchmarks)"
+layers = 2
+
+[[board]]
+id = "dac2020-bm02"
+tier = 3
+status = "resolved"
+title = "DAC 2020 PCB benchmark 2"
+requested = "Freerouting DAC 2000 benchmark set (FRv1.9.0_vs_v2.1.0--DAC2000_benchmarks.zip)"
+archive = "freerouting-dac2020"
+base = "FRv1.9.0_vs_v2.1.0--DAC2000_benchmarks/DAC2020_bm02"
+pcb = "bm2.routed.kicad_pcb"
+dsn = "DAC2020_bm02.unrouted.dsn"
+files = ["bm2.routed.kicad_pcb", "bm2.unrouted.kicad_pcb", "DAC2020_bm02.unrouted.dsn"]
+licence = "none stated (published as benchmarks)"
+layers = 2
+
+[[board]]
+id = "dac2020-bm04"
+tier = 3
+status = "resolved"
+title = "DAC 2020 PCB benchmark 4"
+requested = "Freerouting DAC 2000 benchmark set (FRv1.9.0_vs_v2.1.0--DAC2000_benchmarks.zip)"
+archive = "freerouting-dac2020"
+base = "FRv1.9.0_vs_v2.1.0--DAC2000_benchmarks/DAC2020_bm04"
+pcb = "bm4.routed.kicad_pcb"
+dsn = "DAC2020_bm04.unrouted.dsn"
+files = ["bm4.routed.kicad_pcb", "bm4.unrouted.kicad_pcb", "DAC2020_bm04.unrouted.dsn"]
+licence = "none stated (published as benchmarks)"
+layers = 16
+
+[[board]]
+id = "dac2020-bm05"
+tier = 3
+status = "resolved"
+title = "DAC 2020 PCB benchmark 5"
+requested = "Freerouting DAC 2000 benchmark set (FRv1.9.0_vs_v2.1.0--DAC2000_benchmarks.zip)"
+archive = "freerouting-dac2020"
+base = "FRv1.9.0_vs_v2.1.0--DAC2000_benchmarks/DAC2020_bm05"
+pcb = "bm5.routed.kicad_pcb"
+dsn = "DAC2020_bm05.unrouted.dsn"
+files = ["bm5.routed.kicad_pcb", "bm5.unrouted.kicad_pcb", "DAC2020_bm05.unrouted.dsn"]
+licence = "none stated (published as benchmarks)"
+layers = 2
+
+[[board]]
+id = "dac2020-bm06"
+tier = 3
+status = "resolved"
+title = "DAC 2020 PCB benchmark 6"
+requested = "Freerouting DAC 2000 benchmark set (FRv1.9.0_vs_v2.1.0--DAC2000_benchmarks.zip)"
+archive = "freerouting-dac2020"
+base = "FRv1.9.0_vs_v2.1.0--DAC2000_benchmarks/DAC2020_bm06"
+pcb = "bm6.routed.kicad_pcb"
+dsn = "DAC2020_bm06.unrouted.dsn"
+files = ["bm6.routed.kicad_pcb", "bm6.unrouted.kicad_pcb", "DAC2020_bm06.unrouted.dsn"]
+licence = "none stated (published as benchmarks)"
+layers = 2
+
+[[board]]
+id = "dac2020-bm07"
+tier = 3
+status = "resolved"
+title = "DAC 2020 PCB benchmark 7"
+requested = "Freerouting DAC 2000 benchmark set (FRv1.9.0_vs_v2.1.0--DAC2000_benchmarks.zip)"
+archive = "freerouting-dac2020"
+base = "FRv1.9.0_vs_v2.1.0--DAC2000_benchmarks/DAC2020_bm07"
+pcb = "bm7.routed.kicad_pcb"
+dsn = "DAC2020_bm07.unrouted.dsn"
+files = ["bm7.routed.kicad_pcb", "bm7.unrouted.kicad_pcb", "DAC2020_bm07.unrouted.dsn"]
+licence = "none stated (published as benchmarks)"
+layers = 2
+
+[[board]]
+id = "dac2020-bm08"
+tier = 3
+status = "resolved"
+title = "DAC 2020 PCB benchmark 8"
+requested = "Freerouting DAC 2000 benchmark set (FRv1.9.0_vs_v2.1.0--DAC2000_benchmarks.zip)"
+archive = "freerouting-dac2020"
+base = "FRv1.9.0_vs_v2.1.0--DAC2000_benchmarks/DAC2020_bm08"
+pcb = "bm8.routed.kicad_pcb"
+dsn = "DAC2020_bm08.unrouted.dsn"
+files = ["bm8.routed.kicad_pcb", "bm8.unrouted.kicad_pcb", "DAC2020_bm08.unrouted.dsn"]
+licence = "none stated (published as benchmarks)"
+layers = 2
+
+[[board]]
+id = "dac2020-bm09"
+tier = 3
+status = "resolved"
+title = "DAC 2020 PCB benchmark 9"
+requested = "Freerouting DAC 2000 benchmark set (FRv1.9.0_vs_v2.1.0--DAC2000_benchmarks.zip)"
+archive = "freerouting-dac2020"
+base = "FRv1.9.0_vs_v2.1.0--DAC2000_benchmarks/DAC2020_bm09"
+pcb = "bm9.routed.kicad_pcb"
+dsn = "DAC2020_bm09.unrouted.dsn"
+files = ["bm9.routed.kicad_pcb", "bm9.unrouted.kicad_pcb", "DAC2020_bm09.unrouted.dsn"]
+licence = "none stated (published as benchmarks)"
+layers = 16
+
+[[board]]
+id = "dac2020-bm10"
+tier = 3
+status = "resolved"
+title = "DAC 2020 PCB benchmark 10"
+requested = "Freerouting DAC 2000 benchmark set (FRv1.9.0_vs_v2.1.0--DAC2000_benchmarks.zip)"
+archive = "freerouting-dac2020"
+base = "FRv1.9.0_vs_v2.1.0--DAC2000_benchmarks/DAC2020_bm10"
+pcb = "bm10.routed.kicad_pcb"
+dsn = "DAC2020_bm10.unrouted.dsn"
+files = ["bm10.routed.kicad_pcb", "bm10.unrouted.kicad_pcb", "DAC2020_bm10.unrouted.dsn"]
+licence = "none stated (published as benchmarks)"
+layers = 4
+
+[[board]]
+id = "dac2020-bm11"
+tier = 3
+status = "resolved"
+title = "DAC 2020 PCB benchmark 11"
+requested = "Freerouting DAC 2000 benchmark set (FRv1.9.0_vs_v2.1.0--DAC2000_benchmarks.zip)"
+archive = "freerouting-dac2020"
+base = "FRv1.9.0_vs_v2.1.0--DAC2000_benchmarks/DAC2020_bm11"
+pcb = "bm11.routed.kicad_pcb"
+dsn = "DAC2020_bm11.unrouted.dsn"
+files = ["bm11.routed.kicad_pcb", "bm11.unrouted.kicad_pcb", "DAC2020_bm11.unrouted.dsn"]
+licence = "none stated (published as benchmarks)"
+layers = 4
+
+# Reference fixtures from the Freerouting repository (GPL-3.0). These are Specctra designs
+# without a KiCad board, so KiCad cannot judge them: the runner routes them in DSN mode and
+# reports oxide-route's own numbers only (status `dsn_only`).
+
+[[board]]
+id = "freerouting-bga-escape-hard"
+tier = 3
+status = "resolved"
+kind = "dsn-only"
+title = "Freerouting fixture: BGA_Escape_Test_HARD_v2"
+requested = "reference fixtures from the Freerouting repository"
+source = "https://github.com/freerouting/freerouting"
+commit = "ed809d24661f2b340ae17234f7ffc349ca7e6227"
+base = "fixtures"
+dsn = "BGA_Escape_Test_HARD_v2.dsn"
+files = ["BGA_Escape_Test_HARD_v2.dsn"]
+licence = "GPL-3.0"
+redistributable = true
+router_args = ["--fanout"]
+
+[[board]]
+id = "freerouting-issue006-lpc18xx"
+tier = 3
+status = "resolved"
+kind = "dsn-only"
+title = "Freerouting fixture: Issue006-LPC18XX_43XX_SCH"
+requested = "reference fixtures from the Freerouting repository"
+source = "https://github.com/freerouting/freerouting"
+commit = "ed809d24661f2b340ae17234f7ffc349ca7e6227"
+base = "fixtures"
+dsn = "Issue006-LPC18XX_43XX_SCH.dsn"
+files = ["Issue006-LPC18XX_43XX_SCH.dsn"]
+licence = "GPL-3.0"
+redistributable = true
+
+[[board]]
+id = "freerouting-issue102-mars64"
+tier = 3
+status = "resolved"
+kind = "dsn-only"
+title = "Freerouting fixture: Issue102-Mars-64-revE-rot00"
+requested = "reference fixtures from the Freerouting repository"
+source = "https://github.com/freerouting/freerouting"
+commit = "ed809d24661f2b340ae17234f7ffc349ca7e6227"
+base = "fixtures"
+dsn = "Issue102-Mars-64-revE-rot00.dsn"
+files = ["Issue102-Mars-64-revE-rot00.dsn"]
+licence = "GPL-3.0"
+redistributable = true
+
+[[board]]
+id = "freerouting-issue1000-imsai"
+tier = 3
+status = "resolved"
+kind = "dsn-only"
+title = "Freerouting fixture: Issue1000-IMSAI_CP-A_Rev-5"
+requested = "reference fixtures from the Freerouting repository"
+source = "https://github.com/freerouting/freerouting"
+commit = "ed809d24661f2b340ae17234f7ffc349ca7e6227"
+base = "fixtures"
+dsn = "Issue1000-IMSAI_CP-A_Rev-5.dsn"
+files = ["Issue1000-IMSAI_CP-A_Rev-5.dsn"]
+licence = "GPL-3.0"
+redistributable = true
+
+# Reference boards from the KiCad source repository (demos/ at the 10.0.8 tag).
+
+[[board]]
+id = "kicad-demo-interf-u"
+tier = 3
+status = "resolved"
+title = "KiCad demo: interf_u"
+requested = "reference fixtures from the KiCad repository"
+source = "https://gitlab.com/kicad/code/kicad"
+commit = "e432beac2668303194ba2040274f9e5efe773fc0"
+ref = "10.0.8"
+base = "demos/interf_u"
+pcb = "interf_u.kicad_pcb"
+files = ["interf_u.kicad_pcb", "interf_u.kicad_pro"]
+licence = "GPL-3.0-or-later"
+layers = 2
+redistributable = true
+
+[[board]]
+id = "kicad-demo-pic-programmer"
+tier = 3
+status = "resolved"
+title = "KiCad demo: pic_programmer"
+requested = "reference fixtures from the KiCad repository"
+source = "https://gitlab.com/kicad/code/kicad"
+commit = "e432beac2668303194ba2040274f9e5efe773fc0"
+ref = "10.0.8"
+base = "demos/pic_programmer"
+pcb = "pic_programmer.kicad_pcb"
+files = ["pic_programmer.kicad_pcb", "pic_programmer.kicad_pro"]
+licence = "GPL-3.0-or-later"
+layers = 2
+redistributable = true
+
+[[board]]
+id = "kicad-demo-complex-hierarchy"
+tier = 3
+status = "resolved"
+title = "KiCad demo: complex_hierarchy"
+requested = "reference fixtures from the KiCad repository"
+source = "https://gitlab.com/kicad/code/kicad"
+commit = "e432beac2668303194ba2040274f9e5efe773fc0"
+ref = "10.0.8"
+base = "demos/complex_hierarchy"
+pcb = "complex_hierarchy.kicad_pcb"
+files = ["complex_hierarchy.kicad_pcb", "complex_hierarchy.kicad_pro"]
+licence = "GPL-3.0-or-later"
+layers = 2
+redistributable = true
+
+[[board]]
+id = "kicad-demo-sonde-xilinx"
+tier = 3
+status = "resolved"
+title = "KiCad demo: sonde xilinx"
+requested = "reference fixtures from the KiCad repository"
+source = "https://gitlab.com/kicad/code/kicad"
+commit = "e432beac2668303194ba2040274f9e5efe773fc0"
+ref = "10.0.8"
+base = "demos/sonde xilinx"
+pcb = "sonde xilinx.kicad_pcb"
+files = ["sonde xilinx.kicad_pcb", "sonde xilinx.kicad_pro"]
+licence = "GPL-3.0-or-later"
+layers = 2
+redistributable = true
+
+[[board]]
+id = "kicad-demo-stickhub"
+tier = 3
+status = "resolved"
+title = "KiCad demo: StickHub (USB hub)"
+requested = "reference fixtures from the KiCad repository"
+source = "https://gitlab.com/kicad/code/kicad"
+commit = "e432beac2668303194ba2040274f9e5efe773fc0"
+ref = "10.0.8"
+base = "demos/stickhub"
+pcb = "StickHub.kicad_pcb"
+files = ["StickHub.kicad_pcb", "StickHub.kicad_pro"]
+licence = "GPL-3.0-or-later"
+layers = 2
+redistributable = true
+
+[[board]]
+id = "kicad-demo-coldfire-xilinx"
+tier = 3
+status = "resolved"
+title = "KiCad demo: kit-dev-coldfire-xilinx_5213 (ColdFire + Xilinx CPLD/FPGA, QFP)"
+requested = "reference fixtures from the KiCad repository"
+source = "https://gitlab.com/kicad/code/kicad"
+commit = "e432beac2668303194ba2040274f9e5efe773fc0"
+ref = "10.0.8"
+base = "demos/kit-dev-coldfire-xilinx_5213"
+pcb = "kit-dev-coldfire-xilinx_5213.kicad_pcb"
+files = ["kit-dev-coldfire-xilinx_5213.kicad_pcb", "kit-dev-coldfire-xilinx_5213.kicad_pro"]
+licence = "GPL-3.0-or-later"
+layers = 4
+redistributable = true
+
+[[board]]
+id = "kicad-demo-video"
+tier = 3
+status = "resolved"
+title = "KiCad demo: video (PCI video card, QFP + PLCC buses)"
+requested = "reference fixtures from the KiCad repository"
+source = "https://gitlab.com/kicad/code/kicad"
+commit = "e432beac2668303194ba2040274f9e5efe773fc0"
+ref = "10.0.8"
+base = "demos/video"
+pcb = "video.kicad_pcb"
+files = ["video.kicad_pcb", "video.kicad_pro"]
+licence = "GPL-3.0-or-later"
+layers = 4
+redistributable = true

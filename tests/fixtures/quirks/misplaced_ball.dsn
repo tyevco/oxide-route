@@ -1,0 +1,55 @@
+; Quirk: a ball whose name disagrees with its grid position (C4 placed where D4 belongs).
+(pcb "misplaced_ball.dsn"
+  (parser
+    (string_quote ")
+    (space_in_quoted_tokens on)
+    (host_cad "KiCad's Pcbnew")
+    (host_version "8.0.0")
+  )
+  (resolution um 10)
+  (unit um)
+  (structure
+    (layer F.Cu (type signal) (property (index 0)))
+    (layer B.Cu (type signal) (property (index 1)))
+    (boundary
+      (rect pcb 0 -20000 30000 0)
+    )
+    (rule
+      (width 120)
+      (clearance 120)
+    )
+  )
+  (placement
+    (component "BGA16_0.8mm"
+      (place U1 15000 -10000 front 0)
+    )
+  )
+  (library
+    (image "BGA16_0.8mm"
+      ; 4 x 4, 0.8 mm pitch. Ball C4 sits at row D's position and D4 is missing,
+      ; mirroring R16-at-row-T in the original fixture.
+      (pin "Pad_BGA_400um" A1 -1200 1200)
+      (pin "Pad_BGA_400um" A2 -400 1200)
+      (pin "Pad_BGA_400um" A3 400 1200)
+      (pin "Pad_BGA_400um" A4 1200 1200)
+      (pin "Pad_BGA_400um" B1 -1200 400)
+      (pin "Pad_BGA_400um" B2 -400 400)
+      (pin "Pad_BGA_400um" B3 400 400)
+      (pin "Pad_BGA_400um" B4 1200 400)
+      (pin "Pad_BGA_400um" C1 -1200 -400)
+      (pin "Pad_BGA_400um" C2 -400 -400)
+      (pin "Pad_BGA_400um" C3 400 -400)
+      (pin "Pad_BGA_400um" C4 1200 -1200)
+      (pin "Pad_BGA_400um" D1 -1200 -1200)
+      (pin "Pad_BGA_400um" D2 -400 -1200)
+      (pin "Pad_BGA_400um" D3 400 -1200)
+    )
+    (padstack "Pad_BGA_400um"
+      (shape (circle F.Cu 400))
+      (attach off)
+    )
+  )
+  (network
+  )
+  (wiring)
+)

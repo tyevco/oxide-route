@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - name: Render fixtures
+        run: |
+          cargo run -p router-cli --release -- fixture bga --out-dir out
+          cargo run -p router-cli --release -- fixture primitives --out-dir out
+          cargo run -p router-cli --release -- load tests/fixtures/bga_ddr_fixture.dsn \
+            --constraints tests/fixtures/constraints.toml \
+            --import-ses tests/fixtures/bga_ddr_fixture_sample.ses \
+            --ses out/bga_ddr_fixture.ses --zoom U1,U2 --out-dir out
+          cargo run -p router-cli --release -- fixture bga --fanout --name bga_fanout --out-dir out
+          cargo run -p router-cli --release -- load tests/fixtures/bga_ddr_fixture.dsn \
+            --constraints tests/fixtures/constraints.toml --fanout --zoom U1 \
+            --name bga_ddr_fixture_fanout --ses out/bga_ddr_fixture_fanout.ses --out-dir out
+          cargo run -p router-cli --release -- fixture bga --fanout --route --name bga_routed --out-dir out
+          cargo run -p router-cli --release -- load tests/fixtures/bga_ddr_fixture.dsn \
+            --constraints tests/fixtures/constraints.toml --fanout --route \
+            --name bga_ddr_fixture_routed --ses out/bga_ddr_fixture_routed.ses --out-dir out
+          LANE0=DDR_DQ0,DDR_DQ1,DDR_DQ2,DDR_DQ3,DDR_DQ4,DDR_DQ5,DDR_DQ6,DDR_DQ7,DDR_DM0,DDR_DQS0_P,DDR_DQS0_N
+          cargo run -p router-cli --release -- fixture bga --fanout --route --optimize --tune \
+            --name bga_tuned --out-dir out
+          cargo run -p router-cli --release -- fixture bga --fanout --route --route-nets $LANE0 \
+            --optimize --tune --tune-groups DDR_BYTE_LANE_0 --highlight $LANE0 \
+            --name bga_lane0_tuned --out-dir out
+          cargo run -p router-cli --release -- load tests/fixtures/bga_ddr_fixture.dsn \
+            --constraints tests/fixtures/constraints.toml --fanout --route --optimize --tune \
+            --name bga_ddr_fixture_tuned --ses out/bga_ddr_fixture_tuned.ses --out-dir out
+      - name: KiCad board round trip
+        run: |
+          cargo run -p router-cli --release -- load tests/fixtures/kicad/mini.kicad_pcb \
+            --strip-routing --route --optimize --kicad-out out/mini_routed.kicad_pcb \
+            --name kicad_mini_routed --out-dir out
+      - name: Whole-board routing benchmark
+        run: cargo test --release -p router-engine --test fixture -- --ignored
+      - name: Benchmark against the baseline (repository fixtures)
+        run: cargo run -p router-cli --release -- bench --baseline bench/baseline.json --fail-on-regression
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fixture-renders
+          path: |
+            out/*.svg
+            out/*.ses
+            out/*.kicad_pcb

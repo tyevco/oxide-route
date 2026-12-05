@@ -1,0 +1,772 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "oxide-route benchmark fixture baseline (benchmarks/fixtures/<id>/baseline.json)",
+  "description": "Written by prepare_fixtures.py: the reference board as KiCad sees it, and what the stripped board needs.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "board",
+    "tools",
+    "fixture",
+    "design",
+    "connections",
+    "reference"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "board": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "kicad",
+            "dsn-only"
+          ]
+        },
+        "title": {
+          "type": "string"
+        },
+        "tier": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3
+        },
+        "status": {
+          "type": "string",
+          "description": "Manifest status (resolved, stand-in) or `local` for --pcb fixtures."
+        },
+        "source": {
+          "type": "string"
+        },
+        "commit": {
+          "type": "string"
+        },
+        "licence": {
+          "type": "string"
+        },
+        "original_file": {
+          "type": "string"
+        },
+        "original_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "commit",
+        "id",
+        "kind",
+        "licence",
+        "original_file",
+        "original_sha256",
+        "source",
+        "status",
+        "tier",
+        "title"
+      ],
+      "additionalProperties": false
+    },
+    "tools": {
+      "type": "object",
+      "properties": {
+        "kicad_version": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "kicad_config": {
+          "anyOf": [
+            {
+              "enum": [
+                "private",
+                "user",
+                "custom"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "KiCad configuration the tools ran with (private: the harness's own, empty one)."
+        },
+        "platform": {
+          "type": "string"
+        },
+        "prepared": {
+          "type": "string"
+        },
+        "seconds": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "number",
+            "minimum": 0
+          }
+        }
+      },
+      "required": [
+        "kicad_config",
+        "kicad_version",
+        "platform",
+        "prepared",
+        "seconds"
+      ],
+      "additionalProperties": false
+    },
+    "fixture": {
+      "type": "object",
+      "properties": {
+        "reference_pcb": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "unrouted_pcb": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "dsn": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Specctra design to route; null when KiCad could not export one."
+        },
+        "dsn_export": {
+          "type": "object"
+        },
+        "constraints_template": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "zones_refilled": {
+          "type": "boolean"
+        },
+        "source_format_version": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "router_args": {
+          "type": "object",
+          "properties": {
+            "common": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "dsn": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "kicad": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "common",
+            "dsn",
+            "kicad"
+          ],
+          "additionalProperties": false
+        },
+        "lenient": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "constraints_template",
+        "dsn",
+        "dsn_export",
+        "lenient",
+        "reference_pcb",
+        "router_args",
+        "source_format_version",
+        "unrouted_pcb",
+        "zones_refilled"
+      ],
+      "additionalProperties": false
+    },
+    "design": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "copper_layers": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "layers": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "type": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "type"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "footprints": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "pads": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "nets_total": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "nets_routable": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "board_mm": {
+              "type": "array",
+              "items": {
+                "type": "number",
+                "minimum": 0
+              },
+              "minItems": 2
+            },
+            "netclasses": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "board_mm",
+            "copper_layers",
+            "footprints",
+            "layers",
+            "netclasses",
+            "nets_routable",
+            "nets_total",
+            "pads"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "connections": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "total": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Ratsnest connections of the stripped board, zones unfilled."
+            },
+            "after_zone_fill": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Connections left once the zones are filled, before any track: the completion denominator."
+            },
+            "removed": {
+              "type": "object",
+              "properties": {
+                "segments": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "arcs": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "vias": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "teardrops": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "arcs",
+                "segments",
+                "teardrops",
+                "vias"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "after_zone_fill",
+            "removed",
+            "total"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "reference": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/board_state"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "$defs": {
+    "board_state": {
+      "type": "object",
+      "properties": {
+        "copper_layers": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "layers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string"
+              },
+              "track_length_mm": {
+                "type": "number",
+                "minimum": 0
+              },
+              "segments": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "share": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+                "description": "Fraction of the total track length on this layer."
+              }
+            },
+            "required": [
+              "name",
+              "segments",
+              "share",
+              "track_length_mm",
+              "type"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "wirelength_mm": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Total length of track segments and arcs (vias excluded)."
+        },
+        "segments": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "arcs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "vias": {
+          "type": "object",
+          "properties": {
+            "total": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "through": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "blind_buried": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "micro": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "blind_buried",
+            "micro",
+            "through",
+            "total"
+          ],
+          "additionalProperties": false
+        },
+        "via_spans": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "description": "Via count per `top-bottom` layer span."
+        },
+        "footprints": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pads": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "nets": {
+          "type": "object",
+          "properties": {
+            "total": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "routable": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Nets with at least two pads."
+            },
+            "with_copper": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "complete": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Routable nets without a missing connection (KiCad DRC)."
+            },
+            "incomplete": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "total",
+            "routable",
+            "with_copper"
+          ],
+          "additionalProperties": false
+        },
+        "zones": {
+          "type": "object",
+          "properties": {
+            "copper": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "rule_areas": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "filled": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "copper",
+            "filled",
+            "rule_areas"
+          ],
+          "additionalProperties": false
+        },
+        "board_mm": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "minimum": 0
+          },
+          "minItems": 2
+        },
+        "unconnected": {
+          "type": "integer",
+          "description": "pcbnew's own ratsnest count (-1 when unavailable); the DRC count is authoritative."
+        },
+        "per_net": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "length_mm": {
+                "type": "number",
+                "minimum": 0
+              },
+              "vias": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "pads": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "class": {
+                "type": "string"
+              },
+              "layers": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "number",
+                  "minimum": 0
+                }
+              }
+            },
+            "required": [
+              "class",
+              "layers",
+              "length_mm",
+              "pads",
+              "vias"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "diff_pairs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "p": {
+                "type": "string"
+              },
+              "n": {
+                "type": "string"
+              },
+              "length_p_mm": {
+                "type": "number",
+                "minimum": 0
+              },
+              "length_n_mm": {
+                "type": "number",
+                "minimum": 0
+              },
+              "skew_mm": {
+                "type": "number",
+                "minimum": 0,
+                "description": "|length_p - length_n| of track copper."
+              },
+              "vias_p": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "vias_n": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "length_n_mm",
+              "length_p_mm",
+              "n",
+              "name",
+              "p",
+              "skew_mm",
+              "vias_n",
+              "vias_p"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "buses": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "nets": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "min_mm": {
+                "type": "number",
+                "minimum": 0
+              },
+              "max_mm": {
+                "type": "number",
+                "minimum": 0
+              },
+              "spread_mm": {
+                "type": "number",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "max_mm",
+              "min_mm",
+              "name",
+              "nets",
+              "spread_mm"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "drc": {
+          "$ref": "#/$defs/drc_summary"
+        }
+      },
+      "required": [
+        "copper_layers",
+        "layers",
+        "wirelength_mm",
+        "segments",
+        "arcs",
+        "vias",
+        "footprints",
+        "pads",
+        "nets",
+        "zones",
+        "board_mm",
+        "unconnected",
+        "diff_pairs",
+        "buses",
+        "drc"
+      ],
+      "additionalProperties": false,
+      "description": "Routing metrics of one board, measured with pcbnew, plus KiCad's DRC summary."
+    },
+    "drc_summary": {
+      "type": "object",
+      "properties": {
+        "clean": {
+          "type": "boolean",
+          "description": "No DRC errors and no unconnected items."
+        },
+        "errors": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Violations of severity error (unconnected items not included)."
+        },
+        "warnings": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "routing_errors": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Errors of the types routing copper can cause (clearance, shorts, widths, ...)."
+        },
+        "unconnected": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Missing connections reported by KiCad's DRC."
+        },
+        "unconnected_nets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "by_type": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "error": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "warning": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "error",
+              "warning"
+            ],
+            "additionalProperties": false
+          },
+          "description": "Violation counts per KiCad DRC type key."
+        },
+        "schematic_parity": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "kicad_version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "by_type",
+        "clean",
+        "errors",
+        "kicad_version",
+        "routing_errors",
+        "schematic_parity",
+        "unconnected",
+        "unconnected_nets",
+        "warnings"
+      ],
+      "additionalProperties": false,
+      "description": "Condensed `kicad-cli pcb drc --format json` report."
+    }
+  }
+}

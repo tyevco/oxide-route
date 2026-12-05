@@ -1,0 +1,157 @@
+# oxide-route sidecar constraints for high-speed BGA + DDR4/LPDDR4 designs
+
+[board]
+# Minimum fab house manufacturing limits (nanometers)
+min_trace_width_nm = 75_000       # 0.075 mm (3 mil)
+min_clearance_nm = 75_000         # 0.075 mm (3 mil)
+min_via_drill_nm = 150_000        # 0.150 mm (6 mil)
+min_via_pad_nm = 300_000          # 0.300 mm (12 mil)
+enforce_obtuse_pad_exit = true    # Require obtuse (>= 135 deg) trace-to-pad exits to prevent acid traps
+
+# Physical stackup for propagation delay (ps) and microstrip vs. stripline sizing
+[stackup]
+board_thickness_nm = 1_600_000    # Via barrel lengths come from layer depths in this
+via_dk = 4.20                     # Dk around via barrels (barrel delay = depth · sqrt(Dk) / c)
+
+[[stackup.layers]]
+name = "F.Cu"
+type = "signal"
+dk_eff = 3.15                     # Outer microstrip effective Dk (air + soldermask + core)
+reference_plane = "In1.Cu"
+thickness_nm = 100_000            # Prepreg to In1.Cu; unspecified gaps share the remainder
+
+[[stackup.layers]]
+name = "In1.Cu"
+type = "plane"
+net = "GND"
+
+[[stackup.layers]]
+name = "In2.Cu"
+type = "signal"
+dk_eff = 4.20                     # Inner stripline effective Dk (embedded in FR4)
+reference_plane = "In1.Cu"
+
+[[stackup.layers]]
+name = "In3.Cu"
+type = "signal"
+dk_eff = 4.20
+reference_plane = "In4.Cu"
+
+[[stackup.layers]]
+name = "In4.Cu"
+type = "plane"
+net = "VDD_DDR"
+
+[[stackup.layers]]
+name = "B.Cu"
+type = "signal"
+dk_eff = 3.15
+reference_plane = "In4.Cu"
+
+# BGA Escape Routing Configuration
+[bga.default]
+auto_detect = true
+max_pitch_nm = 1_270_000          # Auto-detect area arrays <= 1.27 mm pitch
+fanout_style = "dogbone"          # "auto" (default) | "dogbone" | "vippo_microvia"
+via_padstack = "Via[0-5]_300:150_um"
+power_nets = ["GND", "VDD_DDR", "VDD_CORE", "VCC_IO"]
+power_first_plane_drop = true     # Drop GND/VDD balls to planes before signal fanout
+neckdown_clearance_nm = 65_000    # Tighter clearance allowed inside BGA courtyard
+neckdown_trace_width_nm = 65_000
+
+# Layer-Specific Impedance Net Classes
+[net_classes.DEFAULT]
+max_vias = 4
+  [net_classes.DEFAULT.layers."F.Cu"]
+  trace_width_nm = 120_000
+  clearance_nm = 120_000
+  [net_classes.DEFAULT.layers."In2.Cu"]
+  trace_width_nm = 100_000
+  clearance_nm = 100_000
+  [net_classes.DEFAULT.layers."In3.Cu"]
+  trace_width_nm = 100_000
+  clearance_nm = 100_000
+  [net_classes.DEFAULT.layers."B.Cu"]
+  trace_width_nm = 120_000
+  clearance_nm = 120_000
+
+[net_classes.DDR_SE_50OHM]
+# Net membership (oxide-route extension): exact names plus `*` / `?` glob patterns.
+# Differential-pair nets get their class from [[diff_pairs]] below.
+nets = ["DDR_CAS_N", "DDR_RAS_N", "DDR_WE_N", "DDR_CS0_N"]
+net_patterns = ["DDR_DQ?", "DDR_DM?", "DDR_A?", "DDR_BA?"]
+max_vias = 2
+require_stitching_via_radius_nm = 1_500_000  # Require GND stitching via within 1.5 mm of layer change
+  [net_classes.DDR_SE_50OHM.layers."F.Cu"]
+  trace_width_nm = 135_000        # 50 ohm microstrip width
+  clearance_nm = 150_000
+  [net_classes.DDR_SE_50OHM.layers."In2.Cu"]
+  trace_width_nm = 95_000         # 50 ohm stripline width
+  clearance_nm = 140_000
+  [net_classes.DDR_SE_50OHM.layers."In3.Cu"]
+  trace_width_nm = 95_000
+  clearance_nm = 140_000
+  [net_classes.DDR_SE_50OHM.layers."B.Cu"]
+  trace_width_nm = 135_000
+  clearance_nm = 150_000
+
+[net_classes.DDR_DIFF_85OHM]
+max_vias = 2
+max_uncoupled_length_nm = 1_200_000          # Max breakout distance before P/N must couple
+intra_pair_skew_tolerance_ps = 0.5           # Phase-match P and N within 0.5 ps
+  [net_classes.DDR_DIFF_85OHM.layers."F.Cu"]
+  trace_width_nm = 110_000
+  diff_pair_gap_nm = 115_000
+  clearance_nm = 200_000
+  [net_classes.DDR_DIFF_85OHM.layers."In2.Cu"]
+  trace_width_nm = 85_000
+  diff_pair_gap_nm = 100_000
+  clearance_nm = 180_000
+  [net_classes.DDR_DIFF_85OHM.layers."In3.Cu"]
+  trace_width_nm = 85_000
+  diff_pair_gap_nm = 100_000
+  clearance_nm = 180_000
+  [net_classes.DDR_DIFF_85OHM.layers."B.Cu"]
+  trace_width_nm = 110_000
+  diff_pair_gap_nm = 115_000
+  clearance_nm = 200_000
+
+# Coupled Differential Pair Definitions
+[[diff_pairs]]
+name = "DDR_CLK0"
+p_net = "DDR_CLK0_P"
+n_net = "DDR_CLK0_N"
+net_class = "DDR_DIFF_85OHM"
+
+[[diff_pairs]]
+name = "DDR_DQS0"
+p_net = "DDR_DQS0_P"
+n_net = "DDR_DQS0_N"
+net_class = "DDR_DIFF_85OHM"
+
+[[diff_pairs]]
+name = "DDR_DQS1"
+p_net = "DDR_DQS1_P"
+n_net = "DDR_DQS1_N"
+net_class = "DDR_DIFF_85OHM"
+
+# Propagation-Delay Match Groups (Picoseconds)
+[[match_groups]]
+name = "DDR_BYTE_LANE_0"
+reference_net = "DDR_DQS0_P"
+tolerance_ps = 5.0                # Match all DQ0..7 + DM0 within +/- 5 ps of DQS0
+meander_gap_multiplier = 3.0      # Enforce >= 3x trace width gap in serpentines
+nets = [
+  "DDR_DQ0", "DDR_DQ1", "DDR_DQ2", "DDR_DQ3",
+  "DDR_DQ4", "DDR_DQ5", "DDR_DQ6", "DDR_DQ7", "DDR_DM0"
+]
+
+[[match_groups]]
+name = "DDR_ADDR_CMD"
+reference_net = "DDR_CLK0_P"
+tolerance_ps = 15.0
+meander_gap_multiplier = 3.0
+nets = [
+  "DDR_A0", "DDR_A1", "DDR_A2", "DDR_A3", "DDR_A4", "DDR_A5",
+  "DDR_BA0", "DDR_BA1", "DDR_CAS_N", "DDR_RAS_N", "DDR_WE_N", "DDR_CS0_N"
+]

@@ -1,0 +1,243 @@
+# Project: `oxide-route` — High-Speed, BGA-First PCB Autorouter in Rust
+
+## 1. Mission & Core Architecture
+Build a clean-room, headless-first PCB autorouter in Rust that improves upon FreeRouting by making **deterministic BGA escape routing**, **coupled differential-pair routing**, **layer-aware impedance control**, and **spatial R*-tree indexing** first-class primitives.
+
+### Workspace Structure
+Organize the project as a Cargo workspace:
+- `router-core`: `i64` nanometer coordinate math, geometric primitives (circles, rounded rects, polygons, capsules), `rstar` R*-tree spatial index, stackup model, and DRC engine. (`#![forbid(unsafe_code)]`)
+- `router-dsn`: Specctra `.dsn` parser and `.ses` serializer (`winnow` or `nom`), plus `constraints.toml` sidecar loader (`serde` + `toml`).
+- `router-bga`: Topological BGA grid detector, power/ground plane-drop solver, ring/quadrant classifier, dog-bone & VIPPO microvia synthesizer, and network-flow escape router.
+- `router-engine`: Coupled differential-pair ribbon router, PathFinder negotiated-congestion A* router, octilinear push-and-shove, and propagation-delay serpentine length tuner.
+- `router-cli`: Headless CLI (`clap`), structured JSON progress logs (`tracing`), and a standalone SVG board visualizer for step-by-step geometric debugging.
+
+### Data-Oriented Design & Precision
+- **Fixed-Point Nanometers (`i64`):** Convert all `.dsn` units into integer nanometers (`nm`) immediately upon ingestion to eliminate floating-point drift during 45°/90° push-and-shove operations.
+- **Flat Arenas:** Store board objects (pads, tracks, vias, zones, nets) in `slotmap` arenas rather than cyclic object graphs so board state can be cloned or evaluated in parallel via `rayon`.
+
+---
+
+## 2. Multi-Stage Routing Pipeline
+
+Execute routing as a deterministic 4-phase pipeline rather than naive sequential net-by-net A*:
+
+### Phase 1: Board Analysis, Stackup & BGA Topology
+- Ingest `.dsn` geometry and merge with `constraints.toml` (which supplies missing high-speed rules that KiCad strips from `.dsn` exports).
+- Detect area-array footprints (BGAs) using spatial nearest-neighbor graphs ($\ge 4 \times 4$ pad clusters, pitch $\le 1.27\text{ mm}$).
+- Partition BGA balls into concentric rings (Ring 0 = perimeter) and 4 escape quadrants (N, S, E, W).
+- Identify `GND` and power balls (via net name patterns or `constraints.toml` power classes) and drop them straight to internal planes via local vias *before* routing any signal escapes.
+
+### Phase 2: Global BGA Escape Routing (Fanout Engine)
+- **Outer Rings (Ring 0–1):** Route directly outward on the component's surface layer without vias where clearance permits.
+- **Inner Rings (Ring 2+):** Synthesize 45° dog-bone traces (enforcing obtuse $\ge 135^\circ$ pad exits to prevent acid traps) and drop vias—using span-limited microvias (e.g., `L1->L2`, `L2->L3`) when configured for $\le 0.5\text{ mm}$ pitch.
+- **Layer Distribution:** Map deeper concentric rings to progressively deeper internal signal layers so escape traces do not choke a single layer.
+- **Lock Escapes:** Mark all synthesized escape traces and vias as `FixedState::EscapeLocked` so Phase 3 routes *from the fanout vias* rather than thrashing inside the BGA courtyard.
+
+### Phase 3: Coupled Diff-Pair & Negotiated-Congestion Routing
+- **Layer-Aware Net Classes:** Look up `(NetClass, LayerId) -> { trace_width, clearance, diff_pair_gap }` dynamically on every layer transition so traces resize automatically between outer microstrip and inner stripline layers.
+- **Coupled Differential Pairs:** Route `_P`/`_N` pairs simultaneously as a dual-track corridor maintaining constant `diff_pair_gap`. Allow uncoupled single-ended breakouts only within `max_uncoupled_length` at pin escapes, and inject intra-pair phase-matching bumps immediately at the BGA fanout exit.
+- **PathFinder Congestion Loop:** Run a via-cost-aware, layer-biased octilinear A* router with PathFinder negotiated congestion (incrementally raising the traversal cost of over-subscribed routing resources across iterations until DRC violations = 0).
+- **Octilinear Push-and-Shove:** Nudge existing unfixed tracks aside at 45°/90° angles before resorting to rip-up.
+
+### Phase 4: Propagation-Delay Length Matching & Cleanup
+- **Electrical Delay Matching:** Compute cumulative propagation delay ($t_{pd}$ in picoseconds) using per-layer velocity ($v = c / \sqrt{D_{eff}}$) and via barrel delay—never match raw physical length across mixed microstrip/stripline layers.
+- **Serpentine Meander Synthesizer:** Tune match groups (e.g., DDR byte lanes `DQ[0..7]` to `DQS`) by inserting serpentine accordions into open channels. Enforce a strict minimum gap of $\ge 3\times$ trace width between parallel meander legs to prevent self-coupling crosstalk.
+- **Post-Route Optimization:** Remove redundant vias, miter corners to 45°, run a full DRC verification pass, and export `.ses`.
+
+---
+
+## 3. Mandatory EDA & Manufacturing Safeguards
+1. **KiCad `.dsn` / `.ses` Quirks:**
+   - Parse `(polygon ...)` and `(path ...)` custom pad shapes alongside circles and rectangles.
+   - Preserve the input `.dsn` `(resolution ...)` unit multiplier and coordinate orientation when writing `.ses`.
+   - Explicitly declare any newly created via padstacks in the `.ses` `(library_out ...)` section so KiCad's importer does not silently drop them.
+2. **Irregular BGAs:** Never assume solid $N \times N$ matrices; support depopulated centers, missing corner balls, and dual-pitch grids.
+3. **Return Path Integrity:** Penalize high-speed layer transitions that lack a nearby `GND` stitching via, and treat reference plane splits as high-cost obstacles.
+
+---
+
+## 4. Incremental Execution Milestones
+Build and verify in strict order—**do not skip visual verification**:
+1. **Milestone 1:** Workspace setup, `i64` geometry primitives, R*-tree index, and an SVG board renderer in `router-cli`.
+2. **Milestone 2:** Specctra `.dsn` parser, `constraints.toml` loader, and `.ses` round-trip exporter with unit tests.
+3. **Milestone 3:** BGA detector + power-via drop + quadrant/ring dog-bone fanout engine verified via SVG output on a synthetic 256-ball (16×16, 0.8 mm pitch, depopulated center) test board.
+4. **Milestone 4:** Coupled diff-pair router + PathFinder negotiated-congestion engine.
+5. **Milestone 5:** Octilinear push-and-shove + picosecond serpentine length-matching tuner.
+
+---
+
+## 5. Repository Conventions (for agents working in this repo)
+
+### Commands
+```bash
+cargo build --workspace
+cargo test --workspace                     # unit + integration tests (fast, < 30 s)
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all
+# Visual check of the synthetic BGA/DDR fixture (writes SVGs into out/):
+cargo run -p router-cli --release -- fixture bga --out-dir out
+cargo run -p router-cli --release -- fixture primitives --out-dir out
+# Load a DSN + sidecar, import a session, render and write a .ses (strict; add --lenient to
+# downgrade netlist errors to warnings):
+cargo run -p router-cli --release -- load tests/fixtures/bga_ddr_fixture.dsn \
+    --constraints tests/fixtures/constraints.toml --import-ses tests/fixtures/bga_ddr_fixture_sample.ses \
+    --ses out/bga_ddr_fixture.ses --zoom U1,U2 --out-dir out
+# BGA detection + fanout (Milestone 3), with terminal / failure overlays in the SVGs:
+cargo run -p router-cli --release -- fixture bga --fanout --out-dir out
+cargo run -p router-cli --release -- load tests/fixtures/bga_ddr_fixture.dsn \
+    --constraints tests/fixtures/constraints.toml --fanout --zoom U1 --out-dir out
+# Routing (Milestone 4) after fanout; --highlight emphasises nets in the SVG:
+cargo run -p router-cli --release -- fixture bga --fanout --route --out-dir out
+# Phase 4 (Milestone 5): mitre / via clean-up and ps delay matching with serpentines:
+cargo run -p router-cli --release -- fixture bga --fanout --route --optimize --tune --out-dir out
+cargo run -p router-cli --release -- fixture bga --fanout --route --optimize --tune \
+    --route-nets DDR_DQ0,DDR_DQ1,DDR_DQ2,DDR_DQ3,DDR_DQ4,DDR_DQ5,DDR_DQ6,DDR_DQ7,DDR_DM0,DDR_DQS0_P,DDR_DQS0_N \
+    --tune-groups DDR_BYTE_LANE_0 --out-dir out
+# Whole-board routing benchmark (slow in debug):
+cargo test --release -p router-engine --test fixture -- --ignored
+# Per-board quality table against the committed baseline (fixtures, plus real KiCad boards
+# when OXIDE_KICAD_BOARDS lists them); run it before and after routing changes, and refresh
+# the baseline (--save bench/baseline.json) when a change is accepted (OXIDE_KICAD_BOARDS is a
+# path list: `:`-separated, `;` on Windows; record baselines on Linux, where CI runs):
+OXIDE_KICAD_BOARDS=/path/to/boards cargo run -p router-cli --release -- bench \
+    --baseline bench/baseline.json [--fail-on-regression] [--only kvm] [--jobs 4]
+# KiCad boards: load, route from scratch, write a routed .kicad_pcb:
+cargo run -p router-cli --release -- load board.kicad_pcb --strip-routing --route --optimize \
+    --kicad-out out/board_routed.kicad_pcb --out-dir out
+# Same, keeping zone-covered inner layers free of tracks (reference planes drawn as zones):
+cargo run -p router-cli --release -- load board.kicad_pcb --strip-routing --infer-planes \
+    --route --optimize --out-dir out
+# Reader check on real KiCad boards outside the repo (connected + DRC-clean as designed):
+OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kicad_external -- --ignored --nocapture
+```
+
+### Modelling invariants (do not break)
+- All internal coordinates are `i64` **nanometers**, **y-axis up** (Specctra convention). The SVG
+  renderer is the only place that flips y.
+- Board coordinates must stay within `±router_core::units::MAX_COORD` (2^30 nm ≈ 1.07 m) so the
+  exact `i128` geometric predicates cannot overflow.
+- Every copper primitive is a `Shape { core, inflate }` — a point / segment / simple polygon core
+  Minkowski-inflated by a radius. Circles, capsule tracks, ovals, rects and rounded rects are all
+  this one type, so clearance tests reduce to one exact core-distance predicate.
+- Board arenas are private; mutate only through `Board` methods so the per-layer R*-tree stays in
+  sync. `Board` is `Clone` for speculative / parallel evaluation.
+- Design rules are looked up per `(NetClass, LayerId)` via `NetClass::rule(layer)`; never cache a
+  single width per net.
+- Routing code may only move items whose `FixedState` is `Unfixed`.
+- DSN/SES numbers are converted with exact rational arithmetic (`router_dsn::units`), never
+  `f64`. `.ses` output must use the input DSN's `(resolution …)` (`DsnContext`) and declare
+  every via padstack it references in `(library_out …)`.
+- The DSN loader is strict by default: netlist shorts, unknown pins and duplicate nets are
+  errors with `line:col`. Only `LoadOptions { lenient: true }` turns them into warnings.
+- `constraints.toml` is parsed with `deny_unknown_fields`; applying it never fails (unknown
+  nets/layers become warnings).
+- Clearance probes and DRC share one rule (`Board::effective_clearance`, neck-down aware);
+  routers must probe with `Board::clearance_conflicts` so anything they place is DRC-clean.
+- Everything the fanout places is `FixedState::EscapeLocked`; Phase 3 routes from the
+  reported `Terminal`s. Escape bends never exceed 45° (interior angle ≥ 135°). Both balls
+  of a differential pair in one array escape to one side, on one layer, the same way
+  (vias if either is past the surface rings), ending within one pitch of each other.
+- Escapes end on the array's outside line (half a pitch beyond the outer balls), except
+  where `FanoutOptions::routing_lattice` shows the router could not get past the array's
+  own perimeter vias from there: those are continued through the via row on the array's
+  grid. Callers that route afterwards pass the lattice they will route on.
+- Fanout style defaults to `Auto` (`fanout::room`): dog-bones only where a via and an
+  escape channel fit between balls, else via-in-pad when the rules allow it; no channel
+  between balls means only ring 0 escapes on the surface. Explicit styles still win.
+- The routing lattice is aligned to the finest BGA (`router_bga::routing_lattice`, ≤ 0.2 mm,
+  on the design's resolution) unless `--grid-mm` is given; grid code must go through
+  `Grid::pt` / `nearest` / `snap` (nodes are `origin + k·pitch`, not multiples of the pitch),
+  and node budgets are scaled by `Tune::lattice_scale`.
+- The router never commits conflicting copper: when negotiation does not converge,
+  conflicts the shove cannot fix are dropped (reported unrouted), so router DRC stays 0.
+- Vias spanning one dielectric (not through) are microvias and use the microvia fab limits.
+- The two nets of a differential pair only need the pair's `diff_pair_gap` between them
+  (`Board::required_clearance`); every other pair of nets needs the class clearance.
+- Pair breakouts keep `Board::required_clearance` of their layer from the partner's copper
+  (a hard rule); a ribbon end counts only once its breakouts are routed, and is priced on
+  geometry (length, vias, pin-to-pin skew, `max_uncoupled_length`), not congestion. Pair
+  copper is pre-chamfered so the optimiser's mitres cannot undo phase matching.
+- A coupled pair changes layer only through a pair via (`pair::pair_via_legs`: mirrored 45°
+  fans to two vias at the pair clearance, axis-aligned headings, no added skew). A ribbon
+  starts and ends on the layer it was searched for; work off that layer has its own budget
+  so it never starves the single-layer search. Breakout overlaps are priced against other
+  *pairs'* copper only (single-ended nets make way). `--no-pair-vias` turns the move off.
+- `commit` never lays a segment exactly on a track the net already has (no doubled copper).
+- A job whose searches ran out of budget from both ends is routed at once at a capped
+  present factor (`FALLBACK_PF`), so it holds a route and its blockers see a conflict; it
+  still steps the retry ladder (other end, more budget), which bounds the fallback.
+- Search guides (`router_engine::guide`) use only fixed copper and the outline (cached per
+  run) plus per-pass history; single-ended searches use them only after failing from both
+  ends (they overestimate, so they cost path quality).
+- The router keeps tentative copper in its own soft index and commits `Unfixed` tracks/vias
+  at the end; computed geometry is snapped to `RouteOptions::snap` (the design's resolution
+  step) so `.ses` output reproduces it exactly. Shove, tuner and optimiser keep every
+  vertex on that grid too (exact integer intersections; no float rounding of offsets).
+- Delays are always compared in ps from `router_engine::net_delays` (layer `ps/mm` plus
+  via barrels between the layers actually used, clipped to each via's own span so a
+  stacked microvia counts once, from `Stackup::layer_z`), never raw length;
+  intra-pair skew is pin-to-pin (escapes included).
+- Push-and-shove only moves `Unfixed` single-ended tracks (never diff-pair legs, pads, vias
+  or locked copper), stays octilinear, and runs on a board clone (transactional).
+- Meanders keep ≥ `meander_gap_multiplier` widths between parallel legs, never enter
+  neck-down courtyards, and a shove made for a meander may not push another group member
+  past `target + tolerance/2`.
+- Front ends (DSN, KiCad) only build a `Board`; stages and back ends never depend on the
+  source format. KiCad input: y negated, copper layers in physical order, `power` layers
+  are planes, pad angles absolute, class widths are defaults (`class_width_is_minimum =
+  false`), holed rule areas hugging the edge become edge clearance. Layer kinds are taken
+  as declared; `KicadOptions::infer_planes` (`--infer-planes`, off by default) also takes an
+  inner signal layer under one board-sized zone, with no tracks in the design, as a plane.
+- KiCad custom rules (`.kicad_dru`, `router_dsn::kicad_dru`) never fail a load: what is not
+  understood becomes a warning. Pair rules land in a class derived from the pair's own
+  (`DiffPair::class`); the nets keep their class. KiCad's `diff_pair_uncoupled` is the whole
+  pair's, ours is per end (half of it), and it is a ceiling only: breakouts stay local
+  (`LOCAL_REACH`) however lax it is.
+- Length windows (`Board::length_windows`) are lengths in mm (copper plus via barrels), not
+  delays: measured with `router_engine::length_windows`, met from below by
+  `tune_length_windows` (after match groups) and from above, for pairs, by the length
+  repair after convergence (bounded ribbon search). The repair, like any stage that
+  re-negotiates a settled board, is transactional: kept only if no connection or coupled
+  pair is lost and the over-length shrinks.
+- Zones are copper areas (connectivity, never obstacles); plane layers are whole-board
+  areas. Cut-outs live on the area (`Zone::holes`, `Keepout::holes`), never in a `Shape`:
+  use `CopperArea::contains` / `touches` and `Keepout::blocks`, not the outline alone.
+- A zone joins only what its pour reaches: `connectivity::net_islands` pours each zone
+  (`router_core::fill`, a 0.1 mm raster around other nets' copper) and an island holds
+  the pieces its items touch. Routing is planned with `planning_islands`, which does not
+  count pours on routable layers (routing cuts them; `RouteOptions::trust_pours` is for
+  the repair rounds), and the result is always judged with `net_islands`. A route that
+  starts from a pour starts at `Fill::anchor`, a point on the piece, never at the
+  outline's centre. Nets with areas are routed: islands not touching an area connect to it (via drop
+  on plane layers). Pads linked inside a part (`Board::link_pads`) need no copper.
+- See `docs/architecture.md` for the layering and the ranked list of known gaps; update it
+  when one closes.
+- Delay detours (`router_engine::elongate`) only lengthen single-ended members that are
+  short of their group's target, never past `target − tolerance/10`; members that set or
+  meet a target stay frozen during the delay stage, so targets never move. Candidate delays
+  are exact whole-net delays (escapes and via spans), and detour corners are pre-chamfered.
+  Members further short get priority (lower present-overlap price, `tolerance / shortfall`);
+  a member that would overshoot its ceiling takes top priority for its plain route.
+- Board-edge tests use `Board::edge_ok` (exact, indexed outline). Caches that live across
+  negotiation passes may only remember outcomes congestion cannot change (e.g. a search
+  that ran out of states, never one that ran out of budget), so speed-ups keep results
+  identical; check with `bench` that every board's numbers are unchanged.
+- The tuner fills free room with variable-height (skyline) bumps first, uniform accordions
+  (with shove) only as a fallback; members are tuned largest need first, and a member left
+  short by under half the lowest bump's gain is not bumped (it would overshoot more).
+
+### Fixtures
+- `tests/fixtures/bga_ddr_fixture.dsn` — hand-written KiCad-style DSN (240-ball BGA + partial
+  DDR4 DRAM); loads strictly and is DRC-clean. See `tests/fixtures/README.md`.
+- `tests/fixtures/constraints.toml` — sidecar high-speed constraints for the DDR fixture.
+- `tests/fixtures/bga_ddr_fixture_sample.ses` — FreeRouting-style session routing DQ0/DQ1.
+- `tests/fixtures/quirks/*.dsn` — negative fixtures (netlist short, misplaced ball, sparse BGA)
+  preserving the original fixture's defects.
+- `router_core::fixtures::bga_ddr_board()` — synthetic 16×16 0.8 mm BGA + DDR4 DRAM + headers,
+  built in code (deterministic) for Milestone 1/3/4 testing.
+- `tests/fixtures/kicad/mini.kicad_pcb` (+ `mini_v9`, `.kicad_pro`) — hand-written KiCad 10 /
+  KiCad 9 board covering rotations, every pad kind, holes, zones, rule areas, arcs, vias,
+  jumper pad groups and net classes.
+- `docs/architecture.md` — layering, generality concepts, real-board scorecard, known gaps.
+- `docs/algorithms.md` — solver blueprints (MCMF escape, coupled diff-pair A*, delay model,
+  push-and-shove, serpentine tuner, delay-aware detours).

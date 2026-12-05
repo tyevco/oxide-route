@@ -1,0 +1,60 @@
+; Quirk: pad U2-D1 is listed in both GND and DDR_DQ7 (a netlist short), as in the original fixture.
+(pcb "netlist_short.dsn"
+  (parser
+    (string_quote ")
+    (space_in_quoted_tokens on)
+    (host_cad "KiCad's Pcbnew")
+    (host_version "8.0.0")
+  )
+  (resolution um 10)
+  (unit um)
+  (structure
+    (layer F.Cu (type signal) (property (index 0)))
+    (layer B.Cu (type signal) (property (index 1)))
+    (boundary
+      (rect pcb 0 -20000 30000 0)
+    )
+    (rule
+      (width 120)
+      (clearance 120)
+    )
+  )
+  (placement
+    (component "DDR4_X16_FBGA96"
+      (place U2 15000 -10000 front 0 (PN "DDR4_DRAM"))
+    )
+  )
+  (library
+    (image "DDR4_X16_FBGA96"
+      (pin "Pad_BGA_400um" A1 -3200 3200)
+      (pin "Pad_BGA_400um" A2 -2400 3200)
+      (pin "Pad_BGA_400um" B1 -3200 2400)
+      (pin "Pad_BGA_400um" B2 -2400 2400)
+      (pin "Pad_BGA_400um" C1 -3200 1600)
+      (pin "Pad_BGA_400um" C2 -2400 1600)
+      (pin "Pad_BGA_400um" D1 -3200 800)
+      (pin "Pad_BGA_400um" D2 -2400 800)
+      (pin "Pad_BGA_400um" E1 -3200 0)
+      (pin "Pad_BGA_400um" E2 -2400 0)
+      (pin "Pad_BGA_400um" F1 -3200 -800)
+      (pin "Pad_BGA_400um" F2 -2400 -800)
+      (pin "Pad_BGA_400um" G1 -3200 -1600)
+      (pin "Pad_BGA_400um" G2 -2400 -1600)
+      (pin "Pad_BGA_400um" H1 -3200 -2400)
+      (pin "Pad_BGA_400um" H2 -2400 -2400)
+    )
+    (padstack "Pad_BGA_400um"
+      (shape (circle F.Cu 400))
+      (attach off)
+    )
+  )
+  (network
+    (net "GND"
+      (pins U2-A1 U2-D1 U2-G1)
+    )
+    (net "DDR_DQ7"
+      (pins U2-D1)
+    )
+  )
+  (wiring)
+)

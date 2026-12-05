@@ -1,0 +1,821 @@
+//! Multi-layer octilinear A* over the routing lattice.
+//!
+//! States are `(node, layer, incoming direction)`. Planar moves go to the 8 neighbours and
+//! may turn by at most 90° (no acute corners); a via move switches layer at a node. Costs:
+//!
+//! ```text
+//! move = length · delay(layer) · bias(layer, dir) · (1 + history) · (1 + pf · overlaps) + turn
+//! via  = via_cost · (1 + pf · overlaps) + stitching penalty
+//! ```
+//!
+//! * `delay(layer)` is the layer's ps/mm relative to the fastest layer, so the search
+//!   minimises propagation delay rather than raw length;
+//! * `bias` makes inner layers prefer alternating horizontal / vertical directions;
+//! * `history` and `pf · overlaps` are PathFinder's negotiated-congestion terms, where
+//!   `overlaps` counts other nets' tentative copper the move would violate clearance with;
+//! * the stitching penalty applies to a via of a class that requires a GND via within
+//!   `require_stitching_via_radius` when none is there (return-path integrity).
+//!
+//! Fixed copper (pads, escapes, keepouts, locked wiring) and the board-edge clearance are
+//! hard obstacles. Off-lattice start / end points are joined with two-segment doglegs.
+
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+use router_core::board::ProbeKind;
+use router_core::ids::{NetId, PadstackId};
+use router_core::units::Coord;
+use router_core::{Board, LayerId, LayerSet, NetKind, Point, Polygon, Rect, Shape};
+
+use crate::access::Access;
+use crate::fx::FxMap;
+use crate::grid::{DIRS, Grid, dir_of, doglegs, edge_ok, octile, turn};
+use crate::soft::{SoftIndex, SoftItem};
+
+/// Preferred routing direction of a layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Bias {
+    None,
+    Horizontal,
+    Vertical,
+}
+
+/// PathFinder congestion state.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Congestion {
+    /// Accumulated history cost per (layer index, node).
+    pub history: FxMap<(usize, i64, i64), f64>,
+    /// Present-overlap factor.
+    pub pf: f64,
+}
+
+impl Congestion {
+    pub fn hist(&self, li: usize, i: i64, j: i64) -> f64 {
+        self.history.get(&(li, i, j)).copied().unwrap_or(0.0)
+    }
+
+    /// Adds `amount` to every node along `a → b`.
+    pub fn bump(&mut self, grid: &Grid, li: usize, a: Point, b: Point, amount: f64) {
+        let steps = ((b - a).x.abs().max((b - a).y.abs()) / grid.pitch).max(1);
+        for k in 0..=steps {
+            let d = (b - a) * k;
+            let p = a + Point::new(d.x / steps, d.y / steps);
+            let (i, j) = grid.nearest(p);
+            *self.history.entry((li, i, j)).or_default() += amount;
+        }
+    }
+}
+
+/// A routed segment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Seg {
+    pub layer: LayerId,
+    pub a: Point,
+    pub b: Point,
+    pub width: Coord,
+}
+
+/// A routed via.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ViaAt {
+    pub at: Point,
+    pub padstack: PadstackId,
+}
+
+/// A routed connection.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Path {
+    pub segs: Vec<Seg>,
+    pub vias: Vec<ViaAt>,
+}
+
+/// Search tunables (copied from the router options).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Tune {
+    pub via_cost: f64,
+    pub stitch_penalty: f64,
+    pub weight: f64,
+    /// Search budget in expansions, already scaled by `lattice_scale`.
+    pub budget: usize,
+    /// Expansion budgets were tuned on a 0.2 mm lattice: a finer lattice multiplies them
+    /// by (0.2 mm / pitch)² (at least 1), so a search reaches as far in millimetres.
+    pub lattice_scale: usize,
+    /// Coupled ribbons may change layer mid-route through pair vias.
+    pub pair_vias: bool,
+    pub landing_radius: i64,
+    /// Output grid (nm): computed off-lattice geometry is rounded to multiples of it.
+    pub snap: Coord,
+    /// Scale of the present-overlap term for this job (< 1 gives it priority).
+    pub pf_scale: f64,
+}
+
+/// Everything a search needs, shared across searches.
+pub(crate) struct Env<'a> {
+    pub board: &'a Board,
+    pub grid: &'a Grid,
+    pub soft: &'a SoftIndex,
+    pub cong: &'a Congestion,
+    pub tune: Tune,
+    /// Routable layers.
+    pub layers: Vec<LayerId>,
+    /// Relative delay per routable layer (≥ 1).
+    pub delay: Vec<f64>,
+    pub bias: Vec<Bias>,
+    neck: Vec<Polygon>,
+    /// Extra tentative copper not (yet) in the soft index (e.g. the other leg of a pair).
+    pub extra: Vec<SoftItem>,
+    /// Restricts the search to lattice nodes inside this rectangle (pair breakouts).
+    pub bounds: Option<Rect>,
+    /// Same-net copper this search must keep `avoid_gap` from (earlier legs of a detour).
+    pub avoid: Vec<(LayerId, Shape)>,
+    pub avoid_gap: Coord,
+    /// Per-layer overrides of `avoid_gap` (e.g. a pair's clearance, which follows the
+    /// layer's diff-pair gap).
+    pub avoid_gaps: Vec<(LayerId, Coord)>,
+    /// Heading the route arrives with at a start point lying on a lattice node, so the first
+    /// move turns by at most 90° from it (a detour leg continuing the previous one).
+    pub start_dir: Option<usize>,
+    /// Pin-entry neck-down zones (centre, radius, width): see `access::pin_necks`.
+    pub pin_necks: Vec<(Point, Coord, Coord)>,
+    /// Whether pair jobs try coupled ribbons (false: straight to the uncoupled fallback).
+    pub ribbons: bool,
+    /// Coarse masks for search guides, cached for the routing run (see `guide`).
+    pub masks: Option<&'a crate::guide::Masks>,
+    /// Pair jobs: the layer the last coupled route used, and layers whose ribbon failed
+    /// in earlier passes.
+    pub ribbon_memory: (Option<LayerId>, LayerSet),
+    /// Pair jobs: breakouts verified in earlier searches of this job (see
+    /// [`crate::pair::BreakoutCache`]).
+    pub breakouts: Option<&'a crate::pair::BreakoutCache>,
+    /// Per job (soft-index connection): whether it routes a differential pair.
+    pub pair_jobs: Option<&'a [bool]>,
+    /// The pair being routed searches under its length window's maximum first.
+    pub length_cap: bool,
+    /// Multiplier of the ribbon search budget (the coupling recovery pass searches longer).
+    pub ribbon_boost: usize,
+    /// Connections at least this long (straight line) use a guide heuristic when `masks`
+    /// is set (0: every connection, e.g. a retry after an exhausted search).
+    pub guide_span: Coord,
+}
+
+impl<'a> Env<'a> {
+    pub fn new(board: &'a Board, grid: &'a Grid, soft: &'a SoftIndex, cong: &'a Congestion, tune: Tune) -> Self {
+        let st = board.stackup();
+        let layers: Vec<LayerId> = st.routable().iter().collect();
+        let ps: Vec<f64> = layers.iter().map(|&l| st.layer(l).ps_per_mm()).collect();
+        let fastest = ps.iter().copied().fold(f64::INFINITY, f64::min);
+        let delay = ps.iter().map(|p| p / fastest).collect();
+        // Outer layers unbiased; inner routing layers alternate H / V.
+        let mut k = 0;
+        let bias = layers
+            .iter()
+            .map(|&l| {
+                if l == st.top() || l == st.bottom() {
+                    Bias::None
+                } else {
+                    k += 1;
+                    if k % 2 == 1 { Bias::Horizontal } else { Bias::Vertical }
+                }
+            })
+            .collect();
+        let neck = if board.rules.neckdown.is_some() {
+            board.components().filter(|(_, c)| c.neckdown).filter_map(|(_, c)| c.courtyard.clone()).collect()
+        } else {
+            Vec::new()
+        };
+        Env {
+            board,
+            grid,
+            soft,
+            cong,
+            tune,
+            layers,
+            delay,
+            bias,
+            neck,
+            extra: Vec::new(),
+            bounds: None,
+            avoid: Vec::new(),
+            avoid_gap: 0,
+            avoid_gaps: Vec::new(),
+            start_dir: None,
+            pin_necks: Vec::new(),
+            ribbons: true,
+            masks: None,
+            ribbon_memory: (None, LayerSet::EMPTY),
+            breakouts: None,
+            pair_jobs: None,
+            length_cap: false,
+            ribbon_boost: 1,
+            guide_span: GUIDE_MIN_SPAN,
+        }
+    }
+
+    /// The same environment plus extra tentative copper.
+    pub fn with_extra(&self, extra: Vec<SoftItem>) -> Env<'a> {
+        Env {
+            board: self.board,
+            grid: self.grid,
+            soft: self.soft,
+            cong: self.cong,
+            tune: self.tune,
+            layers: self.layers.clone(),
+            delay: self.delay.clone(),
+            bias: self.bias.clone(),
+            neck: self.neck.clone(),
+            extra,
+            bounds: self.bounds,
+            avoid: self.avoid.clone(),
+            avoid_gap: self.avoid_gap,
+            avoid_gaps: self.avoid_gaps.clone(),
+            start_dir: self.start_dir,
+            pin_necks: self.pin_necks.clone(),
+            ribbons: self.ribbons,
+            masks: self.masks,
+            ribbon_memory: self.ribbon_memory,
+            breakouts: self.breakouts,
+            pair_jobs: self.pair_jobs,
+            length_cap: self.length_cap,
+            ribbon_boost: self.ribbon_boost,
+            guide_span: self.guide_span,
+        }
+    }
+
+    /// `true` if `shape` on `layer` keeps the avoid gap from the avoided same-net copper.
+    pub(crate) fn avoid_ok(&self, shape: &Shape, layer: LayerId) -> bool {
+        let gap = self.avoid_gaps.iter().find(|(l, _)| *l == layer).map_or(self.avoid_gap, |&(_, g)| g);
+        self.avoid.iter().all(|(l, s)| *l != layer || shape.clearance_ok(s, gap))
+    }
+
+    /// Overlaps of `shape` with other nets' tentative copper (soft index + extra).
+    pub fn overlaps(&self, shape: &Shape, layer: LayerId, net: NetId) -> usize {
+        let mut n = self.soft.count(self.board, shape, layer, net);
+        if !self.extra.is_empty() {
+            let anchor = crate::soft::shape_anchor(shape);
+            for it in self.extra.iter().filter(|it| it.layer == layer && it.net != net) {
+                let req = self.board.effective_clearance(layer, Some(net), Some(it.net), anchor, it.anchor());
+                if !shape.clearance_ok(&it.shape, req) {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    pub fn layer_index(&self, l: LayerId) -> Option<usize> {
+        self.layers.iter().position(|&x| x == l)
+    }
+
+    fn in_neck(&self, p: Point) -> bool {
+        self.neck.iter().any(|c| c.bbox().contains(p) && c.contains(p))
+    }
+
+    /// Track width for `net` on `layer` between `a` and `b` (neck-down inside courtyards).
+    pub fn width(&self, net: NetId, layer: LayerId, a: Point, b: Point) -> Coord {
+        let rules = &self.board.rules;
+        let lim = rules.limits;
+        let class = rules.class(self.board.net(net).class).rule(layer).trace_width.max(lim.min_trace_width);
+        let near = |p: Point, c: Point, r: Coord| (p - c).norm2() <= r as i128 * r as i128;
+        let pin = self.pin_necks.iter().filter(|&&(c, r, _)| near(a, c, r) && near(b, c, r)).map(|n| n.2).min();
+        let class = pin.map_or(class, |w| w.min(class));
+        match rules.neckdown {
+            Some(nd) if self.in_neck(a) && self.in_neck(b) => nd.trace_width.max(lim.min_trace_width).min(class),
+            _ => class,
+        }
+    }
+
+    fn edge_ok(&self, p: Point, half: Coord) -> bool {
+        let clear = self.board.rules.edge_clearance + half;
+        edge_ok(self.board, p, clear)
+    }
+
+    /// `Some((width, overlaps))` if a track `a → b` clears all fixed copper and the edge.
+    pub fn seg_eval(&self, net: NetId, layer: LayerId, a: Point, b: Point, extra: Coord) -> Option<(Coord, usize)> {
+        let w = self.width(net, layer, a, b);
+        let probe = w + extra;
+        if !self.edge_ok(a, probe / 2) || !self.edge_ok(b, probe / 2) {
+            return None;
+        }
+        let shape = Shape::track(a, b, probe);
+        if self.board.has_conflict(&shape, layer, Some(net), ProbeKind::Track) || !self.avoid_ok(&shape, layer) {
+            return None;
+        }
+        Some((w, self.overlaps(&shape, layer, net)))
+    }
+
+    /// Via padstack for `net`.
+    pub fn via_padstack(&self, net: NetId) -> Option<PadstackId> {
+        let rules = &self.board.rules;
+        rules.class(self.board.net(net).class).via_padstack.or(rules.class(rules.default_class()).via_padstack)
+    }
+
+    /// `Some(overlaps)` if a via of `ps` at `p` clears all fixed copper.
+    pub fn via_eval(&self, net: NetId, ps: PadstackId, p: Point) -> Option<usize> {
+        let pad = self.board.padstack(ps);
+        let r = pad.shapes.iter().map(|(_, s)| s.bbox().width() / 2).max().unwrap_or(0);
+        if !self.edge_ok(p, r) {
+            return None;
+        }
+        let mut soft = 0;
+        for (l, s) in &pad.shapes {
+            let shape = s.translated(p);
+            if self.board.has_conflict(&shape, *l, Some(net), ProbeKind::Via) || !self.avoid_ok(&shape, *l) {
+                return None;
+            }
+            soft += self.overlaps(&shape, *l, net);
+        }
+        Some(soft)
+    }
+
+    /// `true` if a GND via lies within `radius` of `p`.
+    pub fn gnd_via_near(&self, p: Point, radius: Coord) -> bool {
+        let b = self.board;
+        let l = b.stackup().top();
+        b.query_rect(l, Rect::from_center(p, radius, radius)).any(|it| match it {
+            router_core::ItemRef::Via(v) => {
+                let v = b.via(v);
+                b.net(v.net).kind == NetKind::Ground && (v.position - p).norm2() <= radius as i128 * radius as i128
+            }
+            _ => false,
+        })
+    }
+
+    /// Cost of a planar piece.
+    pub fn move_cost(&self, li: usize, a: Point, b: Point, overlaps: usize, node: (i64, i64)) -> f64 {
+        let len = (b - a).length();
+        let bias = match (self.bias[li], dir_of(b - a)) {
+            (Bias::Horizontal, Some(0 | 4)) | (Bias::Vertical, Some(2 | 6)) | (Bias::None, _) => 1.0,
+            (_, Some(1 | 3 | 5 | 7)) => 1.15,
+            _ => 1.5,
+        };
+        len * self.delay[li]
+            * bias
+            * (1.0 + self.cong.hist(li, node.0, node.1))
+            * (1.0 + self.cong.pf * self.tune.pf_scale * overlaps as f64)
+    }
+
+    /// Cheapest valid dogleg from `a` to `b` on a layer: (points, cost, overlaps).
+    pub fn landing(&self, net: NetId, li: usize, a: Point, b: Point) -> Option<(Vec<Point>, f64)> {
+        let layer = self.layers[li];
+        let node = self.grid.near(b, 0).first().copied().unwrap_or((0, 0));
+        let mut best: Option<(Vec<Point>, f64)> = None;
+        for poly in doglegs(a, b) {
+            let mut cost = 0.0;
+            let mut ok = true;
+            for w in poly.windows(2) {
+                match self.seg_eval(net, layer, w[0], w[1], 0) {
+                    Some((_, ov)) => cost += self.move_cost(li, w[0], w[1], ov, node),
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && best.as_ref().is_none_or(|(_, c)| cost < *c) {
+                best = Some((poly, cost));
+            }
+        }
+        best
+    }
+}
+
+/// An `f64` priority with a total order (for the A* heaps).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct F(pub f64);
+impl PartialEq for F {
+    fn eq(&self, o: &Self) -> bool {
+        self.0.total_cmp(&o.0).is_eq()
+    }
+}
+impl Eq for F {}
+impl PartialOrd for F {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for F {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&o.0)
+    }
+}
+
+type State = (i64, i64, usize, usize);
+/// Per-search cache of planar move evaluations: (node, layer index, direction) → result.
+type EdgeCache = FxMap<(i64, i64, usize, usize), Option<(Coord, usize)>>;
+
+#[derive(Clone, Debug)]
+enum Step {
+    Start(Vec<Point>),
+    Move,
+    Via(PadstackId),
+}
+
+/// Chamfers the path's 90° corners with 45° cuts, as the post-route optimiser would (up to
+/// 3 widths, under 45 % of either segment, halved until clear of fixed copper, the avoid
+/// list and other nets' tentative copper), so delays measured on the path (detours, pair
+/// phase matching) are the ones it keeps after mitring.
+pub(crate) fn chamfer(env: &Env<'_>, net: NetId, path: Path) -> Path {
+    let board = env.board;
+    let snap = env.tune.snap.max(1);
+    let step = |v: Point| dir_of(v).map(|d| Point::new(DIRS[d].0, DIRS[d].1));
+    let vias: Vec<Point> = path.vias.iter().map(|v| v.at).collect();
+    let mut segs = path.segs;
+    let mut i = 0;
+    while i + 1 < segs.len() {
+        let (a, b) = (segs[i], segs[i + 1]);
+        let corner = a.b;
+        let right = a.b == b.a && a.layer == b.layer && a.width == b.width && !vias.contains(&corner);
+        if let (true, Some(ua), Some(ub)) = (right, step(a.a - corner), step(b.b - corner)) {
+            if ua.x * ub.x + ua.y * ub.y == 0 {
+                let la = (a.a - corner).x.abs().max((a.a - corner).y.abs());
+                let lb = (b.b - corner).x.abs().max((b.b - corner).y.abs());
+                let mut c = (3 * a.width).min(la * 9 / 20).min(lb * 9 / 20) / snap * snap;
+                while c >= (a.width / 2).max(snap) {
+                    let (pa, pb) = (corner + ua * c, corner + ub * c);
+                    let shape = Shape::track(pa, pb, a.width);
+                    let clear = !board.has_conflict(&shape, a.layer, Some(net), ProbeKind::Track)
+                        && env.avoid_ok(&shape, a.layer)
+                        && env.overlaps(&shape, a.layer, net) == 0
+                        && crate::grid::edge_ok(board, pa, board.rules.edge_clearance + a.width / 2);
+                    if clear {
+                        segs[i].b = pa;
+                        segs[i + 1].a = pb;
+                        segs.insert(i + 1, Seg { layer: a.layer, a: pa, b: pb, width: a.width });
+                        i += 1;
+                        break;
+                    }
+                    c = c / 2 / snap * snap;
+                }
+            }
+        }
+        i += 1;
+    }
+    Path { segs, vias: path.vias }
+}
+
+/// Connections at least this long (straight line) use a guide heuristic by default: never.
+/// A guide overestimates near blocked cells, so it can trade path quality for speed; it is
+/// switched on (`Env::guide_span = 0`) for jobs whose searches failed from both ends.
+pub(crate) const GUIDE_MIN_SPAN: Coord = Coord::MAX;
+
+/// Routes `net` from any of `src` to any of `dst`.
+pub(crate) fn route(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Access]) -> Option<Path> {
+    route_with_cost(env, net, src, dst).map(|(p, _)| p)
+}
+
+/// [`route`], also returning the search cost of the path found (length weighted by layer
+/// delay and direction bias, congestion and overlap terms, vias).
+pub(crate) fn route_with_cost(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Access]) -> Option<(Path, f64)> {
+    route_search(env, net, src, dst).ok()
+}
+
+/// Why a search found no path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoRoute {
+    /// The search budget ran out (the outcome depends on congestion, which orders the
+    /// search).
+    Budget,
+    /// Every reachable state was expanded: no path exists whatever the congestion
+    /// (congestion only prices moves; it never forbids one).
+    Exhausted,
+}
+
+/// [`route_with_cost`], telling a budget stop from a proof that no path exists.
+pub(crate) fn route_search(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Access]) -> Result<(Path, f64), NoRoute> {
+    let grid = env.grid;
+    let r = env.tune.landing_radius;
+    let via_ps = env.via_padstack(net);
+    let stitch = env.board.rules.class(env.board.net(net).class).require_stitching_via_radius;
+
+    // Goal nodes: (node, layer) → target access indices.
+    let mut goals: FxMap<(i64, i64, usize), Vec<usize>> = FxMap::default();
+    for (k, t) in dst.iter().enumerate() {
+        if t.area.is_some() {
+            continue;
+        }
+        for l in t.layers.iter() {
+            let Some(li) = env.layer_index(l) else { continue };
+            let nodes = grid.node_at(t.point).map_or_else(|| grid.near(t.point, r), |n| vec![n]);
+            for (i, j) in nodes {
+                goals.entry((i, j, li)).or_default().push(k);
+            }
+        }
+    }
+    // Copper areas the route may end in (zones on routable layers, plane fills via a via).
+    let areas: Vec<(&crate::access::AreaTarget, Option<usize>)> = dst
+        .iter()
+        .filter_map(|t| t.area.as_deref())
+        .filter(|a| !a.via_drop || via_ps.is_some())
+        .map(|a| (a, env.layer_index(a.layer)))
+        .collect();
+    if goals.is_empty() && areas.is_empty() {
+        return Err(NoRoute::Exhausted);
+    }
+    let targets: Vec<Point> = dst.iter().filter(|t| t.area.is_none()).map(|t| t.point).collect();
+    let min_delay = env.delay.iter().copied().fold(f64::INFINITY, f64::min);
+    // Long connections to points are guided around large obstacles and congested pin
+    // fields (see `guide`); short ones keep the straight-line heuristic.
+    let span = src.iter().flat_map(|s| targets.iter().map(move |&t| octile(s.point, t))).fold(f64::INFINITY, f64::min);
+    let field = env.masks.filter(|_| areas.is_empty() && span >= env.guide_span as f64 && span.is_finite()).map(|m| {
+        let radius = env.board.rules.class(env.board.net(net).class).rule(env.layers[0]).trace_width / 2;
+        let seeds: Vec<(Point, f64)> = targets.iter().map(|&t| (t, 0.0)).collect();
+        m.get_any(env.board, &env.layers, radius).field(&seeds, &m.scale_any())
+    });
+    let h = |p: Point| {
+        if let Some(f) = &field {
+            return f.at(p) * min_delay * env.tune.weight;
+        }
+        let to_points = targets.iter().map(|&t| octile(p, t)).fold(f64::INFINITY, f64::min);
+        let to_areas = areas
+            .iter()
+            .map(|(a, _)| {
+                let (dx, dy) = a.bound(p);
+                octile(Point::ORIGIN, Point::new(dx, dy))
+            })
+            .fold(f64::INFINITY, f64::min);
+        to_points.min(to_areas) * min_delay * env.tune.weight
+    };
+
+    let mut g: FxMap<State, f64> = FxMap::default();
+    let mut parent: FxMap<State, (Option<State>, Step)> = FxMap::default();
+    let mut heap = BinaryHeap::new();
+    let mut tick = 0u64;
+    for s in src {
+        for l in s.layers.iter() {
+            let Some(li) = env.layer_index(l) else { continue };
+            let starts: Vec<((i64, i64), Vec<Point>, f64)> = match grid.node_at(s.point) {
+                Some(n) => vec![(n, vec![s.point], 0.0)],
+                None => grid
+                    .near(s.point, r)
+                    .into_iter()
+                    .filter_map(|(i, j)| {
+                        env.landing(net, li, s.point, grid.pt(i, j)).map(|(poly, c)| ((i, j), poly, c))
+                    })
+                    .collect(),
+            };
+            for ((i, j), poly, c) in starts {
+                let dir = if poly.len() >= 2 {
+                    dir_of(poly[poly.len() - 1] - poly[poly.len() - 2]).unwrap_or(8)
+                } else {
+                    env.start_dir.unwrap_or(8)
+                };
+                let st = (i, j, li, dir);
+                if g.get(&st).is_none_or(|&old| c < old) {
+                    g.insert(st, c);
+                    parent.insert(st, (None, Step::Start(poly)));
+                    tick += 1;
+                    heap.push(Reverse((F(c + h(grid.pt(i, j))), tick, st)));
+                }
+            }
+        }
+    }
+
+    let pitch = grid.pitch as f64;
+    let turn_pen = [0.0, 0.1 * pitch, 0.6 * pitch];
+    let mut expanded = 0usize;
+    let mut cache: EdgeCache = FxMap::default();
+    let mut via_cache: FxMap<(i64, i64), Option<usize>> = FxMap::default();
+    while let Some(Reverse((_, _, st))) = heap.pop() {
+        let gc = g[&st];
+        let (i, j, li, dir) = st;
+        let here = grid.pt(i, j);
+        for &(a, ali) in &areas {
+            if !a.contains(here) {
+                continue;
+            }
+            if !a.via_drop && ali == Some(li) {
+                return Ok((build(env, net, st, &parent, vec![here]), gc));
+            }
+            if a.via_drop {
+                // A via here reaches the plane layer; it must clear everything else.
+                if let Some(ps) = via_ps {
+                    if env.via_eval(net, ps, here).is_some_and(|ov| ov == 0) {
+                        let mut path = build(env, net, st, &parent, vec![here]);
+                        path.vias.push(ViaAt { at: here, padstack: ps });
+                        return Ok((path, gc + env.tune.via_cost));
+                    }
+                }
+            }
+        }
+        if let Some(ks) = goals.get(&(i, j, li)) {
+            let mut best: Option<(Vec<Point>, f64)> = None;
+            for &k in ks {
+                let t = dst[k].point;
+                let land = if t == here { Some((vec![here], 0.0)) } else { env.landing(net, li, here, t) };
+                if let Some((poly, c)) = land {
+                    if best.as_ref().is_none_or(|(_, bc)| c < *bc) {
+                        best = Some((poly, c));
+                    }
+                }
+            }
+            if let Some((poly, c)) = best {
+                return Ok((build(env, net, st, &parent, poly), gc + c));
+            }
+        }
+        expanded += 1;
+        if expanded > env.tune.budget {
+            return Err(NoRoute::Budget);
+        }
+        // Planar moves.
+        for (d, &(di, dj)) in DIRS.iter().enumerate() {
+            let tn = if dir < 8 { turn(dir, d) } else { 0 };
+            if tn > 2 {
+                continue;
+            }
+            let (ni, nj) = (i + di, j + dj);
+            if !grid.contains(ni, nj) {
+                continue;
+            }
+            let there = grid.pt(ni, nj);
+            if env.bounds.is_some_and(|r| !r.contains(there)) {
+                continue;
+            }
+            let Some((_, ov)) =
+                *cache.entry((i, j, li, d)).or_insert_with(|| env.seg_eval(net, env.layers[li], here, there, 0))
+            else {
+                continue;
+            };
+            let ng = gc + env.move_cost(li, here, there, ov, (i, j)) + turn_pen[tn];
+            let ns = (ni, nj, li, d);
+            if g.get(&ns).is_none_or(|&old| ng < old) {
+                g.insert(ns, ng);
+                parent.insert(ns, (Some(st), Step::Move));
+                tick += 1;
+                heap.push(Reverse((F(ng + h(there)), tick, ns)));
+            }
+        }
+        // Layer changes.
+        if let Some(ps) = via_ps {
+            let span = env.board.padstack(ps).layers();
+            if !span.contains(env.layers[li]) {
+                continue;
+            }
+            let Some(ov) = *via_cache.entry((i, j)).or_insert_with(|| env.via_eval(net, ps, here)) else { continue };
+            let mut cost = env.tune.via_cost * (1.0 + env.cong.pf * env.tune.pf_scale * ov as f64);
+            if let Some(rad) = stitch {
+                if !env.gnd_via_near(here, rad) {
+                    cost += env.tune.stitch_penalty;
+                }
+            }
+            for (lj, &layer) in env.layers.iter().enumerate() {
+                if lj == li || !span.contains(layer) {
+                    continue;
+                }
+                let ns = (i, j, lj, 8);
+                let ng = gc + cost;
+                if g.get(&ns).is_none_or(|&old| ng < old) {
+                    g.insert(ns, ng);
+                    parent.insert(ns, (Some(st), Step::Via(ps)));
+                    tick += 1;
+                    heap.push(Reverse((F(ng + h(here)), tick, ns)));
+                }
+            }
+        }
+    }
+    Err(NoRoute::Exhausted)
+}
+
+/// Reconstructs the path ending in state `last` followed by the landing `tail`.
+fn build(
+    env: &Env<'_>,
+    net: NetId,
+    last: State,
+    parent: &FxMap<State, (Option<State>, Step)>,
+    tail: Vec<Point>,
+) -> Path {
+    // Walk back: collect (layer index, point) sequence with via markers.
+    let mut rev: Vec<(usize, Point, Option<PadstackId>)> = Vec::new();
+    let mut head: Vec<Point> = Vec::new();
+    let mut cur = Some(last);
+    while let Some(st) = cur {
+        let (i, j, li, _) = st;
+        let (prev, step) = &parent[&st];
+        match step {
+            Step::Start(poly) => {
+                rev.push((li, env.grid.pt(i, j), None));
+                head = poly.clone();
+            }
+            Step::Move => rev.push((li, env.grid.pt(i, j), None)),
+            Step::Via(ps) => rev.push((li, env.grid.pt(i, j), Some(*ps))),
+        }
+        cur = *prev;
+    }
+    rev.reverse();
+    let start_li = rev.first().map_or(0, |x| x.0);
+    let end_li = rev.last().map_or(0, |x| x.0);
+    // Polyline per layer run.
+    let mut runs: Vec<(usize, Vec<Point>)> = vec![(start_li, head.clone())];
+    let mut vias = Vec::new();
+    for &(li, p, via) in &rev {
+        if let Some(ps) = via {
+            vias.push(ViaAt { at: p, padstack: ps });
+            runs.push((li, vec![p]));
+            continue;
+        }
+        let run = runs.last_mut().expect("run");
+        if run.1.last() != Some(&p) {
+            run.1.push(p);
+        }
+    }
+    {
+        let run = runs.last_mut().expect("run");
+        debug_assert_eq!(run.0, end_li);
+        for &p in tail.iter().skip(1) {
+            if run.1.last() != Some(&p) {
+                run.1.push(p);
+            }
+        }
+    }
+    let mut segs = Vec::new();
+    for (li, pts) in runs {
+        let layer = env.layers[li];
+        for w in pts.windows(2) {
+            if w[0] != w[1] {
+                segs.push(Seg { layer, a: w[0], b: w[1], width: env.width(net, layer, w[0], w[1]) });
+            }
+        }
+    }
+    Path { segs: merge(env, net, segs), vias }
+}
+
+/// Removes interior points of straight runs.
+pub(crate) fn simplify(pts: &[Point]) -> Vec<Point> {
+    let mut out: Vec<Point> = Vec::with_capacity(pts.len());
+    for &p in pts {
+        if out.last() == Some(&p) {
+            continue;
+        }
+        if out.len() >= 2 {
+            let (a, b) = (out[out.len() - 2], out[out.len() - 1]);
+            if dir_of(b - a).is_some() && dir_of(b - a) == dir_of(p - b) {
+                out.pop();
+            }
+        }
+        out.push(p);
+    }
+    out
+}
+
+/// Joins consecutive collinear segments of equal width, but never across a neck-down
+/// boundary: the merged segment must keep the width every piece was validated with, and
+/// the clearance. Clearance is relaxed inside a neck-down courtyard by the segment's
+/// midpoint (`Board::effective_clearance`), so a merged segment whose midpoint leaves the
+/// courtyard would need more room than its pieces were checked for.
+pub(crate) fn merge(env: &Env<'_>, net: NetId, segs: Vec<Seg>) -> Vec<Seg> {
+    let neck = |a: Point, b: Point| env.board.in_neckdown_region(a.midpoint(b));
+    let mut out: Vec<Seg> = Vec::with_capacity(segs.len());
+    for s in segs {
+        if let Some(last) = out.last_mut() {
+            let collinear =
+                last.b == s.a && dir_of(last.b - last.a).is_some() && dir_of(last.b - last.a) == dir_of(s.b - s.a);
+            if collinear
+                && last.layer == s.layer
+                && last.width == s.width
+                && env.width(net, s.layer, last.a, s.b) == s.width
+                && neck(last.a, s.b) == neck(last.a, last.b)
+                && neck(last.a, s.b) == neck(s.a, s.b)
+            {
+                last.b = s.b;
+                continue;
+            }
+        }
+        out.push(s);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::soft::SoftIndex;
+    use router_core::fixtures::{self, BgaFixtureSpec};
+
+    /// A merged segment keeps the neck-down status (by midpoint) of both its pieces, so it
+    /// never needs more clearance than they were checked with.
+    #[test]
+    fn merge_keeps_the_neckdown_anchor() {
+        let fx = fixtures::bga_ddr_fixture(&BgaFixtureSpec::default());
+        let b = &fx.board;
+        let cy = b.component(fx.soc).courtyard.clone().expect("courtyard").bbox();
+        let grid = Grid::aligned(b.outline().bbox(), 200 * router_core::units::UM, Point::ORIGIN);
+        let soft = SoftIndex::new(b.stackup().len(), b.rules.max_clearance());
+        let cong = Congestion::default();
+        let env =
+            Env::new(b, &grid, &soft, &cong, crate::pathfinder::tune(&crate::pathfinder::RouteOptions::default()));
+        let net = b.net_by_name("DDR_DQ0").expect("net");
+        let (y, x) = (cy.center().y, cy.max.x);
+        let mm = |v: f64| (v * 1e6) as Coord;
+        let seg = |a: Coord, c: Coord| {
+            let (pa, pc) = (Point::new(a, y), Point::new(c, y));
+            Seg { layer: LayerId(0), a: pa, b: pc, width: env.width(net, LayerId(0), pa, pc) }
+        };
+        // First piece's midpoint inside the courtyard, the second's and the joined one's outside.
+        let pieces = vec![seg(x - mm(0.6), x + mm(0.2)), seg(x + mm(0.2), x + mm(2.0))];
+        assert!(b.in_neckdown_region(pieces[0].a.midpoint(pieces[0].b)));
+        assert!(!b.in_neckdown_region(Point::new(x + mm(0.7), y)));
+        assert_eq!(merge(&env, net, pieces).len(), 2);
+        // Both pieces outside: joined as before.
+        let outside = vec![seg(x + mm(1.0), x + mm(2.0)), seg(x + mm(2.0), x + mm(3.0))];
+        assert_eq!(merge(&env, net, outside).len(), 1);
+    }
+}

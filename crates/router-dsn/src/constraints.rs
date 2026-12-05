@@ -1,0 +1,760 @@
+//! `constraints.toml` sidecar: high-speed rules that KiCad strips from `.dsn` exports.
+//!
+//! The file is parsed with `deny_unknown_fields`, so a misspelt key (`clearence_nm`) is an
+//! error rather than a silently ignored rule. Applying it to a [`Board`] never fails:
+//! references to nets, layers or padstacks the board does not have become warnings, so one
+//! sidecar can serve several revisions of a design.
+//!
+//! Net-class membership (an oxide-route extension): `nets = [...]` lists exact names and
+//! `net_patterns = [...]` glob patterns (`*`, `?`). Patterns are applied first, then exact
+//! names, then the `net_class` of each `[[diff_pairs]]` entry, so the more specific
+//! assignment wins.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use router_core::board::{MatchGroup, NetKind};
+use router_core::ids::{NetClassId, NetId, PadstackId};
+use router_core::layer::LayerKind;
+use router_core::rules::{LayerRule, NeckDown, NetClass};
+use router_core::units::{Coord, to_um};
+use router_core::{Board, LayerId};
+use serde::Deserialize;
+
+use crate::error::{Diagnostic, DsnError};
+
+/// Parsed `constraints.toml`.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Constraints {
+    /// `[board]` fabrication limits.
+    #[serde(default)]
+    pub board: BoardSection,
+    /// `[[stackup.layers]]`.
+    #[serde(default)]
+    pub stackup: StackupSection,
+    /// `[bga.default]` and per-component `[bga.<REFDES>]` fanout settings.
+    #[serde(default)]
+    pub bga: BTreeMap<String, BgaSection>,
+    /// `[net_classes.<NAME>]`.
+    #[serde(default)]
+    pub net_classes: BTreeMap<String, NetClassSection>,
+    /// `[[diff_pairs]]`.
+    #[serde(default)]
+    pub diff_pairs: Vec<DiffPairSection>,
+    /// `[[match_groups]]`.
+    #[serde(default)]
+    pub match_groups: Vec<MatchGroupSection>,
+}
+
+/// `[board]`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoardSection {
+    /// Minimum trace width (nm).
+    pub min_trace_width_nm: Option<Coord>,
+    /// Minimum copper clearance (nm).
+    pub min_clearance_nm: Option<Coord>,
+    /// Minimum via drill (nm).
+    pub min_via_drill_nm: Option<Coord>,
+    /// Minimum via pad diameter (nm).
+    pub min_via_pad_nm: Option<Coord>,
+    /// Minimum laser microvia drill (nm).
+    pub min_microvia_drill_nm: Option<Coord>,
+    /// Minimum laser microvia pad diameter (nm).
+    pub min_microvia_pad_nm: Option<Coord>,
+    /// Require obtuse trace-to-pad exits.
+    pub enforce_obtuse_pad_exit: Option<bool>,
+    /// Copper-to-edge clearance (nm).
+    pub edge_clearance_nm: Option<Coord>,
+    /// Allow vias inside SMD pads (VIPPO).
+    pub allow_via_in_pad: Option<bool>,
+}
+
+/// `[stackup]`.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StackupSection {
+    /// Layers, top to bottom.
+    #[serde(default)]
+    pub layers: Vec<StackupLayer>,
+    /// Finished board thickness (nm); dielectric gaps without `thickness_nm` share it.
+    pub board_thickness_nm: Option<Coord>,
+    /// Dielectric constant around via barrels (for via delay).
+    pub via_dk: Option<f64>,
+}
+
+/// Layer type in the sidecar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StackupLayerType {
+    /// Routing layer.
+    Signal,
+    /// Plane.
+    Plane,
+    /// Plane with routing.
+    Mixed,
+}
+
+/// `[[stackup.layers]]`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StackupLayer {
+    /// Layer name (must match the DSN).
+    pub name: String,
+    /// Layer type.
+    #[serde(rename = "type")]
+    pub kind: Option<StackupLayerType>,
+    /// Effective dielectric constant.
+    pub dk_eff: Option<f64>,
+    /// Reference plane layer name.
+    pub reference_plane: Option<String>,
+    /// Net poured on a plane layer.
+    pub net: Option<String>,
+    /// Dielectric thickness between this layer and the next one down (nm).
+    pub thickness_nm: Option<Coord>,
+}
+
+/// BGA fanout style.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FanoutStyle {
+    /// Chosen per array from the geometry and rules: dog-bones where a via fits between
+    /// the balls, else via-in-pad microvias when the rules allow vias in pads.
+    #[default]
+    Auto,
+    /// Dog-bone: short trace from the ball to an offset via.
+    Dogbone,
+    /// Via-in-pad, plated over, with span-limited microvias.
+    VippoMicrovia,
+}
+
+/// `[bga.<name>]`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BgaSection {
+    /// Detect area arrays automatically.
+    pub auto_detect: Option<bool>,
+    /// Largest pitch treated as a BGA (nm).
+    pub max_pitch_nm: Option<Coord>,
+    /// Fanout style.
+    pub fanout_style: Option<FanoutStyle>,
+    /// Padstack for fanout vias.
+    pub via_padstack: Option<String>,
+    /// Nets dropped straight to planes.
+    #[serde(default)]
+    pub power_nets: Vec<String>,
+    /// Drop power / ground balls before signal fanout.
+    pub power_first_plane_drop: Option<bool>,
+    /// Neck-down clearance inside the courtyard (nm).
+    pub neckdown_clearance_nm: Option<Coord>,
+    /// Neck-down trace width inside the courtyard (nm).
+    pub neckdown_trace_width_nm: Option<Coord>,
+}
+
+/// `[net_classes.<NAME>]`.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetClassSection {
+    /// Default trace width (nm) for layers without an override.
+    pub trace_width_nm: Option<Coord>,
+    /// Default clearance (nm).
+    pub clearance_nm: Option<Coord>,
+    /// Default diff-pair gap (nm).
+    pub diff_pair_gap_nm: Option<Coord>,
+    /// Maximum vias per connection.
+    pub max_vias: Option<u32>,
+    /// Maximum uncoupled length of a pair (nm).
+    pub max_uncoupled_length_nm: Option<Coord>,
+    /// Allowed intra-pair skew (ps).
+    pub intra_pair_skew_tolerance_ps: Option<f64>,
+    /// GND stitching via required within this radius of a layer change (nm).
+    pub require_stitching_via_radius_nm: Option<Coord>,
+    /// Via padstack for the class.
+    pub via_padstack: Option<String>,
+    /// Member nets (exact names).
+    #[serde(default)]
+    pub nets: Vec<String>,
+    /// Member nets (glob patterns with `*` and `?`).
+    #[serde(default)]
+    pub net_patterns: Vec<String>,
+    /// Per-layer overrides, keyed by layer name.
+    #[serde(default)]
+    pub layers: BTreeMap<String, LayerRuleSection>,
+}
+
+/// `[net_classes.<NAME>.layers."<LAYER>"]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayerRuleSection {
+    /// Trace width (nm).
+    pub trace_width_nm: Option<Coord>,
+    /// Clearance (nm).
+    pub clearance_nm: Option<Coord>,
+    /// Diff-pair gap (nm).
+    pub diff_pair_gap_nm: Option<Coord>,
+}
+
+/// `[[diff_pairs]]`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiffPairSection {
+    /// Pair name.
+    pub name: String,
+    /// Positive net.
+    pub p_net: String,
+    /// Negative net.
+    pub n_net: String,
+    /// Class assigned to both nets.
+    pub net_class: Option<String>,
+}
+
+/// `[[match_groups]]`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MatchGroupSection {
+    /// Group name.
+    pub name: String,
+    /// Net whose delay the others match.
+    pub reference_net: Option<String>,
+    /// Allowed deviation (ps).
+    pub tolerance_ps: f64,
+    /// Minimum serpentine leg gap as a multiple of the trace width (default 3).
+    pub meander_gap_multiplier: Option<f64>,
+    /// Member nets.
+    pub nets: Vec<String>,
+}
+
+/// Resolved BGA fanout settings (for Milestone 3).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BgaConfig {
+    /// Detect area arrays automatically.
+    pub auto_detect: bool,
+    /// Largest pitch treated as a BGA.
+    pub max_pitch: Coord,
+    /// Fanout style.
+    pub fanout_style: FanoutStyle,
+    /// Fanout via padstack (when it exists on the board).
+    pub via_padstack: Option<PadstackId>,
+    /// Nets dropped to planes (existing ones only).
+    pub power_nets: Vec<NetId>,
+    /// Drop power / ground balls before signal fanout.
+    pub power_first_plane_drop: bool,
+    /// Neck-down rule inside the courtyard.
+    pub neckdown: Option<NeckDown>,
+}
+
+/// Result of [`Constraints::apply`].
+#[derive(Clone, Debug, Default)]
+pub struct AppliedConstraints {
+    /// BGA settings keyed by section name (`default` or a reference designator).
+    pub bga: BTreeMap<String, BgaConfig>,
+    /// Nets assigned to each class by this sidecar.
+    pub class_members: BTreeMap<String, usize>,
+    /// References the board could not satisfy, suspicious values, …
+    pub warnings: Vec<Diagnostic>,
+}
+
+/// Default largest BGA pitch (1.27 mm).
+pub const DEFAULT_MAX_BGA_PITCH: Coord = 1_270_000;
+
+/// Glob match with `*` (any run) and `?` (one character).
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some((pi, ti));
+            pi += 1;
+        } else if let Some((sp, st)) = star {
+            pi = sp + 1;
+            ti = st + 1;
+            star = Some((sp, st + 1));
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|&c| c == '*')
+}
+
+impl Constraints {
+    /// Parses and validates TOML text.
+    pub fn from_toml(src: &str) -> Result<Self, DsnError> {
+        let c: Constraints = toml::from_str(src).map_err(|e| DsnError::Constraints(e.to_string()))?;
+        c.validate()?;
+        Ok(c)
+    }
+
+    /// Reads a `constraints.toml` file.
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self, DsnError> {
+        let path = path.as_ref();
+        let src = std::fs::read_to_string(path).map_err(|source| DsnError::Io { path: path.to_owned(), source })?;
+        Self::from_toml(&src).map_err(|e| match e {
+            DsnError::Constraints(m) => DsnError::Constraints(format!("{}: {m}", path.display())),
+            other => other,
+        })
+    }
+
+    fn validate(&self) -> Result<(), DsnError> {
+        let bad = |what: String| Err(DsnError::Constraints(what));
+        let positive = |name: &str, v: Option<Coord>| match v {
+            Some(v) if v <= 0 => bad(format!("{name} must be positive, got {v}")),
+            _ => Ok(()),
+        };
+        let b = &self.board;
+        positive("board.min_trace_width_nm", b.min_trace_width_nm)?;
+        positive("board.min_clearance_nm", b.min_clearance_nm)?;
+        positive("board.min_via_drill_nm", b.min_via_drill_nm)?;
+        positive("board.min_via_pad_nm", b.min_via_pad_nm)?;
+        positive("board.min_microvia_drill_nm", b.min_microvia_drill_nm)?;
+        positive("board.min_microvia_pad_nm", b.min_microvia_pad_nm)?;
+        if b.edge_clearance_nm.is_some_and(|v| v < 0) {
+            return bad("board.edge_clearance_nm must not be negative".into());
+        }
+        positive("stackup.board_thickness_nm", self.stackup.board_thickness_nm)?;
+        if self.stackup.via_dk.is_some_and(|dk| !(1.0..=100.0).contains(&dk)) {
+            return bad("stackup.via_dk must be between 1 and 100".into());
+        }
+        for l in &self.stackup.layers {
+            positive(&format!("stackup layer {}: thickness_nm", l.name), l.thickness_nm)?;
+            if l.dk_eff.is_some_and(|dk| !(1.0..=100.0).contains(&dk)) {
+                return bad(format!("stackup layer {}: dk_eff must be between 1 and 100", l.name));
+            }
+        }
+        for (name, s) in &self.bga {
+            positive(&format!("bga.{name}.max_pitch_nm"), s.max_pitch_nm)?;
+            positive(&format!("bga.{name}.neckdown_clearance_nm"), s.neckdown_clearance_nm)?;
+            positive(&format!("bga.{name}.neckdown_trace_width_nm"), s.neckdown_trace_width_nm)?;
+        }
+        for (name, c) in &self.net_classes {
+            positive(&format!("net_classes.{name}.trace_width_nm"), c.trace_width_nm)?;
+            positive(&format!("net_classes.{name}.clearance_nm"), c.clearance_nm)?;
+            positive(&format!("net_classes.{name}.diff_pair_gap_nm"), c.diff_pair_gap_nm)?;
+            positive(&format!("net_classes.{name}.max_uncoupled_length_nm"), c.max_uncoupled_length_nm)?;
+            positive(
+                &format!("net_classes.{name}.require_stitching_via_radius_nm"),
+                c.require_stitching_via_radius_nm,
+            )?;
+            if c.intra_pair_skew_tolerance_ps.is_some_and(|v| v < 0.0) {
+                return bad(format!("net_classes.{name}.intra_pair_skew_tolerance_ps must not be negative"));
+            }
+            for (layer, r) in &c.layers {
+                let at = format!("net_classes.{name}.layers.\"{layer}\"");
+                positive(&format!("{at}.trace_width_nm"), r.trace_width_nm)?;
+                positive(&format!("{at}.clearance_nm"), r.clearance_nm)?;
+                positive(&format!("{at}.diff_pair_gap_nm"), r.diff_pair_gap_nm)?;
+            }
+        }
+        for g in &self.match_groups {
+            if g.tolerance_ps < 0.0 {
+                return bad(format!("match group {}: tolerance_ps must not be negative", g.name));
+            }
+            if g.meander_gap_multiplier.is_some_and(|m| m < 1.0) {
+                return bad(format!("match group {}: meander_gap_multiplier must be at least 1", g.name));
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies the sidecar to `board`: fabrication limits, stackup Dk / planes, layer-aware
+    /// net classes and their membership, differential pairs, match groups and BGA neck-down.
+    pub fn apply(&self, board: &mut Board) -> AppliedConstraints {
+        let mut out = AppliedConstraints::default();
+        let mut warnings = Vec::new();
+        let mut warn = |m: String| warnings.push(Diagnostic::new(m));
+
+        // [board]
+        let b = &self.board;
+        let lim = &mut board.rules.limits;
+        lim.min_trace_width = b.min_trace_width_nm.unwrap_or(lim.min_trace_width);
+        lim.min_clearance = b.min_clearance_nm.unwrap_or(lim.min_clearance);
+        lim.min_via_drill = b.min_via_drill_nm.unwrap_or(lim.min_via_drill);
+        lim.min_via_pad = b.min_via_pad_nm.unwrap_or(lim.min_via_pad);
+        lim.min_microvia_drill = b.min_microvia_drill_nm.unwrap_or(lim.min_microvia_drill);
+        lim.min_microvia_pad = b.min_microvia_pad_nm.unwrap_or(lim.min_microvia_pad);
+        lim.enforce_obtuse_pad_exit = b.enforce_obtuse_pad_exit.unwrap_or(lim.enforce_obtuse_pad_exit);
+        board.rules.edge_clearance = b.edge_clearance_nm.unwrap_or(board.rules.edge_clearance);
+        board.rules.allow_via_in_pad = b.allow_via_in_pad.unwrap_or(board.rules.allow_via_in_pad);
+        let limits = board.rules.limits;
+
+        // [[stackup.layers]]
+        let mut seen = Vec::new();
+        for (i, l) in self.stackup.layers.iter().enumerate() {
+            let Some(id) = board.stackup().by_name(&l.name) else {
+                warn(format!("stackup: layer `{}` is not in the design; ignored", l.name));
+                continue;
+            };
+            if id.idx() != i && seen.len() == i {
+                warn(format!(
+                    "stackup: layer `{}` is listed at position {i} but is layer {} in the design",
+                    l.name, id.0
+                ));
+            }
+            seen.push(id);
+            let reference = match &l.reference_plane {
+                Some(r) => {
+                    let found = board.stackup().by_name(r);
+                    if found.is_none() {
+                        warn(format!("stackup: layer `{}` references unknown plane `{r}`", l.name));
+                    }
+                    found
+                }
+                None => None,
+            };
+            if let Some(net) = l.net.as_ref().filter(|n| board.net_by_name(n).is_none()) {
+                warn(format!("stackup: plane `{}` carries net `{net}`, which is not in the design", l.name));
+            }
+            let layer = board.stackup_mut().layer_mut(id);
+            if let Some(kind) = l.kind {
+                layer.kind = match kind {
+                    StackupLayerType::Signal => LayerKind::Signal,
+                    StackupLayerType::Plane => LayerKind::Plane,
+                    StackupLayerType::Mixed => LayerKind::Mixed,
+                };
+            }
+            if let Some(dk) = l.dk_eff {
+                layer.dk_eff = Some(dk);
+            }
+            if reference.is_some() {
+                layer.reference_plane = reference;
+            }
+            if let Some(net) = &l.net {
+                layer.plane_net = Some(net.clone());
+            }
+            if l.thickness_nm.is_some() {
+                layer.thickness_below = l.thickness_nm;
+            }
+        }
+        if self.stackup.board_thickness_nm.is_some() {
+            board.stackup_mut().set_board_thickness(self.stackup.board_thickness_nm);
+        }
+        if self.stackup.via_dk.is_some() {
+            board.stackup_mut().set_via_dk(self.stackup.via_dk);
+        }
+        if !self.stackup.layers.is_empty() {
+            let missing: Vec<String> = board
+                .stackup()
+                .ids()
+                .filter(|id| !seen.contains(id))
+                .map(|id| board.stackup().layer(id).name.clone())
+                .collect();
+            if !missing.is_empty() {
+                warn(format!("stackup: no entry for layer(s) {}; they keep their defaults", missing.join(", ")));
+            }
+        }
+
+        // [net_classes.*]
+        let mut class_ids: BTreeMap<&str, NetClassId> = BTreeMap::new();
+        for (name, spec) in &self.net_classes {
+            let existing = board
+                .rules
+                .class_by_name(name)
+                .or_else(|| name.eq_ignore_ascii_case("default").then(|| board.rules.default_class()));
+            let base = board.rules.class(board.rules.default_class()).default_rule;
+            let id = match existing {
+                Some(id) => id,
+                None => {
+                    let gap =
+                        spec.diff_pair_gap_nm.or_else(|| spec.layers.values().filter_map(|r| r.diff_pair_gap_nm).max());
+                    let rule = LayerRule {
+                        trace_width: spec.trace_width_nm.unwrap_or(base.trace_width),
+                        clearance: spec.clearance_nm.unwrap_or(base.clearance),
+                        diff_pair_gap: gap,
+                    };
+                    if spec.trace_width_nm.is_none() || spec.clearance_nm.is_none() {
+                        let uncovered: Vec<String> = board
+                            .stackup()
+                            .routable()
+                            .iter()
+                            .filter(|&l| !spec.layers.contains_key(&board.stackup().layer(l).name))
+                            .map(|l| board.stackup().layer(l).name.clone())
+                            .collect();
+                        if !uncovered.is_empty() {
+                            warn(format!(
+                                "net class `{name}` has no rule for {} and no class-wide width/clearance; \
+                                 using the default class values there",
+                                uncovered.join(", ")
+                            ));
+                        }
+                    }
+                    board.rules.add_class(NetClass::new(name.clone(), rule))
+                }
+            };
+            let via = spec.via_padstack.as_ref().and_then(|v| {
+                let found = board.padstack_by_name(v);
+                if found.is_none() {
+                    warn(format!("net class `{name}`: unknown via padstack `{v}`"));
+                }
+                found
+            });
+            let mut layer_rules: Vec<(LayerId, LayerRuleSection)> = Vec::new();
+            for (lname, r) in &spec.layers {
+                match board.stackup().by_name(lname) {
+                    Some(l) => layer_rules.push((l, *r)),
+                    None => warn(format!("net class `{name}`: layer `{lname}` is not in the design; ignored")),
+                }
+            }
+            let class = board.rules.class_mut(id);
+            if let Some(w) = spec.trace_width_nm {
+                class.default_rule.trace_width = w;
+            }
+            if let Some(c) = spec.clearance_nm {
+                class.default_rule.clearance = c;
+            }
+            if let Some(g) = spec.diff_pair_gap_nm {
+                class.default_rule.diff_pair_gap = Some(g);
+            }
+            for (l, r) in layer_rules {
+                let cur = class.rule(l);
+                let rule = LayerRule {
+                    trace_width: r.trace_width_nm.unwrap_or(cur.trace_width),
+                    clearance: r.clearance_nm.unwrap_or(cur.clearance),
+                    diff_pair_gap: r.diff_pair_gap_nm.or(cur.diff_pair_gap),
+                };
+                class.set_layer_rule(l, rule);
+            }
+            class.max_vias = spec.max_vias.or(class.max_vias);
+            class.max_uncoupled_length = spec.max_uncoupled_length_nm.or(class.max_uncoupled_length);
+            class.intra_pair_skew_tolerance_ps =
+                spec.intra_pair_skew_tolerance_ps.or(class.intra_pair_skew_tolerance_ps);
+            class.require_stitching_via_radius =
+                spec.require_stitching_via_radius_nm.or(class.require_stitching_via_radius);
+            class.via_padstack = via.or(class.via_padstack);
+
+            // Sanity: rules below the fabrication minimums.
+            let class = board.rules.class(id);
+            let mut rules = vec![("default".to_owned(), class.default_rule)];
+            rules.extend(
+                board
+                    .stackup()
+                    .ids()
+                    .filter_map(|l| class.layer_override(l).map(|r| (board.stackup().layer(l).name.clone(), r))),
+            );
+            for (where_, r) in rules {
+                if r.trace_width < limits.min_trace_width {
+                    warn(format!(
+                        "net class `{name}` ({where_}): trace width {} µm is below the fabrication minimum {} µm",
+                        to_um(r.trace_width),
+                        to_um(limits.min_trace_width)
+                    ));
+                }
+                if r.clearance < limits.min_clearance {
+                    warn(format!(
+                        "net class `{name}` ({where_}): clearance {} µm is below the fabrication minimum {} µm",
+                        to_um(r.clearance),
+                        to_um(limits.min_clearance)
+                    ));
+                }
+            }
+            class_ids.insert(name, id);
+        }
+
+        // Class membership: patterns, then exact names, then diff pairs.
+        let all_nets: Vec<(NetId, String)> = board.nets().map(|(id, n)| (id, n.name.clone())).collect();
+        let mut assigned: BTreeMap<NetId, &str> = BTreeMap::new();
+        for (name, spec) in &self.net_classes {
+            for pat in &spec.net_patterns {
+                let mut hits = 0;
+                for (id, net) in &all_nets {
+                    if glob_match(pat, net) {
+                        hits += 1;
+                        if let Some(prev) = assigned.insert(*id, name).filter(|p| *p != name.as_str()) {
+                            warn(format!(
+                                "net `{net}` matches patterns of classes `{prev}` and `{name}`; using `{name}`"
+                            ));
+                        }
+                    }
+                }
+                if hits == 0 {
+                    warn(format!("net class `{name}`: pattern `{pat}` matches no net"));
+                }
+            }
+        }
+        for (name, spec) in &self.net_classes {
+            let unknown: Vec<&str> =
+                spec.nets.iter().filter(|n| board.net_by_name(n).is_none()).map(String::as_str).collect();
+            if !unknown.is_empty() {
+                warn(format!("net class `{name}`: {} unknown net(s) skipped: {}", unknown.len(), unknown.join(", ")));
+            }
+            for n in &spec.nets {
+                if let Some(id) = board.net_by_name(n) {
+                    assigned.insert(id, name);
+                }
+            }
+        }
+        for dp in &self.diff_pairs {
+            let Some(class) = &dp.net_class else { continue };
+            if !class_ids.contains_key(class.as_str()) && board.rules.class_by_name(class).is_none() {
+                warn(format!("diff pair `{}`: unknown net class `{class}`", dp.name));
+                continue;
+            }
+            for n in [&dp.p_net, &dp.n_net] {
+                if let Some(id) = board.net_by_name(n) {
+                    assigned.insert(id, class);
+                }
+            }
+        }
+        for (net, class) in &assigned {
+            let id = class_ids.get(class).copied().or_else(|| board.rules.class_by_name(class)).expect("class exists");
+            board.set_net_class(*net, id);
+            *out.class_members.entry((*class).to_owned()).or_default() += 1;
+        }
+
+        // [[diff_pairs]]
+        for dp in &self.diff_pairs {
+            let (p, n) = (board.net_by_name(&dp.p_net), board.net_by_name(&dp.n_net));
+            let (Some(p), Some(n)) = (p, n) else {
+                let missing: Vec<&str> = [(&dp.p_net, p), (&dp.n_net, n)]
+                    .into_iter()
+                    .filter(|(_, id)| id.is_none())
+                    .map(|(name, _)| name.as_str())
+                    .collect();
+                warn(format!("diff pair `{}` skipped: net(s) {} not in the design", dp.name, missing.join(", ")));
+                continue;
+            };
+            let class =
+                dp.net_class.as_deref().and_then(|c| class_ids.get(c).copied().or(board.rules.class_by_name(c)));
+            if let Err(e) = board.add_diff_pair(dp.name.clone(), p, n, class) {
+                warn(format!("diff pair `{}` skipped: {e}", dp.name));
+            }
+        }
+
+        // [[match_groups]]
+        for g in &self.match_groups {
+            let reference = g.reference_net.as_ref().and_then(|r| {
+                let id = board.net_by_name(r);
+                if id.is_none() {
+                    warn(format!("match group `{}`: reference net `{r}` is not in the design", g.name));
+                }
+                id
+            });
+            let (nets, unknown): (Vec<_>, Vec<_>) =
+                g.nets.iter().map(|n| (n, board.net_by_name(n))).partition(|(_, id)| id.is_some());
+            if !unknown.is_empty() {
+                let names: Vec<&str> = unknown.iter().map(|(n, _)| n.as_str()).collect();
+                warn(format!("match group `{}`: {} unknown net(s) skipped: {}", g.name, names.len(), names.join(", ")));
+            }
+            let nets: Vec<NetId> = nets.into_iter().filter_map(|(_, id)| id).collect();
+            if nets.is_empty() {
+                warn(format!("match group `{}` has no member nets in the design; skipped", g.name));
+                continue;
+            }
+            board.match_groups.push(MatchGroup {
+                name: g.name.clone(),
+                reference,
+                nets,
+                tolerance_ps: g.tolerance_ps,
+                meander_gap_multiplier: g.meander_gap_multiplier.unwrap_or(3.0),
+            });
+        }
+
+        // [bga.*]
+        for (name, s) in &self.bga {
+            if name != "default" && board.component_by_refdes(name).is_none() {
+                warn(format!("bga.{name}: no component `{name}` in the design"));
+            }
+            let base = (name != "default").then(|| self.bga.get("default")).flatten();
+            let pick = |f: fn(&BgaSection) -> Option<Coord>| f(s).or_else(|| base.and_then(f));
+            let neckdown = match (pick(|s| s.neckdown_trace_width_nm), pick(|s| s.neckdown_clearance_nm)) {
+                (None, None) => None,
+                (w, c) => Some(NeckDown {
+                    trace_width: w.unwrap_or(limits.min_trace_width),
+                    clearance: c.unwrap_or(limits.min_clearance),
+                }),
+            };
+            if let Some(nd) = neckdown {
+                if nd.trace_width < limits.min_trace_width {
+                    warn(format!(
+                        "bga.{name}: neck-down trace width {} µm is below the fabrication minimum {} µm; \
+                         the minimum applies",
+                        to_um(nd.trace_width),
+                        to_um(limits.min_trace_width)
+                    ));
+                }
+                if nd.clearance < limits.min_clearance {
+                    warn(format!(
+                        "bga.{name}: neck-down clearance {} µm is below the fabrication minimum {} µm; \
+                         the minimum applies",
+                        to_um(nd.clearance),
+                        to_um(limits.min_clearance)
+                    ));
+                }
+            }
+            let via_name = s.via_padstack.as_ref().or_else(|| base.and_then(|b| b.via_padstack.as_ref()));
+            let via_padstack = via_name.and_then(|v| {
+                let found = board.padstack_by_name(v);
+                if found.is_none() {
+                    warn(format!("bga.{name}: unknown via padstack `{v}`"));
+                }
+                found
+            });
+            let power_names =
+                if s.power_nets.is_empty() { base.map_or(&s.power_nets, |b| &b.power_nets) } else { &s.power_nets };
+            let mut power_nets = Vec::new();
+            for n in power_names {
+                match board.net_by_name(n) {
+                    Some(id) => {
+                        if board.net(id).kind == NetKind::Signal {
+                            board.set_net_kind(id, NetKind::Power);
+                        }
+                        power_nets.push(id);
+                    }
+                    None => warn(format!("bga.{name}: power net `{n}` is not in the design")),
+                }
+            }
+            if name == "default" {
+                board.rules.neckdown = neckdown;
+            }
+            out.bga.insert(
+                name.clone(),
+                BgaConfig {
+                    auto_detect: s.auto_detect.or_else(|| base.and_then(|b| b.auto_detect)).unwrap_or(true),
+                    max_pitch: pick(|s| s.max_pitch_nm).unwrap_or(DEFAULT_MAX_BGA_PITCH),
+                    fanout_style: s.fanout_style.or_else(|| base.and_then(|b| b.fanout_style)).unwrap_or_default(),
+                    via_padstack,
+                    power_nets,
+                    power_first_plane_drop: s
+                        .power_first_plane_drop
+                        .or_else(|| base.and_then(|b| b.power_first_plane_drop))
+                        .unwrap_or(true),
+                    neckdown,
+                },
+            );
+        }
+        out.warnings = warnings;
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glob() {
+        assert!(glob_match("DDR_DQ?", "DDR_DQ7"));
+        assert!(!glob_match("DDR_DQ?", "DDR_DQS0_P"));
+        assert!(glob_match("DDR_*_N", "DDR_CLK0_N"));
+        assert!(glob_match("*", ""));
+        assert!(glob_match("a*b*c", "a__b__b_c"));
+        assert!(!glob_match("a*b*c", "a__b__b_"));
+        assert!(glob_match("USB_D?", "USB_D+"));
+        assert!(!glob_match("", "x"));
+    }
+
+    #[test]
+    fn unknown_keys_and_bad_values_are_errors() {
+        let e = Constraints::from_toml("[board]\nmin_clearence_nm = 1\n").unwrap_err();
+        assert!(e.to_string().contains("min_clearence_nm"), "{e}");
+        let e = Constraints::from_toml("[net_classes.X.layers.\"F.Cu\"]\ntrace_width_nm = -5\n").unwrap_err();
+        assert!(e.to_string().contains("must be positive"), "{e}");
+        let e = Constraints::from_toml("[[stackup.layers]]\nname = \"F.Cu\"\ntype = \"wobble\"\n").unwrap_err();
+        assert!(e.to_string().contains("wobble"), "{e}");
+        assert_eq!(Constraints::from_toml("").unwrap(), Constraints::default());
+    }
+}

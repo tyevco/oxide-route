@@ -1,0 +1,307 @@
+# Architecture and generality
+
+oxide-route is BGA-first, but the goal is a router for any circuit board. This page
+describes how the code is layered so that new board types, file formats and routing
+stages slot in without rewrites. It also lists the known gaps, ranked, with the plan for
+each. Keep it current: when a gap closes, move it to "Closed".
+
+## Layers
+
+```text
+front ends            board model (router-core)              stages                     back ends
+-----------           ------------------------------         --------------------       -----------
+Specctra .dsn  ─┐     Board: i64 nm, y up, slotmap arenas    router-bga fanout (opt.)    .ses (DSN)
+KiCad .kicad_pcb┼──▶  stackup, rules per (class, layer)  ──▶ PathFinder routing      ──▶ .kicad_pcb
+constraints.toml┘     pads, tracks, vias, zones, keepouts    delay detours (opt.)        SVG
+                      pad links, diff pairs, match groups    tuner / optimiser (opt.)    JSON reports
+                      exact Shape = core ⊕ radius            DRC (shared clearance rule)
+```
+
+* **One board model.** Every front end produces the same `Board`, and every stage reads
+  and writes only that. Nothing downstream knows whether a board came from Specctra or
+  KiCad. A new format (Altium ASCII, IPC-2581, ODB++) is a new front end and back end.
+* **One geometry primitive.** Every piece of copper is a `Shape` (point, segment or simple
+  polygon core, Minkowski-inflated). All clearance questions reduce to one exact `i128`
+  predicate, shared by routing probes and DRC.
+* **Stages are optional.** BGA fanout, delay detours, the tuner and the optimiser are
+  separate passes over the board. A board without BGAs or match groups skips them; nothing
+  in routing assumes they ran.
+* **Rules are looked up, never cached.** Width, clearance and diff-pair gap come from
+  `(NetClass, LayerId)` on every probe, so mixed microstrip/stripline stackups work and
+  front ends only fill the rule tables.
+
+## Concepts that make general boards work
+
+| Concept | Where | Notes |
+|---|---|---|
+| Cut-outs | `Zone::holes`, `Keepout::holes`, `Shape::within` | Zones and rule areas with holes, as KiCad stores them (further polygons after the outline). Kept at the area level so every copper shape stays one inflated simple core. |
+| Pours | `fill::Fill`, `connectivity::net_islands` / `planning_islands`, `RouteOptions::trust_pours` | A zone is rastered around other nets' copper and split into pieces; an island holds the pieces its items touch. Planning does not count pours on routable layers (routing cuts them); judging the result does. |
+| Copper zones | `Board::add_zone`, `Board::copper_areas` | Pours and plane areas of one net on one layer. They are connectivity, not obstacles (the EDA tool refills them). A whole-layer plane (`Layer::plane_net`) is one big area. |
+| Zone-aware connectivity | `connectivity::net_islands` | Items touching an area of their net join one island; areas nobody touches are islands of their own. |
+| Area targets | `access::AreaTarget`, A* goals | A connection to a zone may end anywhere inside it: on a routing layer by reaching it, on a plane layer by dropping a via inside it. Nets with zones or planes are routed like any other. |
+| Internally linked pads | `Board::link_pads` | Pads joined inside the part (KiCad jumper pad groups, flow-through ESD parts, net ties) need no copper between them. |
+| Width semantics | `Rules::class_width_is_minimum` | Impedance-controlled designs enforce class widths. KiCad treats them as defaults, so only the fab minimum is enforced. |
+| Pin-entry neck-down | `access::pin_necks` | With default-width semantics, a track may narrow to a pad's width close to a pad narrower than its class width (power into fine-pitch parts). |
+| Neck-down regions | `Rules::neckdown`, BGA courtyards | Fine-pitch BGA fields allow narrower widths and clearances. |
+| Keepouts | `Keepout { kind: All / Track / Via }` | Rule areas, NPTH holes (with hole clearance), interior board cutouts (with edge clearance), copper graphics without a net. |
+| Lock states | `FixedState` | Imported locked routing is `UserFixed`; routers only move `Unfixed` copper. |
+| Search guides | `guide::Masks`, `Env::masks` | Coarse cost-to-go fields (fixed copper, outline, congestion history) steer searches around cutouts and congested pin fields. Always on for pair ribbons; for single-ended searches only after a job failed from both ends. |
+| Verified pair ends | `pair::ribbon_on` | A ribbon end counts only once its breakouts are routed. Ends are priced on length, vias, pin-to-pin skew and `max_uncoupled_length`, so pairs can change layer through breakout vias at either end. |
+| Pair vias | `pair::pair_via_legs`, `RouteOptions::pair_vias` | A coupled ribbon changes layer mid-route: both legs fan out at 45° to two vias at the pair clearance and back in on the new layer, mirrored, so no skew is added. Lets one ribbon hop over another (long connector-to-connector buses). |
+
+## Real-board scorecard
+
+Nine boards from two KiCad 9/10 projects (`tyevco/dial-me-spinner`,
+`tyevco/prettycoolboards`), read by the native KiCad reader. Each board was first read with
+its own routing: every one is fully connected and DRC-clean, except pads the designer put
+on the board edge on purpose. Then all routing was stripped and the board re-routed from
+scratch (`load --strip-routing --route --optimize`, release build):
+
+| Board | Layers | Connections | Open nets | DRC | Vias (orig → ours) | Track length mm (orig → ours) | Time |
+|---|---|---|---|---|---|---|---|
+| dial-me-spinner main (209 parts) | 4 | 516/516 | 0/120 | clean | 366 → 469 | 2570 → 2204 | 4 s |
+| dial-me-spinner bench_display | 2 | 117/117 | 0/31 | clean | 277 → 140 | 1315 → 1192 | 2 s |
+| dial-me-spinner base | 4 | 64/64 | 0/15 | clean | 123 → 64 | 665 → 464 | 0.4 s |
+| dial-me-spinner bench_nfc_base | 2 | 20/20 | 0/6 | clean | 121 → 0 | 92 → 90 | 0.4 s |
+| caliper slider (135 parts) | 4 | 376/377 | 0/82 | clean¹ | 553 → 578 | 3423 → 2987 | 24 s |
+| kvm bridge | 6 | 162/162 | 0/34 | clean¹ | 718 → 227 | 3347 → 2822 | 97 s |
+| kvm bridge, planes kept (`--infer-planes`) | 3 | 168/168 | 0/34 | clean¹ | 718 → 311 | 3347 → 2805 | 329 s |
+| kvm bridge-hop | 6 | 162/162 | 0/34 | clean¹ | 1337 → 211 | 9747 → 9625 | 93 s |
+| kvm bridge-hop, planes kept | 3 | 168/168 | 0/34 | clean¹ | 1337 → 315 | 9747 → 9410 | 172 s |
+
+Open nets are judged on poured zones (see "Pours" below), so a ground pad counts as
+connected only if copper really reaches it. Connections are what the router planned:
+every pad of a net with pours gets a connection of its own, which is why the counts and
+the via counts are higher than a pour-trusting plan would give (the main board had 332
+connections and 294 vias that way, with its ground net left open by the router's own
+tracks). On the caliper slider one planned connection is not routed and the net it
+belongs to is joined anyway.
+
+¹ Plus the original's own intentional edge pads (card-edge fingers, mounting holes).
+The KVM boards' differential pairs all route coupled on six layers (11 of 11 on both
+boards, from 9 and 8 before pairs could change layer mid-route), phase-matched to under
+1 ps. The original
+routing is itself machine-made (FreeRouting plus the project's layout scripts), so it is a
+reference to beat, not a hand design. It takes every pair up its finger's outer layer to
+its own height, through vias, across the 64 mm on In3 and down again; oxide-route now makes
+the same kind of move (a pair via, `docs/algorithms.md` §B) wherever the search prices it
+best.
+
+**Reference planes on the KVM boards.** The project's scripts keep In1, In2 and In4 as
+solid GND, but the board file declares them `signal` layers under GND zones, so the table
+above routes on all six layers. `--infer-planes` takes such layers (one board-sized zone,
+no tracks in the design) as planes, which leaves three routing layers, the problem the
+original routing solved. Both boards route completely that way too (168/168 connections:
+every GND finger drops to the planes). The bench routes them as extra cases
+(`<board>+planes`). The ground vias in the finger field cost the pairs room: bridge-hop
+couples 10 of its 11 pairs, and the runs take 329 s and 172 s (length-repair rounds that
+are rolled back). Before the budget fallback (`docs/algorithms.md` §B, PathFinder) the
+bridge left 4 connections open and bridge-hop 1: connections whose finger exit was under
+a neighbour's via ran out of search budget, held no route, and so nothing ever moved for
+them. The inference stays opt-in until it has been tried on more designs.
+
+**The KVM boards' own rules.** Both carry a `.kicad_dru`: per pair a gap range, a 48 mm
+uncoupled limit and a 0.05 mm skew limit, and a length window per HDMI lane group
+(13.2 mm wide). They are applied (gap 7 lists what is read): pairs are phase-matched to
+the rule's skew (0.05 mm is 0.30 ps on the fastest layer), and the 16 lane nets are
+measured against their windows after the length repair and the tuner. On six layers
+every net is inside its window on both boards. With the planes kept, 10 nets (bridge)
+and 6 (bridge-hop) end outside (gap 1).
+
+**Pours.** A zone is poured before connectivity is judged (`router_core::fill`): rastered
+at 0.1 mm around every other net's copper, with its cut-outs, and split into the pieces
+that are left. A pad is joined by a pour only if a piece reaches it. Every board above,
+read with its designer's routing, is still fully connected under that model, which is
+the check that the model is not stricter than KiCad's own fill. Routed by oxide-route
+with pours trusted as outlines, six of the seven had a ground or supply net open
+afterwards (one or two open nets per board): the router's tracks had cut the pours and
+left pads boxed in. So connections are now planned without counting pours on layers the router routes
+on, and a repair round re-pours the finished board and connects what is still loose.
+
+**Search speed.** Profiling the KVM bridge (callgrind) showed 85 % of a pass inside pair
+searches, three quarters of that verifying ribbon ends (routing their breakouts), and 30 %
+in board-edge tests that scanned every outline edge (a card edge with fingers has many).
+Three changes left every result identical and cut the run from 66 s to 39 s (before pair vias):
+* `Board::edge_ok` answers "inside the outline and at least `d` from every edge" from an
+  exact index (`geom::EdgeIndex`: edges per row for the winding test, edges near each cell
+  for the clearance);
+* ribbon ends proven to have no breakouts (the first breakout ran out of states, not of
+  budget, in both orders; congestion only prices moves) are remembered per pair job for
+  the run (`pair::BreakoutCache`), since negotiation re-routes the same pairs every pass.
+  Caching every failure, or reusing breakouts that still cleared, changed the results;
+* once a pair has a route, the probes of further layers run in parallel, and the layer
+  loop still stops where it would have.
+
+The via counts are not like for like: the originals include GND stitching fields, which
+oxide-route does not generate (only per-class stitching next to signal vias). The table is
+reproducible: `OXIDE_KICAD_BOARDS=<dirs> cargo run -p router-cli --release -- bench
+--baseline bench/baseline.json` routes every board (plus the repository fixtures) and prints
+connections, open nets, router-made DRC violations, coupled pairs, worst pair skew,
+match-group miss, vias, length and time, with changes against the committed baseline.
+`cargo test --release -p router-dsn --test kicad_external -- --ignored --nocapture`
+checks the readers on the boards as designed.
+
+## Known gaps, ranked
+
+The long-term KiCad plan (a lossless project parser: `.kicad_pcb`, `.kicad_pro`,
+`.kicad_dru` custom rules, `.kicad_sch`, library tables, in a `router-kicad` crate) is
+tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
+
+1. **Differential pairs: tuning room, declared pair rules, reference planes.** Pairs reach a
+   ribbon on any layer through breakout vias at either end, end selection is verified, and
+   a ribbon can change layer mid-route through a pair via (see "Closed"). What remains:
+   * Delay detours during routing only lengthen single-ended match-group members; a pair
+     that ends up the short member of its group is lengthened by the tuner afterwards,
+     which needs a straight coupled section. On the 0.65 mm byte lane DQS0, now coupled,
+     ends 12 ps short of the lane's target after one accordion cycle. Tried and dropped
+     (see `docs/algorithms.md` §E): ribbon detours through ellipse waypoints, negotiated or
+     conflict-free; denser (rectangular) phase bumps; and lengthening short pairs first
+     (phase-match and accordion the pair on a scratch board without the single-ended
+     routes, take that as its route, re-negotiate what it overlaps: at 0.65 mm it gained
+     one cycle and the board did not settle around it; where the escapes leave a lot of
+     skew, the phase bumps take up the whole coupled run and no accordion fits even on an
+     empty board). *Plan:* take the skew out where it arises (equal-length pair escapes in
+     the fanout), so the coupled run stays free for an accordion.
+   * Delay detours are single long loops (often with a layer change) where a designer
+     would use serpentines, and cost vias. *Plan:* nested bump planning per bundle.
+   * Pair vias carry no return vias of their own: stitching is per class
+     (`require_stitching_via_radius`), as for any router via. Changes are taken on
+     axis-aligned headings only, and a ribbon still starts and ends on one chosen layer.
+   * Length windows (KiCad `length` rules) are met from below by the tuner and from above
+     by the length repair (`docs/algorithms.md` §B): a pair that comes out over its
+     maximum is re-routed with a bounded search once the board has settled. Both KVM
+     boards meet every window on six layers. With the planes kept the bridge has 10 of 16
+     lane nets outside and bridge-hop 6 (three layers force long climbs, the ground vias
+     every finger now needs take room, and the repair rounds that would shorten the
+     routes lose a connection and are rolled back). Single-ended nets over their maximum
+     are not repaired.
+     Tried and dropped: ranking a pair's candidate layers on length over the ceiling
+     (a length flaw outranked overlap cost: bridge-hop with planes kept lost a connection
+     and two coupled pairs); bounding every pair's search from the start (pairs pack onto
+     the same short corridors: more nets outside on the bridge and two pairs uncoupled
+     with planes kept, though bridge-hop with planes kept met every window); restarting
+     the present factor for the repair (both planes-kept boards got worse). *Plan:* give
+     a bus its corridors up front (the coarse global pass of gap 2), so that length is
+     decided before the detailed search.
+   * Inner layers a design keeps as solid reference planes are often declared `signal`
+     with a board-sized zone. They are routable unless `--infer-planes` is given. The KVM
+     boards route completely either way (see the scorecard). *Plan:* make the inference
+     the default once it has been tried on more designs, and model splits (return-path
+     cost) instead of all or nothing.
+   Comparing up to three layers per pair route costs time (the probes are searched in
+   parallel now). Probing only when a pair overlaps another pair did not converge on the
+   KVM bridge: a pair that ignores single-ended overlaps can pin a net that has nowhere
+   else to go.
+2. **Negotiation on long, dense buses is slow and may not converge.** The KVM boards are
+   two 1 mm-pitch edge connectors joined pin for pin; bridge-hop has them 264 mm apart.
+   Guides (above) stop the searches from flooding pin fields. Runs take 50 to 80 s over
+   15 to 25 passes. Long single-ended routes still exhaust their budgets in the crowded
+   passes; the capped-price fallback keeps them routed, but every such search is paid for
+   twice. Most of the time goes into the 11 pairs, which are re-routed in most passes.
+   *Plan:* a coarse global pass
+   (channel assignment on the guide grid, like the BGA MCMF escape) whose corridors bound
+   the detailed A*; job-level parallelism with `rayon` on board snapshots.
+3. **One uniform lattice.** The lattice is now aligned to the finest BGA (its pitch divides
+   the array's half pitch, ≤ 0.2 mm; see `docs/algorithms.md` §A), which routes the
+   synthetic board at 0.8, 0.65, 0.5 and 0.4 mm pitch DRC-clean with every connection
+   routed. It is still one lattice for the whole board, so a fine lattice costs search
+   time everywhere: the 0.5 mm board takes 2 minutes, against 16 s at 0.8 mm. One
+   alignment serves one array; a coarser array elsewhere is reached through doglegs, and
+   where its own perimeter vias would trap an escape behind a gap the lattice has no line
+   through, the fanout continues that escape into open ground (see "Closed"). One pair on
+   the full 0.65 mm board keeps 14 ps of skew. *Plan:* a finer lattice
+   only around fine-pitch parts (or gridless detail routing near pins), and a cheaper
+   delay stage. Pins off the lattice (QFNs, parts not on the aligned grid) are reached with
+   doglegs, which works down to 0.4 mm-pitch QFNs on the KiCad boards; 0.35 mm BGAs and
+   0.3 mm WLCSP are untested.
+4. **Holes are per area, not per shape.** Zones, copper areas and keepouts carry a list
+   of cut-outs (`Zone::holes`, `Keepout::holes`): a pad inside a zone's cut-out is not
+   connected by the zone, a route cannot end there, and copper wholly inside a rule area's
+   cut-out is allowed (`Shape::within`, exact). `Shape` cores themselves are still simple
+   polygons, which is all copper needs. A cut-out that is not a simple polygon is ignored
+   with a warning, and a Specctra `(keepout … (window …))` is not read. A rule-area ring
+   hugging the board edge is still applied as an edge clearance (indexed, exact).
+5. **Pours are rastered, and only for connectivity.** A zone's fill is a 0.1 mm raster
+   (`router_core::fill`): fine for deciding which pads a pour joins, not a geometry. No
+   thermal reliefs or spokes, no minimum island size, no zone priorities where zones of
+   different nets overlap, no `min_thickness` or zone clearance from the board file (the
+   net class clearance plus half the minimum track width is used), and the board edge
+   clearance is not applied to the raster. Plane layers are still ideal: a whole-layer
+   plane joins everything that drops a via into it, however many antipads there are.
+   Planning ignores pours on routable layers altogether, which costs vias where a
+   designer would have relied on a pour between neighbouring pads. *Plan:* read the zone
+   settings from KiCad, pour plane layers too, and let the negotiation keep a pour open
+   (price a track that severs one) instead of not counting on it.
+6. **Arcs.** Imported arcs become polylines and are written back as segments. The router
+   is octilinear only.
+7. **Rules coverage.** Of KiCad's custom rules (`.kicad_dru`) only net-selecting
+   conditions (`A.inDiffPair`, `A.NetName ==`, `A.NetClass ==`, joined by `||`) with
+   `diff_pair_gap`, `diff_pair_uncoupled`, `skew … within_diff_pairs` and `length` are
+   applied; every other rule is named in a warning and left alone (clearance and width
+   rules between classes, layer conditions, group skew). Hole-to-hole and hole-to-copper
+   clearances and courtyard overlaps are not read or checked. Diff-pair *width* (separate
+   from track width in KiCad) is not used.
+8. **Return paths on imported boards.** KiCad has no stitching-via requirement per net
+   class, so none are added, and stitching fences or via shields are not generated.
+9. **Writer scope.** The KiCad writer replaces all routing (imported arcs come back as
+   segments) and leaves zone fills stale. Refill in KiCad after opening.
+
+## Closed
+
+* Fanout style picked by hand, failing silently at fine pitch → automatic style per array
+  (dog-bones where a via and an escape channel fit, via-in-pad below), blocked surface
+  escapes falling back to microvias, and diagnostics naming what is missing.
+* Unconverged routing committed overlapping copper (shorts) → conflicts the shove cannot
+  fix are dropped and reported unrouted; the router never leaves DRC violations.
+* Merged path segments could lose the neck-down clearance their pieces were checked with
+  (a merged segment's midpoint leaving the courtyard) and violate DRC by a few µm near a
+  BGA courtyard edge → `astar::merge` keeps every merged segment's neck-down status.
+* Whole-layer planes only, plane nets never routed → zones as first-class copper areas.
+* DSN-only input → native KiCad 8/9/10 reader and routed-board writer.
+* Pads joined inside a part reported as unconnected → `Board::link_pads`.
+* Members trapped mid-bundle on dense boards (synthetic DQ6, A10, A4) → priority by
+  shortfall in the negotiated delay stage, plus skyline (pocket-filling) meanders in the
+  tuner; synthetic board 122 → 11 ps outside tolerance.
+* Class widths always enforced as minimums → `Rules::class_width_is_minimum`.
+* Power nets unable to reach fine-pitch pins → pin-entry neck-down.
+* Coupled pairs held to one layer between their ends (KVM bridges 9/11 and 8/11 coupled)
+  → pair vias in the ribbon search (mirrored 45° fans to two vias; no added skew), breakout
+  overlaps priced against other pairs' copper, and a ribbon budget that grows with the
+  pair's span: 11/11 on both boards. The explanation given here before ("topologically
+  tight": eleven interleaved intervals that no ribbon can leave) described the
+  single-layer router, not the board.
+* Zones trusted as outlines (a pad anywhere inside counted as connected, while the
+  router's own tracks cut the pour: every KiCad board came out with its ground net open,
+  unnoticed) → poured zones (`router_core::fill`), connections planned without counting
+  pours on routable layers, and pour-repair rounds after routing. Every board ends with
+  no open net under the poured model.
+* Zone holes ignored (connectivity optimistic inside them) and holed rule areas skipped →
+  cut-outs on zones, copper areas and keepouts, read from KiCad, respected by
+  connectivity, the router's area targets, clearance probes and DRC, and drawn in the SVG.
+* Stacked microvias (via-in-pad) each charged the whole stack's barrel in the delay model,
+  so nets with deep balls looked up to 44 ps slower than they are and set their group's
+  target → a via counts the part of its own span the net uses (`delay::traversed`). The
+  0.4 mm byte lane goes from 32 ps outside tolerance to 0, with 50 mm less copper.
+* Nets of a coarser array trapped behind its own perimeter power vias when the routing
+  lattice is aligned to a finer array (0.65 mm SoC + 0.8 mm DRAM: one connection unrouted,
+  DQS0 never coupled) → the fanout probes the routing lattice and continues such escapes
+  through the via row on the array's own grid; that board now routes 185/185, converged.
+* A pair that fell back to uncoupled routing reported only "coupled routing failed in an
+  earlier pass" → the report keeps the per-layer reasons of the pass in which it fell back.
+* KiCad pair rules ignored (pairs routed to our defaults) → `.kicad_dru` reader
+  (`router_dsn::kicad_dru`): a pair's gap range, uncoupled limit and skew limit go into a
+  class derived from its own (`DiffPair::class`), `length` rules become
+  `Board::length_windows`, measured in every run and met from below by the tuner.
+* Connections given up for good after running out of search budget in a crowded pin
+  field (no route, so no conflict, so nothing moved for them) → a job that has failed from
+  both ends is routed at a capped present factor, crosses what blocks it, and the conflict
+  is negotiated. KVM boards with planes inferred: 157/161 and 160/161 → 161/161 on both.
+* The router laying a segment exactly on a track the net already had (a breakout running
+  back along its own escape; doubled copper in the output and in length totals) → skipped
+  at commit.
+* Pairs whose terminals are on another layer than the ribbon never coupling → breakouts
+  with vias at the DRC pair clearance, verified ribbon ends, guides for the ribbon search.
+* Runs reported as converged with shorts left → the final repair counts every violation
+  of router copper.
+* BGA pairs split across surface and inner escapes (different layers, sides, stacked
+  terminals) → pair-aware fanout: one side, one layer, side-by-side terminals.

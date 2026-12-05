@@ -1,0 +1,1257 @@
+//! KiCad `.kicad_pcb` reader (KiCad 8, 9 and 10 formats), with net classes and design
+//! rules from the sibling `.kicad_pro`.
+//!
+//! The board is read straight from KiCad's own file, so no Specctra export (and no KiCad
+//! installation) is needed. Conventions:
+//!
+//! * KiCad millimetres are converted to integer nanometres exactly; KiCad's y axis points
+//!   down, ours up, so every y is negated. Angles are counter-clockwise in both frames.
+//! * Copper layers are ordered physically (F.Cu, In1.Cu … InN.Cu, B.Cu). Layers of KiCad
+//!   type `power` become plane layers (not routed); their nets come from zones.
+//! * Footprints are placed as stored: KiCad already mirrors bottom-side footprints in the
+//!   file, and pad angles are absolute (the pin rotation is pad angle − footprint angle).
+//! * Pads: circle, rect, oval, roundrect, trapezoid and chamfered rects map exactly or to
+//!   their bounding polygon; custom pads become the convex hull of their primitives. NPTH
+//!   holes and interior board cutouts become keepouts (hole / edge clearance included).
+//! * Zones with a net become [`Zone`]s (connectivity, not obstacles); rule areas that forbid
+//!   tracks or vias become keepouts. Copper graphics without a net are obstacles.
+//! * Existing tracks, arcs (as polylines) and vias are imported; locked ones are
+//!   `UserFixed`, the rest `Unfixed` (the router replaces them when it re-routes a net).
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use router_core::board::{Footprint, FootprintPin, Keepout, KeepoutKind, NetKind, Padstack, Placement, Zone};
+use router_core::layer::{Layer, LayerKind};
+use router_core::rules::{LayerRule, NetClass, Rules};
+use router_core::units::{Coord, MM, UM};
+use router_core::{Board, FixedState, LayerId, LayerSet, NetId, Point, Polygon, Rect, Shape, Stackup};
+
+use crate::constraints::glob_match;
+use crate::error::{Diagnostic, DsnError, Loc};
+use crate::sexpr::{self, Atom, LineIndex, List};
+use crate::units::parse_scaled;
+
+/// Options for [`read_kicad`].
+#[derive(Clone, Debug, Default)]
+pub struct KicadOptions {
+    /// Do not import existing tracks and vias (route from a clean board).
+    pub strip_routing: bool,
+    /// Take an inner `signal` layer that a single zone covers and that carries no track in
+    /// the file (while other layers do) for what the design uses it as: a reference plane
+    /// of the zone's net, not to be cut up by routing. Off by default: every `signal`
+    /// layer stays routable.
+    pub infer_planes: bool,
+}
+
+/// What a writer needs to put routes back into the source file.
+#[derive(Clone, Debug, Default)]
+pub struct KicadContext {
+    /// `(version …)` of the file.
+    pub version: u32,
+    /// KiCad layer name per copper layer, in [`LayerId`] order.
+    pub layer_names: Vec<String>,
+    /// Net codes (KiCad ≤ 9 files declare `(net CODE "NAME")`); empty for KiCad 10, which
+    /// references nets by name.
+    pub net_codes: HashMap<String, i64>,
+}
+
+/// A loaded KiCad board.
+#[derive(Debug)]
+pub struct KicadBoard {
+    /// The board.
+    pub board: Board,
+    /// Source-format context.
+    pub context: KicadContext,
+    /// Interpretation warnings (approximated shapes, unknown layers, …).
+    pub warnings: Vec<Diagnostic>,
+    /// Tracks and vias the file contained (imported unless stripped).
+    pub original_tracks: usize,
+    /// Vias the file contained.
+    pub original_vias: usize,
+}
+
+/// Reads a `.kicad_pcb` file and, when present, the `.kicad_pro` (rules, net classes) and
+/// `.kicad_dru` (custom rules) next to it.
+pub fn read_kicad_file(path: impl AsRef<Path>, opts: &KicadOptions) -> Result<KicadBoard, DsnError> {
+    let path = path.as_ref();
+    let io = |p: &Path, e| DsnError::Io { path: p.to_path_buf(), source: e };
+    let src = std::fs::read_to_string(path).map_err(|e| io(path, e))?;
+    let pro_path: PathBuf = path.with_extension("kicad_pro");
+    let pro = std::fs::read_to_string(&pro_path).ok();
+    let dru = std::fs::read_to_string(path.with_extension("kicad_dru")).ok();
+    read_kicad_with_rules(&src, pro.as_deref(), dru.as_deref(), opts)
+}
+
+/// Reads `.kicad_pcb` text with optional `.kicad_pro` JSON.
+pub fn read_kicad(src: &str, pro: Option<&str>, opts: &KicadOptions) -> Result<KicadBoard, DsnError> {
+    read_kicad_with_rules(src, pro, None, opts)
+}
+
+/// Reads `.kicad_pcb` text with optional `.kicad_pro` JSON and `.kicad_dru` custom rules
+/// (see [`crate::kicad_dru`] for what is applied; the rest becomes warnings).
+pub fn read_kicad_with_rules(
+    src: &str,
+    pro: Option<&str>,
+    dru: Option<&str>,
+    opts: &KicadOptions,
+) -> Result<KicadBoard, DsnError> {
+    let root = sexpr::parse(src)?;
+    let lines = LineIndex::new(src);
+    let mut r = Reader { lines: &lines, warnings: Vec::new() };
+    if root.head() != "kicad_pcb" {
+        return Err(DsnError::invalid(r.loc_of(&root), "not a KiCad board (expected `(kicad_pcb …)`)"));
+    }
+    let version = root.child("version").and_then(|v| v.atom(0)).and_then(|a| a.text.parse().ok()).unwrap_or(0);
+
+    // Copper layers, physical order.
+    let layers_list = root.child("layers").ok_or_else(|| DsnError::invalid(r.loc_of(&root), "missing `(layers …)`"))?;
+    let mut copper: Vec<(String, String)> = Vec::new(); // (name, type)
+    for l in layers_list.lists() {
+        let (Some(name), Some(kind)) = (l.atom(0), l.atom(1)) else { continue };
+        if name.text.ends_with(".Cu") {
+            copper.push((name.text.to_owned(), kind.text.to_owned()));
+        }
+    }
+    let rank = |n: &str| match n {
+        "F.Cu" => 0,
+        "B.Cu" => 1_000,
+        _ => n.trim_start_matches("In").trim_end_matches(".Cu").parse::<i32>().unwrap_or(500),
+    };
+    copper.sort_by_key(|(n, _)| rank(n));
+    if copper.is_empty() {
+        return Err(DsnError::invalid(r.loc_of(layers_list), "no copper layers"));
+    }
+    let layer_names: Vec<String> = copper.iter().map(|(n, _)| n.clone()).collect();
+    let mut stackup = Stackup::new(
+        copper
+            .iter()
+            .map(|(n, kind)| if kind == "power" { Layer::plane(n.clone(), None) } else { Layer::signal(n.clone()) })
+            .collect(),
+    );
+    r.read_stackup(&root, &mut stackup, &layer_names);
+
+    // Rules from the project file.
+    let project = match pro {
+        Some(text) => match serde_json::from_str::<serde_json::Value>(text) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                r.warn(None, format!("cannot parse .kicad_pro: {e}"));
+                None
+            }
+        },
+        None => {
+            r.warn(None, "no .kicad_pro next to the board: default 0.2 mm track / clearance rules");
+            None
+        }
+    };
+    let (rules, classes) = rules_from_project(project.as_ref(), &mut r.warnings);
+
+    // Outline and cutouts from Edge.Cuts (board and footprint graphics).
+    let (outline, cutouts) = r.board_outline(&root);
+
+    let mut board = Board::new(
+        root.child("title_block")
+            .and_then(|t| t.child("title"))
+            .and_then(|t| t.atom(0))
+            .map_or("kicad", |a| a.text)
+            .to_owned(),
+        stackup,
+        rules,
+        outline,
+    );
+    let mut ctx = KicadContext { version, layer_names: layer_names.clone(), net_codes: HashMap::new() };
+    let all_copper: LayerSet = board.stackup().ids().collect();
+    let layer_of = |name: &str| layer_names.iter().position(|n| n == name).map(|i| LayerId(i as u8));
+    let layer_set = |names: &[&str]| -> LayerSet {
+        let mut s = LayerSet::default();
+        for &n in names {
+            match n {
+                "*.Cu" => s = all_copper,
+                "F&B.Cu" => {
+                    s.insert(LayerId(0));
+                    s.insert(LayerId((layer_names.len() - 1) as u8));
+                }
+                _ => {
+                    if let Some(l) = layer_of(n) {
+                        s.insert(l);
+                    }
+                }
+            }
+        }
+        s
+    };
+
+    // Via padstacks per class.
+    for (name, via_d, via_drill) in &classes {
+        if let Some(id) = board.rules.class_by_name(name) {
+            let ps = board.add_padstack(Padstack::through(
+                via_name(*via_d, *via_drill, 0, layer_names.len() - 1),
+                all_copper,
+                Shape::circle(Point::ORIGIN, via_d / 2),
+                *via_drill,
+            ));
+            board.rules.class_mut(id).via_padstack = Some(ps);
+        }
+    }
+
+    // Nets: declared (KiCad ≤ 9) and referenced (pads, tracks, zones).
+    for n in root.children("net") {
+        if let (Some(code), Some(name)) = (n.atom(0), n.atom(1)) {
+            if !name.text.is_empty() {
+                ctx.net_codes.insert(name.text.to_owned(), code.text.parse().unwrap_or(0));
+            }
+        }
+    }
+    let mut nets: HashMap<String, NetId> = HashMap::new();
+    let mut net_id = |board: &mut Board, name: &str| -> Option<NetId> {
+        if name.is_empty() {
+            return None;
+        }
+        if let Some(&id) = nets.get(name) {
+            return Some(id);
+        }
+        let id = board.add_net(name, None).ok()?;
+        nets.insert(name.to_owned(), id);
+        Some(id)
+    };
+    let code_to_name: HashMap<String, String> = ctx.net_codes.iter().map(|(n, c)| (c.to_string(), n.clone())).collect();
+    let net_name = |l: &List<'_>| -> Option<String> {
+        // Zones (≤ 9): `(net CODE) (net_name "NAME")`.
+        if let Some(n) = l.child("net_name").and_then(|n| n.atom(0)) {
+            return Some(n.text.to_owned()).filter(|s| !s.is_empty());
+        }
+        let n = l.child("net")?;
+        let name = match (n.atom(0), n.atom(1)) {
+            // Pads (≤ 9): `(net CODE "NAME")`.
+            (_, Some(name)) => name.text.to_owned(),
+            // KiCad 10: `(net "NAME")`.
+            (Some(a), None) if a.quoted => a.text.to_owned(),
+            // Tracks and vias (≤ 9): `(net CODE)`.
+            (Some(code), None) => code_to_name.get(code.text)?.clone(),
+            _ => return None,
+        };
+        Some(name).filter(|s| !s.is_empty())
+    };
+
+    // Footprints.
+    let mut padstacks: HashMap<String, router_core::ids::PadstackId> = HashMap::new();
+    let mut refdes_seen: HashMap<String, usize> = HashMap::new();
+    let default_clearance = board.rules.class(board.rules.default_class()).rule(LayerId(0)).clearance;
+    let hole_clearance = board.rules.limits.min_clearance.max(default_clearance);
+    for fp in root.children("footprint") {
+        let Some((fx, fy, frot)) = r.at(fp) else {
+            r.warn(Some(fp), "footprint without position skipped");
+            continue;
+        };
+        let origin = Point::new(fx, -fy);
+        let mut refdes = fp
+            .children("property")
+            .find(|p| p.atom(0).is_some_and(|a| a.text == "Reference"))
+            .and_then(|p| p.atom(1))
+            .or_else(|| {
+                fp.children("fp_text")
+                    .find(|t| t.atom(0).is_some_and(|a| a.text == "reference"))
+                    .and_then(|t| t.atom(1))
+            })
+            .map_or_else(String::new, |a| a.text.to_owned());
+        if refdes.is_empty() || refdes.contains('*') {
+            refdes = "FP".to_owned();
+        }
+        let seen = refdes_seen.entry(refdes.clone()).or_insert(0);
+        *seen += 1;
+        if *seen > 1 {
+            refdes = format!("{refdes}#{seen}");
+        }
+        let local = |x: Coord, y: Coord| Point::new(x, -y);
+        let to_board = |p: Point| {
+            let t = router_core::geom::Transform::new(origin, frot, false);
+            t.apply(p)
+        };
+        let mut pins = Vec::new();
+        let mut pad_nets: Vec<Option<String>> = Vec::new();
+        for pad in fp.children("pad") {
+            let (Some(pname), Some(ptype), Some(pshape)) = (pad.atom(0), pad.atom(1), pad.atom(2)) else { continue };
+            let Some((px, py, prot)) = r.at(pad) else { continue };
+            let offset = local(px, py);
+            let drill = pad.child("drill").and_then(|d| r.drill(d));
+            if ptype.text == "np_thru_hole" {
+                // A plain hole: keep copper away by the hole clearance.
+                if let Some((dx, dy, _)) = drill {
+                    let c = to_board(offset);
+                    let shape = Shape::circle(c, dx.max(dy) / 2 + hole_clearance);
+                    let _ = board.add_keepout(Keepout {
+                        name: Some(format!("{refdes} hole")),
+                        shape,
+                        layers: all_copper,
+                        kind: KeepoutKind::All,
+                        holes: Vec::new(),
+                    });
+                }
+                continue;
+            }
+            let names: Vec<&str> = pad.child("layers").map(|l| l.atoms().map(|a| a.text).collect()).unwrap_or_default();
+            let layers = layer_set(&names);
+            if layers.is_empty() {
+                continue;
+            }
+            let Some(shape) = r.pad_shape(pad, pshape.text) else {
+                r.warn(Some(pad), format!("{refdes} pad {}: unsupported shape `{}`", pname.text, pshape.text));
+                continue;
+            };
+            // Copper offset from the hole (`(drill … (offset x y))`).
+            let shape = match drill.map(|d| d.2) {
+                Some(o) if o != Point::ORIGIN => shape.translated(o),
+                _ => shape,
+            };
+            let key = format!("{}|{:?}|{:?}|{:?}", pshape.text, shape, layers.iter().collect::<Vec<_>>(), drill);
+            let ps = *padstacks.entry(key).or_insert_with(|| {
+                let name = format!("kicad_pad_{}", board.padstacks().count());
+                let mut p = Padstack {
+                    name,
+                    shapes: layers.iter().map(|l| (l, shape.clone())).collect(),
+                    drill: drill.map(|d| d.0.min(d.1)),
+                    allow_via_in_pad: false,
+                };
+                if p.shapes.is_empty() {
+                    p.shapes.push((LayerId(0), shape.clone()));
+                }
+                board.add_padstack(p)
+            });
+            pins.push(FootprintPin { name: pname.text.to_owned(), padstack: ps, offset, rotation_mdeg: prot - frot });
+            pad_nets.push(net_name(pad));
+        }
+        // Courtyard (local bounding box of the courtyard graphics).
+        let mut cy: Option<Rect> = None;
+        for g in fp.lists().filter(|g| g.head().starts_with("fp_")) {
+            let on = g.child("layer").and_then(|l| l.atom(0)).map(|a| a.text);
+            match on {
+                Some("F.CrtYd") | Some("B.CrtYd") => {
+                    for p in r.graphic_points(g) {
+                        let p = Point::new(p.x, p.y);
+                        cy = Some(cy.map_or(Rect::new(p, p), |c| c.union(&Rect::new(p, p))));
+                    }
+                }
+                Some(l) if l.ends_with(".Cu") => {
+                    // Copper graphics of the footprint: obstacles.
+                    if let Some(layer) = layer_of(l) {
+                        let pts: Vec<Point> = r.graphic_points(g).into_iter().map(to_board).collect();
+                        let w = g.child("stroke").and_then(|s| s.child("width")).or_else(|| g.child("width"));
+                        let w = w.and_then(|w| w.atom(0)).and_then(|a| r.mm(a).ok()).unwrap_or(0);
+                        add_copper_obstacle(&mut board, layer, &pts, w, default_clearance, &refdes);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let courtyard = cy.map(|c| Polygon::from_rect(&c));
+        let fid = board.add_footprint(Footprint {
+            name: format!("{refdes}:{}", fp.atom(0).map_or("", |a| a.text)),
+            pins,
+            courtyard,
+        });
+        let cid = match board.place_component(refdes.clone(), fid, Placement::front(origin, frot)) {
+            Ok(c) => c,
+            Err(e) => {
+                r.warn(Some(fp), format!("{refdes}: {e}"));
+                continue;
+            }
+        };
+        let pads = board.component(cid).pads.clone();
+        // Pads connected inside the part: explicit jumper groups, or duplicate numbers.
+        let pin_names: Vec<String> = pads.iter().map(|&p| board.pad(p).pin.clone()).collect();
+        let mut groups: Vec<Vec<String>> = fp
+            .child("jumper_pad_groups")
+            .map(|g| {
+                g.lists()
+                    .map(|l| l.items.iter().filter_map(|n| n.as_atom()).map(|a| a.text.to_owned()).collect())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if fp.child("duplicate_pad_numbers_are_jumpers").and_then(|d| d.atom(0)).is_some_and(|a| a.text == "yes") {
+            let mut names = pin_names.clone();
+            names.sort();
+            names.dedup();
+            groups.extend(names.into_iter().map(|n| vec![n]));
+        }
+        for g in &groups {
+            let members: Vec<_> = pads.iter().zip(&pin_names).filter(|(_, n)| g.contains(n)).map(|(&p, _)| p).collect();
+            for w in members.windows(2) {
+                board.link_pads(w[0], w[1]);
+            }
+        }
+        for (pad, name) in pads.into_iter().zip(pad_nets) {
+            if let Some(n) = name.and_then(|n| net_id(&mut board, &n)) {
+                if let Err(e) = board.connect_pad(pad, n) {
+                    r.warn(Some(fp), e.to_string());
+                }
+            }
+        }
+        // Rule areas inside footprints.
+        for z in fp.children("zone") {
+            r.zone(z, &mut board, &layer_set, &mut net_id, &net_name, Some((origin, frot)));
+        }
+    }
+
+    // Interior cutouts: keep copper the edge clearance away.
+    for c in cutouts {
+        let _ = board.add_keepout(Keepout {
+            name: Some("board cutout".into()),
+            shape: Shape { inflate: board.rules.edge_clearance, ..Shape::polygon(c) },
+            layers: all_copper,
+            kind: KeepoutKind::All,
+            holes: Vec::new(),
+        });
+    }
+
+    // Board-level copper graphics (no net): obstacles.
+    for g in root.lists().filter(|g| g.head().starts_with("gr_") && g.head() != "gr_text") {
+        let Some(l) = g.child("layer").and_then(|l| l.atom(0)).map(|a| a.text) else { continue };
+        if let Some(layer) = l.ends_with(".Cu").then(|| layer_of(l)).flatten() {
+            let pts = r.graphic_points(g);
+            let w = g.child("stroke").and_then(|s| s.child("width")).or_else(|| g.child("width"));
+            let w = w.and_then(|w| w.atom(0)).and_then(|a| r.mm(a).ok()).unwrap_or(0);
+            add_copper_obstacle(&mut board, layer, &pts, w, default_clearance, "board");
+        }
+    }
+
+    // Existing routing.
+    let mut original_tracks = 0;
+    let mut original_vias = 0;
+    let fixed = |l: &List<'_>| {
+        let locked = l.atoms().any(|a| a.text == "locked")
+            || l.child("locked").and_then(|x| x.atom(0)).is_some_and(|a| a.text == "yes");
+        if locked { FixedState::UserFixed } else { FixedState::Unfixed }
+    };
+    let mut tracks_on: Vec<usize> = vec![0; layer_names.len()];
+    for t in root.lists().filter(|t| t.head() == "segment" || t.head() == "arc") {
+        original_tracks += 1;
+        if let Some(l) = t.child("layer").and_then(|l| l.atom(0)).and_then(|a| layer_of(a.text)) {
+            tracks_on[l.idx()] += 1;
+        }
+        if opts.strip_routing {
+            continue;
+        }
+        let (Some(layer), Some(net)) = (
+            t.child("layer").and_then(|l| l.atom(0)).and_then(|a| layer_of(a.text)),
+            net_name(t).and_then(|n| net_id(&mut board, &n)),
+        ) else {
+            continue;
+        };
+        let w = t.child("width").and_then(|w| w.atom(0)).and_then(|a| r.mm(a).ok()).unwrap_or(0);
+        let pts = if t.head() == "arc" {
+            match (r.point(t.child("start")), r.point(t.child("mid")), r.point(t.child("end"))) {
+                (Some(a), Some(m), Some(b)) => arc_points(a, m, b),
+                _ => continue,
+            }
+        } else {
+            match (r.point(t.child("start")), r.point(t.child("end"))) {
+                (Some(a), Some(b)) => vec![a, b],
+                _ => continue,
+            }
+        };
+        let f = fixed(t);
+        for s in pts.windows(2).filter(|s| s[0] != s[1]) {
+            if let Err(e) = board.add_track(net, layer, s[0], s[1], w.max(1), f) {
+                r.warn(Some(t), e.to_string());
+            }
+        }
+    }
+    for v in root.children("via") {
+        original_vias += 1;
+        if opts.strip_routing {
+            continue;
+        }
+        let (Some(at), Some(net)) = (r.point(v.child("at")), net_name(v).and_then(|n| net_id(&mut board, &n))) else {
+            continue;
+        };
+        let d = v.child("size").and_then(|s| s.atom(0)).and_then(|a| r.mm(a).ok()).unwrap_or(0);
+        let drill = v.child("drill").and_then(|s| s.atom(0)).and_then(|a| r.mm(a).ok()).unwrap_or(d / 2);
+        let names: Vec<&str> = v.child("layers").map(|l| l.atoms().map(|a| a.text).collect()).unwrap_or_default();
+        let span: Vec<LayerId> = layer_set(&names).iter().collect();
+        let (Some(&lo), Some(&hi)) = (span.first(), span.last()) else { continue };
+        let key = format!("via|{d}|{drill}|{}|{}", lo.0, hi.0);
+        let ps = *padstacks.entry(key).or_insert_with(|| {
+            board.add_padstack(Padstack::through(
+                via_name(d, drill, lo.idx(), hi.idx()),
+                LayerSet::span(lo, hi),
+                Shape::circle(Point::ORIGIN, d / 2),
+                drill,
+            ))
+        });
+        if let Err(e) = board.add_via(net, at, ps, None, fixed(v)) {
+            r.warn(Some(v), e.to_string());
+        }
+    }
+
+    // Zones and rule areas.
+    for z in root.children("zone") {
+        r.zone(z, &mut board, &layer_set, &mut net_id, &net_name, None);
+    }
+
+    // Reference planes drawn as zones on `signal` layers (KiCad's default layer type): an
+    // inner layer the design routes nothing on, under one zone as large as the board.
+    if opts.infer_planes && original_tracks > 0 {
+        let board_box = board.outline().bbox();
+        let area = |b: &Rect| b.width() as f64 * b.height() as f64;
+        for l in 1..layer_names.len().saturating_sub(1) {
+            let id = LayerId(l as u8);
+            if tracks_on[l] > 0 || board.stackup().layer(id).kind != LayerKind::Signal {
+                continue;
+            }
+            let cover: Vec<NetId> = board
+                .zones()
+                .filter(|(_, z)| z.layer == id)
+                .filter(|(_, z)| {
+                    let zb = z.outline.bbox();
+                    let (x0, y0) = (zb.min.x.max(board_box.min.x), zb.min.y.max(board_box.min.y));
+                    let (x1, y1) = (zb.max.x.min(board_box.max.x), zb.max.y.min(board_box.max.y));
+                    x1 > x0 && y1 > y0 && (x1 - x0) as f64 * (y1 - y0) as f64 >= 0.9 * area(&board_box)
+                })
+                .map(|(_, z)| z.net)
+                .collect();
+            if let [net] = cover[..] {
+                let name = board.net(net).name.clone();
+                r.warn(
+                    None,
+                    format!(
+                        "{}: taken as a {name} plane (covered by a zone, no tracks in the design); not routed on",
+                        layer_names[l]
+                    ),
+                );
+                let layer = board.stackup_mut().layer_mut(id);
+                layer.kind = LayerKind::Plane;
+                layer.plane_net = Some(name);
+            }
+        }
+    }
+
+    // Net classes, ground nets, differential pairs.
+    assign_classes(&mut board, project.as_ref());
+    let names: Vec<(NetId, String)> = board.nets().map(|(id, n)| (id, n.name.clone())).collect();
+    for (id, name) in names {
+        let up = name.to_ascii_uppercase();
+        let class = board.rules.class(board.net(id).class).name.to_ascii_uppercase();
+        if up == "GND"
+            || up.starts_with("GND")
+            || up.ends_with("GND")
+            || up == "VSS"
+            || class == "GROUND"
+            || class == "GND"
+        {
+            board.set_net_kind(id, NetKind::Ground);
+        }
+    }
+    board.infer_diff_pairs();
+    if let Some(text) = dru {
+        let custom = crate::kicad_dru::parse_custom_rules(text);
+        r.warnings.extend(custom.warnings.iter().cloned());
+        r.warnings.extend(crate::kicad_dru::apply_custom_rules(&mut board, &custom));
+    }
+
+    Ok(KicadBoard { board, context: ctx, warnings: r.warnings, original_tracks, original_vias })
+}
+
+/// KiCad-style via padstack name (`Via[0-3]_400:200_um`), so a `.ses` round-trips.
+fn via_name(d: Coord, drill: Coord, lo: usize, hi: usize) -> String {
+    format!("Via[{lo}-{hi}]_{}:{}_um", d / UM, drill / UM)
+}
+
+/// Copper graphics (polyline or polygon points) as a keepout inflated by the clearance.
+fn add_copper_obstacle(board: &mut Board, layer: LayerId, pts: &[Point], width: Coord, clearance: Coord, owner: &str) {
+    let shape = match pts.len() {
+        0 => return,
+        1 => Shape::circle(pts[0], width / 2),
+        2 => Shape::track(pts[0], pts[1], width.max(1)),
+        _ => match Polygon::try_new(pts.to_vec()).or_else(|| Polygon::try_new(convex_hull(pts))) {
+            Some(p) => Shape { inflate: width / 2, ..Shape::polygon(p) },
+            None => return,
+        },
+    };
+    let _ = board.add_keepout(Keepout {
+        name: Some(format!("{owner} copper")),
+        shape: Shape { inflate: shape.inflate + clearance, ..shape },
+        layers: LayerSet::single(layer),
+        kind: KeepoutKind::All,
+        holes: Vec::new(),
+    });
+}
+
+/// Rules and per-class via sizes from the project JSON.
+fn rules_from_project(
+    pro: Option<&serde_json::Value>,
+    warnings: &mut Vec<Diagnostic>,
+) -> (Rules, Vec<(String, Coord, Coord)>) {
+    let nm = |v: Option<&serde_json::Value>| v.and_then(|x| x.as_f64()).map(|mm| (mm * MM as f64).round() as Coord);
+    let classes =
+        pro.and_then(|p| p.pointer("/net_settings/classes")).and_then(|c| c.as_array()).cloned().unwrap_or_default();
+    let mk = |c: &serde_json::Value| -> (NetClass, Coord, Coord) {
+        let name = c.get("name").and_then(|n| n.as_str()).unwrap_or("Default").to_owned();
+        let width = nm(c.get("track_width")).unwrap_or(200 * UM);
+        let clearance = nm(c.get("clearance")).unwrap_or(200 * UM);
+        let rule = match nm(c.get("diff_pair_gap")) {
+            Some(gap) => LayerRule::diff(width, gap, clearance),
+            None => LayerRule::new(width, clearance),
+        };
+        let via_d = nm(c.get("via_diameter")).unwrap_or(600 * UM);
+        let via_drill = nm(c.get("via_drill")).unwrap_or(300 * UM);
+        (NetClass::new(name, rule), via_d, via_drill)
+    };
+    let default = classes
+        .iter()
+        .find(|c| c.get("name").and_then(|n| n.as_str()) == Some("Default"))
+        .map(mk)
+        .unwrap_or_else(|| (NetClass::new("Default", LayerRule::new(200 * UM, 200 * UM)), 600 * UM, 300 * UM));
+    let mut out = vec![(default.0.name.clone(), default.1, default.2)];
+    let mut rules = Rules::new(default.0);
+    // KiCad class widths are what new tracks get, not minimums.
+    rules.class_width_is_minimum = false;
+    for c in &classes {
+        if c.get("name").and_then(|n| n.as_str()) == Some("Default") {
+            continue;
+        }
+        let (class, d, drill) = mk(c);
+        out.push((class.name.clone(), d, drill));
+        rules.add_class(class);
+    }
+    if let Some(r) = pro.and_then(|p| p.pointer("/board/design_settings/rules")) {
+        let lim = &mut rules.limits;
+        if let Some(v) = nm(r.get("min_track_width")).filter(|&v| v > 0) {
+            lim.min_trace_width = v;
+        }
+        if let Some(v) = nm(r.get("min_clearance")).filter(|&v| v > 0) {
+            lim.min_clearance = v;
+        }
+        if let Some(v) = nm(r.get("min_through_hole_diameter")).filter(|&v| v > 0) {
+            lim.min_via_drill = v;
+        }
+        if let Some(v) = nm(r.get("min_via_diameter")).filter(|&v| v > 0) {
+            lim.min_via_pad = v;
+        }
+        if let Some(v) = nm(r.get("min_microvia_drill")).filter(|&v| v > 0) {
+            lim.min_microvia_drill = v;
+        }
+        if let Some(v) = nm(r.get("min_microvia_diameter")).filter(|&v| v > 0) {
+            lim.min_microvia_pad = v;
+        }
+        if let Some(v) = nm(r.get("min_copper_edge_clearance")).filter(|&v| v > 0) {
+            rules.edge_clearance = v;
+        }
+    } else if pro.is_some() {
+        warnings.push(Diagnostic { loc: None, message: "project file has no design rules: defaults kept".into() });
+    }
+    (rules, out)
+}
+
+/// Net classes from explicit assignments, then patterns (first match wins).
+fn assign_classes(board: &mut Board, pro: Option<&serde_json::Value>) {
+    let Some(ns) = pro.and_then(|p| p.get("net_settings")) else { return };
+    let patterns: Vec<(String, String)> = ns
+        .get("netclass_patterns")
+        .and_then(|p| p.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|p| Some((p.get("pattern")?.as_str()?.to_owned(), p.get("netclass")?.as_str()?.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default();
+    let explicit: HashMap<String, String> = ns
+        .get("netclass_assignments")
+        .and_then(|a| a.as_object())
+        .map(|o| {
+            o.iter()
+                .filter_map(|(k, v)| {
+                    let c =
+                        v.as_str().map(str::to_owned).or_else(|| v.as_array()?.first()?.as_str().map(str::to_owned))?;
+                    Some((k.clone(), c))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let nets: Vec<(NetId, String)> = board.nets().map(|(id, n)| (id, n.name.clone())).collect();
+    for (id, name) in nets {
+        let class = explicit
+            .get(&name)
+            .cloned()
+            .or_else(|| patterns.iter().find(|(p, _)| glob_match(p, &name)).map(|(_, c)| c.clone()));
+        if let Some(cid) = class.and_then(|c| board.rules.class_by_name(&c)) {
+            board.set_net_class(id, cid);
+        }
+    }
+}
+
+struct Reader<'s> {
+    lines: &'s LineIndex<'s>,
+    warnings: Vec<Diagnostic>,
+}
+
+impl Reader<'_> {
+    fn loc_of(&self, l: &List<'_>) -> Loc {
+        let (line, col) = self.lines.line_col(l.span.start);
+        Loc { line, col }
+    }
+
+    fn warn(&mut self, at: Option<&List<'_>>, message: impl Into<String>) {
+        let loc = at.map(|l| self.loc_of(l));
+        self.warnings.push(Diagnostic { loc, message: message.into() });
+    }
+
+    fn mm(&self, a: &Atom<'_>) -> Result<Coord, DsnError> {
+        parse_scaled(a.text, MM, 1).ok_or_else(|| {
+            let (line, col) = self.lines.line_col(a.span.start);
+            DsnError::invalid(Loc { line, col }, format!("bad number `{}`", a.text))
+        })
+    }
+
+    /// `(at x y [angle])` → (x, y in KiCad's frame, angle in millidegrees).
+    fn at(&self, l: &List<'_>) -> Option<(Coord, Coord, i32)> {
+        let at = l.child("at")?;
+        let x = self.mm(at.atom(0)?).ok()?;
+        let y = self.mm(at.atom(1)?).ok()?;
+        let rot = at.atom(2).and_then(|a| parse_scaled(a.text, 1000, 1)).unwrap_or(0) as i32;
+        Some((x, y, rot))
+    }
+
+    /// A `(xy x y)`-like child (`start`, `end`, `mid`, `at`, `center`) as a board point.
+    fn point(&self, l: Option<&List<'_>>) -> Option<Point> {
+        let l = l?;
+        Some(Point::new(self.mm(l.atom(0)?).ok()?, -self.mm(l.atom(1)?).ok()?))
+    }
+
+    /// `(drill [oval] d1 [d2] [(offset x y)])` → (x size, y size, copper offset).
+    fn drill(&self, d: &List<'_>) -> Option<(Coord, Coord, Point)> {
+        let nums: Vec<Coord> = d.atoms().filter(|a| a.text != "oval").filter_map(|a| self.mm(a).ok()).collect();
+        let dx = *nums.first()?;
+        let dy = nums.get(1).copied().unwrap_or(dx);
+        let off = d.child("offset").and_then(|o| self.point(Some(o))).unwrap_or(Point::ORIGIN);
+        Some((dx, dy, off))
+    }
+
+    /// Pad copper in the pad's own frame (centred, unrotated).
+    fn pad_shape(&mut self, pad: &List<'_>, kind: &str) -> Option<Shape> {
+        let size = pad.child("size")?;
+        let (w, h) = (self.mm(size.atom(0)?).ok()?, self.mm(size.atom(1)?).ok()?);
+        let rect = Rect::new(Point::new(-w / 2, -h / 2), Point::new(w / 2, h / 2));
+        Some(match kind {
+            "circle" => Shape::circle(Point::ORIGIN, w / 2),
+            "rect" => Shape::rect(rect),
+            "oval" => {
+                if w >= h {
+                    Shape::oval(Point::new(-(w - h) / 2, 0), Point::new((w - h) / 2, 0), h)
+                } else {
+                    Shape::oval(Point::new(0, -(h - w) / 2), Point::new(0, (h - w) / 2), w)
+                }
+            }
+            "roundrect" => {
+                let ratio = pad
+                    .child("roundrect_rratio")
+                    .and_then(|r| r.atom(0))
+                    .and_then(|a| parse_scaled(a.text, 1_000_000, 1))
+                    .unwrap_or(250_000);
+                let radius = (w.min(h) as i128 * ratio as i128 / 1_000_000) as Coord;
+                Shape::rounded_rect(rect, radius)
+            }
+            "trapezoid" => {
+                let delta = pad.child("rect_delta");
+                let (dx, dy) = match delta {
+                    Some(d) => (
+                        d.atom(0).and_then(|a| self.mm(a).ok()).unwrap_or(0),
+                        d.atom(1).and_then(|a| self.mm(a).ok()).unwrap_or(0),
+                    ),
+                    None => (0, 0),
+                };
+                let (hw, hh) = (w / 2, h / 2);
+                // KiCad: dy widens the left/right edges, dx the top/bottom ones.
+                let pts = vec![
+                    Point::new(-hw - dy / 2, -hh + dx / 2),
+                    Point::new(hw + dy / 2, -hh - dx / 2),
+                    Point::new(hw - dy / 2, hh + dx / 2),
+                    Point::new(-hw + dy / 2, hh - dx / 2),
+                ];
+                Polygon::try_new(pts).map_or(Shape::rect(rect), Shape::polygon)
+            }
+            "custom" => {
+                let mut pts: Vec<Point> = Vec::new();
+                let anchor =
+                    pad.child("options").and_then(|o| o.child("anchor")).and_then(|a| a.atom(0)).map(|a| a.text);
+                match anchor {
+                    Some("circle") => pts.extend((0..16).map(|k| {
+                        let t = k as f64 * std::f64::consts::TAU / 16.0;
+                        Point::new((w as f64 / 2.0 * t.cos()) as Coord, (w as f64 / 2.0 * t.sin()) as Coord)
+                    })),
+                    _ => pts.extend([
+                        rect.min,
+                        Point::new(rect.max.x, rect.min.y),
+                        rect.max,
+                        Point::new(rect.min.x, rect.max.y),
+                    ]),
+                }
+                let mut grow = 0;
+                if let Some(prims) = pad.child("primitives") {
+                    for g in prims.lists() {
+                        pts.extend(self.graphic_points(g));
+                        let w = g.child("width").and_then(|w| w.atom(0)).and_then(|a| self.mm(a).ok()).unwrap_or(0);
+                        grow = grow.max(w / 2);
+                    }
+                }
+                self.warn(Some(pad), "custom pad approximated by the convex hull of its primitives");
+                let hull = convex_hull(&pts);
+                Polygon::try_new(hull).map_or(Shape::rect(rect), |p| Shape { inflate: grow, ..Shape::polygon(p) })
+            }
+            _ => return None,
+        })
+    }
+
+    /// Points of a graphic item (`*_line`, `*_rect`, `*_poly`, `*_circle`, `*_arc`), in the
+    /// item's own frame (board frame for `gr_*`, footprint frame for `fp_*`, `y` negated).
+    fn graphic_points(&self, g: &List<'_>) -> Vec<Point> {
+        let kind = g.head().trim_start_matches("gr_").trim_start_matches("fp_");
+        match kind {
+            "line" => [self.point(g.child("start")), self.point(g.child("end"))].into_iter().flatten().collect(),
+            "rect" => match (self.point(g.child("start")), self.point(g.child("end"))) {
+                (Some(a), Some(b)) => vec![a, Point::new(b.x, a.y), b, Point::new(a.x, b.y)],
+                _ => Vec::new(),
+            },
+            "circle" => match (self.point(g.child("center")), self.point(g.child("end"))) {
+                (Some(c), Some(e)) => circle_points(c, (e - c).length()),
+                _ => Vec::new(),
+            },
+            "arc" => match (self.point(g.child("start")), self.point(g.child("mid")), self.point(g.child("end"))) {
+                (Some(a), Some(m), Some(b)) => arc_points(a, m, b),
+                _ => Vec::new(),
+            },
+            "poly" => g.child("pts").map(|p| self.pts(p)).unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The cut-outs of a zone or rule area (its polygons after the first). One that is not
+    /// a simple polygon is left out with a warning: the area is then solid there.
+    fn holes(&mut self, z: &List<'_>, rings: &[Vec<Point>], what: &str) -> Vec<Polygon> {
+        let mut out = Vec::new();
+        for ring in rings {
+            match Polygon::try_new(ring.clone()) {
+                Some(p) => out.push(p),
+                None => self.warn(Some(z), format!("{what} cut-out is not a simple polygon: ignored")),
+            }
+        }
+        out
+    }
+
+    /// `(pts (xy …) (arc (start …) (mid …) (end …)) …)`.
+    fn pts(&self, pts: &List<'_>) -> Vec<Point> {
+        let mut out = Vec::new();
+        for item in pts.lists() {
+            match item.head() {
+                "xy" => out.extend(self.point(Some(item))),
+                "arc" => {
+                    if let (Some(a), Some(m), Some(b)) =
+                        (self.point(item.child("start")), self.point(item.child("mid")), self.point(item.child("end")))
+                    {
+                        out.extend(arc_points(a, m, b));
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.dedup();
+        out
+    }
+
+    fn read_stackup(&mut self, root: &List<'_>, stackup: &mut Stackup, copper: &[String]) {
+        if let Some(t) = root.child("general").and_then(|g| g.child("thickness")).and_then(|t| t.atom(0)) {
+            if let Ok(v) = self.mm(t) {
+                stackup.set_board_thickness(Some(v));
+            }
+        }
+        let Some(su) = root.child("setup").and_then(|s| s.child("stackup")) else { return };
+        // Walk the layers in order, summing dielectric thickness below each copper layer.
+        let mut current: Option<usize> = None;
+        let mut below: Coord = 0;
+        let mut dk_sum = 0.0;
+        let mut dk_n = 0.0;
+        let n = copper.len();
+        for l in su.children("layer") {
+            let Some(name) = l.atom(0).map(|a| a.text) else { continue };
+            let ty = l.child("type").and_then(|t| t.atom(0)).map_or("", |a| a.text);
+            let th = l.child("thickness").and_then(|t| t.atom(0)).and_then(|a| self.mm(a).ok()).unwrap_or(0);
+            if let Some(i) = copper.iter().position(|c| c == name) {
+                if let Some(prev) = current {
+                    if below > 0 {
+                        stackup.layer_mut(LayerId(prev as u8)).thickness_below = Some(below);
+                    }
+                }
+                current = Some(i);
+                below = 0;
+            } else if ty.contains("core") || ty.contains("prepreg") || ty.contains("dielectric") {
+                below += th;
+                if let Some(e) = l.child("epsilon_r").and_then(|e| e.atom(0)).and_then(|a| a.text.parse::<f64>().ok()) {
+                    dk_sum += e;
+                    dk_n += 1.0;
+                }
+            }
+        }
+        if dk_n > 0.0 {
+            let er = dk_sum / dk_n;
+            for i in 0..n {
+                // Inner layers are stripline (Dk_eff = εr); outer layers microstrip.
+                let outer = i == 0 || i + 1 == n;
+                let eff = if outer { (er + 1.0) / 2.0 + (er - 1.0) / 2.0 * 0.277 } else { er };
+                stackup.layer_mut(LayerId(i as u8)).dk_eff = Some((eff * 100.0).round() / 100.0);
+            }
+            stackup.set_via_dk(Some(er));
+        }
+    }
+
+    /// Outline (largest closed Edge.Cuts loop) and interior cutouts (the other loops).
+    fn board_outline(&mut self, root: &List<'_>) -> (Polygon, Vec<Polygon>) {
+        let mut open: Vec<Vec<Point>> = Vec::new();
+        let mut loops: Vec<Vec<Point>> = Vec::new();
+        let mut collect = |g: &List<'_>, xf: &dyn Fn(Point) -> Point, this: &Self| {
+            if g.child("layer").and_then(|l| l.atom(0)).map(|a| a.text) != Some("Edge.Cuts") {
+                return;
+            }
+            let pts: Vec<Point> = this.graphic_points(g).into_iter().map(xf).collect();
+            if pts.len() < 2 {
+                return;
+            }
+            let kind = g.head().trim_start_matches("gr_").trim_start_matches("fp_");
+            if matches!(kind, "circle" | "rect" | "poly") { loops.push(pts) } else { open.push(pts) }
+        };
+        for g in root.lists().filter(|g| g.head().starts_with("gr_")) {
+            collect(g, &|p| p, self);
+        }
+        for fp in root.children("footprint") {
+            let Some((x, y, rot)) = self.at(fp) else { continue };
+            let t = router_core::geom::Transform::new(Point::new(x, -y), rot, false);
+            for g in fp.lists().filter(|g| g.head().starts_with("fp_")) {
+                collect(g, &|p| t.apply(p), self);
+            }
+        }
+        // Chain open pieces into loops.
+        let tol: i128 = (2 * UM as i128).pow(2);
+        while let Some(mut chain) = open.pop() {
+            loop {
+                let end = *chain.last().expect("nonempty");
+                if chain.len() > 2 && end.dist2(chain[0]) <= tol {
+                    chain.pop();
+                    loops.push(chain);
+                    break;
+                }
+                let next = open.iter().position(|p| p[0].dist2(end) <= tol || p[p.len() - 1].dist2(end) <= tol);
+                match next {
+                    Some(i) => {
+                        let mut p = open.swap_remove(i);
+                        if p[0].dist2(end) > tol {
+                            p.reverse();
+                        }
+                        chain.extend(p.into_iter().skip(1));
+                    }
+                    None => {
+                        self.warn(None, "open Edge.Cuts outline piece ignored");
+                        break;
+                    }
+                }
+            }
+        }
+        let mut polys: Vec<Polygon> = loops
+            .into_iter()
+            .filter_map(|mut l| {
+                l.dedup();
+                Polygon::try_new(l.clone()).or_else(|| Polygon::try_new(convex_hull(&l)))
+            })
+            .collect();
+        polys.sort_by_key(|p| std::cmp::Reverse(p.signed_area2().abs()));
+        if polys.is_empty() {
+            self.warn(None, "no closed Edge.Cuts outline: using a 100 mm square");
+            return (Polygon::from_rect(&Rect::new(Point::new(0, -100 * MM), Point::new(100 * MM, 0))), Vec::new());
+        }
+        let outline = polys.remove(0);
+        (outline, polys)
+    }
+
+    /// A zone: copper zone of a net → [`Zone`] per layer; rule area → keepouts.
+    #[allow(clippy::too_many_arguments)]
+    fn zone(
+        &mut self,
+        z: &List<'_>,
+        board: &mut Board,
+        layer_set: &dyn Fn(&[&str]) -> LayerSet,
+        net_id: &mut dyn FnMut(&mut Board, &str) -> Option<NetId>,
+        net_name: &dyn Fn(&List<'_>) -> Option<String>,
+        fp: Option<(Point, i32)>,
+    ) {
+        // Teardrops are generated by KiCad; they come back when the board is refilled.
+        if z.child("attr").and_then(|a| a.child("teardrop")).is_some() {
+            return;
+        }
+        let names: Vec<&str> = z
+            .child("layers")
+            .map(|l| l.atoms().map(|a| a.text).collect())
+            .or_else(|| z.child("layer").map(|l| l.atoms().map(|a| a.text).collect()))
+            .unwrap_or_default();
+        let layers = layer_set(&names);
+        if layers.is_empty() {
+            return;
+        }
+        // The first polygon is the outline; KiCad stores holes as further polygons.
+        let rings: Vec<Vec<Point>> = z
+            .children("polygon")
+            .filter_map(|p| p.child("pts"))
+            .map(|p| {
+                let pts = self.pts(p);
+                match fp {
+                    Some((origin, rot)) => {
+                        let t = router_core::geom::Transform::new(origin, rot, false);
+                        pts.into_iter().map(|q| t.apply(q)).collect()
+                    }
+                    None => pts,
+                }
+            })
+            .collect();
+        let Some(pts) = rings.first().cloned() else { return };
+        let Some(outline) = Polygon::try_new(pts.clone()).or_else(|| Polygon::try_new(convex_hull(&pts))) else {
+            self.warn(Some(z), "zone outline is not a simple polygon: skipped");
+            return;
+        };
+        let name = z.child("name").and_then(|n| n.atom(0)).map(|a| a.text.to_owned()).filter(|n| !n.is_empty());
+        if let Some(k) = z.child("keepout") {
+            let forbids = |what: &str| k.child(what).and_then(|x| x.atom(0)).is_some_and(|a| a.text == "not_allowed");
+            let kind = match (forbids("tracks"), forbids("vias")) {
+                (true, true) => KeepoutKind::All,
+                (true, false) => KeepoutKind::Track,
+                (false, true) => KeepoutKind::Via,
+                (false, false) => return, // pads / pours / footprints only: not a routing rule
+            };
+            if rings.len() > 1 {
+                // A rule area with holes. The common one is a ring hugging the board edge,
+                // which is an edge clearance; others are skipped (blocking the whole outer
+                // area would be wrong).
+                let ob = outline.bbox();
+                let bb = board.outline().bbox();
+                let hugs_edge = ob.min.x <= bb.min.x + MM
+                    && ob.min.y <= bb.min.y + MM
+                    && ob.max.x >= bb.max.x - MM
+                    && ob.max.y >= bb.max.y - MM;
+                if hugs_edge {
+                    // How far inside the board the hole starts: the copper-to-edge distance.
+                    let edge = board.outline().clone();
+                    let width = rings[1..]
+                        .iter()
+                        .flatten()
+                        .map(|&p| edge.edges().map(|e| e.dist_to_point(p)).fold(f64::INFINITY, f64::min))
+                        .fold(f64::INFINITY, f64::min);
+                    if width.is_finite() && width > 0.0 {
+                        let w = width.round() as Coord;
+                        board.rules.edge_clearance = board.rules.edge_clearance.max(w);
+                        self.warn(
+                            Some(z),
+                            format!(
+                                "rule area `{}` along the board edge applied as a {:.3} mm edge clearance",
+                                name.as_deref().unwrap_or(""),
+                                w as f64 / MM as f64
+                            ),
+                        );
+                    }
+                    return;
+                }
+            }
+            let holes = self.holes(z, &rings[1..], "rule area");
+            let _ = board.add_keepout(Keepout { name, shape: Shape::polygon(outline), layers, kind, holes });
+            return;
+        }
+        let Some(net) = net_name(z).and_then(|n| net_id(board, &n)) else { return };
+        let priority = z.child("priority").and_then(|p| p.atom(0)).and_then(|a| a.text.parse().ok()).unwrap_or(0);
+        let holes = self.holes(z, &rings[1..], "zone");
+        for layer in layers.iter() {
+            let zone =
+                Zone { name: name.clone(), net, layer, outline: outline.clone(), priority, holes: holes.clone() };
+            if let Err(e) = board.add_zone(zone) {
+                self.warn(Some(z), e.to_string());
+            }
+        }
+    }
+}
+
+/// Polyline through a circular arc given by three points (chord error ≤ 5 µm).
+pub(crate) fn arc_points(a: Point, m: Point, b: Point) -> Vec<Point> {
+    let (ax, ay, mx, my, bx, by) = (a.x as f64, a.y as f64, m.x as f64, m.y as f64, b.x as f64, b.y as f64);
+    let d = 2.0 * (ax * (my - by) + mx * (by - ay) + bx * (ay - my));
+    if d.abs() < 1e-6 {
+        return vec![a, b];
+    }
+    let sq = |x: f64, y: f64| x * x + y * y;
+    let cx = (sq(ax, ay) * (my - by) + sq(mx, my) * (by - ay) + sq(bx, by) * (ay - my)) / d;
+    let cy = (sq(ax, ay) * (bx - mx) + sq(mx, my) * (ax - bx) + sq(bx, by) * (mx - ax)) / d;
+    let r = (ax - cx).hypot(ay - cy);
+    let ang = |x: f64, y: f64| (y - cy).atan2(x - cx);
+    let (t0, tm, t1) = (ang(ax, ay), ang(mx, my), ang(bx, by));
+    // Sweep from t0 to t1 through tm.
+    let norm = |t: f64| t.rem_euclid(std::f64::consts::TAU);
+    let ccw = norm(tm - t0) < norm(t1 - t0);
+    let sweep = if ccw { norm(t1 - t0) } else { -norm(t0 - t1) };
+    let step = (2.0 * (1.0 - (5_000.0 / r).min(1.0)).acos()).clamp(0.02, 0.26);
+    let n = (sweep.abs() / step).ceil().max(1.0) as usize;
+    let mut out = vec![a];
+    for k in 1..n {
+        let t = t0 + sweep * k as f64 / n as f64;
+        out.push(Point::new((cx + r * t.cos()).round() as Coord, (cy + r * t.sin()).round() as Coord));
+    }
+    out.push(b);
+    out
+}
+
+/// Polygon approximating a circle (chord error ≤ 5 µm, at least 16 sides).
+pub(crate) fn circle_points(c: Point, r: f64) -> Vec<Point> {
+    let step = (2.0 * (1.0 - (5_000.0 / r.max(1.0)).min(1.0)).acos()).clamp(0.02, std::f64::consts::TAU / 16.0);
+    let n = (std::f64::consts::TAU / step).ceil() as usize;
+    (0..n)
+        .map(|k| {
+            let t = k as f64 * std::f64::consts::TAU / n as f64;
+            Point::new(c.x + (r * t.cos()).round() as Coord, c.y + (r * t.sin()).round() as Coord)
+        })
+        .collect()
+}
+
+/// Convex hull (Andrew's monotone chain), counter-clockwise.
+pub(crate) fn convex_hull(pts: &[Point]) -> Vec<Point> {
+    let mut p: Vec<Point> = pts.to_vec();
+    p.sort_by_key(|q| (q.x, q.y));
+    p.dedup();
+    if p.len() < 3 {
+        return p;
+    }
+    let cross = |o: Point, a: Point, b: Point| {
+        (a.x - o.x) as i128 * (b.y - o.y) as i128 - (a.y - o.y) as i128 * (b.x - o.x) as i128
+    };
+    let mut lower: Vec<Point> = Vec::new();
+    for &q in &p {
+        while lower.len() >= 2 && cross(lower[lower.len() - 2], lower[lower.len() - 1], q) <= 0 {
+            lower.pop();
+        }
+        lower.push(q);
+    }
+    let mut upper: Vec<Point> = Vec::new();
+    for &q in p.iter().rev() {
+        while upper.len() >= 2 && cross(upper[upper.len() - 2], upper[upper.len() - 1], q) <= 0 {
+            upper.pop();
+        }
+        upper.push(q);
+    }
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    lower
+}
+
+/// Result of [`write_kicad`].
+#[derive(Clone, Debug)]
+pub struct KicadWrite {
+    /// The new board file.
+    pub text: String,
+    /// Track segments written.
+    pub segments: usize,
+    /// Vias written.
+    pub vias: usize,
+    /// Routing items of the source file that were replaced.
+    pub replaced: usize,
+}
+
+/// Writes `board`'s routing into a copy of the KiCad source it was read from: every
+/// top-level `segment`, `arc` and `via` of `src` is replaced by the board's tracks and vias
+/// (in the file's own net syntax); everything else is kept byte for byte. Imported arcs come
+/// back as the segments they were approximated by. Zones keep their old fill: refill them in
+/// KiCad (`B`) after opening.
+pub fn write_kicad(board: &Board, ctx: &KicadContext, src: &str) -> Result<KicadWrite, DsnError> {
+    let root = sexpr::parse(src)?;
+    // Spans of the routing to drop (with the indentation before them).
+    let mut cut: Vec<(usize, usize)> = root
+        .lists()
+        .filter(|l| matches!(l.head(), "segment" | "arc" | "via"))
+        .map(|l| {
+            let start = src[..l.span.start].rfind(|c: char| !c.is_whitespace()).map_or(0, |i| i + 1);
+            (start, l.span.end)
+        })
+        .collect();
+    cut.sort_unstable();
+    let replaced = cut.len();
+    let end = root.span.end - 1; // the root's closing parenthesis
+    let mut out = String::with_capacity(src.len());
+    let mut at = 0;
+    for (s, e) in cut {
+        out.push_str(&src[at..s]);
+        at = e;
+    }
+    out.push_str(&src[at..end]);
+    while out.ends_with(char::is_whitespace) {
+        out.pop();
+    }
+    let mm = |v: Coord| {
+        let s = format!("{:.6}", v as f64 / MM as f64);
+        let s = s.trim_end_matches('0').trim_end_matches('.');
+        if s == "-0" { "0".to_owned() } else { s.to_owned() }
+    };
+    let pt = |p: Point| format!("{} {}", mm(p.x), mm(-p.y));
+    let net = |id: NetId| {
+        let name = &board.net(id).name;
+        match ctx.net_codes.get(name) {
+            Some(code) => format!("(net {code})"),
+            None => format!("(net \"{}\")", name.replace('"', "\\\"")),
+        }
+    };
+    let layer_name = |l: LayerId| ctx.layer_names.get(l.idx()).cloned().unwrap_or_else(|| "F.Cu".into());
+    let mut serial = 0u64;
+    let mut uuid = || {
+        serial += 1;
+        // Deterministic, unique per file: "0e000000-…" namespace plus a counter.
+        format!("0e000000-0000-4000-8000-{serial:012x}")
+    };
+    let locked = |f: FixedState| if f == FixedState::Unfixed { "" } else { "\n\t\t(locked yes)" };
+    let mut segments = 0;
+    let mut tracks: Vec<_> = board.tracks().map(|(_, t)| t.clone()).collect();
+    tracks.sort_by_key(|t| (board.net(t.net).name.clone(), t.layer.0, t.seg.a.x, t.seg.a.y, t.seg.b.x, t.seg.b.y));
+    for t in &tracks {
+        segments += 1;
+        out.push_str(&format!(
+            "\n\t(segment\n\t\t(start {})\n\t\t(end {})\n\t\t(width {})\n\t\t(layer \"{}\"){}\n\t\t{}\n\t\t(uuid \"{}\")\n\t)",
+            pt(t.seg.a),
+            pt(t.seg.b),
+            mm(t.width),
+            layer_name(t.layer),
+            locked(t.fixed),
+            net(t.net),
+            uuid()
+        ));
+    }
+    let n_layers = board.stackup().len();
+    let mut vias = 0;
+    let mut list: Vec<_> = board.vias().map(|(_, v)| v.clone()).collect();
+    list.sort_by_key(|v| (board.net(v.net).name.clone(), v.position.x, v.position.y));
+    for v in &list {
+        vias += 1;
+        let span: Vec<LayerId> = v.layers.iter().collect();
+        let (Some(&lo), Some(&hi)) = (span.first(), span.last()) else { continue };
+        let kind = if lo.idx() == 0 && hi.idx() + 1 == n_layers {
+            ""
+        } else if hi.idx() == lo.idx() + 1 {
+            " micro"
+        } else {
+            " blind"
+        };
+        let size = v.shapes.iter().map(|(_, s)| s.bbox().width()).max().unwrap_or(0);
+        let drill = v.drill.or(board.padstack(v.padstack).drill).unwrap_or(size / 2);
+        out.push_str(&format!(
+            "\n\t(via{kind}\n\t\t(at {})\n\t\t(size {})\n\t\t(drill {})\n\t\t(layers \"{}\" \"{}\"){}\n\t\t{}\n\t\t(uuid \"{}\")\n\t)",
+            pt(v.position),
+            mm(size),
+            mm(drill),
+            layer_name(lo),
+            layer_name(hi),
+            locked(v.fixed),
+            net(v.net),
+            uuid()
+        ));
+    }
+    out.push_str("\n)\n");
+    Ok(KicadWrite { text: out, segments, vias, replaced })
+}

@@ -1,0 +1,19 @@
+[package]
+name = "router-engine"
+description = "oxide-route routing engine: diff-pair ribbon router, PathFinder A*, push-and-shove, delay tuning"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+router-core.workspace = true
+rayon.workspace = true
+rstar.workspace = true
+
+[dev-dependencies]
+router-bga.workspace = true
+router-dsn.workspace = true
+
+[lints]
+workspace = true
