@@ -377,6 +377,44 @@ impl<'a> Env<'a> {
         }
         best
     }
+
+    /// Ways from a long pad to the lattice through its exits (see `Access::exits`): a
+    /// straight stub along the pad's axis to just past its end, then a dogleg to a node
+    /// near there that does not turn back on the stub. Each as (node, points from the pad
+    /// to the node, cost).
+    pub fn exit_landings(&self, net: NetId, li: usize, s: &Access) -> Vec<((i64, i64), Vec<Point>, f64)> {
+        let layer = self.layers[li];
+        let snap = self.tune.snap.max(1);
+        let mut out = Vec::new();
+        for &(d, dist) in &s.exits {
+            let (dx, dy) = DIRS[d];
+            let step = if dx != 0 && dy != 0 { (dist as f64 / std::f64::consts::SQRT_2).ceil() as Coord } else { dist };
+            let step = (step + snap - 1) / snap * snap;
+            let e = s.point + Point::new(dx * step, dy * step);
+            let Some((_, ov)) = self.seg_eval(net, layer, s.point, e, 0) else { continue };
+            let stub = self.move_cost(li, s.point, e, ov, self.grid.nearest(e));
+            for (i, j) in self.grid.near(e, self.tune.landing_radius) {
+                let n = self.grid.pt(i, j);
+                let (poly, c) = if n == e {
+                    (vec![e], 0.0)
+                } else {
+                    match self.landing(net, li, e, n) {
+                        Some(x) => x,
+                        None => continue,
+                    }
+                };
+                if poly.len() >= 2 && dir_of(poly[1] - poly[0]).is_none_or(|t| turn(d, t) > 2) {
+                    continue;
+                }
+                let mut pts = vec![s.point];
+                // A dogleg that goes straight on from the stub continues it.
+                let straight = poly.len() >= 2 && dir_of(poly[1] - poly[0]) == Some(d);
+                pts.extend(poly.into_iter().skip(usize::from(straight)));
+                out.push(((i, j), pts, stub + c));
+            }
+        }
+        out
+    }
 }
 
 /// An `f64` priority with a total order (for the A* heaps).
@@ -489,6 +527,9 @@ pub(crate) fn route_search(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Acc
 
     // Goal nodes: (node, layer) → target access indices.
     let mut goals: FxMap<(i64, i64, usize), Vec<usize>> = FxMap::default();
+    // Goal nodes that reach a long pad through one of its exits: (node, layer) → the way
+    // from the node into the pad and its cost. Only for a pad no node reaches directly.
+    let mut exit_goals: FxMap<(i64, i64, usize), (Vec<Point>, f64)> = FxMap::default();
     for (k, t) in dst.iter().enumerate() {
         if t.area.is_some() {
             continue;
@@ -496,8 +537,20 @@ pub(crate) fn route_search(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Acc
         for l in t.layers.iter() {
             let Some(li) = env.layer_index(l) else { continue };
             let nodes = grid.node_at(t.point).map_or_else(|| grid.near(t.point, r), |n| vec![n]);
+            let direct = t.exits.is_empty()
+                || grid.node_at(t.point).is_some()
+                || nodes.iter().any(|&(i, j)| env.landing(net, li, grid.pt(i, j), t.point).is_some());
             for (i, j) in nodes {
                 goals.entry((i, j, li)).or_default().push(k);
+            }
+            if !direct {
+                for (n, mut poly, c) in env.exit_landings(net, li, t) {
+                    poly.reverse();
+                    let e = exit_goals.entry((n.0, n.1, li)).or_insert((Vec::new(), f64::INFINITY));
+                    if c < e.1 {
+                        *e = (poly, c);
+                    }
+                }
             }
         }
     }
@@ -508,7 +561,7 @@ pub(crate) fn route_search(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Acc
         .filter(|a| !a.via_drop || via_ps.is_some())
         .map(|a| (a, env.layer_index(a.layer)))
         .collect();
-    if goals.is_empty() && areas.is_empty() {
+    if goals.is_empty() && exit_goals.is_empty() && areas.is_empty() {
         return Err(NoRoute::Exhausted);
     }
     let targets: Vec<Point> = dst.iter().filter(|t| t.area.is_none()).map(|t| t.point).collect();
@@ -543,7 +596,7 @@ pub(crate) fn route_search(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Acc
     for s in src {
         for l in s.layers.iter() {
             let Some(li) = env.layer_index(l) else { continue };
-            let starts: Vec<((i64, i64), Vec<Point>, f64)> = match grid.node_at(s.point) {
+            let mut starts: Vec<((i64, i64), Vec<Point>, f64)> = match grid.node_at(s.point) {
                 Some(n) => vec![(n, vec![s.point], 0.0)],
                 None => grid
                     .near(s.point, r)
@@ -553,6 +606,9 @@ pub(crate) fn route_search(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Acc
                     })
                     .collect(),
             };
+            if starts.is_empty() {
+                starts = env.exit_landings(net, li, s);
+            }
             for ((i, j), poly, c) in starts {
                 let dir = if poly.len() >= 2 {
                     dir_of(poly[poly.len() - 1] - poly[poly.len() - 2]).unwrap_or(8)
@@ -611,6 +667,9 @@ pub(crate) fn route_search(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Acc
             if let Some((poly, c)) = best {
                 return Ok((build(env, net, st, &parent, poly), gc + c));
             }
+        }
+        if let Some((poly, c)) = exit_goals.get(&(i, j, li)) {
+            return Ok((build(env, net, st, &parent, poly.clone()), gc + c));
         }
         expanded += 1;
         if expanded > env.tune.budget {

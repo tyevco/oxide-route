@@ -283,3 +283,45 @@ fn a_net_boxed_in_by_other_nets_is_not_given_up() {
     // It fails from both ends first; the fallback route then shows up as conflicts.
     assert!(rep.iterations.len() >= 4 && rep.iterations.iter().any(|i| i.conflicts > 0), "{:#?}", rep.iterations);
 }
+
+/// A row of long pads at a pitch the routing lattice does not share (a QFP side: 0.5 mm
+/// pitch, 0.3 mm pads, 0.2 mm lattice) leaves no dogleg from a pad's centre to a lattice
+/// node that clears the next pad. Each pin is left straight along its pad to just past
+/// the row, and joins the lattice from there.
+#[test]
+fn pins_of_a_fine_pitch_row_off_the_lattice_are_reached_through_their_pad_exits() {
+    const PINS: usize = 8;
+    let rules = Rules::new(NetClass::new("default", LayerRule::new(250 * UM, 200 * UM)));
+    let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, mm(20.0, 14.0)));
+    let mut b = Board::new("qfp-side", Stackup::kicad_signal(2), rules, outline);
+    let lead =
+        b.add_padstack(Padstack::smd("lead", LayerId(0), Shape::rect(Rect::new(mm(-0.15, -0.75), mm(0.15, 0.75)))));
+    let pin = |k: usize| FootprintPin {
+        name: k.to_string(),
+        padstack: lead,
+        offset: mm(0.5 * k as f64, 0.0),
+        rotation_mdeg: 0,
+    };
+    let row = b.add_footprint(Footprint { name: "row".into(), pins: (0..PINS).map(pin).collect(), courtyard: None });
+    // Pad centres at x = 8.05 + 0.5 k: never within 0.025 mm of a 0.2 mm lattice column,
+    // which is all the room a 0.25 mm track has between 0.3 mm pads at 0.2 mm clearance.
+    let u = b.place_component("U1", row, Placement::front(mm(8.05, 4.0), 0)).unwrap();
+    let leads = b.component(u).pads.clone();
+    for (k, &pad) in leads.iter().enumerate() {
+        let net = b.add_net(format!("N{k}"), None).unwrap();
+        b.connect_pad(pad, net).unwrap();
+        tp(&mut b, &format!("T{k}"), mm(3.0 + 2.0 * k as f64, 11.0), 400 * UM, net);
+    }
+    let rep = route_board(&mut b, &RouteOptions::default());
+    assert!(rep.converged && rep.failed.is_empty(), "{:?}", rep.failed);
+    assert_eq!(rep.connections.len(), PINS);
+    assert_clean_and_connected(&b);
+    // Every lead with a neighbour on both sides is left along its own axis, to past the
+    // end of the row (the two end leads may also leave sideways).
+    for &pad in &leads[1..PINS - 1] {
+        let at = b.pad(pad).position;
+        let stub = b.tracks().map(|(_, t)| t).find(|t| t.seg.a == at || t.seg.b == at).expect("a track at the lead");
+        assert_eq!(stub.seg.a.x, stub.seg.b.x, "lead {} is left sideways", b.pad(pad).pin);
+        assert!((stub.seg.a.y - stub.seg.b.y).abs() >= (750 + 200 + 125) * UM);
+    }
+}
