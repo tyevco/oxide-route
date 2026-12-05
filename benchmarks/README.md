@@ -228,3 +228,9 @@ benchmarks/
 * The reference DRC is taken with the installed KiCad's rules for the board's own project
   file. Designs made with other fab rules in mind can have many reference errors; compare
   deltas, not totals.
+* KiCad stops reporting a violation type at an internal limit (199 per type with KiCad
+  10.0.8). A count at the limit is a lower bound, and a delta between two capped counts
+  says nothing; the per-type table in `report.json` shows when that is the case.
+* Connections are counted the way KiCad's ratsnest counts them. A Specctra design has no
+  zones, only `(plane …)` outlines, so oxide-route's own connection count in DSN mode
+  (`router.own`) can differ from KiCad's for the same board.

@@ -430,6 +430,9 @@ def main(argv=None) -> int:
     tmp.replace(out_path)
 
     table = compare_mod.markdown_table(report)
+    changes = compare_mod.drc_changes_markdown(report)
+    if changes:
+        table += "\n" + changes
     if regress is not None:
         table += "\n" + compare_mod.regressions_markdown(regress)
     out_path.with_suffix(".md").write_text(table, encoding="utf-8", newline="\n")

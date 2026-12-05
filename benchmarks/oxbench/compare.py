@@ -403,6 +403,26 @@ def markdown_table(report: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+def drc_changes_markdown(report: dict) -> str:
+    """Per result, the DRC error types whose count differs from the reference."""
+    lines = []
+    for r in report.get("results", []):
+        c = r.get("compare")
+        if not c:
+            continue
+        changed = [
+            f"{kind} {cell['error']['reference']} -> {cell['error']['routed']}"
+            for kind, cell in c["drc"]["by_type"].items()
+            if cell["error"]["delta"]
+        ]
+        if changed:
+            lines.append(f"- `{r['board']}` ({r['mode']}): " + ", ".join(changed))
+    if not lines:
+        return ""
+    head = "KiCad DRC errors by type that differ from the reference (reference -> routed):"
+    return "\n".join([head, "", *lines]) + "\n"
+
+
 def regressions_markdown(items: list[dict]) -> str:
     if not items:
         return "No regressions against the baseline report.\n"
