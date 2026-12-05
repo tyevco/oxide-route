@@ -278,7 +278,7 @@ fn measure(
     };
     let ours =
         |it: ItemRef| matches!(it, ItemRef::Track(_) | ItemRef::Via(_)) && board.item_fixed(it) == FixedState::Unfixed;
-    let router_drc = drc::check(board).violations.iter().filter(|v| ours(v.a) || v.b.is_some_and(&ours)).count();
+    let router_drc = drc::check(board).violations.iter().filter(|v| ours(v.a) || v.b.is_some_and(ours)).count();
     let (mut groups_out, mut outside) = (Vec::new(), 0.0);
     for g in tune.iter().flat_map(|t| &t.groups) {
         groups_out.push(GroupMetric { name: g.name.clone(), spread_ps: g.spread_after_ps, within: g.within });

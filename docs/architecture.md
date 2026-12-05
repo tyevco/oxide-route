@@ -106,7 +106,14 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
      vias at a spacing that clears both, mirrored legs, optional GND return vias).
    * Ends are priced without congestion, so that single-ended nets make way for pairs.
      Two pairs competing for one breakout spot (back-to-back fingers on the KVM bridge)
-     only settle through layer choice. *Plan:* price congestion from other pair jobs only.
+     only settle through layer choice. A coupling recovery after convergence was tried and
+     dropped: uncoupled pairs searched with a 12× ribbon budget, took coupled routes over
+     other copper and were held fixed while the board re-negotiated, for several rounds.
+     On the bridge H2_D1 then coupled but pushed H1_D0 out of the corridor they share (9/11
+     either way); on bridge-hop no uncoupled pair found any coupled route, and the searches
+     cost 25 s. More search does not help: the pairs need the corridor shared out between
+     them. *Plan:* assign pairs of one bus to layers and ordered slots up front (from the
+     connector pin order), or price congestion from other pair jobs only.
    * Delay detours during routing only lengthen single-ended match-group members; a pair
      that ends up the short member of its group is lengthened by the tuner afterwards,
      which needs a straight coupled section. On the synthetic board, DQS0 needs 12.5 ps of

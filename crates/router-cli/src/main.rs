@@ -21,7 +21,7 @@ use router_core::fixtures::{self, BgaFixtureSpec};
 use router_core::geom::{Point, Rect};
 use router_core::layer::LayerSet;
 use router_core::units::{MM, mm};
-use router_core::{Board, drc};
+use router_core::{Board, NetId, drc};
 use router_dsn::constraints::{BgaConfig, FanoutStyle as SidecarStyle};
 use router_dsn::{ApplyOptions, Constraints, LoadOptions, SesOptions};
 
@@ -258,7 +258,8 @@ struct RenderArgs {
     /// Output height in pixels.
     #[arg(long, default_value_t = 1400)]
     height_px: u32,
-    /// Comma-separated net names to emphasise (everything else is dimmed).
+    /// Comma-separated nets to emphasise (everything else is dimmed): full net names,
+    /// differential pairs (both legs), or the last segment of hierarchical names.
     #[arg(long, value_delimiter = ',')]
     highlight: Vec<String>,
 }
@@ -317,10 +318,36 @@ fn svg_options(board: &Board, args: &RenderArgs) -> Result<SvgOptions> {
         highlight_nets: args
             .highlight
             .iter()
-            .map(|n| board.net_by_name(n).with_context(|| format!("--highlight: no net {n:?}")))
-            .collect::<Result<_>>()?,
+            .map(|n| highlight_nets(board, n))
+            .collect::<Result<Vec<Vec<NetId>>>>()?
+            .into_iter()
+            .flatten()
+            .collect(),
         ..SvgOptions::default()
     })
+}
+
+/// Nets named by one `--highlight` entry: an exact net name, else a differential pair (both
+/// legs), else the last segment of a hierarchical name (`H2_D0_P` for
+/// `/Bridge: …, straight through/H2_D0_P`, whose comma `--highlight` would split), which
+/// must be unambiguous.
+fn highlight_nets(board: &Board, name: &str) -> Result<Vec<NetId>> {
+    if let Some(n) = board.net_by_name(name) {
+        return Ok(vec![n]);
+    }
+    let last = |s: &str| s.rsplit('/').next().unwrap_or(s).to_owned();
+    let pairs: Vec<Vec<NetId>> = board
+        .diff_pairs()
+        .filter(|(_, d)| d.name == name || last(&d.name) == name)
+        .map(|(_, d)| vec![d.p, d.n])
+        .collect();
+    let nets: Vec<Vec<NetId>> = board.nets().filter(|(_, n)| last(&n.name) == name).map(|(id, _)| vec![id]).collect();
+    match (pairs.len(), nets.len()) {
+        (1, _) => Ok(pairs.into_iter().flatten().collect()),
+        (0, 1) => Ok(nets.into_iter().flatten().collect()),
+        (0, 0) => bail!("--highlight: no net or differential pair {name:?}"),
+        _ => bail!("--highlight: {name:?} matches more than one net or pair; give the full name"),
+    }
 }
 
 fn write_svg(path: &Path, board: &Board, opts: &SvgOptions) -> Result<String> {
