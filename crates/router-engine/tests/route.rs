@@ -142,3 +142,67 @@ fn coupled_pair_with_phase_matching() {
     }
     let _ = LayerSet::EMPTY;
 }
+
+/// A wall on F.Cu between the terminals, and no vias allowed near them (B.Cu keepouts): the
+/// pair stays coupled only by changing layer mid-route, through a pair of vias each way.
+#[test]
+fn coupled_pair_changes_layer_mid_route() {
+    let mut b = board(2, true);
+    let diff = b.rules.add_class(NetClass::new("DIFF", LayerRule::diff(100 * UM, 120 * UM, 200 * UM)));
+    b.rules.class_mut(diff).intra_pair_skew_tolerance_ps = Some(0.5);
+    b.rules.class_mut(diff).max_uncoupled_length = Some(MM);
+    let (p, n) = (b.add_net("CLK_P", Some(diff)).unwrap(), b.add_net("CLK_N", Some(diff)).unwrap());
+    b.add_diff_pair("CLK", p, n, Some(diff)).unwrap();
+    tp(&mut b, "P1", mm(2.0, 10.2), 125 * UM, p);
+    tp(&mut b, "N1", mm(2.0, 9.8), 125 * UM, n);
+    tp(&mut b, "P2", mm(18.0, 10.2), 125 * UM, p);
+    tp(&mut b, "N2", mm(18.0, 9.8), 125 * UM, n);
+    let wall = b.add_net("WALL", None).unwrap();
+    b.add_track(wall, LayerId(0), mm(10.0, 0.5), mm(10.0, 19.5), 300 * UM, FixedState::UserFixed).unwrap();
+    for (x0, x1) in [(0.0, 6.0), (14.0, 20.0)] {
+        b.add_keepout(Keepout {
+            name: None,
+            shape: Shape::rect(Rect::new(mm(x0, 0.0), mm(x1, 20.0))),
+            layers: LayerSet::single(LayerId(1)),
+            kind: KeepoutKind::All,
+        })
+        .unwrap();
+    }
+
+    // Without pair vias the pair cannot stay coupled.
+    let mut single = b.clone();
+    let rep = route_board(&mut single, &RouteOptions { pair_vias: false, ..RouteOptions::default() });
+    assert!(!rep.pairs[0].coupled, "{:#?}", rep.pairs[0]);
+
+    let rep = route_board(&mut b, &RouteOptions::default());
+    assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
+    assert_clean_and_connected(&b);
+    let pr = &rep.pairs[0];
+    assert!(pr.coupled && pr.skew_ps.abs() <= 0.5, "{pr:#?}");
+    assert_eq!(pr.layer.as_deref(), Some("F.Cu"));
+    // Two pair vias: down before the wall, up after it; both legs run on B.Cu in between,
+    // at the pair spacing.
+    assert_eq!(b.vias().filter(|(_, v)| v.net == p).count(), 2);
+    assert_eq!(b.vias().filter(|(_, v)| v.net == n).count(), 2);
+    let under = |net: NetId| -> Vec<router_core::Segment> {
+        b.tracks()
+            .filter(|(_, t)| t.net == net && t.layer == LayerId(1) && (t.seg.b - t.seg.a).length() > 1e6)
+            .map(|(_, t)| t.seg)
+            .collect()
+    };
+    let (lp, ln) = (under(p), under(n));
+    assert!(!lp.is_empty() && !ln.is_empty());
+    for s in &lp {
+        let d = ln.iter().map(|o| s.dist_to_segment(o)).fold(f64::INFINITY, f64::min);
+        assert!((220_000.0..=220_300.0).contains(&d), "leg spacing {d}");
+    }
+    // The vias of the two nets keep the pair clearance (pad 0.5 mm, clearance 120 µm).
+    for (_, vp) in b.vias().filter(|(_, v)| v.net == p) {
+        let d = b
+            .vias()
+            .filter(|(_, v)| v.net == n)
+            .map(|(_, vn)| (vn.position - vp.position).length())
+            .fold(f64::INFINITY, f64::min);
+        assert!((620_000.0..=700_000.0).contains(&d), "via pitch {d}");
+    }
+}

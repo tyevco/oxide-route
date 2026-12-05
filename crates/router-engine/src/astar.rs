@@ -100,6 +100,8 @@ pub(crate) struct Tune {
     /// Expansion budgets were tuned on a 0.2 mm lattice: a finer lattice multiplies them
     /// by (0.2 mm / pitch)² (at least 1), so a search reaches as far in millimetres.
     pub lattice_scale: usize,
+    /// Coupled ribbons may change layer mid-route through pair vias.
+    pub pair_vias: bool,
     pub landing_radius: i64,
     /// Output grid (nm): computed off-lattice geometry is rounded to multiples of it.
     pub snap: Coord,
@@ -145,6 +147,8 @@ pub(crate) struct Env<'a> {
     /// Pair jobs: breakouts verified in earlier searches of this job (see
     /// [`crate::pair::BreakoutCache`]).
     pub breakouts: Option<&'a crate::pair::BreakoutCache>,
+    /// Per job (soft-index connection): whether it routes a differential pair.
+    pub pair_jobs: Option<&'a [bool]>,
     /// Multiplier of the ribbon search budget (the coupling recovery pass searches longer).
     pub ribbon_boost: usize,
     /// Connections at least this long (straight line) use a guide heuristic when `masks`
@@ -198,6 +202,7 @@ impl<'a> Env<'a> {
             masks: None,
             ribbon_memory: (None, LayerSet::EMPTY),
             breakouts: None,
+            pair_jobs: None,
             ribbon_boost: 1,
             guide_span: GUIDE_MIN_SPAN,
         }
@@ -226,6 +231,7 @@ impl<'a> Env<'a> {
             masks: self.masks,
             ribbon_memory: self.ribbon_memory,
             breakouts: self.breakouts,
+            pair_jobs: self.pair_jobs,
             ribbon_boost: self.ribbon_boost,
             guide_span: self.guide_span,
         }

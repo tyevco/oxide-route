@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use router_core::board::{Footprint, FootprintPin, Keepout, KeepoutKind, NetKind, Padstack, Placement, Zone};
-use router_core::layer::Layer;
+use router_core::layer::{Layer, LayerKind};
 use router_core::rules::{LayerRule, NetClass, Rules};
 use router_core::units::{Coord, MM, UM};
 use router_core::{Board, FixedState, LayerId, LayerSet, NetId, Point, Polygon, Rect, Shape, Stackup};
@@ -37,6 +37,11 @@ use crate::units::parse_scaled;
 pub struct KicadOptions {
     /// Do not import existing tracks and vias (route from a clean board).
     pub strip_routing: bool,
+    /// Take an inner `signal` layer that a single zone covers and that carries no track in
+    /// the file (while other layers do) for what the design uses it as: a reference plane
+    /// of the zone's net, not to be cut up by routing. Off by default: every `signal`
+    /// layer stays routable.
+    pub infer_planes: bool,
 }
 
 /// What a writer needs to put routes back into the source file.
@@ -403,8 +408,12 @@ pub fn read_kicad(src: &str, pro: Option<&str>, opts: &KicadOptions) -> Result<K
             || l.child("locked").and_then(|x| x.atom(0)).is_some_and(|a| a.text == "yes");
         if locked { FixedState::UserFixed } else { FixedState::Unfixed }
     };
+    let mut tracks_on: Vec<usize> = vec![0; layer_names.len()];
     for t in root.lists().filter(|t| t.head() == "segment" || t.head() == "arc") {
         original_tracks += 1;
+        if let Some(l) = t.child("layer").and_then(|l| l.atom(0)).and_then(|a| layer_of(a.text)) {
+            tracks_on[l.idx()] += 1;
+        }
         if opts.strip_routing {
             continue;
         }
@@ -463,6 +472,43 @@ pub fn read_kicad(src: &str, pro: Option<&str>, opts: &KicadOptions) -> Result<K
     // Zones and rule areas.
     for z in root.children("zone") {
         r.zone(z, &mut board, &layer_set, &mut net_id, &net_name, None);
+    }
+
+    // Reference planes drawn as zones on `signal` layers (KiCad's default layer type): an
+    // inner layer the design routes nothing on, under one zone as large as the board.
+    if opts.infer_planes && original_tracks > 0 {
+        let board_box = board.outline().bbox();
+        let area = |b: &Rect| b.width() as f64 * b.height() as f64;
+        for l in 1..layer_names.len().saturating_sub(1) {
+            let id = LayerId(l as u8);
+            if tracks_on[l] > 0 || board.stackup().layer(id).kind != LayerKind::Signal {
+                continue;
+            }
+            let cover: Vec<NetId> = board
+                .zones()
+                .filter(|(_, z)| z.layer == id)
+                .filter(|(_, z)| {
+                    let zb = z.outline.bbox();
+                    let (x0, y0) = (zb.min.x.max(board_box.min.x), zb.min.y.max(board_box.min.y));
+                    let (x1, y1) = (zb.max.x.min(board_box.max.x), zb.max.y.min(board_box.max.y));
+                    x1 > x0 && y1 > y0 && (x1 - x0) as f64 * (y1 - y0) as f64 >= 0.9 * area(&board_box)
+                })
+                .map(|(_, z)| z.net)
+                .collect();
+            if let [net] = cover[..] {
+                let name = board.net(net).name.clone();
+                r.warn(
+                    None,
+                    format!(
+                        "{}: taken as a {name} plane (covered by a zone, no tracks in the design); not routed on",
+                        layer_names[l]
+                    ),
+                );
+                let layer = board.stackup_mut().layer_mut(id);
+                layer.kind = LayerKind::Plane;
+                layer.plane_net = Some(name);
+            }
+        }
     }
 
     // Net classes, ground nets, differential pairs.

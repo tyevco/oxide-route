@@ -204,7 +204,9 @@ the terminal.
   each pass, history cost is added under every conflicting item, `pf` grows ×1.8 and only
   the conflicting jobs are re-routed. Pair jobs pay 0.3 × the overlap cost, so single-ended
   nets give way to them. Jobs that exhaust their search budget are retried from the other
-  end, then with 4× the budget (up to 16×).
+  end, then with 4× the budget (up to 16×). At commit, a segment lying exactly on a track
+  the net already has there (a breakout running back along its own locked escape) is
+  skipped, so no copper is laid twice.
 * **Search.** Weighted A* (`w = 2`, cost ≤ 2× optimal) over a 0.2 mm lattice at absolute
   coordinates (BGA terminals land on nodes) with states `(node, layer, heading)`: turns
   ≤ 90°, via moves, cost = length · `ps/mm` of the layer · direction bias (inner layers
@@ -230,6 +232,35 @@ the terminal.
     single-ended nets make way for it. Once a node has a verified end, its other headings
     are re-queued with that node's observed excess, so verification spreads over
     positions. The breakouts found are reused when the route is finished.
+  * Other pairs do not make way, so their copper is the one exception. When the routes
+    found on different layers are compared, every overlap of a breakout with another
+    pair's copper costs one via under the present factor. Two pairs on back-to-back
+    card-edge fingers otherwise pick the same breakout spot (each other's vias) pass after
+    pass. Counting single-ended copper as well broke the synthetic board. Trying further
+    layers for as long as the best route's breakouts were contended cost it its length
+    matching (11 → 149 ps outside tolerance) and gained nothing on the KVM boards.
+  * **Pair vias.** The search state carries its layer, so a coupled route can change layer
+    mid-route (`RouteOptions::pair_vias`, on by default; `--no-pair-vias` turns it off).
+    From every second node along an axis-aligned heading, a change to every other layer
+    with a pair rule inside the via's span is queued. Over `k` lattice steps straight
+    ahead, both legs fan out at 45° to two vias `2·vh` apart across the heading, and fan
+    back in on the new layer to that layer's own spacing. `vh` is the via pad radius plus
+    half the pair clearance plus one grid step, so the two pads keep
+    `Board::required_clearance`; `k` is the fewest steps the 45° fans fit in. The legs
+    mirror each other, so a change adds no skew. Queued changes are only a lower bound (two
+    half-runs and two vias); when the search takes one, both vias and both fans on each
+    layer are probed like any other copper (cached per site) and priced with their
+    overlaps. The step after a change goes straight. A route starts and ends on the layer
+    it was asked for, so the layer loop below still decides where the ends are; what
+    changes is that the run in between may leave that layer. Work off that layer has a
+    budget of its own: sharing one budget took expansions from the single-layer search and
+    left DQS1 uncoupled on the synthetic board. The guide field is built per layer, on
+    first use.
+  * The ribbon budget grows with the distance between the pair's ends (one more base
+    budget per 30 mm, up to 4×). A flat 40 000 expansions is right for a BGA-to-DRAM pair
+    10–17 mm long and too little for a 64 mm run between two connectors; a flat 80 000
+    coupled everything on the KVM boards and cost the synthetic board its pair skew
+    (DQS0 found a B.Cu route with 17.7 ps of escape skew that bumps could not remove).
   * Completed routes are priced on the skew the legs add. Each turn of the ribbon
     lengthens its outer leg, and which leg is outer depends on the side P runs on and the
     turn direction, so the legs' share is only known once a route is complete. A completed
@@ -502,11 +533,17 @@ around, re-routes its plain route at top priority instead. An overshoot would ra
 whole group's target (on the DSN fixture it raised lane 0 from 152 to 166 ps, and every
 other member followed).
 
-With both changes and the skyline tuner (§D), the full board ends at **11 ps outside
-tolerance** in total (from 122): byte lane 1 at 2.6 ps spread and address / command at
-8.8 ps spread are within tolerance, and byte lane 0 is within except for its DQS0 pair
-(16 ps short). The cost is 33 more vias (161 → 194; detours change layer to reach free
-room). Routing takes 14.4 s.
+With both changes and the skyline tuner (§D), the full board ended at 11 ps outside
+tolerance in total (from 122): byte lane 1 and address / command within tolerance, and
+byte lane 0 within except for its DQS0 pair (16 ps short). The cost was 33 more vias
+(161 → 194; detours change layer to reach free room).
+
+With pair vias and pair-only breakout pricing (§B) the pairs take other routes, and the
+board ends at **8 ps outside tolerance**: DQS0 now meets its target, byte lane 1 is exact,
+DQ4 is 5.7 ps beyond lane 0's tolerance and A6 2.3 ps beyond the address group's (192
+vias, 19 s). The synthetic board is sensitive here: keeping on trying layers while a
+pair's breakouts were contended gave 149 ps, and no pricing of breakout overlaps at all
+left one connection unrouted.
 
 **Pair detours, tried and dropped.** The ribbon search can pass a waypoint (a visited
 flag in the search state, goals accepted only after it), so short pairs were given
@@ -524,9 +561,10 @@ detours through waypoints on an ellipse around their ends, as single-ended membe
   trapezoid): DQS0's are held low by a neighbour 0.5 mm away, so it still needed six, and
   no benchmark number moved.
 
-**Limits.** DQS0 is a pair, and pairs get no delay goals while routing. Its phase bumps
-(each at most 3 widths high, so about seven of them) cover most of its coupled run, which
-leaves no straight coupled section long enough for the tuner's pair accordion. Next steps:
+**Limits.** DQS0 is a pair, and pairs get no delay goals while routing. On the routes
+above it happens to meet its target, but nothing ensures that: when its phase bumps (each
+at most 3 widths high, so about seven of them) cover most of its coupled run, no straight
+coupled section long enough for the tuner's pair accordion is left. Next steps:
 give pair jobs delay goals (a ribbon detour) and plan phase compensation more compactly.
 The detours themselves are long single loops where a designer would use serpentines.
 Planning a whole bundle's bumps together (nested, from the outside in) would use less

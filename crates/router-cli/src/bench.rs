@@ -260,8 +260,11 @@ fn prepare(source: &Source) -> anyhow::Result<Prepared> {
             (lb.board, snap, None, None)
         }
         Source::Kicad { path } => {
-            let mut kb = router_dsn::read_kicad_file(path, &router_dsn::KicadOptions { strip_routing: true })
-                .with_context(|| format!("loading {}", path.display()))?;
+            let mut kb = router_dsn::read_kicad_file(
+                path,
+                &router_dsn::KicadOptions { strip_routing: true, ..Default::default() },
+            )
+            .with_context(|| format!("loading {}", path.display()))?;
             kb.board.infer_diff_pairs();
             let snap = router_dsn::Resolution::KICAD.nm_per_count().unwrap_or(1);
             (kb.board, snap, None, None)

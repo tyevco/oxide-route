@@ -104,6 +104,9 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo run -p router-cli --release -- bench \
 # KiCad boards: load, route from scratch, write a routed .kicad_pcb:
 cargo run -p router-cli --release -- load board.kicad_pcb --strip-routing --route --optimize \
     --kicad-out out/board_routed.kicad_pcb --out-dir out
+# Same, keeping zone-covered inner layers free of tracks (reference planes drawn as zones):
+cargo run -p router-cli --release -- load board.kicad_pcb --strip-routing --infer-planes \
+    --route --optimize --out-dir out
 # Reader check on real KiCad boards outside the repo (connected + DRC-clean as designed):
 OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kicad_external -- --ignored --nocapture
 ```
@@ -150,6 +153,12 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   (a hard rule); a ribbon end counts only once its breakouts are routed, and is priced on
   geometry (length, vias, pin-to-pin skew, `max_uncoupled_length`), not congestion. Pair
   copper is pre-chamfered so the optimiser's mitres cannot undo phase matching.
+- A coupled pair changes layer only through a pair via (`pair::pair_via_legs`: mirrored 45°
+  fans to two vias at the pair clearance, axis-aligned headings, no added skew). A ribbon
+  starts and ends on the layer it was searched for; work off that layer has its own budget
+  so it never starves the single-layer search. Breakout overlaps are priced against other
+  *pairs'* copper only (single-ended nets make way). `--no-pair-vias` turns the move off.
+- `commit` never lays a segment exactly on a track the net already has (no doubled copper).
 - Search guides (`router_engine::guide`) use only fixed copper and the outline (cached per
   run) plus per-pass history; single-ended searches use them only after failing from both
   ends (they overestimate, so they cost path quality).
@@ -168,7 +177,9 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
 - Front ends (DSN, KiCad) only build a `Board`; stages and back ends never depend on the
   source format. KiCad input: y negated, copper layers in physical order, `power` layers
   are planes, pad angles absolute, class widths are defaults (`class_width_is_minimum =
-  false`), holed rule areas hugging the edge become edge clearance.
+  false`), holed rule areas hugging the edge become edge clearance. Layer kinds are taken
+  as declared; `KicadOptions::infer_planes` (`--infer-planes`, off by default) also takes an
+  inner signal layer under one board-sized zone, with no tracks in the design, as a plane.
 - Zones are copper areas (connectivity, never obstacles); plane layers are whole-board
   areas. Nets with areas are routed: islands not touching an area connect to it (via drop
   on plane layers). Pads linked inside a part (`Board::link_pads`) need no copper.

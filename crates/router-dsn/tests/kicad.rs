@@ -131,7 +131,9 @@ fn kicad9_syntax_reads_the_same_board() {
 
 #[test]
 fn strip_routing_drops_tracks_and_vias() {
-    let kb = read_kicad_file(fixture("mini.kicad_pcb"), &KicadOptions { strip_routing: true }).unwrap();
+    let kb =
+        read_kicad_file(fixture("mini.kicad_pcb"), &KicadOptions { strip_routing: true, ..KicadOptions::default() })
+            .unwrap();
     assert_eq!((kb.board.tracks().count(), kb.board.vias().count()), (0, 0));
     assert_eq!((kb.original_tracks, kb.original_vias), (2, 1));
 }
@@ -168,4 +170,36 @@ fn written_board_reads_back_identically() {
         assert_eq!(pos(&back.board), pos(&kb.board), "geometry, widths, layers and locks survive");
         assert!(drc::check(&back.board).is_clean());
     }
+}
+
+/// A `signal` inner layer under one board-sized zone, with no tracks while other layers
+/// have some, is a reference plane the design keeps whole: `infer_planes` takes it as one.
+#[test]
+fn zone_covered_inner_layers_can_be_taken_as_planes() {
+    let text = std::fs::read_to_string(fixture("mini.kicad_pcb"))
+        .unwrap()
+        .replace("(4 \"In1.Cu\" power)", "(4 \"In1.Cu\" signal)")
+        .replace(
+            "(name \"GND_PLANE\") (polygon (pts (xy 101 101) (xy 129 101) (xy 129 124) (xy 101 124)))",
+            "(name \"GND_PLANE\") (polygon (pts (xy 0 0) (xy 300 0) (xy 300 300) (xy 0 300)))",
+        );
+    let kinds = |opts: &KicadOptions| {
+        let kb = router_dsn::read_kicad(&text, None, opts).unwrap();
+        let st = kb.board.stackup();
+        let warned = kb.warnings.iter().any(|w| w.message.contains("taken as a GND plane"));
+        (st.ids().map(|l| (st.layer(l).kind, st.layer(l).plane_net.clone())).collect::<Vec<_>>(), warned)
+    };
+    use router_core::layer::LayerKind::{Plane, Signal};
+    // Default: every signal layer stays routable.
+    let (plain, warned) = kinds(&KicadOptions::default());
+    assert_eq!(plain.iter().map(|k| k.0).collect::<Vec<_>>(), [Signal, Signal, Signal, Signal]);
+    assert!(!warned);
+    // Inferred: In1 (zone, no tracks) becomes a GND plane; In2 (no board-sized zone) stays.
+    let (inferred, warned) = kinds(&KicadOptions { infer_planes: true, ..KicadOptions::default() });
+    assert_eq!(inferred[1], (Plane, Some("GND".to_owned())));
+    assert_eq!(inferred[2].0, Signal);
+    assert!(warned);
+    // A stripped read infers from the design's tracks all the same.
+    let (stripped, _) = kinds(&KicadOptions { infer_planes: true, strip_routing: true });
+    assert_eq!(stripped[1].0, Plane);
 }

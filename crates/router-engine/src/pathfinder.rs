@@ -71,6 +71,9 @@ pub struct RouteOptions {
     pub delay_detours: bool,
     /// Negotiation passes allowed for the delay-aware stage.
     pub delay_passes: usize,
+    /// Coupled pairs may change layer mid-route through a pair of vias (both legs fan out
+    /// to two vias and back in on the new layer; see `docs/algorithms.md`, section B).
+    pub pair_vias: bool,
 }
 
 impl Default for RouteOptions {
@@ -94,6 +97,7 @@ impl Default for RouteOptions {
             snap: 100,
             delay_detours: true,
             delay_passes: 16,
+            pair_vias: true,
         }
     }
 }
@@ -216,6 +220,7 @@ pub(crate) fn tune(opts: &RouteOptions) -> Tune {
         weight: opts.heuristic_weight,
         budget: opts.budget.saturating_mul(lattice_scale),
         lattice_scale,
+        pair_vias: opts.pair_vias,
         landing_radius: 2,
         snap: opts.snap.max(1),
         pf_scale: 1.0,
@@ -348,6 +353,8 @@ pub(crate) struct Negotiation<'b> {
     pub uncoupled: Vec<bool>,
     /// Pair jobs: ribbon ends whose breakouts failed in earlier passes.
     breakouts: Vec<crate::pair::BreakoutCache>,
+    /// Per job: routes a differential pair.
+    pair_jobs: Vec<bool>,
     /// Search-guide masks (fixed copper only, so valid for the whole run).
     pub masks: crate::guide::Masks,
     /// Pair jobs: last coupled layer, layers whose ribbon failed (see `Env::ribbon_memory`).
@@ -439,7 +446,7 @@ impl Negotiation<'_> {
                         env.pin_necks = crate::access::pin_necks(board, c.net, &ends);
                     }
                     // A pair that already fell back to uncoupled routing does not retry the
-                    // (single-layer) ribbon search every pass.
+                    // ribbon search every pass.
                     env.ribbons = !self.uncoupled[k];
                     env.masks = Some(&self.masks);
                     // A job that failed twice (from both ends) is guided whatever its length.
@@ -448,6 +455,7 @@ impl Negotiation<'_> {
                     }
                     env.ribbon_memory = self.ribbon_memory[k];
                     env.breakouts = Some(&self.breakouts[k]);
+                    env.pair_jobs = Some(&self.pair_jobs);
                     match &self.jobs[k] {
                         Job::Single(c) => {
                             let (from, to) = if self.reverse[k] { (&c.dst, &c.src) } else { (&c.src, &c.dst) };
@@ -527,7 +535,18 @@ fn commit(board: &mut Board, routes: &[Option<JobRoute>]) -> (usize, usize) {
     for r in routes.iter().flatten() {
         for (net, p) in r.paths() {
             for s in &p.segs {
-                tracks += usize::from(board.add_track(net, s.layer, s.a, s.b, s.width, FixedState::Unfixed).is_ok());
+                // A segment exactly on a track the net already has there (a breakout running
+                // back along its own escape) adds nothing.
+                let twin = board.query_rect(s.layer, Rect::from_points([s.a, s.b]).expect("two points")).any(|it| {
+                    matches!(it, router_core::ids::ItemRef::Track(t) if {
+                        let t = board.track(t);
+                        t.net == net && t.width >= s.width && ((t.seg.a, t.seg.b) == (s.a, s.b) || (t.seg.a, t.seg.b) == (s.b, s.a))
+                    })
+                });
+                if !twin {
+                    tracks +=
+                        usize::from(board.add_track(net, s.layer, s.a, s.b, s.width, FixedState::Unfixed).is_ok());
+                }
             }
             for v in &p.vias {
                 vias += usize::from(board.add_via(net, v.at, v.padstack, None, FixedState::Unfixed).is_ok());
@@ -623,6 +642,7 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         shapes: vec![None; jobs.len()],
         frozen: vec![false; jobs.len()],
         breakouts: (0..jobs.len()).map(|_| Default::default()).collect(),
+        pair_jobs: jobs.iter().map(|j| matches!(j, Job::Pair(_))).collect(),
         uncoupled: vec![false; jobs.len()],
         masks: crate::guide::Masks::new(board),
         ribbon_memory: vec![(None, LayerSet::EMPTY); jobs.len()],

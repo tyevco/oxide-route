@@ -45,6 +45,7 @@ constraints.toml┘     pads, tracks, vias, zones, keepouts    delay detours (op
 | Lock states | `FixedState` | Imported locked routing is `UserFixed`; routers only move `Unfixed` copper. |
 | Search guides | `guide::Masks`, `Env::masks` | Coarse cost-to-go fields (fixed copper, outline, congestion history) steer searches around cutouts and congested pin fields. Always on for pair ribbons; for single-ended searches only after a job failed from both ends. |
 | Verified pair ends | `pair::ribbon_on` | A ribbon end counts only once its breakouts are routed. Ends are priced on length, vias, pin-to-pin skew and `max_uncoupled_length`, so pairs can change layer through breakout vias at either end. |
+| Pair vias | `pair::pair_via_legs`, `RouteOptions::pair_vias` | A coupled ribbon changes layer mid-route: both legs fan out at 45° to two vias at the pair clearance and back in on the new layer, mirrored, so no skew is added. Lets one ribbon hop over another (long connector-to-connector buses). |
 
 ## Real-board scorecard
 
@@ -56,23 +57,35 @@ scratch (`load --strip-routing --route --optimize`, release build):
 
 | Board | Layers | Connections | Open nets | DRC | Vias (orig → ours) | Track length mm (orig → ours) | Time |
 |---|---|---|---|---|---|---|---|
-| dial-me-spinner main (209 parts) | 4 | 332/332 | 0/120 | clean | 366 → 294 | 2570 → 2127 | 2 s |
-| dial-me-spinner bench_display | 2 | 83/83 | 0/31 | clean | 277 → 96 | 1315 → 943 | 0.7 s |
-| dial-me-spinner base | 4 | 39/39 | 0/15 | clean | 123 → 44 | 665 → 464 | 0.1 s |
+| dial-me-spinner main (209 parts) | 4 | 332/332 | 0/120 | clean | 366 → 294 | 2570 → 2123 | 2 s |
+| dial-me-spinner bench_display | 2 | 83/83 | 0/31 | clean | 277 → 96 | 1315 → 941 | 0.5 s |
+| dial-me-spinner base | 4 | 39/39 | 0/15 | clean | 123 → 44 | 665 → 463 | 0.1 s |
 | dial-me-spinner bench_nfc_base | 2 | 13/13 | 0/6 | clean | 121 → 0 | 92 → 54 | < 0.1 s |
-| caliper slider (135 parts) | 4 | 262/262 | 0/82 | clean¹ | 553 → 424 | 3423 → 2713 | 8 s |
-| kvm bridge | 6 | 158/158 | 0/34 | clean¹ | 718 → 211 | 3347 → 2532 | 39 s |
-| kvm bridge-hop | 6 | 158/158 | 0/34 | clean¹ | 1337 → 206 | 9747 → 8993 | 66 s |
+| caliper slider (135 parts) | 4 | 262/262 | 0/82 | clean¹ | 553 → 424 | 3423 → 2705 | 7 s |
+| kvm bridge | 6 | 158/158 | 0/34 | clean¹ | 718 → 234 | 3347 → 2604 | 55 s |
+| kvm bridge-hop | 6 | 158/158 | 0/34 | clean¹ | 1337 → 238 | 9747 → 8927 | 56 s |
 
 ¹ Plus the original's own intentional edge pads (card-edge fingers, mounting holes).
-The KVM boards' differential pairs route coupled (9 of 11 on bridge, 8 of 11 on
-bridge-hop) with breakout vias to inner layers at both connectors, phase-matched to under
-1 ps.
+The KVM boards' differential pairs all route coupled (11 of 11 on both boards, from 9 and
+8 before pairs could change layer mid-route), phase-matched to under 1 ps. The original
+routing is itself machine-made (FreeRouting plus the project's layout scripts), so it is a
+reference to beat, not a hand design. It takes every pair up its finger's outer layer to
+its own height, through vias, across the 64 mm on In3 and down again; oxide-route now makes
+the same kind of move (a pair via, `docs/algorithms.md` §B) wherever the search prices it
+best.
+
+**Reference planes on the KVM boards.** The project's scripts keep In1, In2 and In4 as
+solid GND, but the board file declares them `signal` layers under GND zones, so the table
+above routes on all six layers. `--infer-planes` takes such layers (one board-sized zone,
+no tracks in the design) as planes, which leaves three routing layers: bridge then couples
+10 of 11 pairs with 4 connections unrouted (the H1_D0 pair, H1_SCL, H2_HPD), and
+bridge-hop 11 of 11 with 1 unrouted (H2_HPD). That is the honest problem and it is not
+solved yet, so the inference is opt-in.
 
 **Search speed.** Profiling the KVM bridge (callgrind) showed 85 % of a pass inside pair
 searches, three quarters of that verifying ribbon ends (routing their breakouts), and 30 %
 in board-edge tests that scanned every outline edge (a card edge with fingers has many).
-Three changes leave every result identical and cut the run from 66 s to 39 s:
+Three changes left every result identical and cut the run from 66 s to 39 s (before pair vias):
 * `Board::edge_ok` answers "inside the outline and at least `d` from every edge" from an
   exact index (`geom::EdgeIndex`: edges per row for the winding test, edges near each cell
   for the clearance);
@@ -98,53 +111,37 @@ The long-term KiCad plan (a lossless project parser: `.kicad_pcb`, `.kicad_pro`,
 `.kicad_dru` custom rules, `.kicad_sch`, library tables, in a `router-kicad` crate) is
 tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
 
-1. **Differential pairs: mid-route layer changes and pair-vs-pair contention.** Pairs now
-   reach a ribbon on any layer through breakout vias at either end, and end selection is
-   verified, so card-edge and BGA pairs couple on inner layers. Two problems remain:
-   * The ribbon itself still runs on one layer. A pair that must change layer mid-route
-     falls back to uncoupled routing. *Plan:* a pair-via move in the ribbon state (two
-     vias at a spacing that clears both, mirrored legs, optional GND return vias).
-   * Ends are priced without congestion, so that single-ended nets make way for pairs.
-     Two pairs competing for one breakout spot (back-to-back fingers on the KVM bridge)
-     only settle through layer choice. A coupling recovery after convergence was tried and
-     dropped: uncoupled pairs searched with a 12× ribbon budget, took coupled routes over
-     other copper and were held fixed while the board re-negotiated, for several rounds.
-     On the bridge H2_D1 then coupled but pushed H1_D0 out of the corridor they share (9/11
-     either way); on bridge-hop no uncoupled pair found any coupled route, and the searches
-     cost 25 s. More search does not help.
-
-     **Why (the bridge is topologically tight).** Every pair runs from J1 at x to J2 at
-     x + 64 mm, 4 mm apart, in the same order, so all eleven intervals interleave. A
-     ribbon on a layer, with the board edge, encloses the finger positions of every pair
-     between its ends; a ribbon cannot change layer mid-route, and breakouts are short, so
-     a later pair on that layer has no way out. Each pair alone couples in 0.1 s; with all
-     eleven, exhausted ribbon searches never reach a single goal node. Tried and dropped:
-     colouring a chord-crossing graph of the pair ends (breakout vias reorder pairs at the
-     ends, so the model does not hold), round-robin first-choice layers, a guide field
-     that also prices present occupancy (6/8 → 4/8 HDMI pairs coupled), and routing pairs
-     first one at a time against each other as fixed copper (9/11 → 6/11 on the bridge).
-     *Plan:* coupled layer changes mid-route (the pair-via move above), which lets one
-     ribbon hop over another; up-front layer assignment only helps once that exists.
+1. **Differential pairs: tuning room, declared pair rules, reference planes.** Pairs reach a
+   ribbon on any layer through breakout vias at either end, end selection is verified, and
+   a ribbon can change layer mid-route through a pair via (see "Closed"). What remains:
    * Delay detours during routing only lengthen single-ended match-group members; a pair
      that ends up the short member of its group is lengthened by the tuner afterwards,
-     which needs a straight coupled section. On the synthetic board, DQS0 needs 12.5 ps of
-     phase compensation, and a neighbour 0.5 mm above its shorter leg keeps the phase
-     bumps low, so six of them cover most of its run; it stays 16 ps short, the only
-     member there outside tolerance. Tried and dropped (see `docs/algorithms.md` §E):
-     ribbon detours through ellipse waypoints, negotiated or conflict-free, and denser
+     which needs a straight coupled section. Tried and dropped (see `docs/algorithms.md`
+     §E): ribbon detours through ellipse waypoints, negotiated or conflict-free, and denser
      (rectangular) phase bumps. *Plan:* let pairs claim tuning room before the corridor
      fills (route short pairs' detours first, or reserve room beside them), or a ribbon
      search that targets a length instead of passing a waypoint.
    * Delay detours are single long loops (often with a layer change) where a designer
      would use serpentines, and cost vias. *Plan:* nested bump planning per bundle.
+   * Pair vias carry no return vias of their own: stitching is per class
+     (`require_stitching_via_radius`), as for any router via. Changes are taken on
+     axis-aligned headings only, and a ribbon still starts and ends on one chosen layer.
+   * KiCad pair rules live in `.kicad_dru` (`diff_pair_gap` ranges, `diff_pair_uncoupled`,
+     skew and length windows) and are not read (gap 7), so on KiCad boards
+     `max_uncoupled_length` and the skew limit are not the design's own.
+   * Inner layers a design keeps as solid reference planes are often declared `signal`
+     with a board-sized zone. They are routable unless `--infer-planes` is given (see the
+     scorecard for what that costs on the KVM boards). *Plan:* make it the default once
+     results with it are good enough, and model splits (return-path cost) instead of all
+     or nothing.
    Comparing up to three layers per pair route costs time (the probes are searched in
    parallel now). Probing only when a pair overlaps another pair did not converge on the
    KVM bridge: a pair that ignores single-ended overlaps can pin a net that has nowhere
    else to go.
 2. **Negotiation on long, dense buses is slow and may not converge.** The KVM boards are
    two 1 mm-pitch edge connectors joined pin for pin; bridge-hop has them 264 mm apart.
-   Guides (above) stop the searches from flooding pin fields. Runs take 39 s and 66 s
-   (from 66 s and 111 s, with identical results; see "Search speed" below), and some long
+   Guides (above) stop the searches from flooding pin fields. Runs take about 55 s each
+   (pair vias cost search time on the bridge and save passes on bridge-hop), and some long
    single-ended routes (and pair fallbacks) exhaust their budgets. Nearly all the time goes
    into the 11 pairs, which contend with each other for breakout spots and layers and are
    re-routed in almost every one of the 11 passes. *Plan:* settle pair-vs-pair contention
@@ -200,6 +197,15 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
   tuner; synthetic board 122 → 11 ps outside tolerance.
 * Class widths always enforced as minimums → `Rules::class_width_is_minimum`.
 * Power nets unable to reach fine-pitch pins → pin-entry neck-down.
+* Coupled pairs held to one layer between their ends (KVM bridges 9/11 and 8/11 coupled)
+  → pair vias in the ribbon search (mirrored 45° fans to two vias; no added skew), breakout
+  overlaps priced against other pairs' copper, and a ribbon budget that grows with the
+  pair's span: 11/11 on both boards. The explanation given here before ("topologically
+  tight": eleven interleaved intervals that no ribbon can leave) described the
+  single-layer router, not the board.
+* The router laying a segment exactly on a track the net already had (a breakout running
+  back along its own escape; doubled copper in the output and in length totals) → skipped
+  at commit.
 * Pairs whose terminals are on another layer than the ribbon never coupling → breakouts
   with vias at the DRC pair clearance, verified ribbon ends, guides for the ribbon search.
 * Runs reported as converged with shorts left → the final repair counts every violation

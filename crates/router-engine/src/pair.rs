@@ -31,7 +31,7 @@ use rayon::prelude::*;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use router_core::board::ProbeKind;
-use router_core::ids::{DiffPairId, NetClassId, NetId};
+use router_core::ids::{DiffPairId, NetClassId, NetId, PadstackId};
 use router_core::units::{Coord, MM, UM};
 use router_core::{Board, FixedState, LayerId, LayerSet, Point, Shape};
 
@@ -71,6 +71,10 @@ pub(crate) struct PairRoute {
     pub failed_layers: LayerSet,
     /// Search cost (ribbon plus breakouts).
     pub cost: f64,
+    /// Overlaps of the breakouts with other pairs' tentative copper (the ribbon's own
+    /// overlaps are priced in `cost`; ends are priced on geometry only, and single-ended
+    /// nets make way for them).
+    pub breakout_overlaps: usize,
 }
 
 impl PairRoute {
@@ -136,6 +140,11 @@ fn end_pair(p: &[Access], n: &[Access]) -> Option<(Access, Access)> {
 
 /// Ribbon search expansions per layer (scaled by `Env::ribbon_boost`).
 const RIBBON_BUDGET: usize = 40_000;
+/// The budget grows with the distance between the pair's ends: one more `RIBBON_BUDGET` per
+/// this much, up to `RIBBON_BUDGET_MAX` times (a search across 64 mm needs more expansions
+/// than one across a BGA's neighbourhood).
+const RIBBON_BUDGET_SPAN: Coord = 30 * MM;
+const RIBBON_BUDGET_MAX: usize = 4;
 /// Coupled routes compared per pair when the first one still overlaps other copper.
 const LAYER_CHOICES: usize = 3;
 /// Candidate ends per side of the ribbon search, best estimates first.
@@ -243,7 +252,80 @@ impl Ribbon<'_, '_> {
     }
 }
 
-/// Tries a coupled ribbon on `layer`. `offset_ps` is the pair's skew (P − N) from copper
+/// A coupled layer change ("pair via") in a ribbon: over `k` lattice steps straight ahead
+/// (axis-aligned headings only), both legs fan out at 45° to two vias `2·vh` apart across
+/// the heading, and fan back in on the new layer to that layer's pair spacing. The two
+/// legs mirror each other, so the change adds no skew.
+struct PairVia {
+    ps: PadstackId,
+    /// Half the centre distance of the two vias: the via pads keep the pair clearance.
+    vh: Coord,
+    /// Lattice steps the change takes.
+    k: i64,
+    /// Layers the via connects.
+    span: LayerSet,
+}
+
+/// One leg of a pair via: its points on the old layer (ending at the via), the via centre,
+/// and its points on the new layer (starting at the via).
+type ViaLeg = (Vec<Point>, Point, Vec<Point>);
+
+/// The legs (P, N) of a pair via leaving node `a` of ribbon `from` with heading `dir` and
+/// arriving `pv.k` steps ahead on ribbon `to`. `None` for diagonal headings or when the
+/// fan-out does not fit in the steps.
+fn pair_via_legs(
+    from: &Ribbon<'_, '_>,
+    to: &Ribbon<'_, '_>,
+    a: (i64, i64),
+    dir: usize,
+    p_left: bool,
+    pv: &PairVia,
+) -> Option<[ViaLeg; 2]> {
+    let (dx, dy) = DIRS[dir];
+    if dx != 0 && dy != 0 {
+        return None;
+    }
+    let grid = from.env.grid;
+    let (u, nrm) = (Point::new(dx, dy), Point::new(-dy, dx));
+    let (pa, pb) = (grid.pt(a.0, a.1), grid.pt(a.0 + dx * pv.k, a.1 + dy * pv.k));
+    let run = pv.k * grid.pitch / 2;
+    let m = pa + u * run;
+    let (la, lb) = (from.legs_at(a, dir, p_left), to.legs_at((a.0 + dx * pv.k, a.1 + dy * pv.k), dir, p_left));
+    let leg = |qa: Point, qb: Point| -> Option<ViaLeg> {
+        // Signed lateral positions of the leg on either layer (exact: the heading is axial).
+        let lat = |q: Point, c: Point| (q - c).x * nrm.x + (q - c).y * nrm.y;
+        let (ta, tb) = (lat(qa, pa), lat(qb, pb));
+        if ta == 0 || ta.signum() != tb.signum() {
+            return None;
+        }
+        let (da, db) = (pv.vh - ta.abs(), pv.vh - tb.abs());
+        if da < 0 || db < 0 || da > run || db > run {
+            return None;
+        }
+        let v = m + nrm * (ta.signum() * pv.vh);
+        let mut old = vec![qa, pa + u * (run - da) + nrm * ta, v];
+        let mut new = vec![v, pb - u * (run - db) + nrm * tb, qb];
+        old.dedup();
+        new.dedup();
+        Some((old, v, new))
+    };
+    Some([leg(la.0, lb.0)?, leg(la.1, lb.1)?])
+}
+
+/// Overlaps of the polyline `pts` of `net` on `layer`, or `None` if fixed copper blocks it.
+fn eval_polyline(env: &Env<'_>, net: NetId, layer: LayerId, pts: &[Point]) -> Option<usize> {
+    let mut n = 0;
+    for w in pts.windows(2) {
+        n += env.seg_eval(net, layer, w[0], w[1], 24 * UM)?.1;
+    }
+    Some(n)
+}
+
+/// A ribbon search state on a routable layer (index into `Env::layers`).
+type Key = (RState, usize);
+
+/// Tries a coupled ribbon starting and ending on `layer` (it may change layer in between
+/// through pair vias, see [`PairVia`]). `offset_ps` is the pair's skew (P − N) from copper
 /// already on the board (e.g. unequal BGA escapes), which the breakouts should not add to.
 fn ribbon_on(env: &Env<'_>, pj: &PairJob, layer: LayerId, budget: usize, offset_ps: f64) -> Result<PairRoute, String> {
     let board = env.board;
@@ -253,12 +335,24 @@ fn ribbon_on(env: &Env<'_>, pj: &PairJob, layer: LayerId, budget: usize, offset_
     let w = rule.trace_width.max(board.rules.limits.min_trace_width);
     // One output-grid step of cushion so rounding (diagonal / mitred) vertices to the grid
     // never eats into the gap.
-    let half = (w + gap) as f64 / 2.0 + env.tune.snap.max(2) as f64;
+    let cushion = env.tune.snap.max(2) as f64;
+    let half = (w + gap) as f64 / 2.0 + cushion;
     let (ps, ns) = end_pair(&pj.p.src, &pj.n.src).ok_or("no source terminals")?;
     let (pd, nd) = end_pair(&pj.p.dst, &pj.n.dst).ok_or("no target terminals")?;
     let max_unc = board.rules.class(pj.class).max_uncoupled_length;
     let grid = env.grid;
     let rib = Ribbon { env, pj, layer, half };
+    // The ribbon on every routable layer where the class has a pair gap.
+    let ribs: Vec<Option<Ribbon<'_, '_>>> = env
+        .layers
+        .iter()
+        .map(|&l| {
+            let r = board.rules.class(pj.class).rule(l);
+            let half =
+                (r.trace_width.max(board.rules.limits.min_trace_width) + r.diff_pair_gap?) as f64 / 2.0 + cushion;
+            Some(Ribbon { env, pj, layer: l, half })
+        })
+        .collect();
     // Room a breakout needs: terminal pads may be long (card-edge fingers), and when the
     // ribbon is on another layer the breakout's via has to sit clear of the pad.
     let via_r = env
@@ -337,6 +431,23 @@ fn ribbon_on(env: &Env<'_>, pj: &PairJob, layer: LayerId, budget: usize, offset_
     };
     let bo = BreakoutCtx::new(env, pj, layer);
     let min_delay = env.delay[li];
+    // Pair vias: two vias of the class's padstack, their pads the pair clearance apart (and
+    // never closer than the widest pair spacing), on lattices whose half pitch is on the
+    // output grid.
+    let pair_via = env.via_padstack(pj.p.net).filter(|_| env.tune.pair_vias).and_then(|vps| {
+        let snap = env.tune.snap.max(1);
+        let up = |v: Coord| (v + snap - 1) / snap * snap;
+        let halves: Vec<Coord> = ribs.iter().flatten().map(|r| up(r.half.ceil() as Coord)).collect();
+        let clear = bo.pair_clear.iter().map(|x| x.1).max().unwrap_or(0);
+        let vh = up(via_r + (clear + 1) / 2 + snap).max(halves.iter().copied().max()?);
+        let half_step = grid.pitch / 2;
+        if grid.pitch % 2 != 0 || half_step % snap != 0 {
+            return None;
+        }
+        let widest = vh - halves.iter().copied().min()? + snap;
+        let k = ((widest + half_step - 1) / half_step).max(1);
+        Some(PairVia { ps: vps, vh, k, span: board.padstack(vps).layers() })
+    });
     // Verifies an end by routing both breakouts against a one-step stub of the legs, and
     // prices it on geometry: length, vias, the pin-to-pin skew it leaves and any length
     // beyond max_uncoupled_length. Congestion is left out on purpose: a pair has priority
@@ -395,13 +506,20 @@ fn ribbon_on(env: &Env<'_>, pj: &PairJob, layer: LayerId, budget: usize, offset_
     // so the heuristic stays informative inside the goal region.
     // Cells are scaled by their congestion history on this layer, so heavily negotiated
     // areas (pin fields) do not make the search flood everything cheaper first.
-    let field = env.masks.map(|m| {
-        let seeds: Vec<(Point, f64)> = goals.iter().map(|(s, lb)| (grid.pt(s.0, s.1), lb / 2.0)).collect();
-        m.get(board, layer, half as Coord + w / 2).field(&seeds, &m.scale(li))
-    });
-    let h = |p: Point| {
+    // One field per layer, built when the search first reaches that layer.
+    let seeds: Vec<(Point, f64)> = goals.iter().map(|(s, lb)| (grid.pt(s.0, s.1), lb / 2.0)).collect();
+    let fields: Vec<std::cell::OnceCell<Option<crate::guide::Field>>> =
+        env.layers.iter().map(|_| std::cell::OnceCell::new()).collect();
+    let h = |p: Point, lk: usize| {
+        let field = fields[lk].get_or_init(|| {
+            env.masks.map(|m| {
+                let r = ribs[lk].as_ref().map_or(half, |r| r.half);
+                m.get(board, env.layers[lk], r as Coord + w / 2).field(&seeds, &m.scale(lk))
+            })
+        });
         let d = field.as_ref().map_or_else(|| octile(p, dst_mid), |f| f.at(p));
-        d * 2.0 * min_delay * env.tune.weight
+        // Off the end layer, a pair via back is still to come.
+        d * 2.0 * min_delay * env.tune.weight + if lk == li { 0.0 } else { 2.0 * env.tune.via_cost }
     };
 
     // A* over ribbon states. Reaching a goal queues a completion entry at the goal's lower
@@ -416,9 +534,12 @@ fn ribbon_on(env: &Env<'_>, pj: &PairJob, layer: LayerId, budget: usize, offset_
     const DONE_OK: u8 = 3;
     // A finished route, re-queued at its price with the legs' skew included.
     const FINAL: u8 = 6;
+    // A pair via to the layer in the entry's last field, queued at its cost without
+    // overlaps and evaluated (clearance probes on every layer) only when popped.
+    const VIA: u8 = 7;
     let mut finals: FxMap<u64, PairRoute> = FxMap::default();
-    let mut g: FxMap<RState, f64> = FxMap::default();
-    let mut parent: FxMap<RState, RState> = FxMap::default();
+    let mut g: FxMap<Key, f64> = FxMap::default();
+    let mut parent: FxMap<Key, Key> = FxMap::default();
     let mut is_start: FxSet<RState> = FxSet::default();
     let mut goal_cost: FxMap<RState, Option<f64>> = FxMap::default();
     let mut goal_excess: FxMap<(i64, i64), f64> = FxMap::default();
@@ -432,25 +553,30 @@ fn ribbon_on(env: &Env<'_>, pj: &PairJob, layer: LayerId, budget: usize, offset_
     for (st, est, _) in &starts {
         start_est.insert(*st, est * min_delay);
         tick += 1;
-        heap.push(Reverse((F(est * min_delay + h(grid.pt(st.0, st.1))), tick, *st, START)));
+        heap.push(Reverse((F(est * min_delay + h(grid.pt(st.0, st.1), li)), tick, (*st, li), START, 0usize)));
     }
     let mut start_checks = 0;
     let pitch = grid.pitch as f64;
-    let mut cache: FxMap<(i64, i64, usize, bool), Option<usize>> = FxMap::default();
+    let mut cache: FxMap<(RState, usize), Option<usize>> = FxMap::default();
+    // Pair-via probes: the two vias per (state), each layer's side per (state, layer).
+    let mut via_sites: FxMap<RState, Option<usize>> = FxMap::default();
+    let mut via_sides: FxMap<(RState, usize, bool), Option<usize>> = FxMap::default();
     let mut expanded = 0;
+    let mut off_layer = 0;
     let mut attempts = 0;
     let mut verified = 0;
     let mut last_err = String::from("no ribbon path");
-    while let Some(Reverse((F(f), tk, st, kind))) = heap.pop() {
+    while let Some(Reverse((F(f), tk, key, kind, aux))) = heap.pop() {
+        let (st, lk) = key;
         match kind {
             START | START_ADJ => {
-                if g.contains_key(&st) {
+                if g.contains_key(&key) {
                     continue;
                 }
                 if kind == START {
                     if let Some(&x) = node_excess.get(&(st.0, st.1)).filter(|&&x| x > 0.0) {
                         tick += 1;
-                        heap.push(Reverse((F(f + x), tick, st, START_ADJ)));
+                        heap.push(Reverse((F(f + x), tick, key, START_ADJ, 0)));
                         continue;
                     }
                 }
@@ -461,14 +587,14 @@ fn ribbon_on(env: &Env<'_>, pj: &PairJob, layer: LayerId, budget: usize, offset_
                 let Some(price) = verify(st, false, (&ps, &ns)) else { continue };
                 let x = node_excess.entry((st.0, st.1)).or_insert(f64::INFINITY);
                 *x = x.min(price - start_est[&st]);
-                g.insert(st, price);
+                g.insert(key, price);
                 is_start.insert(st);
                 tick += 1;
-                heap.push(Reverse((F(price + h(grid.pt(st.0, st.1))), tick, st, NODE)));
+                heap.push(Reverse((F(price + h(grid.pt(st.0, st.1), lk)), tick, key, NODE, 0)));
                 continue;
             }
             DONE | DONE_ADJ => {
-                let gc = g[&st];
+                let gc = g[&key];
                 let cost = match goal_cost.get(&st) {
                     Some(&c) => c,
                     None => {
@@ -477,7 +603,7 @@ fn ribbon_on(env: &Env<'_>, pj: &PairJob, layer: LayerId, budget: usize, offset_
                         if kind == DONE {
                             if let Some(&x) = goal_excess.get(&(st.0, st.1)).filter(|&&x| x > 0.0) {
                                 tick += 1;
-                                heap.push(Reverse((F(f + x), tick, st, DONE_ADJ)));
+                                heap.push(Reverse((F(f + x), tick, key, DONE_ADJ, 0)));
                                 continue;
                             }
                         }
@@ -497,15 +623,20 @@ fn ribbon_on(env: &Env<'_>, pj: &PairJob, layer: LayerId, budget: usize, offset_
                 };
                 if let Some(c) = cost {
                     tick += 1;
-                    heap.push(Reverse((F(gc + c), tick, st, DONE_OK)));
+                    heap.push(Reverse((F(gc + c), tick, key, DONE_OK, 0)));
                 }
                 continue;
             }
             DONE_OK => {
                 // Skip completions superseded by a cheaper arrival at the same goal.
-                if f <= g[&st] + goal_cost[&st].unwrap_or(f64::INFINITY) + 1e-6 {
+                if f <= g[&key] + goal_cost[&st].unwrap_or(f64::INFINITY) + 1e-6 {
                     attempts += 1;
-                    match finish(env, &rib, &bo, pj, st, &parent, (&ps, &ns), (&pd, &nd), max_unc) {
+                    let mut chain = vec![key];
+                    while let Some(&p) = parent.get(chain.last().expect("non-empty")) {
+                        chain.push(p);
+                    }
+                    chain.reverse();
+                    match finish(env, &ribs, li, pair_via.as_ref(), &bo, pj, &chain, (&ps, &ns), (&pd, &nd), max_unc) {
                         Ok(mut r) => {
                             // The ends were priced on their own skew; the legs' share (the
                             // outer leg gains on every turn) is only known now. Skew the
@@ -520,7 +651,7 @@ fn ribbon_on(env: &Env<'_>, pj: &PairJob, layer: LayerId, budget: usize, offset_
                             }
                             r.cost += SKEW_WEIGHT * excess * nm_per_ps(board) * min_delay;
                             tick += 1;
-                            heap.push(Reverse((F(r.cost), tick, st, FINAL)));
+                            heap.push(Reverse((F(r.cost), tick, key, FINAL, 0)));
                             finals.insert(tick, r);
                         }
                         Err(e) => last_err = e,
@@ -537,20 +668,84 @@ fn ribbon_on(env: &Env<'_>, pj: &PairJob, layer: LayerId, budget: usize, offset_
                 }
                 continue;
             }
+            VIA => {
+                let (Some(pv), Some(from), Some(to)) = (&pair_via, ribs[lk].as_ref(), ribs[aux].as_ref()) else {
+                    continue;
+                };
+                let Some(&gc) = g.get(&key) else { continue };
+                let (i, j, dir, p_left) = st;
+                let Some(legs) = pair_via_legs(from, to, (i, j), dir, p_left, pv) else { continue };
+                if off_layer >= budget {
+                    continue;
+                }
+                off_layer += 1;
+                let nets = [pj.p.net, pj.n.net];
+                let Some(ov_via) = *via_sites.entry(st).or_insert_with(|| {
+                    Some(env.via_eval(nets[0], pv.ps, legs[0].1)? + env.via_eval(nets[1], pv.ps, legs[1].1)?)
+                }) else {
+                    continue;
+                };
+                let Some(ov_old) = *via_sides.entry((st, lk, false)).or_insert_with(|| {
+                    Some(
+                        eval_polyline(env, nets[0], from.layer, &legs[0].0)?
+                            + eval_polyline(env, nets[1], from.layer, &legs[1].0)?,
+                    )
+                }) else {
+                    continue;
+                };
+                let Some(ov_new) = *via_sides.entry((st, aux, true)).or_insert_with(|| {
+                    Some(
+                        eval_polyline(env, nets[0], to.layer, &legs[0].2)?
+                            + eval_polyline(env, nets[1], to.layer, &legs[1].2)?,
+                    )
+                }) else {
+                    continue;
+                };
+                let (di, dj) = DIRS[dir];
+                let nb = (i + di * pv.k, j + dj * pv.k);
+                let (a, b) = (grid.pt(i, j), grid.pt(nb.0, nb.1));
+                let m = a.midpoint(b);
+                let ng = gc
+                    + 2.0 * env.move_cost(lk, a, m, ov_old, (i, j))
+                    + 2.0 * env.move_cost(aux, m, b, ov_new, nb)
+                    + env.tune.via_cost * (2.0 + env.cong.pf * env.tune.pf_scale * ov_via as f64);
+                let nkey = ((nb.0, nb.1, dir, p_left), aux);
+                if g.get(&nkey).is_none_or(|&old| ng < old) {
+                    g.insert(nkey, ng);
+                    parent.insert(nkey, key);
+                    tick += 1;
+                    heap.push(Reverse((F(ng + h(b, aux)), tick, nkey, NODE, 0)));
+                }
+                continue;
+            }
             _ => {}
         }
-        let gc = g[&st];
+        let gc = g[&key];
         let (i, j, dir, p_left) = st;
-        if f > gc + h(grid.pt(i, j)) + 1e-6 {
+        if f > gc + h(grid.pt(i, j), lk) + 1e-6 {
             continue; // stale: reached more cheaply since this entry was queued
         }
-        expanded += 1;
-        if expanded > budget {
-            return best_final(finals, "ribbon search budget exhausted".into());
+        // Work off the end layer (pair vias and the runs behind them) has a budget of its
+        // own, so it never takes expansions from the single-layer search.
+        if lk != li {
+            if off_layer >= budget {
+                continue;
+            }
+            off_layer += 1;
+        } else {
+            expanded += 1;
+            if expanded > budget {
+                return best_final(finals, "ribbon search budget exhausted".into());
+            }
         }
+        let Some(rk) = ribs[lk].as_ref() else { continue };
+        // The first step from an end, and the first after a pair via, goes straight: the
+        // breakouts (the via's fan-in) were built for that heading.
+        let via_in = parent.get(&key).is_some_and(|p| p.1 != lk);
+        let straight = via_in || (lk == li && is_start.contains(&st));
         for (d, &(di, dj)) in DIRS.iter().enumerate() {
             let tn = turn(dir, d);
-            if tn > 1 || (is_start.contains(&st) && d != dir) {
+            if tn > 1 || (straight && d != dir) {
                 continue;
             }
             let (ni, nj) = (i + di, j + dj);
@@ -558,19 +753,20 @@ fn ribbon_on(env: &Env<'_>, pj: &PairJob, layer: LayerId, budget: usize, offset_
                 continue;
             }
             let Some(ov) =
-                *cache.entry((i, j, d, p_left)).or_insert_with(|| rib.move_eval((i, j), (ni, nj), d, p_left))
+                *cache.entry(((i, j, d, p_left), lk)).or_insert_with(|| rk.move_eval((i, j), (ni, nj), d, p_left))
             else {
                 continue;
             };
             let (a, b) = (grid.pt(i, j), grid.pt(ni, nj));
-            let ng = gc + 2.0 * env.move_cost(li, a, b, ov, (i, j)) + if tn > 0 { 0.5 * pitch } else { 0.0 };
+            let ng = gc + 2.0 * env.move_cost(lk, a, b, ov, (i, j)) + if tn > 0 { 0.5 * pitch } else { 0.0 };
             let ns = (ni, nj, d, p_left);
-            if g.get(&ns).is_none_or(|&old| ng < old) {
-                g.insert(ns, ng);
-                parent.insert(ns, st);
+            let nkey = (ns, lk);
+            if g.get(&nkey).is_none_or(|&old| ng < old) {
+                g.insert(nkey, ng);
+                parent.insert(nkey, key);
                 tick += 1;
-                heap.push(Reverse((F(ng + h(b)), tick, ns, NODE)));
-                if let Some(&lb) = goals.get(&ns).filter(|_| !is_start.contains(&ns)) {
+                heap.push(Reverse((F(ng + h(b, lk)), tick, nkey, NODE, 0)));
+                if let Some(&lb) = goals.get(&ns).filter(|_| lk == li && !is_start.contains(&ns)) {
                     // Known goal costs are exact; unknown ones start at the lower bound.
                     let (cost, k) = match goal_cost.get(&ns) {
                         Some(Some(c)) => (*c, DONE_OK),
@@ -578,7 +774,28 @@ fn ribbon_on(env: &Env<'_>, pj: &PairJob, layer: LayerId, budget: usize, offset_
                         None => (lb * min_delay, DONE),
                     };
                     tick += 1;
-                    heap.push(Reverse((F(ng + cost), tick, ns, k)));
+                    heap.push(Reverse((F(ng + cost), tick, nkey, k, 0)));
+                }
+            }
+        }
+        // Pair vias to the other layers, from every second node along an axial heading (a
+        // run needs two nodes on either side, so not from an end or straight after a via).
+        if let Some(pv) = pair_via.as_ref().filter(|_| dir % 2 == 0 && !straight) {
+            let (di, dj) = DIRS[dir];
+            let nb = (i + di * pv.k, j + dj * pv.k);
+            if (i * di + j * dj).rem_euclid(2) == 0 && grid.contains(nb.0, nb.1) && pv.span.contains(env.layers[lk]) {
+                let (a, b) = (grid.pt(i, j), grid.pt(nb.0, nb.1));
+                let m = a.midpoint(b);
+                for lj in 0..env.layers.len() {
+                    if lj == lk || ribs[lj].is_none() || !pv.span.contains(env.layers[lj]) {
+                        continue;
+                    }
+                    let low = gc
+                        + 2.0 * env.move_cost(lk, a, m, 0, (i, j))
+                        + 2.0 * env.move_cost(lj, m, b, 0, nb)
+                        + 2.0 * env.tune.via_cost;
+                    tick += 1;
+                    heap.push(Reverse((F(low + h(b, lj)), tick, key, VIA, lj)));
                 }
             }
         }
@@ -730,52 +947,102 @@ impl<'e, 'a> BreakoutCtx<'e, 'a> {
     }
 }
 
-/// Builds exact legs and breakouts for a ribbon ending in `last`.
+/// Builds exact legs and breakouts for the ribbon whose states are `chain` (start to goal,
+/// both on layer index `li`; runs on other layers are joined by pair vias).
 #[allow(clippy::too_many_arguments)]
 fn finish(
     env: &Env<'_>,
-    rib: &Ribbon<'_, '_>,
+    ribs: &[Option<Ribbon<'_, '_>>],
+    li: usize,
+    pair_via: Option<&PairVia>,
     bo: &BreakoutCtx<'_, '_>,
     pj: &PairJob,
-    last: RState,
-    parent: &FxMap<RState, RState>,
+    chain: &[Key],
     src: (&Access, &Access),
     dst: (&Access, &Access),
     max_unc: Option<Coord>,
 ) -> Result<PairRoute, String> {
     let grid = env.grid;
-    let mut nodes = vec![last];
-    while let Some(&p) = parent.get(nodes.last().expect("non-empty")) {
-        nodes.push(p);
-    }
-    nodes.reverse();
+    let board = env.board;
+    let (first, last) = (chain[0].0, chain[chain.len() - 1].0);
     let p_left = last.3;
-    let centre: Vec<Point> = crate::astar::simplify(&nodes.iter().map(|s| grid.pt(s.0, s.1)).collect::<Vec<_>>());
-    if centre.len() < 2 {
-        return Err("ribbon too short".into());
-    }
-    let side = if p_left { rib.half } else { -rib.half };
-    let leg_p = offset_polyline(&centre, side, env.tune.snap);
-    let leg_n = offset_polyline(&centre, -side, env.tune.snap);
     let (pn, nn) = (pj.p.net, pj.n.net);
-    let layer = rib.layer;
-    let mut extra: Vec<SoftItem> = Vec::new();
-    let mut segs_p = Vec::new();
-    let mut segs_n = Vec::new();
-    for (net, leg, out) in [(pn, &leg_p, &mut segs_p), (nn, &leg_n, &mut segs_n)] {
-        for w in leg.windows(2) {
-            let (width, _) = env.seg_eval(net, layer, w[0], w[1], 0).ok_or("leg blocked after mitring")?;
-            out.push(Seg { layer, a: w[0], b: w[1], width });
-            extra.push(SoftItem { net, conn: usize::MAX, layer, shape: Shape::track(w[0], w[1], width) });
+    let nets = [pn, nn];
+    let layer = env.layers[li];
+    // Runs of states on one layer.
+    let mut runs: Vec<(usize, Vec<RState>)> = Vec::new();
+    for &(st, lk) in chain {
+        match runs.last_mut() {
+            Some((l, v)) if *l == lk => v.push(st),
+            _ => runs.push((lk, vec![st])),
         }
     }
-    // Breakouts: source terminals → leg starts, leg ends → target terminals.
+    let mut extra: Vec<SoftItem> = Vec::new();
+    let mut segs: [Vec<Seg>; 2] = [Vec::new(), Vec::new()];
+    let mut leg_vias: [Vec<crate::astar::ViaAt>; 2] = [Vec::new(), Vec::new()];
+    let mut legs: [Vec<Point>; 2] = [Vec::new(), Vec::new()];
+    // Copper of each leg, for the breakouts to keep clear of.
     let mut copper: [Vec<(LayerId, Shape)>; 2] = [Vec::new(), Vec::new()];
-    for (k, leg) in [&segs_p, &segs_n].into_iter().enumerate() {
-        copper[k].extend(leg.iter().map(|s| (s.layer, Shape::track(s.a, s.b, s.width))));
+    let mut coupled_len = 0.0;
+    let mut add_seg = |k: usize, lyr: LayerId, a: Point, b: Point| -> Result<(), String> {
+        if a == b {
+            return Ok(());
+        }
+        let (width, _) = env.seg_eval(nets[k], lyr, a, b, 0).ok_or("leg blocked after mitring")?;
+        segs[k].push(Seg { layer: lyr, a, b, width });
+        extra.push(SoftItem { net: nets[k], conn: usize::MAX, layer: lyr, shape: Shape::track(a, b, width) });
+        copper[k].push((lyr, Shape::track(a, b, width)));
+        Ok(())
+    };
+    let mut via_copper: Vec<(usize, LayerId, Shape)> = Vec::new();
+    for (r, (lk, states)) in runs.iter().enumerate() {
+        let rib = ribs[*lk].as_ref().ok_or("no pair rule on a ribbon layer")?;
+        let centre: Vec<Point> = crate::astar::simplify(&states.iter().map(|s| grid.pt(s.0, s.1)).collect::<Vec<_>>());
+        if centre.len() < 2 {
+            return Err("ribbon too short".into());
+        }
+        coupled_len += centre.windows(2).map(|w| (w[1] - w[0]).length()).sum::<f64>();
+        let side = if p_left { rib.half } else { -rib.half };
+        for (k, d) in [(0, side), (1, -side)] {
+            let leg = offset_polyline(&centre, d, env.tune.snap);
+            for w in leg.windows(2) {
+                add_seg(k, rib.layer, w[0], w[1])?;
+            }
+            legs[k].extend(leg);
+        }
+        // The pair via into the next run.
+        let Some((lj, next)) = runs.get(r + 1) else { continue };
+        let (pv, to) = (pair_via.ok_or("no pair via")?, ribs[*lj].as_ref().ok_or("no pair rule on a ribbon layer")?);
+        let a = states[states.len() - 1];
+        let (di, dj) = DIRS[a.2];
+        if (next[0].0, next[0].1, next[0].2) != (a.0 + di * pv.k, a.1 + dj * pv.k, a.2) {
+            return Err("ribbon changes layer off a pair via".into());
+        }
+        let via = pair_via_legs(rib, to, (a.0, a.1), a.2, p_left, pv).ok_or("pair via does not fit")?;
+        for (k, (old, v, new)) in via.into_iter().enumerate() {
+            for w in old.windows(2) {
+                add_seg(k, rib.layer, w[0], w[1])?;
+            }
+            leg_vias[k].push(crate::astar::ViaAt { at: v, padstack: pv.ps });
+            for (l, sh) in &board.padstack(pv.ps).shapes {
+                via_copper.push((k, *l, sh.translated(v)));
+            }
+            for w in new.windows(2) {
+                add_seg(k, to.layer, w[0], w[1])?;
+            }
+        }
+        coupled_len += pv.k as f64 * grid.pitch as f64;
     }
+    for (k, l, sh) in via_copper {
+        extra.push(SoftItem { net: nets[k], conn: usize::MAX, layer: l, shape: sh.clone() });
+        copper[k].push((l, sh));
+    }
+    let [segs_p, segs_n] = segs;
+    let [leg_p, leg_n] = legs;
+    // Breakouts: source terminals → leg starts, leg ends → target terminals.
     let at = |p: Point| Access::at(p, LayerSet::single(layer), false);
     let mut breakout = [0.0f64; 2];
+    let mut breakout_overlaps = 0;
     let mut paths: Vec<Path> = Vec::new();
     let ends = [
         [(src.0.clone(), at(leg_p[0])), (src.1.clone(), at(leg_n[0]))],
@@ -783,7 +1050,7 @@ fn finish(
     ];
     for (end, jobs) in ends.iter().enumerate() {
         // The breakouts this end was verified with, if they still clear the full legs.
-        let key = if end == 0 { (nodes[0], false) } else { (last, true) };
+        let key = if end == 0 { (first, false) } else { (last, true) };
         let cached = bo
             .verified
             .borrow()
@@ -802,6 +1069,7 @@ fn finish(
             }
             let len: f64 = p.segs.iter().map(|s| (s.b - s.a).length()).sum();
             breakout[end] = breakout[end].max(len);
+            breakout_overlaps += pair_overlaps(env, net, &p);
             paths.push(p);
         }
     }
@@ -815,16 +1083,15 @@ fn finish(
             m as f64 / 1e6
         )
     });
-    let join = |a: &Path, legs: Vec<Seg>, b: &Path| Path {
+    let join = |a: &Path, legs: Vec<Seg>, vias: &[crate::astar::ViaAt], b: &Path| Path {
         segs: a.segs.iter().copied().chain(legs).chain(b.segs.iter().copied()).collect(),
-        vias: a.vias.iter().chain(&b.vias).copied().collect(),
+        vias: a.vias.iter().chain(vias).chain(&b.vias).copied().collect(),
     };
-    let coupled_len = centre.windows(2).map(|w| (w[1] - w[0]).length()).sum();
     // Pre-chamfer 90° corners (e.g. where a breakout meets its leg) as the optimiser would,
     // so phase matching sees the final geometry: mitring one leg after matching would bring
     // the skew back. Each leg keeps the pair clearance from the other.
-    let mut p_path = join(&paths[0], segs_p, &paths[2]);
-    let mut n_path = join(&paths[1], segs_n, &paths[3]);
+    let mut p_path = join(&paths[0], segs_p, &leg_vias[0], &paths[2]);
+    let mut n_path = join(&paths[1], segs_n, &leg_vias[1], &paths[3]);
     for k in 0..2 {
         let mut e = env.with_extra(Vec::new());
         let other = if k == 0 { &n_path } else { &p_path };
@@ -849,12 +1116,35 @@ fn finish(
         note,
         failed_layers: LayerSet::EMPTY,
         cost: 0.0,
+        breakout_overlaps,
     })
 }
 
 /// Soft overlaps of a pair route's copper with other nets' tentative copper.
 pub(crate) fn route_overlaps(env: &Env<'_>, r: &PairRoute) -> usize {
     r.paths().into_iter().map(|(net, p)| path_overlaps(env, net, p)).sum()
+}
+
+/// Overlaps of one path of `net` with the tentative copper of other differential pairs (none
+/// when the environment does not say which jobs are pairs).
+fn pair_overlaps(env: &Env<'_>, net: NetId, p: &Path) -> usize {
+    let Some(pairs) = env.pair_jobs else { return 0 };
+    let count = |shape: &Shape, layer: LayerId| {
+        env.soft
+            .conflicts(env.board, shape, layer, net)
+            .filter(|(_, it)| pairs.get(it.conn).copied().unwrap_or(false))
+            .count()
+    };
+    let mut n = 0;
+    for s in &p.segs {
+        n += count(&Shape::track(s.a, s.b, s.width), s.layer);
+    }
+    for v in &p.vias {
+        for (l, sh) in &env.board.padstack(v.padstack).shapes {
+            n += count(&sh.translated(v.at), *l);
+        }
+    }
+    n
 }
 
 /// Overlaps of one path of `net` with other nets' tentative copper.
@@ -905,7 +1195,9 @@ pub(crate) fn route_pair(env: &Env<'_>, pj: &PairJob) -> Result<PairRoute, Strin
     let d = crate::delay::net_delays(board, &[pj.p.net, pj.n.net]);
     let offset_ps = d[&pj.p.net].total_ps() - d[&pj.n.net].total_ps();
     let mut found = 0;
-    let budget = env.tune.budget.min(RIBBON_BUDGET * env.tune.lattice_scale) * env.ribbon_boost;
+    let span = octile(centroid(&pj.p.src), centroid(&pj.p.dst));
+    let reach = (1 + (span / RIBBON_BUDGET_SPAN as f64) as usize).min(RIBBON_BUDGET_MAX);
+    let budget = env.tune.budget.min(RIBBON_BUDGET * env.tune.lattice_scale) * reach * env.ribbon_boost;
     // Probes are independent searches with the same budget, so once a route is in hand the
     // next layers are searched ahead in parallel batches; the loop below still takes them
     // in order and stops where it would have stopped, so the result is the same.
@@ -934,6 +1226,11 @@ pub(crate) fn route_pair(env: &Env<'_>, pj: &PairJob) -> Result<PairRoute, Strin
                     * skew.abs()
                     * nm_per_ps(board)
                     * env.delay.iter().copied().fold(f64::INFINITY, f64::min);
+                // Ends are chosen without congestion (single-ended nets make way), but a
+                // start layer whose breakouts sit in another pair's copper (the vias of a
+                // pair on the far side of the same fingers) must lose to one whose do
+                // not: each such overlap costs like a via under the present factor.
+                r.cost += env.tune.via_cost * env.cong.pf * r.breakout_overlaps as f64;
                 found += 1;
                 // Rank: flaws first, in coarse steps, then cost (which already prices
                 // overlaps, excess and skew). Flaws are breakout length beyond
@@ -1004,6 +1301,7 @@ pub(crate) fn route_pair(env: &Env<'_>, pj: &PairJob) -> Result<PairRoute, Strin
         note: Some(format!("routed uncoupled ({})", reasons.join("; "))),
         failed_layers,
         cost: 0.0,
+        breakout_overlaps: 0,
     })
 }
 
