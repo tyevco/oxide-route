@@ -447,6 +447,60 @@
             ]
           }
         },
+        "transfer": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "router_segments": {
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "kicad_segments": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "router_vias": {
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "kicad_vias": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "match": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "kicad_segments",
+                "kicad_vias",
+                "match",
+                "router_segments",
+                "router_vias"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Copper oxide-route says it wrote against what KiCad holds after loading it."
+        },
         "routed": {
           "anyOf": [
             {
@@ -494,7 +548,8 @@
         "router",
         "status",
         "tier",
-        "title"
+        "title",
+        "transfer"
       ],
       "additionalProperties": false
     },

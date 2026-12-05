@@ -120,6 +120,8 @@ class KicadSmoke(unittest.TestCase):
             self.assertIn("route", r["router"]["phases_ms"])
             self.assertEqual(r["compare"]["connections_total"], 3)
             self.assertEqual(r["compare"]["drc"]["new_routing_errors"], 0, mode)
+            # KiCad holds exactly the copper oxide-route says it wrote.
+            self.assertTrue(r["transfer"]["match"], f"{mode}: {r['transfer']}")
         # oxide-route's native KiCad path routes the board completely and KiCad agrees.
         kicad = by_mode["kicad"]["compare"]
         self.assertEqual(kicad["completion"], 1.0)

@@ -401,6 +401,13 @@ def markdown_table(report: dict) -> str:
             ]
         lines.append("| " + " | ".join(row) + " |")
     notes = [f"- `{r['board']}` ({r['mode']}): {r['status']}: {r['error']}" for r in report.get("results", []) if r.get("error")]
+    for r in report.get("results", []):
+        t = r.get("transfer")
+        if t and not t["match"]:
+            notes.append(
+                f"- `{r['board']}` ({r['mode']}): KiCad holds {t['kicad_segments']} segments and {t['kicad_vias']} vias, "
+                f"oxide-route wrote {t['router_segments']} and {t['router_vias']}"
+            )
     if notes:
         lines += ["", "Problems:", *notes]
     return "\n".join(lines) + "\n"

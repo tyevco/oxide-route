@@ -147,7 +147,8 @@ process tree is killed), `--router-threads N` sets `RAYON_NUM_THREADS` for it, a
 are measured by the harness; phase timings come from `oxide-route --json`.
 
 Output: a Markdown table on stdout (also `results/report.md`) and `results/report.json`
-([schema](schemas/report.schema.json)). Columns:
+([schema](schemas/report.schema.json)). `--render a/report.json b/report.json` prints the
+merged table of saved reports without routing anything. Columns:
 
 * **Completion (KiCad)**: `1 - unconnected / connections`, where `connections` is the
   ratsnest of the stripped board (zones unfilled) and `unconnected` is what KiCad's DRC

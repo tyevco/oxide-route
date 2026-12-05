@@ -122,6 +122,7 @@ def make_result(baseline: dict, nets: dict, *, errors=None, open_nets=(), mode="
             "peak_rss_bytes": 50_000_000, "phases_ms": {"route": 9000.0}, "own": {"completion": 1.0, "length_mm": 1.0, "vias": 1},
         },
         "harness_s": {"drc": 1.0},
+        "transfer": {"router_segments": 7, "kicad_segments": 7, "router_vias": 4, "kicad_vias": 4, "match": True},
         "routed": {k: v for k, v in state.items() if k != "per_net"},
         "compare": compare_mod.compare(baseline, state),
         "artifacts": {"dir": "demo/dsn"},
@@ -415,7 +416,7 @@ class CompareTests(unittest.TestCase):
             "board": "broken", "title": "", "tier": 1, "kind": "kicad", "mode": "kicad", "copper_layers": 6,
             "status": "router_error", "error": "oxide-route exited with 1: parse error at 3:4",
             "router": {"command": ["oxide-route"], "exit_code": 1, "timed_out": False, "wall_s": 0.2, "peak_rss_bytes": None, "phases_ms": {}, "own": None},
-            "harness_s": {}, "routed": None, "compare": None, "artifacts": {"dir": "broken/kicad"},
+            "harness_s": {}, "transfer": None, "routed": None, "compare": None, "artifacts": {"dir": "broken/kicad"},
         }
         report = make_report([ok, failed])
         self.assertEqual(schema.validate_file(report, SCHEMAS_DIR / "report.schema.json"), [])
@@ -687,6 +688,14 @@ class DiscoveryTests(unittest.TestCase):
         phases = run_benchmarks.phases(summary)
         self.assertLessEqual({"route", "optimize", "drc", "total"}, set(phases))
         self.assertEqual(run_benchmarks.own_numbers({})["completion"], None)
+        metrics = raw_metrics({"A": (1.0, 2), "B": (2.0, 1)})
+        self.assertEqual(metrics["segments"], 2)
+        ok = run_benchmarks.transfer_check({"kicad": {"segments": 2, "vias": 3}}, "kicad", metrics)
+        self.assertTrue(ok["match"])
+        lost = run_benchmarks.transfer_check({"ses": {"segments": 2, "vias": 4}}, "dsn", metrics)
+        self.assertEqual((lost["match"], lost["router_vias"], lost["kicad_vias"]), (False, 4, 3))
+        report = make_report([dict(make_result(make_baseline(), REF_NETS), transfer=lost)])
+        self.assertIn("KiCad holds 2 segments and 3 vias, oxide-route wrote 2 and 4", compare_mod.markdown_table(report))
 
 
 if __name__ == "__main__":

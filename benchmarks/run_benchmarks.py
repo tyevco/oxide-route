@@ -123,6 +123,23 @@ def own_numbers(summary: dict) -> dict:
     }
 
 
+def transfer_check(summary: dict, mode: str, metrics: dict) -> dict:
+    """What the router says it wrote against what KiCad holds after loading it.
+
+    Segment and via counts must agree exactly: a difference means the session or board
+    writer produced something KiCad dropped or read differently.
+    """
+    wrote = summary.get("ses" if mode == "dsn" else "kicad") or {}
+    out = {
+        "router_segments": wrote.get("segments"),
+        "kicad_segments": metrics["segments"] + metrics["arcs"],
+        "router_vias": wrote.get("vias"),
+        "kicad_vias": metrics["vias"]["total"],
+    }
+    out["match"] = out["router_segments"] == out["kicad_segments"] and out["router_vias"] == out["kicad_vias"]
+    return out
+
+
 def phases(summary: dict) -> dict:
     out = {}
     for name in ("fanout", "route", "optimize", "tune", "drc"):
@@ -199,6 +216,7 @@ def run_case(
         "error": None,
         "router": None,
         "harness_s": {},
+        "transfer": None,
         "routed": None,
         "compare": None,
         "artifacts": {"dir": f"{bid}/{mode}"},
@@ -277,6 +295,7 @@ def run_case(
     result["harness_s"]["drc"] = round(drc_s, 3)
     result["artifacts"]["drc_json"] = "drc.json"
 
+    result["transfer"] = transfer_check(summary, mode, w["metrics"])
     pairs, buses = groups_of(baseline["reference"])
     state = board_state(w["metrics"], drc, pairs, buses)
     result["compare"] = compare_mod.compare(baseline, state)
