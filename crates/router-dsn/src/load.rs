@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
-use router_core::board::{Footprint, FootprintPin, Keepout, Padstack, Placement};
+use router_core::board::{Footprint, FootprintPin, Keepout, Padstack, Placement, Zone};
 use router_core::geom::{Core, Point, Polygon, Rect, Segment, Shape, Transform, orient};
 use router_core::ids::{NetId, PadId, PadstackId};
 use router_core::layer::{Layer, LayerKind, LayerSet, MAX_LAYERS, Stackup};
@@ -249,6 +249,20 @@ impl Loader<'_> {
             self.warn(Some(s.loc), format!("{what}: {note}"));
         }
         Some((shape, layers))
+    }
+
+    /// The `(window …)` cut-outs of a keepout or plane as polygons. A window that is not a
+    /// polygon or rectangle is ignored with a warning (the region is then solid there).
+    fn windows(&mut self, stackup: &Stackup, windows: &[LayerShape], what: &str) -> Vec<Polygon> {
+        let mut out = Vec::new();
+        for w in windows {
+            match self.shape_on_layers(stackup, w, what).map(|(s, _)| s.core) {
+                Some(Core::Polygon(p)) => out.push(p),
+                Some(_) => self.warn(Some(w.loc), format!("{what}: only polygon windows are supported; ignored")),
+                None => {}
+            }
+        }
+        out
     }
 }
 
@@ -504,19 +518,37 @@ pub fn load_board(d: &Design, opts: &LoadOptions) -> Result<LoadedBoard, DsnErro
         }
     }
 
-    // Planes.
+    // Planes. On a `power` layer a plane is the layer's net. On a signal layer it is a
+    // zone with its own outline (KiCad exports every zone as a plane, pours on routing
+    // layers included, several to a layer): taking those as whole-layer planes made the
+    // last one on a layer stand for all of them, over the whole board.
     for p in &d.planes {
         let Some(l) = stackup.by_name(&p.shape.layer) else {
             ld.warn(Some(p.shape.loc), format!("plane `{}`: unknown layer `{}`", p.net, p.shape.layer));
             continue;
         };
-        if board.net_by_name(&p.net).is_none() {
+        let net = board.net_by_name(&p.net);
+        if net.is_none() {
             ld.warn(Some(p.shape.loc), format!("plane on {}: unknown net `{}`", p.shape.layer, p.net));
         }
-        let layer = board.stackup_mut().layer_mut(l);
-        layer.plane_net = Some(p.net.clone());
-        if layer.kind == LayerKind::Signal {
-            layer.kind = LayerKind::Mixed;
+        let what = format!("plane `{}`", p.net);
+        let outline = match ld.shape_on_layers(&stackup, &p.shape, &what).map(|(s, _)| s.core) {
+            Some(Core::Polygon(poly)) => Some(poly),
+            _ => None,
+        };
+        match (board.stackup().layer(l).kind, net, outline) {
+            (LayerKind::Signal | LayerKind::Mixed, Some(net), Some(outline)) => {
+                let holes = ld.windows(&stackup, &p.windows, &what);
+                let zone = Zone { name: None, net, layer: l, outline, priority: 0, holes };
+                board.add_zone(zone).map_err(|e| board_error(p.shape.loc, e))?;
+            }
+            _ => {
+                let layer = board.stackup_mut().layer_mut(l);
+                layer.plane_net = Some(p.net.clone());
+                if layer.kind == LayerKind::Signal {
+                    layer.kind = LayerKind::Mixed;
+                }
+            }
         }
     }
 
@@ -524,8 +556,9 @@ pub fn load_board(d: &Design, opts: &LoadOptions) -> Result<LoadedBoard, DsnErro
     for k in &d.keepouts {
         let what = format!("keepout `{}`", k.name.as_deref().unwrap_or(""));
         if let Some((shape, layers)) = ld.shape_on_layers(&stackup, &k.shape, &what) {
+            let holes = ld.windows(&stackup, &k.windows, &what);
             board
-                .add_keepout(Keepout { name: k.name.clone(), shape, layers, kind: k.kind, holes: Vec::new() })
+                .add_keepout(Keepout { name: k.name.clone(), shape, layers, kind: k.kind, holes })
                 .map_err(|e| board_error(k.shape.loc, e))?;
         }
     }
@@ -576,6 +609,44 @@ mod tests {
     use super::*;
     use router_core::FixedState;
     use router_core::board::{KeepoutKind, Side};
+
+    /// KiCad exports every zone as a `(plane …)` and an edge rule area as a board-sized
+    /// keepout with a `(window …)`. On a signal layer a plane is a zone with its own
+    /// outline and cut-outs (several to a layer); on a power layer it is the layer's net.
+    /// A keepout's window is a hole in it, not ignored (which blocked the whole board).
+    #[test]
+    fn windows_are_holes_and_signal_layer_planes_are_zones() {
+        let src = MINI
+            .replace(
+                "(via_keepout (rect F.Cu 5 -5 6 -6))",
+                "(via_keepout (rect F.Cu 5 -5 6 -6))\n    (keepout \"\" (polygon F.Cu 0  -1 1  21 1  21 -11  -1 -11)\n      \
+                 (window (polygon F.Cu 0  0.5 -0.5  19.5 -0.5  19.5 -9.5  0.5 -9.5)))",
+            )
+            .replace(
+                "(plane GND (polygon In1.Cu 0  0 0  20 0  20 -10  0 -10))",
+                "(plane GND (polygon In1.Cu 0  0 0  20 0  20 -10  0 -10))\n    \
+                 (plane GND (polygon F.Cu 0  1 -6  8 -6  8 -9  1 -9) (window (polygon F.Cu 0  2 -7  3 -7  3 -8  2 -8)))\n    \
+                 (plane Lone (polygon F.Cu 0  12 -6  19 -6  19 -9  12 -9))",
+            );
+        let lb = read_dsn(&src, &LoadOptions::default()).unwrap();
+        let b = &lb.board;
+        let mm = |x: f64, y: f64| Point::new((x * 1e6) as i64, (y * 1e6) as i64);
+        // The power layer is still a whole-layer plane; F.Cu stays a routable signal layer
+        // with two zones, the first with its window as a hole.
+        let st = b.stackup();
+        assert_eq!(st.layer(st.by_name("In1.Cu").unwrap()).plane_net.as_deref(), Some("GND"));
+        let f = st.by_name("F.Cu").unwrap();
+        assert_eq!((st.layer(f).kind, st.layer(f).plane_net.clone()), (LayerKind::Signal, None));
+        let zones: Vec<_> = b.zones().map(|(_, z)| (b.net(z.net).name.clone(), z.layer, z.holes.len())).collect();
+        assert_eq!(zones, [("GND".to_owned(), f, 1), ("Lone".to_owned(), f, 0)]);
+        let gnd = b.copper_areas().into_iter().find(|a| a.zone.is_some() && b.net(a.net).name == "GND").unwrap();
+        assert!(gnd.contains(mm(5.0, -8.0)) && !gnd.contains(mm(2.5, -7.5)) && !gnd.contains(mm(15.0, -8.0)));
+        // The ring keepout blocks its rim and leaves the board inside its window free.
+        let ring = b.keepouts().map(|(_, k)| k).find(|k| k.holes.len() == 1).expect("keepout with a window");
+        let track = |a: Point, c: Point| Shape::track(a, c, 100 * UM);
+        assert!(ring.blocks(&track(mm(-0.5, 0.5), mm(5.0, 0.5))));
+        assert!(!ring.blocks(&track(mm(12.0, -3.0), mm(18.0, -3.0))));
+    }
 
     const MINI: &str = r#"
 (pcb "/home/me/mini.dsn"

@@ -80,7 +80,12 @@ pub fn read_kicad_file(path: impl AsRef<Path>, opts: &KicadOptions) -> Result<Ki
     let pro_path: PathBuf = path.with_extension("kicad_pro");
     let pro = std::fs::read_to_string(&pro_path).ok();
     let dru = std::fs::read_to_string(path.with_extension("kicad_dru")).ok();
-    read_kicad_with_rules(&src, pro.as_deref(), dru.as_deref(), opts)
+    let mut kb = read_kicad_with_rules(&src, pro.as_deref(), dru.as_deref(), opts)?;
+    // The board is named after its file, so outputs of different boards do not collide.
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+        kb.board.name = stem.to_owned();
+    }
+    Ok(kb)
 }
 
 /// Reads `.kicad_pcb` text with optional `.kicad_pro` JSON.
@@ -96,7 +101,7 @@ pub fn read_kicad_with_rules(
     dru: Option<&str>,
     opts: &KicadOptions,
 ) -> Result<KicadBoard, DsnError> {
-    let root = sexpr::parse(src)?;
+    let root = sexpr::parse_kicad(src)?;
     let lines = LineIndex::new(src);
     let mut r = Reader { lines: &lines, warnings: Vec::new() };
     if root.head() != "kicad_pcb" {
@@ -412,6 +417,16 @@ pub fn read_kicad_with_rules(
             let w = g.child("stroke").and_then(|s| s.child("width")).or_else(|| g.child("width"));
             let w = w.and_then(|w| w.atom(0)).and_then(|a| r.mm(a).ok()).unwrap_or(0);
             add_copper_obstacle(&mut board, layer, &pts, w, default_clearance, "board");
+        }
+    }
+
+    // Text on a copper layer is copper without a net: nothing may be routed through it.
+    // Its glyphs are not rendered; the box the text occupies is kept clear.
+    for g in root.children("gr_text") {
+        let Some(l) = g.child("layer").and_then(|l| l.atom(0)).map(|a| a.text) else { continue };
+        let Some(layer) = l.ends_with(".Cu").then(|| layer_of(l)).flatten() else { continue };
+        if let Some(corners) = r.text_box(g) {
+            add_copper_obstacle(&mut board, layer, &corners, 0, default_clearance, "text");
         }
     }
 
@@ -787,6 +802,17 @@ impl Reader<'_> {
                     ]),
                 }
                 let mut grow = 0;
+                // One filled polygon holding the whole anchor is the pad's exact shape,
+                // concave or not (the interlocking halves of a solder jumper: their
+                // convex hulls overlap, which read as a short between its two nets).
+                let prims: Vec<&List<'_>> = pad.child("primitives").map(|p| p.lists().collect()).unwrap_or_default();
+                if let [g] = prims[..] {
+                    let w = g.child("width").and_then(|w| w.atom(0)).and_then(|a| self.mm(a).ok()).unwrap_or(0);
+                    let exact = (g.head() == "gr_poly").then(|| Polygon::try_new(self.graphic_points(g))).flatten();
+                    if let Some(poly) = exact.filter(|p| pts.iter().all(|&a| p.contains(a))) {
+                        return Some(Shape { inflate: w / 2, ..Shape::polygon(poly) });
+                    }
+                }
                 if let Some(prims) = pad.child("primitives") {
                     for g in prims.lists() {
                         pts.extend(self.graphic_points(g));
@@ -823,6 +849,52 @@ impl Reader<'_> {
             "poly" => g.child("pts").map(|p| self.pts(p)).unwrap_or_default(),
             _ => Vec::new(),
         }
+    }
+
+    /// The box a `(gr_text "…" (at x y [angle]) (effects (font (size h w) (thickness t))
+    /// (justify …)))` occupies, as four board points. Generous rather than exact: one
+    /// glyph is taken as wide as the font's width and a line as 1.6 times its height.
+    fn text_box(&self, g: &List<'_>) -> Option<Vec<Point>> {
+        let text = g.atom(0)?.text;
+        let (x, y, rot) = self.at(g)?;
+        let effects = g.child("effects");
+        let font = effects.and_then(|e| e.child("font"));
+        let size = font.and_then(|f| f.child("size"));
+        let h = size.and_then(|s| s.atom(0)).and_then(|a| self.mm(a).ok()).unwrap_or(MM);
+        let w = size.and_then(|s| s.atom(1)).and_then(|a| self.mm(a).ok()).unwrap_or(h);
+        let t = font.and_then(|f| f.child("thickness")).and_then(|t| t.atom(0)).and_then(|a| self.mm(a).ok());
+        let t = t.unwrap_or(h / 8);
+        // Lines are separated by an escaped newline, kept as written by the tokenizer.
+        let lines: Vec<&str> = text.split("\\n").collect();
+        let chars = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) as Coord;
+        if chars == 0 {
+            return None;
+        }
+        let (bw, bh) = (chars * w + t, lines.len() as Coord * h * 8 / 5 + t);
+        let just: Vec<&str> =
+            effects.and_then(|e| e.child("justify")).map(|j| j.atoms().map(|a| a.text).collect()).unwrap_or_default();
+        let mirror = just.contains(&"mirror");
+        // Local frame: x along the text, y down the page; the anchor is at the origin.
+        let (x0, x1) = match (just.contains(&"left"), just.contains(&"right")) {
+            (true, _) => (0, bw),
+            (_, true) => (-bw, 0),
+            _ => (-bw / 2, bw / 2),
+        };
+        let (x0, x1) = if mirror { (-x1, -x0) } else { (x0, x1) };
+        let (y0, y1) = match (just.contains(&"top"), just.contains(&"bottom")) {
+            (true, _) => (0, bh),
+            (_, true) => (-bh, 0),
+            _ => (-bh / 2, bh / 2),
+        };
+        let a = (rot as f64 / 1000.0).to_radians();
+        let (s, c) = a.sin_cos();
+        let corner = |lx: Coord, ly: Coord| {
+            // KiCad angles turn anticlockwise on screen, where y points down.
+            let (lx, ly) = (lx as f64, ly as f64);
+            let (px, py) = (lx * c + ly * s, -lx * s + ly * c);
+            Point::new(x + px.round() as Coord, -(y + py.round() as Coord))
+        };
+        Some(vec![corner(x0, y0), corner(x1, y0), corner(x1, y1), corner(x0, y1)])
     }
 
     /// The cut-outs of a zone or rule area (its polygons after the first). One that is not
@@ -1163,7 +1235,7 @@ pub struct KicadWrite {
 /// back as the segments they were approximated by. Zones keep their old fill: refill them in
 /// KiCad (`B`) after opening.
 pub fn write_kicad(board: &Board, ctx: &KicadContext, src: &str) -> Result<KicadWrite, DsnError> {
-    let root = sexpr::parse(src)?;
+    let root = sexpr::parse_kicad(src)?;
     // Spans of the routing to drop (with the indentation before them).
     let mut cut: Vec<(usize, usize)> = root
         .lists()
