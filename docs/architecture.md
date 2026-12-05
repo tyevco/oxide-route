@@ -111,9 +111,20 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
      other copper and were held fixed while the board re-negotiated, for several rounds.
      On the bridge H2_D1 then coupled but pushed H1_D0 out of the corridor they share (9/11
      either way); on bridge-hop no uncoupled pair found any coupled route, and the searches
-     cost 25 s. More search does not help: the pairs need the corridor shared out between
-     them. *Plan:* assign pairs of one bus to layers and ordered slots up front (from the
-     connector pin order), or price congestion from other pair jobs only.
+     cost 25 s. More search does not help.
+
+     **Why (the bridge is topologically tight).** Every pair runs from J1 at x to J2 at
+     x + 64 mm, 4 mm apart, in the same order, so all eleven intervals interleave. A
+     ribbon on a layer, with the board edge, encloses the finger positions of every pair
+     between its ends; a ribbon cannot change layer mid-route, and breakouts are short, so
+     a later pair on that layer has no way out. Each pair alone couples in 0.1 s; with all
+     eleven, exhausted ribbon searches never reach a single goal node. Tried and dropped:
+     colouring a chord-crossing graph of the pair ends (breakout vias reorder pairs at the
+     ends, so the model does not hold), round-robin first-choice layers, a guide field
+     that also prices present occupancy (6/8 → 4/8 HDMI pairs coupled), and routing pairs
+     first one at a time against each other as fixed copper (9/11 → 6/11 on the bridge).
+     *Plan:* coupled layer changes mid-route (the pair-via move above), which lets one
+     ribbon hop over another; up-front layer assignment only helps once that exists.
    * Delay detours during routing only lengthen single-ended match-group members; a pair
      that ends up the short member of its group is lengthened by the tuner afterwards,
      which needs a straight coupled section. On the synthetic board, DQS0 needs 12.5 ps of
