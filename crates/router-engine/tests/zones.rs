@@ -104,6 +104,60 @@ fn cut_outs_in_zones_and_rule_areas() {
     assert_eq!(probe(&b, mm(1.0, 1.0), mm(3.0, 1.0)), 0, "outside");
 }
 
+/// A pour joins two ground pads until a signal track is routed across it. The zone is
+/// poured again after routing, the cut shows, and the ground pads are joined another way.
+#[test]
+fn a_pour_cut_by_a_route_is_repaired() {
+    let build = || {
+        let mut b = board();
+        let (gnd, sig) = (b.add_net("GND", None).unwrap(), b.add_net("S", None).unwrap());
+        smd(&mut b, "A", mm(5.0, 10.0), LayerId(0), gnd);
+        smd(&mut b, "B", mm(25.0, 10.0), LayerId(0), gnd);
+        // The signal's pads sit at the zone's rim, so its track severs the pour.
+        smd(&mut b, "S1", mm(15.0, 1.3), LayerId(0), sig);
+        smd(&mut b, "S2", mm(15.0, 18.7), LayerId(0), sig);
+        b.add_zone(Zone {
+            name: Some("GND_TOP".into()),
+            net: gnd,
+            layer: LayerId(0),
+            outline: Polygon::from_rect(&Rect::new(mm(1.0, 1.0), mm(29.0, 19.0))),
+            priority: 0,
+            holes: Vec::new(),
+        })
+        .unwrap();
+        (b, gnd)
+    };
+    // As placed, the pour joins A and B: only the signal needs routing.
+    let (b, gnd) = build();
+    assert_eq!(ratsnest(&b).incomplete_nets, 1);
+    assert!(ratsnest(&b).airwires.iter().all(|a| a.net != gnd));
+
+    // Planned on the pour as it stands and not repaired: the board is reported routed and
+    // the ground net is open.
+    let trusting = RouteOptions { trust_pours: true, ..RouteOptions::default() };
+    let (mut b, gnd) = build();
+    let rep = route_board(&mut b, &RouteOptions { pour_repairs: 0, ..trusting.clone() });
+    assert!(rep.failed.is_empty(), "{rep:#?}");
+    assert!(ratsnest(&b).airwires.iter().any(|a| a.net == gnd), "the signal track cut the pour");
+
+    // With the repair, ground is joined again (under the track on another layer, or round
+    // it).
+    let (mut b, gnd) = build();
+    let rep = route_board(&mut b, &trusting);
+    assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
+    assert_eq!(ratsnest(&b).incomplete_nets, 0);
+    assert!(drc::check(&b).is_clean());
+    assert!(b.tracks().any(|(_, t)| t.net == gnd) || b.vias().any(|(_, v)| v.net == gnd));
+
+    // By default the pour is not counted on in the first place: ground gets its own
+    // connection in the main negotiation, where everything can still move.
+    let (mut b, _) = build();
+    let rep = route_board(&mut b, &RouteOptions { pour_repairs: 0, ..RouteOptions::default() });
+    assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
+    assert_eq!(ratsnest(&b).incomplete_nets, 0);
+    assert!(drc::check(&b).is_clean());
+}
+
 #[test]
 fn pads_touching_a_zone_are_one_island() {
     let mut b = board();
@@ -175,12 +229,27 @@ fn pads_reach_a_pour_on_a_routing_layer() {
     let pour = Polygon::from_rect(&Rect::new(mm(16.0, 1.0), mm(29.0, 19.0)));
     b.add_zone(Zone { name: None, net: gnd, layer: LayerId(3), outline: pour, priority: 0, holes: Vec::new() })
         .unwrap();
+    // Planned on the pours as they stand (`trust_pours`): the pads are joined through the
+    // pour, and some GND copper ends inside it on B.Cu.
+    let mut trusting = b.clone();
+    let rep = route_board(&mut trusting, &RouteOptions { trust_pours: true, ..RouteOptions::default() });
+    assert!(rep.converged && rep.failed.is_empty(), "{:#?}", rep.failed);
+    assert!(drc::check(&trusting).is_clean());
+    assert_eq!(ratsnest(&trusting).incomplete_nets, 0);
+    let on_b = trusting.tracks().any(|(_, t)| t.net == gnd && t.layer == LayerId(3));
+    let via_in = trusting.vias().any(|(_, v)| v.net == gnd && v.position.x >= mm(16.0, 0.0).x);
+    assert!(on_b || via_in);
+    // By default a pour on a layer the router routes on is not counted on: the pads are
+    // joined with copper of their own.
     let rep = route_board(&mut b, &RouteOptions::default());
     assert!(rep.converged && rep.failed.is_empty(), "{:#?}", rep.failed);
     assert!(drc::check(&b).is_clean());
     assert_eq!(ratsnest(&b).incomplete_nets, 0);
-    // Some GND copper ends inside the pour on B.Cu.
-    let on_b = b.tracks().any(|(_, t)| t.net == gnd && t.layer == LayerId(3));
-    let via_in = b.vias().any(|(_, v)| v.net == gnd && v.position.x >= mm(16.0, 0.0).x);
-    assert!(on_b || via_in);
+    let items: Vec<_> = b.net(gnd).pads.iter().map(|&p| router_core::ItemRef::Pad(p)).collect();
+    let copper: Vec<_> = items
+        .into_iter()
+        .chain(b.tracks().filter(|(_, t)| t.net == gnd).map(|(id, _)| router_core::ItemRef::Track(id)))
+        .chain(b.vias().filter(|(_, v)| v.net == gnd).map(|(id, _)| router_core::ItemRef::Via(id)))
+        .collect();
+    assert_eq!(islands(&b, &copper).len(), 1);
 }

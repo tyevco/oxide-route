@@ -671,3 +671,37 @@ Ribbon searches always use a guide. Single-ended searches use one only after a j
 failed from both ends: a guide overestimates near blocked cells, which can buy speed at
 the cost of path quality. On the BGA board that cost showed up as a 20 mm detour of one
 USB leg.
+
+## G. Pours (`router-core/src/fill.rs`)
+
+A zone is an outline; its copper is whatever the EDA tool pours inside it around every
+other net. Connectivity used to trust the outline: any pad of the net inside it counted as
+joined. Read with their designers' routing the real boards agree with that. Routed by
+oxide-route they did not: tracks laid across a pour sever it, pads end up on slivers or
+on no copper at all, and the ground net was open on six of the seven real boards in the
+bench while the report said complete.
+
+* **Fill.** `Fill::of(board, area)` rasters the zone at 0.1 mm. A cell is copper when its
+  centre is inside the outline, outside the cut-outs, and at least the pair's clearance
+  plus half the minimum track width from every other net's copper on the layer (so a pour
+  of minimum width fits there); holes and board cut-outs block it too. Long tracks are
+  cut into 1 mm pieces so only cells near the copper are tested exactly. Cells are
+  labelled by 4-connected piece.
+* **Islands.** `net_islands` pours every zone of the net and joins the items each piece
+  reaches (a cell centre within three quarters of a cell of the item, so a track thinner
+  than a cell still meets the cells it runs through). Pieces no item reaches are copper
+  the EDA tool would remove, and are left out; a zone nothing reaches stands as its
+  largest piece so it can still be connected. Plane layers are not poured: they join
+  everything on them, as before.
+* **Planning.** The router plans on `planning_islands`, which leaves out zones on
+  routable layers: a pour there is cut up by the routing that follows, and a pad that
+  counted on it can be boxed in with nothing left to connect it (on the dial-me-spinner
+  main board 38 such repair connections failed and took 5 minutes to fail). Every pad of
+  a zone net therefore gets a connection in the main negotiation, where everything can
+  still move: a via to a plane where there is one, a track otherwise.
+* **Repair.** After routing, nets with zones are judged again on the board as it is
+  (`pour_repairs`, 3 rounds): what is still loose is routed with the pours counted
+  (`trust_pours`), each area target being one piece of a pour. A route that starts from
+  a pour starts at a point on the piece (`Fill::anchor`); starting at the middle of the
+  zone's outline, as the outline model did, "connected" an isolated pad with a 50 µm stub
+  in the middle of the board.

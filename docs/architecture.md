@@ -35,6 +35,7 @@ constraints.toml┘     pads, tracks, vias, zones, keepouts    delay detours (op
 | Concept | Where | Notes |
 |---|---|---|
 | Cut-outs | `Zone::holes`, `Keepout::holes`, `Shape::within` | Zones and rule areas with holes, as KiCad stores them (further polygons after the outline). Kept at the area level so every copper shape stays one inflated simple core. |
+| Pours | `fill::Fill`, `connectivity::net_islands` / `planning_islands`, `RouteOptions::trust_pours` | A zone is rastered around other nets' copper and split into pieces; an island holds the pieces its items touch. Planning does not count pours on routable layers (routing cuts them); judging the result does. |
 | Copper zones | `Board::add_zone`, `Board::copper_areas` | Pours and plane areas of one net on one layer. They are connectivity, not obstacles (the EDA tool refills them). A whole-layer plane (`Layer::plane_net`) is one big area. |
 | Zone-aware connectivity | `connectivity::net_islands` | Items touching an area of their net join one island; areas nobody touches are islands of their own. |
 | Area targets | `access::AreaTarget`, A* goals | A connection to a zone may end anywhere inside it: on a routing layer by reaching it, on a plane layer by dropping a via inside it. Nets with zones or planes are routed like any other. |
@@ -58,19 +59,28 @@ scratch (`load --strip-routing --route --optimize`, release build):
 
 | Board | Layers | Connections | Open nets | DRC | Vias (orig → ours) | Track length mm (orig → ours) | Time |
 |---|---|---|---|---|---|---|---|
-| dial-me-spinner main (209 parts) | 4 | 332/332 | 0/120 | clean | 366 → 294 | 2570 → 2123 | 2 s |
-| dial-me-spinner bench_display | 2 | 83/83 | 0/31 | clean | 277 → 96 | 1315 → 941 | 0.5 s |
-| dial-me-spinner base | 4 | 39/39 | 0/15 | clean | 123 → 44 | 665 → 463 | 0.1 s |
-| dial-me-spinner bench_nfc_base | 2 | 13/13 | 0/6 | clean | 121 → 0 | 92 → 54 | < 0.1 s |
-| caliper slider (135 parts) | 4 | 262/262 | 0/82 | clean¹ | 553 → 423 | 3423 → 2714 | 6 s |
-| kvm bridge | 6 | 158/158 | 0/34 | clean¹ | 718 → 232 | 3347 → 2649 | 61 s |
-| kvm bridge, planes kept (`--infer-planes`) | 3 | 161/161 | 0/34 | clean¹ | 718 → 274 | 3347 → 2745 | 105 s |
-| kvm bridge-hop | 6 | 158/158 | 0/34 | clean¹ | 1337 → 238 | 9747 → 8967 | 83 s |
-| kvm bridge-hop, planes kept | 3 | 161/161 | 0/34 | clean¹ | 1337 → 268 | 9747 → 9118 | 56 s |
+| dial-me-spinner main (209 parts) | 4 | 516/516 | 0/120 | clean | 366 → 469 | 2570 → 2204 | 4 s |
+| dial-me-spinner bench_display | 2 | 117/117 | 0/31 | clean | 277 → 140 | 1315 → 1192 | 2 s |
+| dial-me-spinner base | 4 | 64/64 | 0/15 | clean | 123 → 64 | 665 → 464 | 0.4 s |
+| dial-me-spinner bench_nfc_base | 2 | 20/20 | 0/6 | clean | 121 → 0 | 92 → 90 | 0.4 s |
+| caliper slider (135 parts) | 4 | 376/377 | 0/82 | clean¹ | 553 → 578 | 3423 → 2987 | 24 s |
+| kvm bridge | 6 | 162/162 | 0/34 | clean¹ | 718 → 227 | 3347 → 2822 | 97 s |
+| kvm bridge, planes kept (`--infer-planes`) | 3 | 168/168 | 0/34 | clean¹ | 718 → 311 | 3347 → 2805 | 329 s |
+| kvm bridge-hop | 6 | 162/162 | 0/34 | clean¹ | 1337 → 211 | 9747 → 9625 | 93 s |
+| kvm bridge-hop, planes kept | 3 | 168/168 | 0/34 | clean¹ | 1337 → 315 | 9747 → 9410 | 172 s |
+
+Open nets are judged on poured zones (see "Pours" below), so a ground pad counts as
+connected only if copper really reaches it. Connections are what the router planned:
+every pad of a net with pours gets a connection of its own, which is why the counts and
+the via counts are higher than a pour-trusting plan would give (the main board had 332
+connections and 294 vias that way, with its ground net left open by the router's own
+tracks). On the caliper slider one planned connection is not routed and the net it
+belongs to is joined anyway.
 
 ¹ Plus the original's own intentional edge pads (card-edge fingers, mounting holes).
-The KVM boards' differential pairs all route coupled (11 of 11 on both boards, from 9 and
-8 before pairs could change layer mid-route), phase-matched to under 1 ps. The original
+The KVM boards' differential pairs all route coupled on six layers (11 of 11 on both
+boards, from 9 and 8 before pairs could change layer mid-route), phase-matched to under
+1 ps. The original
 routing is itself machine-made (FreeRouting plus the project's layout scripts), so it is a
 reference to beat, not a hand design. It takes every pair up its finger's outer layer to
 its own height, through vias, across the 64 mm on In3 and down again; oxide-route now makes
@@ -81,22 +91,32 @@ best.
 solid GND, but the board file declares them `signal` layers under GND zones, so the table
 above routes on all six layers. `--infer-planes` takes such layers (one board-sized zone,
 no tracks in the design) as planes, which leaves three routing layers, the problem the
-original routing solved. Both boards route completely that way too: 161/161 connections
-(the GND fingers now drop to the planes) and 11/11 pairs coupled, in 105 s and 56 s (the
-bridge spends 45 s of that in length-repair rounds that are rolled back). The
-bench routes them as extra cases (`<board>+planes`). Before the budget fallback
-(`docs/algorithms.md` §B, PathFinder) the bridge left 4 connections open and bridge-hop
-1: connections whose finger exit was under a neighbour's via ran out of search budget,
-held no route, and so nothing ever moved for them. The inference stays opt-in until it
-has been tried on more designs.
+original routing solved. Both boards route completely that way too (168/168 connections:
+every GND finger drops to the planes). The bench routes them as extra cases
+(`<board>+planes`). The ground vias in the finger field cost the pairs room: bridge-hop
+couples 10 of its 11 pairs, and the runs take 329 s and 172 s (length-repair rounds that
+are rolled back). Before the budget fallback (`docs/algorithms.md` §B, PathFinder) the
+bridge left 4 connections open and bridge-hop 1: connections whose finger exit was under
+a neighbour's via ran out of search budget, held no route, and so nothing ever moved for
+them. The inference stays opt-in until it has been tried on more designs.
 
 **The KVM boards' own rules.** Both carry a `.kicad_dru`: per pair a gap range, a 48 mm
 uncoupled limit and a 0.05 mm skew limit, and a length window per HDMI lane group
 (13.2 mm wide). They are applied (gap 7 lists what is read): pairs are phase-matched to
 the rule's skew (0.05 mm is 0.30 ps on the fastest layer), and the 16 lane nets are
 measured against their windows after the length repair and the tuner. On six layers
-every net is inside its window on both boards. With the planes kept, 8 nets (bridge) and
-2 (bridge-hop) end too long (gap 1).
+every net is inside its window on both boards. With the planes kept, 10 nets (bridge)
+and 6 (bridge-hop) end outside (gap 1).
+
+**Pours.** A zone is poured before connectivity is judged (`router_core::fill`): rastered
+at 0.1 mm around every other net's copper, with its cut-outs, and split into the pieces
+that are left. A pad is joined by a pour only if a piece reaches it. Every board above,
+read with its designer's routing, is still fully connected under that model, which is
+the check that the model is not stricter than KiCad's own fill. Routed by oxide-route
+with pours trusted as outlines, six of the seven had a ground or supply net open
+afterwards (one or two open nets per board): the router's tracks had cut the pours and
+left pads boxed in. So connections are now planned without counting pours on layers the router routes
+on, and a repair round re-pours the finished board and connects what is still loose.
 
 **Search speed.** Profiling the KVM bridge (callgrind) showed 85 % of a pass inside pair
 searches, three quarters of that verifying ribbon ends (routing their breakouts), and 30 %
@@ -150,10 +170,11 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
    * Length windows (KiCad `length` rules) are met from below by the tuner and from above
      by the length repair (`docs/algorithms.md` §B): a pair that comes out over its
      maximum is re-routed with a bounded search once the board has settled. Both KVM
-     boards meet every window on six layers. With the planes kept the bridge still has 8
-     of 16 lane nets too long (by 1 to 17 mm: three layers force long climbs, and the
-     repair rounds that would shorten them lose a connection and are rolled back) and
-     bridge-hop 2 (0.8 mm over). Single-ended nets over their maximum are not repaired.
+     boards meet every window on six layers. With the planes kept the bridge has 10 of 16
+     lane nets outside and bridge-hop 6 (three layers force long climbs, the ground vias
+     every finger now needs take room, and the repair rounds that would shorten the
+     routes lose a connection and are rolled back). Single-ended nets over their maximum
+     are not repaired.
      Tried and dropped: ranking a pair's candidate layers on length over the ceiling
      (a length flaw outranked overlap cost: bridge-hop with planes kept lost a connection
      and two coupled pairs); bounding every pair's search from the start (pairs pack onto
@@ -200,10 +221,17 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
    polygons, which is all copper needs. A cut-out that is not a simple polygon is ignored
    with a warning, and a Specctra `(keepout … (window …))` is not read. A rule-area ring
    hugging the board edge is still applied as an edge clearance (indexed, exact).
-5. **Zones are outlines, not fills.** Connectivity assumes a zone reaches everything of its
-   net inside its outline: no thermal-relief starvation, no islands cut off by other nets'
-   copper. *Plan:* a fill pass (outline minus other copper inflated by clearance) once
-   holed polygons exist; it would also let DRC check pour connectivity.
+5. **Pours are rastered, and only for connectivity.** A zone's fill is a 0.1 mm raster
+   (`router_core::fill`): fine for deciding which pads a pour joins, not a geometry. No
+   thermal reliefs or spokes, no minimum island size, no zone priorities where zones of
+   different nets overlap, no `min_thickness` or zone clearance from the board file (the
+   net class clearance plus half the minimum track width is used), and the board edge
+   clearance is not applied to the raster. Plane layers are still ideal: a whole-layer
+   plane joins everything that drops a via into it, however many antipads there are.
+   Planning ignores pours on routable layers altogether, which costs vias where a
+   designer would have relied on a pour between neighbouring pads. *Plan:* read the zone
+   settings from KiCad, pour plane layers too, and let the negotiation keep a pour open
+   (price a track that severs one) instead of not counting on it.
 6. **Arcs.** Imported arcs become polylines and are written back as segments. The router
    is octilinear only.
 7. **Rules coverage.** Of KiCad's custom rules (`.kicad_dru`) only net-selecting
@@ -242,6 +270,11 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
   pair's span: 11/11 on both boards. The explanation given here before ("topologically
   tight": eleven interleaved intervals that no ribbon can leave) described the
   single-layer router, not the board.
+* Zones trusted as outlines (a pad anywhere inside counted as connected, while the
+  router's own tracks cut the pour: every KiCad board came out with its ground net open,
+  unnoticed) → poured zones (`router_core::fill`), connections planned without counting
+  pours on routable layers, and pour-repair rounds after routing. Every board ends with
+  no open net under the poured model.
 * Zone holes ignored (connectivity optimistic inside them) and holed rule areas skipped →
   cut-outs on zones, copper areas and keepouts, read from KiCad, respected by
   connectivity, the router's area targets, clearance probes and DRC, and drawn in the SVG.

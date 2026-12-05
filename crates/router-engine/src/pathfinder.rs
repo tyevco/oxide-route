@@ -74,6 +74,17 @@ pub struct RouteOptions {
     /// Coupled pairs may change layer mid-route through a pair of vias (both legs fan out
     /// to two vias and back in on the new layer; see `docs/algorithms.md`, section B).
     pub pair_vias: bool,
+    /// Rounds of pour repair after routing: zones are poured again around the new copper,
+    /// and what a pour no longer joins (pads behind a track that now crosses it) is
+    /// connected. Each round routes only nets with zones that are still open.
+    pub pour_repairs: usize,
+    /// Plan connections counting pours on routable layers as copper. Off by default:
+    /// routing cuts such pours up, and a pad that relied on one can end up boxed in with
+    /// no way left to connect it, so every pad of a zone net is connected for real (a via
+    /// to its plane, or a track) and pours only count on layers the router leaves alone.
+    /// The repair rounds turn it on: they connect what is still open on the board as it
+    /// is, pours included.
+    pub trust_pours: bool,
 }
 
 impl Default for RouteOptions {
@@ -98,6 +109,8 @@ impl Default for RouteOptions {
             delay_detours: true,
             delay_passes: 16,
             pair_vias: true,
+            pour_repairs: 3,
+            trust_pours: false,
         }
     }
 }
@@ -687,7 +700,7 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     let by_net = items_by_net(board);
     let mut conns: Vec<Conn> = Vec::new();
     for &n in &nets {
-        conns.extend(net_connections(board, n, by_net.get(n).map_or(&[][..], |v| &v[..])));
+        conns.extend(net_connections(board, n, by_net.get(n).map_or(&[][..], |v| &v[..]), opts.trust_pours));
     }
     let (pairs, singles): (Vec<PairJob>, Vec<Conn>) =
         if opts.diff_pairs { pair_jobs(board, conns) } else { (Vec::new(), conns) };
@@ -878,6 +891,37 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         let (added, missing) = crate::stitch::stitch(board, &grid, &nets);
         report.stitching_vias = added;
         report.stitching_missing = missing;
+    }
+    // Pour repair. Connections were planned on the pours as they stood before routing;
+    // the routes just laid cut into them. Nets with zones are checked again on the board
+    // as it is now, and their loose ends routed (existing copper stays).
+    if opts.pour_repairs > 0 && report.tracks + report.vias > 0 {
+        let zoned: Vec<NetId> = nets.iter().copied().filter(|&n| board.zones().any(|(_, z)| z.net == n)).collect();
+        if !zoned.is_empty() {
+            let rn = router_core::connectivity::ratsnest(board);
+            let open: Vec<NetId> = zoned.into_iter().filter(|n| rn.airwires.iter().any(|a| a.net == *n)).collect();
+            if !open.is_empty() {
+                let more = route_board(
+                    board,
+                    &RouteOptions {
+                        nets: Some(open),
+                        remove_existing: false,
+                        delay_detours: false,
+                        stitching_vias: false,
+                        trust_pours: true,
+                        pour_repairs: opts.pour_repairs - 1,
+                        ..opts.clone()
+                    },
+                );
+                report.converged &= more.converged;
+                report.iterations.extend(more.iterations);
+                report.connections.extend(more.connections);
+                report.failed.extend(more.failed);
+                report.tracks += more.tracks;
+                report.vias += more.vias;
+                report.shoves += more.shoves;
+            }
+        }
     }
     report
 }

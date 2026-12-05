@@ -201,7 +201,14 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   pair is lost and the over-length shrinks.
 - Zones are copper areas (connectivity, never obstacles); plane layers are whole-board
   areas. Cut-outs live on the area (`Zone::holes`, `Keepout::holes`), never in a `Shape`:
-  use `CopperArea::contains` / `touches` and `Keepout::blocks`, not the outline alone. Nets with areas are routed: islands not touching an area connect to it (via drop
+  use `CopperArea::contains` / `touches` and `Keepout::blocks`, not the outline alone.
+- A zone joins only what its pour reaches: `connectivity::net_islands` pours each zone
+  (`router_core::fill`, a 0.1 mm raster around other nets' copper) and an island holds
+  the pieces its items touch. Routing is planned with `planning_islands`, which does not
+  count pours on routable layers (routing cuts them; `RouteOptions::trust_pours` is for
+  the repair rounds), and the result is always judged with `net_islands`. A route that
+  starts from a pour starts at `Fill::anchor`, a point on the piece, never at the
+  outline's centre. Nets with areas are routed: islands not touching an area connect to it (via drop
   on plane layers). Pads linked inside a part (`Board::link_pads`) need no copper.
 - See `docs/architecture.md` for the layering and the ranked list of known gaps; update it
   when one closes.

@@ -20,6 +20,7 @@
 pub mod board;
 pub mod connectivity;
 pub mod drc;
+pub mod fill;
 pub mod fixtures;
 pub mod geom;
 pub mod ids;

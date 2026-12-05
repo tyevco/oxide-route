@@ -379,18 +379,31 @@ pub struct CopperArea {
     pub outline: Polygon,
     /// Cut-outs inside the outline (a zone's holes; none for a plane layer).
     pub holes: Vec<Polygon>,
+    /// One piece of the zone's pour, when the area stands for that piece only (see
+    /// [`crate::fill`]): connectivity splits a zone into the pieces other copper leaves.
+    /// `None`: the whole outline (plane layers, and zones before they are poured).
+    pub piece: Option<crate::fill::Piece>,
 }
 
 impl CopperArea {
-    /// `true` if `p` is in the area: inside the outline and in no cut-out.
+    /// `true` if `p` is on the area's copper: inside the outline, in no cut-out and, for
+    /// a piece of a pour, on that piece.
     pub fn contains(&self, p: Point) -> bool {
-        self.outline.contains(p) && !self.holes.iter().any(|h| h.contains(p))
+        match &self.piece {
+            Some(piece) => piece.fill.piece_at(p) == Some(piece.id),
+            None => self.outline.contains(p) && !self.holes.iter().any(|h| h.contains(p)),
+        }
     }
 
     /// `true` if `shape` touches the area's copper: it meets the outline's region and does
-    /// not lie wholly inside a cut-out.
+    /// not lie wholly inside a cut-out; for a piece of a pour, the piece reaches it.
     pub fn touches(&self, shape: &Shape) -> bool {
-        Shape::polygon(self.outline.clone()).intersects(shape) && !self.holes.iter().any(|h| shape.within(h, 0))
+        match &self.piece {
+            Some(piece) => piece.fill.pieces_touching(shape).contains(&piece.id),
+            None => {
+                Shape::polygon(self.outline.clone()).intersects(shape) && !self.holes.iter().any(|h| shape.within(h, 0))
+            }
+        }
     }
 }
 
@@ -1056,6 +1069,7 @@ impl Board {
                 layer: z.layer,
                 outline: z.outline.clone(),
                 holes: z.holes.clone(),
+                piece: None,
             })
             .collect();
         for l in self.stackup.ids() {
@@ -1064,7 +1078,14 @@ impl Board {
                 continue;
             }
             if let Some(net) = layer.plane_net.as_deref().and_then(|n| self.net_by_name(n)) {
-                out.push(CopperArea { zone: None, net, layer: l, outline: self.outline.clone(), holes: Vec::new() });
+                out.push(CopperArea {
+                    zone: None,
+                    net,
+                    layer: l,
+                    outline: self.outline.clone(),
+                    holes: Vec::new(),
+                    piece: None,
+                });
             }
         }
         out

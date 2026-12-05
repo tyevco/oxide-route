@@ -97,6 +97,19 @@ pub fn islands(board: &Board, items: &[ItemRef]) -> Vec<Vec<ItemRef>> {
 /// plane fills are connected through it. Areas no item touches come last, as islands
 /// without items.
 pub fn net_islands(board: &Board, items: &[ItemRef]) -> Vec<Island> {
+    islands_where(board, items, &|_| true)
+}
+
+/// [`net_islands`] for planning a board's routing: zones on routable layers do not count.
+/// Routing lays tracks across them, the pour is cut up, and what it joined before is open
+/// afterwards; only areas the router cannot enter (plane layers) are still there when it
+/// is done.
+pub fn planning_islands(board: &Board, items: &[ItemRef]) -> Vec<Island> {
+    let routable = board.stackup().routable();
+    islands_where(board, items, &|a| a.zone.is_none() || !routable.contains(a.layer))
+}
+
+fn islands_where(board: &Board, items: &[ItemRef], keep: &dyn Fn(&CopperArea) -> bool) -> Vec<Island> {
     let local: HashMap<ItemRef, usize> = items.iter().enumerate().map(|(i, &it)| (it, i)).collect();
     let mut uf = UnionFind::new(items.len());
     // Pads connected inside their component.
@@ -105,7 +118,40 @@ pub fn net_islands(board: &Board, items: &[ItemRef]) -> Vec<Island> {
             uf.union(i, j);
         }
     }
-    let areas = items.first().and_then(|&it| board.item_net(it)).map(|n| board.areas_of(n)).unwrap_or_default();
+    // Copper areas. A plane layer is one area. A zone is poured first (`fill`): each piece
+    // other copper leaves of it is an area of its own, and only items a piece reaches are
+    // joined by it. A zone no item reaches at all stands as its largest piece, so a router
+    // can still connect it; other pieces without items are islands of copper the EDA tool
+    // removes, and are left out.
+    let net = items.first().and_then(|&it| board.item_net(it));
+    let mut areas: Vec<CopperArea> = Vec::new();
+    for area in net.map(|n| board.areas_of(n)).unwrap_or_default().into_iter().filter(|a| keep(a)) {
+        if area.zone.is_none() {
+            areas.push(area);
+            continue;
+        }
+        let fill = std::sync::Arc::new(crate::fill::Fill::of(board, &area));
+        let mut touched: Vec<u32> = Vec::new();
+        for other in board.query_rect(area.layer, area.outline.bbox()) {
+            if !local.contains_key(&other) {
+                continue;
+            }
+            if let Some(os) = board.item_shape(other, area.layer) {
+                for id in fill.pieces_touching(&os) {
+                    if !touched.contains(&id) {
+                        touched.push(id);
+                    }
+                }
+            }
+        }
+        touched.sort_unstable();
+        if touched.is_empty() {
+            touched.extend(fill.largest());
+        }
+        for id in touched {
+            areas.push(CopperArea { piece: Some(crate::fill::Piece { fill: fill.clone(), id }), ..area.clone() });
+        }
+    }
     // Item each area attaches to (all items touching an area join one island).
     let mut area_item: Vec<Option<usize>> = vec![None; areas.len()];
     for (a, area) in areas.iter().enumerate() {

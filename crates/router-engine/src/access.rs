@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use std::sync::Arc;
 
-use router_core::connectivity::{Island, net_islands};
+use router_core::connectivity::{Island, net_islands, planning_islands};
 use router_core::ids::{ItemRef, NetId};
 use router_core::units::Coord;
 use router_core::{Board, FixedState, LayerId, LayerSet, Point, Polygon};
@@ -66,14 +66,23 @@ pub(crate) struct AreaTarget {
     pub outline: Polygon,
     /// Cut-outs of the area: a route cannot end inside one.
     pub holes: Vec<Polygon>,
+    /// The piece of the zone's pour the route must end on (`None`: anywhere in the area).
+    pub piece: Option<router_core::fill::Piece>,
     /// The layer is not routable: the route ends with a via inside the outline.
     pub via_drop: bool,
 }
 
 impl AreaTarget {
-    /// `true` if `p` is on the area's copper: inside the outline and in no cut-out.
+    /// `true` if `p` is on the area's copper: inside the outline, in no cut-out and, for a
+    /// piece of a pour, on that piece.
     pub fn contains(&self, p: Point) -> bool {
-        self.outline.bbox().contains(p) && self.outline.contains(p) && !self.holes.iter().any(|h| h.contains(p))
+        if !self.outline.bbox().contains(p) {
+            return false;
+        }
+        match &self.piece {
+            Some(piece) => piece.fill.piece_at(p) == Some(piece.id),
+            None => self.outline.contains(p) && !self.holes.iter().any(|h| h.contains(p)),
+        }
     }
 
     /// Lower bound of the distance from `p` to the area (distance to its bounding box).
@@ -175,8 +184,11 @@ fn access_of(board: &Board, island: &Island) -> Vec<Access> {
     let mut out = if island.items.is_empty() { Vec::new() } else { island_access(board, &island.items) };
     let routable = board.stackup().routable();
     for a in &island.areas {
+        // Where a route that starts from the area starts: on the copper. For a piece of a
+        // pour that is a point of the piece, not the middle of the zone's outline.
+        let point = a.piece.as_ref().and_then(|p| p.fill.anchor(p.id)).unwrap_or_else(|| a.outline.bbox().center());
         out.push(Access {
-            point: a.outline.bbox().center(),
+            point,
             layers: LayerSet::single(a.layer),
             escape: false,
             pad_width: None,
@@ -184,6 +196,7 @@ fn access_of(board: &Board, island: &Island) -> Vec<Access> {
                 layer: a.layer,
                 outline: a.outline.clone(),
                 holes: a.holes.clone(),
+                piece: a.piece.clone(),
                 via_drop: !routable.contains(a.layer),
             })),
         });
@@ -194,8 +207,8 @@ fn access_of(board: &Board, island: &Island) -> Vec<Access> {
 /// Connections needed to join the islands of `net` (Prim's minimum spanning tree). Copper
 /// areas (zones, plane fills) are islands too, so pads can drop straight into a plane;
 /// areas are only ever destinations.
-pub(crate) fn net_connections(board: &Board, net: NetId, items: &[ItemRef]) -> Vec<Conn> {
-    let groups = net_islands(board, items);
+pub(crate) fn net_connections(board: &Board, net: NetId, items: &[ItemRef], trust_pours: bool) -> Vec<Conn> {
+    let groups = if trust_pours { net_islands(board, items) } else { planning_islands(board, items) };
     if groups.len() < 2 {
         return Vec::new();
     }
