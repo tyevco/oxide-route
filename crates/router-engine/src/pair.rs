@@ -414,6 +414,9 @@ fn ribbon_on(env: &Env<'_>, pj: &PairJob, layer: LayerId, budget: usize, offset_
     const DONE_ADJ: u8 = 5;
     const DONE: u8 = 2;
     const DONE_OK: u8 = 3;
+    // A finished route, re-queued at its price with the legs' skew included.
+    const FINAL: u8 = 6;
+    let mut finals: FxMap<u64, PairRoute> = FxMap::default();
     let mut g: FxMap<RState, f64> = FxMap::default();
     let mut parent: FxMap<RState, RState> = FxMap::default();
     let mut is_start: FxSet<RState> = FxSet::default();
@@ -438,7 +441,7 @@ fn ribbon_on(env: &Env<'_>, pj: &PairJob, layer: LayerId, budget: usize, offset_
     let mut attempts = 0;
     let mut verified = 0;
     let mut last_err = String::from("no ribbon path");
-    while let Some(Reverse((F(f), _, st, kind))) = heap.pop() {
+    while let Some(Reverse((F(f), tk, st, kind))) = heap.pop() {
         match kind {
             START | START_ADJ => {
                 if g.contains_key(&st) {
@@ -504,14 +507,33 @@ fn ribbon_on(env: &Env<'_>, pj: &PairJob, layer: LayerId, budget: usize, offset_
                     attempts += 1;
                     match finish(env, &rib, &bo, pj, st, &parent, (&ps, &ns), (&pd, &nd), max_unc) {
                         Ok(mut r) => {
+                            // The ends were priced on their own skew; the legs' share (the
+                            // outer leg gains on every turn) is only known now. Skew the
+                            // phase bumps cannot make up along these legs is priced and the
+                            // route re-queued, so a better balanced route found meanwhile
+                            // wins; within that capacity the route is taken as it is.
+                            let skew = offset_ps + path_ps(board, &r.p) - path_ps(board, &r.n);
+                            let excess = skew.abs() - phase_capacity_ps(board, pj.class, &r);
                             r.cost = f;
-                            return Ok(r);
+                            if excess <= 0.0 {
+                                return Ok(r);
+                            }
+                            r.cost += SKEW_WEIGHT * excess * nm_per_ps(board) * min_delay;
+                            tick += 1;
+                            heap.push(Reverse((F(r.cost), tick, st, FINAL)));
+                            finals.insert(tick, r);
                         }
                         Err(e) => last_err = e,
                     }
                     if attempts > 10 {
-                        return Err(last_err);
+                        return best_final(finals, last_err);
                     }
+                }
+                continue;
+            }
+            FINAL => {
+                if let Some(r) = finals.remove(&tk) {
+                    return Ok(r);
                 }
                 continue;
             }
@@ -524,7 +546,7 @@ fn ribbon_on(env: &Env<'_>, pj: &PairJob, layer: LayerId, budget: usize, offset_
         }
         expanded += 1;
         if expanded > budget {
-            return Err("ribbon search budget exhausted".into());
+            return best_final(finals, "ribbon search budget exhausted".into());
         }
         for (d, &(di, dj)) in DIRS.iter().enumerate() {
             let tn = turn(dir, d);
@@ -561,7 +583,26 @@ fn ribbon_on(env: &Env<'_>, pj: &PairJob, layer: LayerId, budget: usize, offset_
             }
         }
     }
-    Err(last_err)
+    best_final(finals, last_err)
+}
+
+/// The cheapest finished route held back for its skew, if the search stops before taking
+/// one; else `err`.
+fn best_final(finals: FxMap<u64, PairRoute>, err: String) -> Result<PairRoute, String> {
+    finals.into_values().min_by(|a, b| a.cost.total_cmp(&b.cost)).ok_or(err)
+}
+
+/// Rough skew (ps) [`phase_match`] can make up along a coupled route's legs: one bump of
+/// height `3w` (its maximum) per `4w + 3·3w` of leg, each adding `2(√2 − 1)·3w`, with only
+/// half the leg usable (corners, ends, neighbours).
+fn phase_capacity_ps(board: &Board, class: NetClassId, r: &PairRoute) -> f64 {
+    let (Some(layer), Some((leg, _))) = (r.layer, &r.legs) else { return 0.0 };
+    let w = board.rules.class(class).rule(layer).trace_width.max(board.rules.limits.min_trace_width) as f64;
+    let len: f64 = leg.windows(2).map(|s| (s[1] - s[0]).length()).sum();
+    let q = 3.0 * w;
+    let bumps = (0.5 * len / (4.0 * w + 3.0 * q)).floor();
+    let gain = 2.0 * (std::f64::consts::SQRT_2 - 1.0) * q;
+    bumps * gain * board.stackup().layer(layer).ps_per_mm() / MM as f64
 }
 
 /// Delay of a path (ps): traces on their layers plus via barrels between the layers its

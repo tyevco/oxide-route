@@ -140,9 +140,12 @@ vias in pads allowed, everything else as at 0.8 mm):
 
 Routing takes 16 s at 0.8 mm, 30 s at 0.65 mm and 2 minutes at 0.5 mm (Linux; the finer
 lattice multiplies the nodes, and half the time is the delay-detour stage); the 0.65 mm
-board leaves one DQ net unrouted. The bench tracks the byte lane at 0.65, 0.5 and 0.4 mm:
-all route DRC-clean, but the DQS0 pair does not couple at 0.65 mm and its skew (10 ps at
-0.5 mm) and the lane's spread (26–37 ps) are not yet matched at fine pitch.
+board leaves one DQ net unrouted. The bench tracks the byte lane at 0.65, 0.5 and 0.4 mm.
+All route DRC-clean and the DQS0 pair is phase-matched to 0.00 ps where it couples (after
+skew-priced completions, §B), and lane 0 is within tolerance at 0.65 and 0.5 mm. Open: DQS0
+does not couple at 0.65 mm (the lattice is aligned to the SoC, so the 0.8 mm DRAM's escape
+terminals sit between nodes and every candidate start there fails its breakouts), and the
+0.4 mm lane ends 38 ps outside tolerance.
 
 Known limits: one track per channel (half-pitch lattice) even where neck-down would allow two;
 pair escapes run side by side but uncoupled (coupling starts at the terminals); escapes need
@@ -218,6 +221,19 @@ the terminal.
     single-ended nets make way for it. Once a node has a verified end, its other headings
     are re-queued with that node's observed excess, so verification spreads over
     positions. The breakouts found are reused when the route is finished.
+  * Completed routes are priced on the skew the legs add. Each turn of the ribbon
+    lengthens its outer leg, and which leg is outer depends on the side P runs on and the
+    turn direction, so the legs' share is only known once a route is complete. A completed
+    route whose whole pin-to-pin skew exceeds what phase bumps can make up along its legs
+    (`phase_capacity_ps`: one 3-width bump per `4w + 9w` of leg, half the leg usable) is
+    re-queued with `SKEW_WEIGHT ×` the excess added, so a better balanced route found
+    meanwhile wins; within that capacity it is taken at once, as before. On the 0.5 mm
+    synthetic SoC this took DQS0 from 17.8 ps of skew (10.4 ps left after 9 bumps) to a
+    route phase-matched to 0.00 ps, with its breakouts within `max_uncoupled_length`. Pricing
+    every route's skew instead (no capacity) rerouted pairs that bumps fix anyway, and the
+    full synthetic board stopped converging. Pushing back the other headings of a node
+    whose start failed (as for verified ones) broke convergence on bridge-hop and was
+    dropped.
   * Layers are tried in this order: those both source terminals share (no breakout vias),
     then inner, then outer (BGA surface escapes leave little room for phase bumps). A
     route whose breakouts exceed `max_uncoupled_length` or that overlaps other copper is

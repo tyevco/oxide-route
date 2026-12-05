@@ -144,9 +144,10 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
    the array's half pitch, ≤ 0.2 mm; see `docs/algorithms.md` §A), which routes the
    synthetic board at 0.8, 0.65, 0.5 and 0.4 mm pitch DRC-clean (184–185 of 185
    connections). It is still one lattice for the whole board, so a fine lattice costs
-   search time everywhere: the 0.5 mm board takes 2 minutes, against 16 s at 0.8 mm. At
-   fine pitch the byte lane's DQS0 pair does not couple (0.65 mm) or phase-match (10 ps at
-   0.5 mm), and length matching leaves 26–37 ps of spread. *Plan:* a finer lattice
+   search time everywhere: the 0.5 mm board takes 2 minutes, against 16 s at 0.8 mm. One
+   alignment serves one array: at 0.65 mm the 0.8 mm DRAM's terminals fall between nodes,
+   and the byte lane's DQS0 pair cannot start a ribbon there. The 0.4 mm byte lane ends
+   38 ps outside tolerance. *Plan:* a finer lattice
    only around fine-pitch parts (or gridless detail routing near pins), and a cheaper
    delay stage. Pins off the lattice (QFNs, parts not on the aligned grid) are reached with
    doglegs, which works down to 0.4 mm-pitch QFNs on the KiCad boards; 0.35 mm BGAs and
