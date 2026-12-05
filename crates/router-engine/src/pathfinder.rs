@@ -355,6 +355,8 @@ pub(crate) struct Negotiation<'b> {
     breakouts: Vec<crate::pair::BreakoutCache>,
     /// Per job: routes a differential pair.
     pair_jobs: Vec<bool>,
+    /// Per pair job that fell back to uncoupled routing: why (the layers' ribbon errors).
+    why_uncoupled: Vec<Option<String>>,
     /// Per job: a pair that searches under its length window's maximum first (set by the
     /// length repair for pairs that came out over it).
     bounded: Vec<bool>,
@@ -454,7 +456,7 @@ impl Negotiation<'_> {
                 }
                 let mut shape = None;
                 let mut escalate = false;
-                let result = if let (Some(plan), Job::Single(c)) = (&self.goals[k], &self.jobs[k]) {
+                let mut result = if let (Some(plan), Job::Single(c)) = (&self.goals[k], &self.jobs[k]) {
                     // A member with a delay goal: plain route or detour, whichever is cheaper
                     // with the shortfall priced in; a full shape search every fourth pass.
                     let full = self.shapes[k].is_none() || pass % 4 == 3;
@@ -524,7 +526,16 @@ impl Negotiation<'_> {
                 if self.goals[k].is_some() {
                     self.shapes[k] = shape;
                 }
-                if let Ok(JobRoute::Pair(pr)) = &result {
+                if let Ok(JobRoute::Pair(pr)) = &mut result {
+                    // Later passes skip the ribbon search of a pair that fell back; its
+                    // report keeps the reasons of the pass in which it did.
+                    if !pr.coupled {
+                        if self.uncoupled[k] {
+                            pr.note.clone_from(&self.why_uncoupled[k]);
+                        } else {
+                            self.why_uncoupled[k].clone_from(&pr.note);
+                        }
+                    }
                     self.uncoupled[k] |= !pr.coupled;
                     let mem = &mut self.ribbon_memory[k];
                     mem.1 = mem.1.union(pr.failed_layers);
@@ -705,6 +716,7 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         frozen: vec![false; jobs.len()],
         breakouts: (0..jobs.len()).map(|_| Default::default()).collect(),
         pair_jobs: jobs.iter().map(|j| matches!(j, Job::Pair(_))).collect(),
+        why_uncoupled: vec![None; jobs.len()],
         bounded: vec![false; jobs.len()],
         bound_pf: f64::INFINITY,
         max_lost: None,

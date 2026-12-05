@@ -247,6 +247,54 @@ fn automatic_style_follows_the_geometry() {
     assert!(f.diagnostics.iter().any(|d| d.contains("via-in-pad is not allowed")), "{:?}", f.diagnostics);
 }
 
+/// Perimeter power balls drop their vias one pitch outside the grid, in a row between the
+/// escape terminals and open ground. A gap in that row passes one track on the array's own
+/// grid. With the routing lattice aligned to the 0.8 mm arrays every gap has a lattice line
+/// and the escapes end where they always did; aligned to a 0.65 mm SoC, the 0.8 mm DRAM's
+/// gaps mostly have none, and the escapes that would be stuck behind the row are continued
+/// through it.
+#[test]
+fn escapes_continue_past_outside_vias_the_routing_lattice_cannot_thread() {
+    let run = |pitch_um: i64, with_lattice: bool| {
+        let spec =
+            BgaFixtureSpec { pitch: pitch_um * UM, ball_diameter: pitch_um * UM / 2, ..BgaFixtureSpec::default() };
+        let mut fx = fixtures::bga_ddr_fixture(&spec);
+        fx.board.rules.allow_via_in_pad = true;
+        let det = detect_bgas(&fx.board, &DetectOptions::default());
+        let lattice = router_bga::routing_lattice(&det.arrays, 200 * UM, 100).expect("lattice");
+        let opts = FanoutOptions { routing_lattice: with_lattice.then_some(lattice), ..FanoutOptions::default() };
+        let res = fanout(&mut fx.board, &det.arrays, &opts);
+        let report = drc::check(&fx.board);
+        assert!(report.is_clean(), "{pitch_um}: {:#?}", report.violations);
+        // The DRAM: the array that is not the SoC.
+        let (dram, out) = det.arrays.iter().zip(&res).find(|(a, _)| a.component != fx.soc).expect("DRAM array");
+        assert_eq!(dram.pitch_x, 800 * UM);
+        assert!(complete(out), "{pitch_um}: {:?}", out.diagnostics);
+        for e in &out.escapes {
+            check_escape(&fx.board, e);
+        }
+        // Terminals more than three quarters of a pitch outside the ball grid are past
+        // the via row (the plain outside line is half a pitch out).
+        let xs = dram.balls.iter().map(|b| b.position.x);
+        let ys = dram.balls.iter().map(|b| b.position.y);
+        let (x0, x1) = (xs.clone().min().unwrap(), xs.max().unwrap());
+        let (y0, y1) = (ys.clone().min().unwrap(), ys.max().unwrap());
+        let past = |p: Point| {
+            let d = (x0 - p.x).max(p.x - x1).max(y0 - p.y).max(p.y - y1);
+            d > dram.pitch_x * 3 / 4
+        };
+        let name = |e: &BallEscape| e.net.map(|n| fx.board.net(n).name.clone()).unwrap_or_default();
+        out.escapes.iter().filter(|e| e.terminal.is_some_and(|t| past(t.point))).map(name).collect::<BTreeSet<_>>()
+    };
+    // Aligned lattice, or no lattice given: nothing changes.
+    assert!(run(800, true).is_empty());
+    assert!(run(650, false).is_empty());
+    // Foreign lattice: some escapes go through, both legs of a pair together.
+    let past = run(650, true);
+    assert!(!past.is_empty());
+    assert!(past.contains("DDR_DQS0_P") && past.contains("DDR_DQS0_N"), "{past:?}");
+}
+
 #[test]
 fn routing_lattice_divides_the_finest_half_pitch() {
     // (array pitch µm, lattice pitch nm): the largest divisor of the half pitch ≤ 0.2 mm.

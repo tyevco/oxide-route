@@ -176,12 +176,14 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
    the detailed A*; job-level parallelism with `rayon` on board snapshots.
 3. **One uniform lattice.** The lattice is now aligned to the finest BGA (its pitch divides
    the array's half pitch, ≤ 0.2 mm; see `docs/algorithms.md` §A), which routes the
-   synthetic board at 0.8, 0.65, 0.5 and 0.4 mm pitch DRC-clean (184–185 of 185
-   connections). It is still one lattice for the whole board, so a fine lattice costs
-   search time everywhere: the 0.5 mm board takes 2 minutes, against 16 s at 0.8 mm. One
-   alignment serves one array: at 0.65 mm the 0.8 mm DRAM's terminals fall between nodes,
-   and the byte lane's DQS0 pair cannot start a ribbon there. The 0.4 mm byte lane ends
-   38 ps outside tolerance. *Plan:* a finer lattice
+   synthetic board at 0.8, 0.65, 0.5 and 0.4 mm pitch DRC-clean with every connection
+   routed. It is still one lattice for the whole board, so a fine lattice costs search
+   time everywhere: the 0.5 mm board takes 2 minutes, against 16 s at 0.8 mm. One
+   alignment serves one array; a coarser array elsewhere is reached through doglegs, and
+   where its own perimeter vias would trap an escape behind a gap the lattice has no line
+   through, the fanout continues that escape into open ground (see "Closed"). The 0.4 mm
+   byte lane ends 32 ps outside tolerance, and one pair on the full 0.65 mm board keeps
+   14 ps of skew. *Plan:* a finer lattice
    only around fine-pitch parts (or gridless detail routing near pins), and a cheaper
    delay stage. Pins off the lattice (QFNs, parts not on the aligned grid) are reached with
    doglegs, which works down to 0.4 mm-pitch QFNs on the KiCad boards; 0.35 mm BGAs and
@@ -233,6 +235,12 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
   pair's span: 11/11 on both boards. The explanation given here before ("topologically
   tight": eleven interleaved intervals that no ribbon can leave) described the
   single-layer router, not the board.
+* Nets of a coarser array trapped behind its own perimeter power vias when the routing
+  lattice is aligned to a finer array (0.65 mm SoC + 0.8 mm DRAM: one connection unrouted,
+  DQS0 never coupled) → the fanout probes the routing lattice and continues such escapes
+  through the via row on the array's own grid; that board now routes 185/185, converged.
+* A pair that fell back to uncoupled routing reported only "coupled routing failed in an
+  earlier pass" → the report keeps the per-layer reasons of the pass in which it fell back.
 * KiCad pair rules ignored (pairs routed to our defaults) → `.kicad_dru` reader
   (`router_dsn::kicad_dru`): a pair's gap range, uncoupled limit and skew limit go into a
   class derived from its own (`DiffPair::class`), `length` rules become

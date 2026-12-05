@@ -28,6 +28,7 @@ use crate::detect::{BgaArray, Side};
 pub(crate) const DIRS: [(i64, i64); 8] = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)];
 
 /// Lattice bounds and helpers for one array.
+#[derive(Clone)]
 pub(crate) struct Lattice<'a> {
     pub array: &'a BgaArray,
     pub imin: i64,
@@ -92,7 +93,22 @@ impl<'a> Lattice<'a> {
 
     /// Ring of a lattice point in half pitches (−1 = outside line, 0 = outer ball row, …).
     pub fn half_ring(&self, i: i64, j: i64) -> i64 {
-        i.min(j).min(self.imax - 1 - i).min(self.jmax - 1 - j)
+        let (cols, rows) = (2 * (self.array.cols as i64 - 1), 2 * (self.array.rows as i64 - 1));
+        i.min(j).min(cols - i).min(rows - j)
+    }
+
+    /// This lattice with the outside line of each of `sides` moved `steps` further out.
+    pub fn extended(&self, sides: &[Side], steps: i64) -> Self {
+        let mut out = self.clone();
+        for &s in sides {
+            match self.towards(s) {
+                (1, 0) => out.imax += steps,
+                (-1, 0) => out.imin -= steps,
+                (0, 1) => out.jmax += steps,
+                _ => out.jmin -= steps,
+            }
+        }
+        out
     }
 }
 

@@ -69,6 +69,12 @@ pub struct FanoutOptions {
     pub enable_neckdown: bool,
     /// A* expansion budget per escape.
     pub search_budget: usize,
+    /// The lattice `(pitch, a node)` the board will be routed on. An array's perimeter
+    /// power vias sit one pitch outside it, between its escape terminals and open ground;
+    /// a gap between two of them passes one track, centred on the array's own grid. When
+    /// no line of the routing lattice passes that row near an escape (a lattice aligned to
+    /// a finer array elsewhere), the escape is continued through it. `None`: never.
+    pub routing_lattice: Option<(Coord, Point)>,
 }
 
 impl Default for FanoutOptions {
@@ -81,6 +87,7 @@ impl Default for FanoutOptions {
             vippo_max_pitch: 500 * UM,
             enable_neckdown: true,
             search_budget: 20_000,
+            routing_lattice: None,
         }
     }
 }
@@ -335,6 +342,10 @@ fn lateral(lat: &Lattice<'_>, a: &BgaArray, row: usize, col: usize, side: Side) 
 struct Ctx<'a> {
     a: &'a BgaArray,
     lat: Lattice<'a>,
+    /// `lat` with the outside line moved out past the array's own vias beyond it
+    /// (perimeter power balls drop one pitch outside the grid), for escapes the routing
+    /// lattice cannot take through that row (see [`FanoutOptions::routing_lattice`]).
+    lat_out: Option<Lattice<'a>>,
     surface: LayerId,
     neck: bool,
     opts: &'a FanoutOptions,
@@ -657,6 +668,46 @@ impl Ctx<'_> {
         (tracks, pts.last().map(|&point| Terminal { point, layer }))
     }
 
+    /// Whether the router can get past the array's outside vias from the escape end `end`
+    /// (a node on the outside line of `side`): some line of the routing lattice within one
+    /// array pitch of it crosses the via row clear of everything (the net can side-step
+    /// behind the vias to a gap next to its own). `true` without a routing lattice.
+    ///
+    /// Stricter tests were tried on the synthetic board at 0.65 and 0.5 mm (a line through
+    /// the escape's own gap; two lines for a pair): they continue more escapes, which
+    /// narrows the channel between the arrays, and both full boards came out worse.
+    fn threadable(&self, board: &Board, req: &Request, end: (i64, i64), side: Side) -> bool {
+        let Some((pitch, origin)) = self.opts.routing_lattice.filter(|l| l.0 > 0) else { return true };
+        let (di, dj) = self.lat.towards(side);
+        let p0 = self.lat.pt(end.0, end.1);
+        // One array pitch outwards: the via row is half-way.
+        let out = self.lat.pt(end.0 + 2 * di, end.1 + 2 * dj) - p0;
+        let reach = out.x.abs().max(out.y.abs());
+        let along_x = out.y == 0;
+        // Lattice lines parallel to the escape direction, within one pitch of the end.
+        let (centre, zero) = if along_x { (p0.y, origin.y) } else { (p0.x, origin.x) };
+        let first = (centre - reach - zero).div_euclid(pitch);
+        let last = (centre + reach - zero).div_euclid(pitch);
+        // Probed the way the router moves: lattice step by lattice step across the via row,
+        // from a quarter pitch beyond the outside line (clear of the escape ends on it) to
+        // a full pitch beyond. Width and clearance change where a step leaves the courtyard
+        // (neck-down), which is where a line off the gap's centre comes too close to a via.
+        let (from, to, zero_t) = if along_x {
+            (p0.x + out.x / 4, p0.x + out.x, origin.x)
+        } else {
+            (p0.y + out.y / 4, p0.y + out.y, origin.y)
+        };
+        let (lo, hi) = (from.min(to), from.max(to));
+        let steps: Vec<Coord> = ((lo - zero_t).div_euclid(pitch)..=(hi - zero_t).div_euclid(pitch) + 1)
+            .map(|k| zero_t + k * pitch)
+            .filter(|t| (lo..=hi).contains(t))
+            .collect();
+        (first..=last + 1).map(|k| zero + k * pitch).filter(|c| (c - centre).abs() <= reach).any(|c| {
+            let at = |t: Coord| if along_x { Point::new(t, c) } else { Point::new(c, t) };
+            steps.windows(2).all(|w| segment_clear(board, req.layer, req.net, &req.widths, at(w[0]), at(w[1])))
+        })
+    }
+
     /// Routes an escape from lattice node `start` on the given layers (in order). `near` is
     /// the end node of the partner's escape (differential pairs): on each layer the escape
     /// first tries to end beside it, then anywhere on its side, then on any side. Returns
@@ -675,11 +726,13 @@ impl Ctx<'_> {
         let side = self.side(k);
         // Beside the partner: within one pitch along the side's outside line, if the
         // partner ended on that line.
-        let beside = near.and_then(|(i, j)| match self.lat.goal_line(side) {
-            (true, v) if i == v => Some(Goal::Near { side, along: j, radius: PAIR_RADIUS }),
-            (false, v) if j == v => Some(Goal::Near { side, along: i, radius: PAIR_RADIUS }),
-            _ => None,
-        });
+        let beside = |lat: &Lattice<'_>| {
+            near.and_then(|(i, j)| match lat.goal_line(side) {
+                (true, v) if i == v => Some(Goal::Near { side, along: j, radius: PAIR_RADIUS }),
+                (false, v) if j == v => Some(Goal::Near { side, along: i, radius: PAIR_RADIUS }),
+                _ => None,
+            })
+        };
         for &layer in layers {
             let req = Request {
                 layer,
@@ -687,10 +740,24 @@ impl Ctx<'_> {
                 widths: Widths::for_net(board, net, layer, self.neck),
                 budget: self.opts.search_budget,
             };
-            let found = beside
-                .and_then(|g| search(board, &self.lat, &req, start, g))
-                .or_else(|| search(board, &self.lat, &req, start, Goal::Side(side)))
-                .or_else(|| search(board, &self.lat, &req, start, Goal::Any));
+            let on = |lat: &Lattice<'_>| {
+                beside(lat)
+                    .and_then(|g| search(board, lat, &req, start, g))
+                    .or_else(|| search(board, lat, &req, start, Goal::Side(side)))
+            };
+            // A partner that ended past the outside vias is followed there. Otherwise the
+            // escape ends on the outside line, unless the routing lattice cannot get past
+            // the vias from there: then it is continued through them.
+            let mut found = self.lat_out.as_ref().filter(|lo| beside(lo).is_some()).and_then(on);
+            if found.is_none() {
+                found = on(&self.lat);
+                if let (Some(lo), Some(end)) = (&self.lat_out, found.as_ref().and_then(|p| p.last().copied())) {
+                    if !self.threadable(board, &req, end, side) {
+                        found = on(lo).or(found);
+                    }
+                }
+            }
+            let found = found.or_else(|| search(board, &self.lat, &req, start, Goal::Any));
             if let Some(path) = found {
                 let end = *path.last().expect("non-empty path");
                 let (tracks, terminal) = self.commit_path(board, net, layer, &path, origin);
@@ -887,6 +954,7 @@ fn fanout_array(board: &mut Board, a: &BgaArray, opts: &FanoutOptions) -> ArrayF
     let mut ctx = Ctx {
         a,
         lat: Lattice::new(a),
+        lat_out: None,
         surface,
         neck,
         opts,
@@ -912,7 +980,6 @@ fn fanout_array(board: &mut Board, a: &BgaArray, opts: &FanoutOptions) -> ArrayF
             ctx.sides[m] = s;
         }
     }
-    let ctx = ctx;
     let idx = |pred: &dyn Fn(usize, &crate::detect::Ball) -> bool| -> Vec<usize> {
         a.balls.iter().enumerate().filter(|&(k, b)| pred(k, b)).map(|(k, _)| k).collect()
     };
@@ -998,6 +1065,20 @@ fn fanout_array(board: &mut Board, a: &BgaArray, opts: &FanoutOptions) -> ArrayF
             out.escapes[k].kind = EscapeKind::Failed("no via padstack".into());
         }
     }
+
+    // Sides with a via beyond the outside line: escapes there try to end past it.
+    let fenced: Vec<Side> = Side::ALL
+        .into_iter()
+        .filter(|&s| {
+            let (di, dj) = ctx.lat.towards(s);
+            let (axis_i, line) = ctx.lat.goal_line(s);
+            taken.iter().any(|&(i, j)| if axis_i { (i - line) * di > 0 } else { (j - line) * dj > 0 })
+        })
+        .collect();
+    if !fenced.is_empty() {
+        ctx.lat_out = Some(ctx.lat.extended(&fenced, 2));
+    }
+    let ctx = ctx;
 
     // 4. Surface escapes; failures fall back to dog-bones. A pair's second escape ends
     // beside the first.

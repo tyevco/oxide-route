@@ -137,6 +137,10 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   reported `Terminal`s. Escape bends never exceed 45° (interior angle ≥ 135°). Both balls
   of a differential pair in one array escape to one side, on one layer, the same way
   (vias if either is past the surface rings), ending within one pitch of each other.
+- Escapes end on the array's outside line (half a pitch beyond the outer balls), except
+  where `FanoutOptions::routing_lattice` shows the router could not get past the array's
+  own perimeter vias from there: those are continued through the via row on the array's
+  grid. Callers that route afterwards pass the lattice they will route on.
 - Fanout style defaults to `Auto` (`fanout::room`): dog-bones only where a via and an
   escape channel fit between balls, else via-in-pad when the rules allow it; no channel
   between balls means only ring 0 escapes on the surface. Explicit styles still win.

@@ -220,8 +220,16 @@ pub fn default_cases(fixtures: &Path, boards: &[PathBuf]) -> Vec<Case> {
 
 /// Fans out every detected area array the way `--fanout` does by default, using the
 /// sidecar's BGA sections (power nets, via padstack, style) when there are any.
-fn fanout_board(board: &mut Board, cfg: &std::collections::BTreeMap<String, BgaConfig>) {
+fn fanout_board(
+    board: &mut Board,
+    cfg: &std::collections::BTreeMap<String, BgaConfig>,
+    snap: router_core::units::Coord,
+) {
     let default = cfg.get("default");
+    // The lattice `measure` routes on, so escapes end where it can pick them up.
+    let pitch = router_engine::RouteOptions::default().pitch;
+    let lattice = router_bga::board_lattice(board, pitch, snap)
+        .unwrap_or((pitch, router_engine::RouteOptions::default().grid_origin));
     let det = router_bga::detect_bgas(
         board,
         &DetectOptions {
@@ -237,7 +245,12 @@ fn fanout_board(board: &mut Board, cfg: &std::collections::BTreeMap<String, BgaC
             Some(SidecarStyle::Dogbone) => FanoutStyle::DogBone,
             _ => FanoutStyle::Auto,
         };
-        let opts = FanoutOptions { style, via_padstack: c.and_then(|c| c.via_padstack), ..FanoutOptions::default() };
+        let opts = FanoutOptions {
+            style,
+            via_padstack: c.and_then(|c| c.via_padstack),
+            routing_lattice: Some(lattice),
+            ..FanoutOptions::default()
+        };
         router_bga::fanout(board, std::slice::from_ref(a), &opts);
     }
 }
@@ -268,7 +281,7 @@ fn prepare(source: &Source) -> anyhow::Result<Prepared> {
             let mut fx = fixtures::bga_ddr_fixture(&spec);
             // A fine-pitch design is an HDI board: vias in pads are allowed.
             fx.board.rules.allow_via_in_pad |= pitch_um.is_some();
-            fanout_board(&mut fx.board, &Default::default());
+            fanout_board(&mut fx.board, &Default::default(), 100);
             (fx.board, 100, nets.clone(), groups.clone())
         }
         Source::Dsn { dsn, constraints } => {
@@ -279,8 +292,8 @@ fn prepare(source: &Source) -> anyhow::Result<Prepared> {
                 cfg = router_dsn::Constraints::from_file(c)?.apply(&mut lb.board).bga;
             }
             lb.board.infer_diff_pairs();
-            fanout_board(&mut lb.board, &cfg);
             let snap = lb.context.resolution.nm_per_count().unwrap_or(1);
+            fanout_board(&mut lb.board, &cfg, snap);
             (lb.board, snap, None, None)
         }
         Source::Kicad { path, infer_planes } => {

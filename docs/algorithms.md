@@ -134,27 +134,52 @@ vias in pads allowed, everything else as at 0.8 mm):
 | Pitch | Fanout (U1) | Before | After |
 |---|---|---|---|
 | 0.8 mm | dog-bones, complete | 185/185, clean | 185/185, clean |
-| 0.65 mm | dog-bones, complete | 185/185 with 4 clearance violations, not converged | 184/185, clean |
+| 0.65 mm | dog-bones, complete | 185/185 with 4 clearance violations, not converged | 185/185, clean |
 | 0.5 mm | via-in-pad, complete | 178 balls failed, 144 violations | 185/185, clean |
 | 0.4 mm | via-in-pad, ring 0 surface | could not build (0.4 mm balls) | 185/185, clean |
 
-Routing takes 16 s at 0.8 mm, 30 s at 0.65 mm and 2 minutes at 0.5 mm (Linux; the finer
-lattice multiplies the nodes, and half the time is the delay-detour stage); the 0.65 mm
-board leaves one DQ net unrouted. The bench tracks the byte lane at 0.65, 0.5 and 0.4 mm.
-All route DRC-clean and the DQS0 pair is phase-matched to 0.00 ps where it couples (after
-skew-priced completions, §B), and lane 0 is within tolerance at 0.65 and 0.5 mm. Open: DQS0
-does not couple at 0.65 mm (the lattice is aligned to the SoC, so the 0.8 mm DRAM's escape
-terminals sit between nodes and every candidate start there fails its breakouts), and the
-0.4 mm lane ends 38 ps outside tolerance.
+Routing takes 16 s at 0.8 mm, about 80 s at 0.65 mm and 2 minutes at 0.5 mm (Linux; the
+finer lattice multiplies the nodes, and half the time is the delay-detour stage). The bench
+tracks the byte lane at 0.65, 0.5 and 0.4 mm. All route DRC-clean. Open: the 0.4 mm lane
+ends 32 ps outside tolerance.
 
-At 0.65 mm the DRAM-end breakouts fail outright (their searches run out of states): the
-ribbon's leg points sit off the 0.1625 mm lattice beside each other, and no node within
-the landing radius reaches a leg point with a dogleg that keeps the pair clearance from the
-partner's stub. Tried and dropped: extending every escape terminal onto a lattice node with
-a locked stub (it did not unblock the leg end, and lengthened the 0.5 mm DQS0 breakout past
-`max_uncoupled_length`), and a wider landing radius for breakouts (DQS0 couples only at 6
-nodes, and the lane then ends 10–14 ps apart). A breakout that may end anywhere on the leg's
-stub, or gridless landings near pins, would address the cause.
+**A second array on a foreign lattice.** The routing lattice is aligned to the finest
+array, so a coarser one elsewhere (the 0.8 mm DRAM beside a 0.65 mm SoC) is reached through
+doglegs. That works for its terminals but not for what stands in front of them: perimeter
+power balls drop their vias one pitch outside the grid, half a pitch beyond the outside
+line the signal escapes end on, one via per pitch. A gap in that row passes one track, and
+only near its centre: a lattice step that leaves the courtyard there switches from
+neck-down to full width and clearance while still within reach of both vias (for the DDR
+pair class the free band is 0.08 mm wide). On the array's own grid the centre is a lattice
+line. On a 0.1625 mm lattice most gaps have none, and a net behind such a gap cannot be
+routed at all on that side: the 0.65 mm board left DQ3 unrouted and never coupled DQS0
+(every start of the coupled search died in its breakouts, which ran out of states inside
+the gap).
+
+The fanout therefore gets the routing lattice (`FanoutOptions::routing_lattice`, from the
+CLI and the bench) and, per escape, probes the lattice lines within one array pitch of its
+end the way the router would move: step by step across the via row. If none is clear, the
+escape is searched again on the array's own lattice with the outside line two steps
+further out, which takes it through the centre of a gap (side-stepping first if its own
+row faces a via) into open ground; the second leg of a pair follows the first. With an
+aligned lattice every gap has a line and nothing changes (the 0.8 mm and 0.5 mm boards
+are identical). On the 0.65 mm board:
+
+| | before | with it |
+|---|---|---|
+| connections | 184/185, not converged | 185/185, converged |
+| pairs coupled | 2/4 | 3/4 |
+| outside tolerance (all groups) | 1028 ps | 217 ps |
+
+Continuing every escape whenever a row of outside vias exists was tried first: it moves all
+terminals 0.8 mm into the channel between the arrays and splits every pair around a via,
+and the 0.8 mm board went from 8 to 258 ps outside tolerance. Two stricter per-escape tests
+(a line through the escape's own gap; two lines for a pair) continued more escapes and
+made the full 0.65 and 0.5 mm boards worse (182 and 183 of 185 connections). One pair
+skew of 14 ps remains on the full 0.65 mm board. On the 0.65 mm byte lane DQS0 now
+couples, and ends 12 ps short of the lane's target (as does DQ4): uncoupled, its two legs
+were serpentined separately; coupled, its short run is taken up by phase bumps and leaves
+room for one accordion cycle (the pair length-goal gap of `docs/architecture.md`, gap 1).
 
 Known limits: one track per channel (half-pitch lattice) even where neck-down would allow two;
 pair escapes run side by side but uncoupled (coupling starts at the terminals); escapes need

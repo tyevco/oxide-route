@@ -446,6 +446,7 @@ fn run_fanout(
     board: &mut Board,
     args: &FanoutArgs,
     cfg: &BTreeMap<String, BgaConfig>,
+    lattice: (router_core::units::Coord, Point),
 ) -> Result<(FanoutSummary, Vec<Overlay>)> {
     let t = Instant::now();
     if args.allow_via_in_pad {
@@ -486,6 +487,7 @@ fn run_fanout(
             surface_rings: args.surface_rings,
             style,
             via_padstack: c.and_then(|c| c.via_padstack),
+            routing_lattice: Some(lattice),
             ..FanoutOptions::default()
         };
         info!(
@@ -554,6 +556,34 @@ fn run_fanout(
     Ok((summary, overlays))
 }
 
+/// The lattice the board is routed on: `--grid-mm` at the origin, else aligned to the
+/// finest BGA, else the default. The fanout asks before the router does, so that escapes
+/// end where this lattice can pick them up.
+fn routing_lattice(
+    board: &Board,
+    args: &RouteArgs,
+    snap: router_core::units::Coord,
+    log: bool,
+) -> Result<(router_core::units::Coord, Point)> {
+    Ok(match args.grid_mm {
+        Some(g) if g <= 0.0 => bail!("--grid-mm must be positive"),
+        Some(g) => (mm(g), Point::ORIGIN),
+        None => {
+            let default = router_engine::RouteOptions::default().pitch;
+            let lattice = router_bga::board_lattice(board, default, snap);
+            if let (true, Some((p, o))) = (log, lattice) {
+                info!(
+                    phase = "route",
+                    pitch_mm = p as f64 / MM as f64,
+                    origin = %format!("({:.4}, {:.4}) mm", o.x as f64 / MM as f64, o.y as f64 / MM as f64),
+                    "routing lattice aligned to the finest BGA"
+                );
+            }
+            lattice.unwrap_or((default, Point::ORIGIN))
+        }
+    })
+}
+
 /// Routes the board and logs the negotiation.
 fn run_route(board: &mut Board, args: &RouteArgs, snap: router_core::units::Coord) -> Result<RouteSummary> {
     let t = Instant::now();
@@ -564,23 +594,7 @@ fn run_route(board: &mut Board, args: &RouteArgs, snap: router_core::units::Coor
     if let Some(prefix) = &args.route_prefix {
         nets.extend(board.nets().filter(|(_, n)| n.name.starts_with(prefix.as_str())).map(|(id, _)| id));
     }
-    let (pitch, grid_origin) = match args.grid_mm {
-        Some(g) if g <= 0.0 => bail!("--grid-mm must be positive"),
-        Some(g) => (mm(g), Point::ORIGIN),
-        None => {
-            let default = router_engine::RouteOptions::default().pitch;
-            let lattice = router_bga::board_lattice(board, default, snap);
-            if let Some((p, o)) = lattice {
-                info!(
-                    phase = "route",
-                    pitch_mm = p as f64 / MM as f64,
-                    origin = %format!("({:.4}, {:.4}) mm", o.x as f64 / MM as f64, o.y as f64 / MM as f64),
-                    "routing lattice aligned to the finest BGA"
-                );
-            }
-            lattice.unwrap_or((default, Point::ORIGIN))
-        }
-    };
+    let (pitch, grid_origin) = routing_lattice(board, args, snap, true)?;
     let opts = router_engine::RouteOptions {
         nets: (!nets.is_empty()).then_some(nets),
         max_iterations: args.max_iterations,
@@ -852,14 +866,15 @@ fn load(a: &LoadArgs) -> Result<RunSummary> {
             .unwrap_or_else(|| Rect::from_center(c.placement.position, 5 * MM, 5 * MM));
         windows.push((refdes.as_str(), bbox.inflate(MM / 2)));
     }
+    // Route on the design's own resolution grid so the `.ses` reproduces it exactly.
+    let snap = lb.context.resolution.nm_per_count().unwrap_or(1);
     let (fanout, overlays) = if a.fanout.fanout {
-        let (f, o) = run_fanout(&mut lb.board, &a.fanout, &bga_cfg)?;
+        let lattice = routing_lattice(&lb.board, &a.route, snap, false)?;
+        let (f, o) = run_fanout(&mut lb.board, &a.fanout, &bga_cfg, lattice)?;
         (Some(f), o)
     } else {
         (None, Vec::new())
     };
-    // Route on the design's own resolution grid so the `.ses` reproduces it exactly.
-    let snap = lb.context.resolution.nm_per_count().unwrap_or(1);
     let route = if a.route.route { Some(run_route(&mut lb.board, &a.route, snap)?) } else { None };
     let (optimize, tune) = run_post(&mut lb.board, &a.route, snap)?;
     let mut summary = analyze_and_render("load", &lb.board, &a.render, &windows, overlays)?;
@@ -951,7 +966,8 @@ fn run(cli: &Cli) -> Result<RunSummary> {
                     .unwrap_or_else(|| Rect::from_center(soc.placement.position, 8 * MM, 8 * MM));
                 let windows: Vec<(&str, Rect)> = if a.zoom { vec![("bga_zoom", zoom)] } else { vec![] };
                 let (fanout, overlays) = if a.fanout.fanout {
-                    let (f, o) = run_fanout(&mut fx.board, &a.fanout, &BTreeMap::new())?;
+                    let lattice = routing_lattice(&fx.board, &a.route, 100, false)?;
+                    let (f, o) = run_fanout(&mut fx.board, &a.fanout, &BTreeMap::new(), lattice)?;
                     (Some(f), o)
                 } else {
                     (None, Vec::new())
