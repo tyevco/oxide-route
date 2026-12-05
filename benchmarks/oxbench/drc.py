@@ -9,9 +9,10 @@ from pathlib import Path
 from . import proc
 from .kicad import Kicad, worker_env
 
-#: Violation types that copper placed by a router can cause. Everything else (courtyards,
-#: silkscreen, library mismatches, text, ...) comes with the footprints and is the same on
-#: the reference and on the routed board.
+#: Violation types that copper placed by a router can cause, directly (clearance, shorts,
+#: widths, dangling ends) or through the zone fill that follows it (starved thermals,
+#: isolated islands). Everything else (courtyards, silkscreen, library mismatches, text,
+#: ...) comes with the footprints and is the same on the reference and the routed board.
 ROUTING_TYPES = frozenset(
     {
         "clearance",
@@ -31,7 +32,6 @@ ROUTING_TYPES = frozenset(
         "microvia_drill_out_of_range",
         "padstack",
         "items_not_allowed",
-        "text_on_edge_cuts",
         "zones_intersect",
         "isolated_copper",
         "starved_thermal",
@@ -42,8 +42,6 @@ ROUTING_TYPES = frozenset(
         "diff_pair_uncoupled_length_too_long",
         "connection_width",
         "creepage",
-        "net_conflict",
-        "unresolved_variable",
         "solder_mask_bridge",
     }
 )

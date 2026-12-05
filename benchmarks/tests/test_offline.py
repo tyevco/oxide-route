@@ -423,7 +423,7 @@ class CompareTests(unittest.TestCase):
         rows = [line for line in table.splitlines() if line.startswith("| ")]
         self.assertEqual(len(rows), 3)
         self.assertEqual(len({line.count("|") for line in rows}), 1, "ragged table")
-        self.assertIn("| demo | 2 | 2 | dsn | ok | 100.0% | 0 / 0 / 10 |", table)
+        self.assertIn("| demo | 2 | 2 | dsn | ok | 100.0% | 0 / 0 / 10 | n/a |", table)
         self.assertIn("router_error", table)
         self.assertEqual(compare_mod.drc_changes_markdown(report), "")
         noisy = make_report([make_result(self.baseline, REF_NETS, errors={"clearance": 1, "shorting_items": 2})])

@@ -305,6 +305,8 @@ def main(argv=None) -> int:
     p.add_argument("--per-net", action="store_true", help="keep per-net lengths of routed boards in the report")
     p.add_argument("--output", type=Path, help="report path (default <results-dir>/report.json)")
     p.add_argument("--strict", action="store_true", help="exit 3 when a board did not run to the end")
+    p.add_argument("--render", type=Path, nargs="+", metavar="REPORT",
+                   help="route nothing: print the Markdown table of existing report.json files (merged)")
     g = p.add_argument_group("regression check")
     g.add_argument("--baseline-report", type=Path, help="earlier report.json to compare with")
     g.add_argument("--thresholds", type=Path, help="JSON file: {\"default\": {...}, \"boards\": {\"<id>[:mode]\": {...}}}")
@@ -321,6 +323,22 @@ def main(argv=None) -> int:
     g.add_argument("--require-all", action="store_const", const=True,
                    help="a board of the baseline report missing from this run is a regression")
     a = p.parse_args(argv)
+
+    if a.render:
+        merged = {"results": []}
+        try:
+            for path in a.render:
+                with open(path, encoding="utf-8") as f:
+                    merged["results"] += json.load(f)["results"]
+        except (OSError, ValueError, KeyError) as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+        merged["results"].sort(key=lambda r: (r.get("tier") or 9, r["board"], r["mode"]))
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        changes = compare_mod.drc_changes_markdown(merged)
+        print(compare_mod.markdown_table(merged) + ("\n" + changes if changes else ""))
+        return 0
 
     try:
         router = find_router(a.oxide_route)

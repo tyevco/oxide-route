@@ -152,6 +152,9 @@ Output: a Markdown table on stdout (also `results/report.md`) and `results/repor
 * **Completion (KiCad)**: `1 - unconnected / connections`, where `connections` is the
   ratsnest of the stripped board (zones unfilled) and `unconnected` is what KiCad's DRC
   reports on the routed, refilled board.
+* **Open per router**: connections oxide-route itself reports as unrouted. Where KiCad
+  counts more, the router believed something connected (through a zone, usually) that
+  KiCad's filled copper does not connect.
 * **DRC errors (ref -> routed)** and **New errors (routing)**: KiCad's error-severity
   violations. Reference boards are rarely clean under a newer KiCad (library mismatches,
   courtyards, silkscreen), so the number that matters is the per-type increase over the
