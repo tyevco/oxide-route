@@ -226,6 +226,21 @@ fn automatic_style_follows_the_geometry() {
     assert_eq!(s.surface + s.via_in_pad, 166);
     assert!(f.diagnostics.iter().any(|d| d.contains("only ring 0")), "{:?}", f.diagnostics);
     assert!(drc::check(&b).is_clean());
+    // Both balls of a pair drop to one layer, as with dog-bones.
+    let layer_of = |net| {
+        f.escapes.iter().find(|e| e.net == Some(net)).and_then(|e| match e.kind {
+            EscapeKind::ViaInPad { layer, .. } => Some(layer),
+            _ => None,
+        })
+    };
+    let mut pairs = 0;
+    for (_, d) in b.diff_pairs() {
+        if let (Some(lp), Some(ln)) = (layer_of(d.p), layer_of(d.n)) {
+            assert_eq!(lp, ln, "{}", d.name);
+            pairs += 1;
+        }
+    }
+    assert!(pairs > 0, "some pair escapes through microvias at 0.4 mm");
 
     // 0.5 mm without via-in-pad: the fanout says why it cannot complete.
     let (_, f) = auto_fanout(500, false);

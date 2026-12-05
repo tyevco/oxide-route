@@ -580,6 +580,21 @@ impl Ctx<'_> {
         out
     }
 
+    /// [`Ctx::assign_layers`], then both balls of a differential pair among `entries` on
+    /// one layer: the shallower of the two assigned.
+    fn assign_layers_paired(&self, entries: &[usize], n_layers: usize) -> Vec<usize> {
+        let mut ranks = self.assign_layers(entries, n_layers);
+        let at: HashMap<usize, usize> = entries.iter().enumerate().map(|(n, &k)| (k, n)).collect();
+        for (n, &k) in entries.iter().enumerate() {
+            if let Some(&nm) = self.partner[k].and_then(|m| at.get(&m)) {
+                let r = ranks[n].min(ranks[nm]);
+                ranks[n] = r;
+                ranks[nm] = r;
+            }
+        }
+        ranks
+    }
+
     /// Min-cost-flow layer assignment for via escapes; returns a layer rank per entry.
     fn assign_layers(&self, entries: &[usize], n_layers: usize) -> Vec<usize> {
         let a = self.a;
@@ -933,7 +948,7 @@ fn fanout_array(board: &mut Board, a: &BgaArray, opts: &FanoutOptions) -> ArrayF
             };
         }
         // 5. Layers first, then all stacks, so escapes see every stack.
-        let ranks = ctx.assign_layers(&inner, layers.len().max(1));
+        let ranks = ctx.assign_layers_paired(&inner, layers.len().max(1));
         for (&k, rank) in inner.iter().zip(ranks) {
             let b = &a.balls[k];
             let (Some(net), Some(&layer)) = (b.net, layers.get(rank)) else { continue };
@@ -1033,7 +1048,7 @@ fn fanout_array(board: &mut Board, a: &BgaArray, opts: &FanoutOptions) -> ArrayF
                 // Via-in-pad: a microvia stack in the pad down to the inner layer its ring
                 // would get, then an inner escape like any other stack.
                 let micro = opts.microvia_padstack.unwrap_or_else(|| ensure_microvia(board, a.ball_size));
-                let ranks = ctx.assign_layers(&fallback, layers.len().max(1));
+                let ranks = ctx.assign_layers_paired(&fallback, layers.len().max(1));
                 for (&k, rank) in fallback.iter().zip(ranks) {
                     let b = &a.balls[k];
                     let (Some(net), Some(&layer)) = (b.net, layers.get(rank)) else {
@@ -1072,17 +1087,8 @@ fn fanout_array(board: &mut Board, a: &BgaArray, opts: &FanoutOptions) -> ArrayF
                 })
                 .collect()
         } else {
-            let mut ranks = ctx.assign_layers(&entries, layers.len());
             // Both balls of a pair escape on one layer (the shallower of their two).
-            let at: HashMap<usize, usize> = entries.iter().enumerate().map(|(n, &k)| (k, n)).collect();
-            for (n, &k) in entries.iter().enumerate() {
-                if let Some(&nm) = ctx.partner[k].and_then(|m| at.get(&m)) {
-                    let r = ranks[n].min(ranks[nm]);
-                    ranks[n] = r;
-                    ranks[nm] = r;
-                }
-            }
-            ranks
+            ctx.assign_layers_paired(&entries, layers.len())
         };
         let mut by_ball: Vec<usize> = via_escapes.iter().map(|e| e.ball).collect();
         let rank_of: HashMap<usize, usize> = via_escapes.iter().zip(&ranks).map(|(e, &r)| (e.ball, r)).collect();
