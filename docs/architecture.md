@@ -131,11 +131,16 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
    a ribbon can change layer mid-route through a pair via (see "Closed"). What remains:
    * Delay detours during routing only lengthen single-ended match-group members; a pair
      that ends up the short member of its group is lengthened by the tuner afterwards,
-     which needs a straight coupled section. Tried and dropped (see `docs/algorithms.md`
-     §E): ribbon detours through ellipse waypoints, negotiated or conflict-free, and denser
-     (rectangular) phase bumps. *Plan:* let pairs claim tuning room before the corridor
-     fills (route short pairs' detours first, or reserve room beside them), or a ribbon
-     search that targets a length instead of passing a waypoint.
+     which needs a straight coupled section. This is now what every remaining byte-lane
+     miss in the bench comes down to: the lane's target is set by its longest single-ended
+     member (DM0), the single-ended members are detoured up to it during routing, and the
+     DQS0 pair stays at its natural delay with no room left beside it (0.4 mm lane: 37 ps
+     short with no accordion at all; 0.65 mm lane: 12 ps short after one cycle). Tried and
+     dropped (see `docs/algorithms.md` §E): ribbon detours through ellipse waypoints,
+     negotiated or conflict-free, and denser (rectangular) phase bumps. *Plan:* lengthen
+     short pairs first, before the single-ended detours are negotiated: phase-match and
+     accordion the pair on a scratch board with fixed copper only, take the result as the
+     pair's route, and let the single-ended members negotiate around it.
    * Delay detours are single long loops (often with a layer change) where a designer
      would use serpentines, and cost vias. *Plan:* nested bump planning per bundle.
    * Pair vias carry no return vias of their own: stitching is per class
@@ -181,9 +186,8 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
    time everywhere: the 0.5 mm board takes 2 minutes, against 16 s at 0.8 mm. One
    alignment serves one array; a coarser array elsewhere is reached through doglegs, and
    where its own perimeter vias would trap an escape behind a gap the lattice has no line
-   through, the fanout continues that escape into open ground (see "Closed"). The 0.4 mm
-   byte lane ends 32 ps outside tolerance, and one pair on the full 0.65 mm board keeps
-   14 ps of skew. *Plan:* a finer lattice
+   through, the fanout continues that escape into open ground (see "Closed"). One pair on
+   the full 0.65 mm board keeps 14 ps of skew. *Plan:* a finer lattice
    only around fine-pitch parts (or gridless detail routing near pins), and a cheaper
    delay stage. Pins off the lattice (QFNs, parts not on the aligned grid) are reached with
    doglegs, which works down to 0.4 mm-pitch QFNs on the KiCad boards; 0.35 mm BGAs and
