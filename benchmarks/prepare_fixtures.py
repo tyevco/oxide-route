@@ -279,6 +279,8 @@ def main(argv=None) -> int:
     p.add_argument("--drc-timeout", type=float, default=600,
                    help="seconds per kicad-cli DRC attempt; a stalled run is retried twice (default 600)")
     a = p.parse_args(argv)
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)  # progress lines show up when piped
 
     jobs: list[dict] = []
     if a.pcb:

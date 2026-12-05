@@ -60,6 +60,8 @@ def main(argv=None) -> int:
         help="also fetch boards whose licence could not be confirmed (licence_ok = false)",
     )
     a = p.parse_args(argv)
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)  # progress lines show up when piped
 
     try:
         manifest = manifest_mod.load(a.manifest)
