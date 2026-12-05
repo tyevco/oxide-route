@@ -147,6 +147,15 @@ does not couple at 0.65 mm (the lattice is aligned to the SoC, so the 0.8 mm DRA
 terminals sit between nodes and every candidate start there fails its breakouts), and the
 0.4 mm lane ends 38 ps outside tolerance.
 
+At 0.65 mm the DRAM-end breakouts fail outright (their searches run out of states): the
+ribbon's leg points sit off the 0.1625 mm lattice beside each other, and no node within
+the landing radius reaches a leg point with a dogleg that keeps the pair clearance from the
+partner's stub. Tried and dropped: extending every escape terminal onto a lattice node with
+a locked stub (it did not unblock the leg end, and lengthened the 0.5 mm DQS0 breakout past
+`max_uncoupled_length`), and a wider landing radius for breakouts (DQS0 couples only at 6
+nodes, and the lane then ends 10–14 ps apart). A breakout that may end anywhere on the leg's
+stub, or gridless landings near pins, would address the cause.
+
 Known limits: one track per channel (half-pitch lattice) even where neck-down would allow two;
 pair escapes run side by side but uncoupled (coupling starts at the terminals); escapes need
 the courtyard to extend at least half a pitch beyond the outer balls for neck-down to cover

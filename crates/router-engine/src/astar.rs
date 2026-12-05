@@ -747,8 +747,12 @@ pub(crate) fn simplify(pts: &[Point]) -> Vec<Point> {
 }
 
 /// Joins consecutive collinear segments of equal width, but never across a neck-down
-/// boundary: the merged segment must keep the width every piece was validated with.
+/// boundary: the merged segment must keep the width every piece was validated with, and
+/// the clearance. Clearance is relaxed inside a neck-down courtyard by the segment's
+/// midpoint (`Board::effective_clearance`), so a merged segment whose midpoint leaves the
+/// courtyard would need more room than its pieces were checked for.
 pub(crate) fn merge(env: &Env<'_>, net: NetId, segs: Vec<Seg>) -> Vec<Seg> {
+    let neck = |a: Point, b: Point| env.board.in_neckdown_region(a.midpoint(b));
     let mut out: Vec<Seg> = Vec::with_capacity(segs.len());
     for s in segs {
         if let Some(last) = out.last_mut() {
@@ -758,6 +762,8 @@ pub(crate) fn merge(env: &Env<'_>, net: NetId, segs: Vec<Seg>) -> Vec<Seg> {
                 && last.layer == s.layer
                 && last.width == s.width
                 && env.width(net, s.layer, last.a, s.b) == s.width
+                && neck(last.a, s.b) == neck(last.a, last.b)
+                && neck(last.a, s.b) == neck(s.a, s.b)
             {
                 last.b = s.b;
                 continue;
@@ -766,4 +772,40 @@ pub(crate) fn merge(env: &Env<'_>, net: NetId, segs: Vec<Seg>) -> Vec<Seg> {
         out.push(s);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::soft::SoftIndex;
+    use router_core::fixtures::{self, BgaFixtureSpec};
+
+    /// A merged segment keeps the neck-down status (by midpoint) of both its pieces, so it
+    /// never needs more clearance than they were checked with.
+    #[test]
+    fn merge_keeps_the_neckdown_anchor() {
+        let fx = fixtures::bga_ddr_fixture(&BgaFixtureSpec::default());
+        let b = &fx.board;
+        let cy = b.component(fx.soc).courtyard.clone().expect("courtyard").bbox();
+        let grid = Grid::aligned(b.outline().bbox(), 200 * router_core::units::UM, Point::ORIGIN);
+        let soft = SoftIndex::new(b.stackup().len(), b.rules.max_clearance());
+        let cong = Congestion::default();
+        let env =
+            Env::new(b, &grid, &soft, &cong, crate::pathfinder::tune(&crate::pathfinder::RouteOptions::default()));
+        let net = b.net_by_name("DDR_DQ0").expect("net");
+        let (y, x) = (cy.center().y, cy.max.x);
+        let mm = |v: f64| (v * 1e6) as Coord;
+        let seg = |a: Coord, c: Coord| {
+            let (pa, pc) = (Point::new(a, y), Point::new(c, y));
+            Seg { layer: LayerId(0), a: pa, b: pc, width: env.width(net, LayerId(0), pa, pc) }
+        };
+        // First piece's midpoint inside the courtyard, the second's and the joined one's outside.
+        let pieces = vec![seg(x - mm(0.6), x + mm(0.2)), seg(x + mm(0.2), x + mm(2.0))];
+        assert!(b.in_neckdown_region(pieces[0].a.midpoint(pieces[0].b)));
+        assert!(!b.in_neckdown_region(Point::new(x + mm(0.7), y)));
+        assert_eq!(merge(&env, net, pieces).len(), 2);
+        // Both pieces outside: joined as before.
+        let outside = vec![seg(x + mm(1.0), x + mm(2.0)), seg(x + mm(2.0), x + mm(3.0))];
+        assert_eq!(merge(&env, net, outside).len(), 1);
+    }
 }

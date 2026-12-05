@@ -178,6 +178,9 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
   escapes falling back to microvias, and diagnostics naming what is missing.
 * Unconverged routing committed overlapping copper (shorts) → conflicts the shove cannot
   fix are dropped and reported unrouted; the router never leaves DRC violations.
+* Merged path segments could lose the neck-down clearance their pieces were checked with
+  (a merged segment's midpoint leaving the courtyard) and violate DRC by a few µm near a
+  BGA courtyard edge → `astar::merge` keeps every merged segment's neck-down status.
 * Whole-layer planes only, plane nets never routed → zones as first-class copper areas.
 * DSN-only input → native KiCad 8/9/10 reader and routed-board writer.
 * Pads joined inside a part reported as unconnected → `Board::link_pads`.
