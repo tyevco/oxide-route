@@ -358,9 +358,25 @@ pub fn load_board(d: &Design, opts: &LoadOptions) -> Result<LoadedBoard, DsnErro
 
     // Padstacks.
     let mut padstacks: HashMap<&str, PadstackId> = HashMap::new();
-    for spec in &d.padstacks {
+    for (k, spec) in d.padstacks.iter().enumerate() {
         if padstacks.contains_key(spec.name.as_str()) {
-            return Err(DsnError::invalid(spec.loc, format!("duplicate padstack `{}`", spec.name)));
+            // The first definition stands. A repeat of it is harmless; a different shape
+            // under the same name (KiCad names a custom pad by its size, so the two
+            // halves of a solder jumper collide) puts the first one's copper on the
+            // pins that meant the second: an error unless lenient.
+            let first = d.padstacks[..k].iter().find(|p| p.name == spec.name);
+            let same = |a: &[LayerShape], b: &[LayerShape]| {
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.layer == y.layer && x.shape == y.shape)
+            };
+            if first.is_some_and(|f| same(&f.shapes, &spec.shapes) && f.attach == spec.attach) {
+                ld.warn(Some(spec.loc), format!("padstack `{}` is defined twice", spec.name));
+            } else {
+                ld.strict(
+                    spec.loc,
+                    format!("duplicate padstack `{}` with a different shape (the first one is used)", spec.name),
+                )?;
+            }
+            continue;
         }
         let ps = ld.padstack(&stackup, spec);
         padstacks.insert(&spec.name, board.add_padstack(ps));
@@ -388,6 +404,34 @@ pub fn load_board(d: &Design, opts: &LoadOptions) -> Result<LoadedBoard, DsnErro
     for v in &d.vias {
         if !padstacks.contains_key(v.as_str()) {
             ld.warn(None, format!("structure `(via …)` names unknown padstack `{v}`"));
+        }
+    }
+    // A Specctra file carries no fabrication limits, and the vias it declares are the ones
+    // its designer allows: the default limits give way to them (a sidecar can still set
+    // its own), so the router's vias are not reported as below the fab minimum.
+    let declared: Vec<PadstackId> = d
+        .vias
+        .iter()
+        .filter_map(|v| padstacks.get(v.as_str()).copied())
+        .chain(board.rules.classes().filter_map(|(_, c)| c.via_padstack))
+        .collect();
+    for ps in declared {
+        let p = board.padstack(ps);
+        let layers: Vec<LayerId> = p.shapes.iter().map(|(l, _)| *l).collect();
+        let micro = layers.len() == 2 && layers[0].0.abs_diff(layers[1].0) == 1 && stackup.ids().count() > 2;
+        let pad = p.shapes.iter().map(|(_, s)| s.bbox().width().min(s.bbox().height())).min();
+        let (name, drill) = (p.name.clone(), p.drill);
+        let limits = &mut board.rules.limits;
+        let (min_drill, min_pad) = if micro {
+            (&mut limits.min_microvia_drill, &mut limits.min_microvia_pad)
+        } else {
+            (&mut limits.min_via_drill, &mut limits.min_via_pad)
+        };
+        let before = (*min_drill, *min_pad);
+        *min_drill = drill.map_or(*min_drill, |d| d.min(*min_drill));
+        *min_pad = pad.map_or(*min_pad, |d| d.min(*min_pad));
+        if (*min_drill, *min_pad) != before {
+            ld.warn(None, format!("via `{name}` is below the default fabrication limits: limits lowered to it"));
         }
     }
 
@@ -780,6 +824,55 @@ mod tests {
     (net SIG (pins R1-2
                R1-1 R9-1))
   ))"#;
+
+    /// The vias a Specctra design declares are the ones its designer allows: fabrication
+    /// limits, which the format does not carry, give way to them.
+    #[test]
+    fn declared_vias_lower_the_default_fab_limits() {
+        let lb = read_dsn(MINI, &LoadOptions::default()).unwrap();
+        let defaults = router_core::rules::ManufacturingLimits::default();
+        assert_eq!(lb.board.rules.limits, defaults, "a 0.6 / 0.3 mm via is within the defaults");
+        let small = MINI.replace("600:300_um", "250:100_um").replace("(circle signal 0.6)", "(circle signal 0.25)");
+        let lb = read_dsn(&small, &LoadOptions::default()).unwrap();
+        let limits = lb.board.rules.limits;
+        assert_eq!((limits.min_via_drill, limits.min_via_pad), (100 * UM, 250 * UM));
+        assert_eq!(limits.min_trace_width, defaults.min_trace_width);
+        assert!(lb.warnings.iter().any(|w| w.message.contains("limits lowered")), "{:?}", lb.warnings);
+        let vias = router_core::drc::check(&lb.board).count(router_core::drc::ViolationKind::ViaSize);
+        assert_eq!(vias, 0, "the design's own via is not below the fab minimum");
+    }
+
+    /// A padstack defined twice: the same shape again is a warning; a different shape
+    /// under one name is an error unless lenient, and the first definition is used.
+    #[test]
+    fn duplicate_padstacks() {
+        let twice = "(padstack Oval (shape (path F.Cu 1 -0.25 0 0.25 0)) (shape (path B.Cu 1 -0.25 0 0.25 0)))";
+        let again = MINI.replacen(
+            twice,
+            &format!(
+                "{twice}
+    {twice}"
+            ),
+            1,
+        );
+        assert_ne!(again, MINI);
+        let lb = read_dsn(&again, &LoadOptions::default()).unwrap();
+        assert!(lb.warnings.iter().any(|w| w.message.contains("`Oval` is defined twice")), "{:?}", lb.warnings);
+        let other = MINI.replacen(
+            twice,
+            &format!(
+                "{twice}
+    (padstack Oval (shape (circle F.Cu 0.4)))"
+            ),
+            1,
+        );
+        let e = read_dsn(&other, &LoadOptions::default()).unwrap_err();
+        assert!(e.to_string().contains("duplicate padstack `Oval`"), "{e}");
+        let lb = read_dsn(&other, &LoadOptions { lenient: true }).unwrap();
+        assert!(lb.warnings.iter().any(|w| w.message.contains("duplicate padstack `Oval`")));
+        let oval = lb.board.padstack_by_name("Oval").unwrap();
+        assert_eq!(lb.board.padstack(oval).shapes.len(), 2, "the first definition stands");
+    }
 
     #[test]
     fn netlist_short_is_an_error_unless_lenient() {

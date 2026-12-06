@@ -325,7 +325,8 @@ router_args = ["--fanout"]
 [[board]]
 id = "freerouting-issue006-lpc18xx"
 tier = 3
-status = "resolved"
+status = "excluded"
+reason = """Not a Specctra design: the file is an OLE compound document (an OrCAD Capture schematic, which also uses the .dsn extension). No router can load it."""
 kind = "dsn-only"
 title = "Freerouting fixture: Issue006-LPC18XX_43XX_SCH"
 requested = "reference fixtures from the Freerouting repository"
@@ -351,6 +352,8 @@ dsn = "Issue102-Mars-64-revE-rot00.dsn"
 files = ["Issue102-Mars-64-revE-rot00.dsn"]
 licence = "GPL-3.0"
 redistributable = true
+lenient = true
+notes = """KiCad named the two halves of a solder jumper's custom pad alike, so the file defines one padstack twice with different shapes: a strict load refuses it."""
 
 [[board]]
 id = "freerouting-issue1000-imsai"
