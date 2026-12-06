@@ -370,6 +370,11 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
     halves of an open solder jumper overlapped: a short between its two nets, and no way
     in for either → a custom pad drawn as one polygon keeps its shape (several
     primitives are still a hull, with a warning);
+  * a Specctra file whose only vias are below the default fabrication limits (the
+    format carries none) had every routed via reported as below the fab minimum → the
+    limits give way to the vias the design declares;
+  * a padstack defined twice failed the load even leniently → the same shape again is a
+    warning, a different one an error unless lenient (the first stands);
   * the router's own DRC reported a mounting hole's ring of same-numbered pads as shorts
     → pads of one part sharing a pin name are one pin;
   * every `.kicad_pcb` board was named `kicad`, so outputs of different boards overwrote
