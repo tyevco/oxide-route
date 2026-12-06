@@ -243,6 +243,19 @@ fn pad_exits(board: &Board, pad: &router_core::board::Pad) -> Vec<(usize, Coord)
         // The long axis: the longest edge of the core.
         let n = pts.len();
         let long = (0..n).map(|i| pts[(i + 1) % n] - pts[i]).max_by_key(|v| v.norm2()).unwrap_or(Point::ORIGIN);
+        // Within 1 % of an octilinear direction counts as it (polygon pads written by
+        // other tools are a few nanometres off axis).
+        let (ax, ay) = (long.x.abs(), long.y.abs());
+        let tol = ax.max(ay) / 100;
+        let long = if ay <= tol {
+            Point::new(long.x, 0)
+        } else if ax <= tol {
+            Point::new(0, long.y)
+        } else if (ax - ay).abs() <= tol {
+            Point::new(long.x.signum() * ax, long.y.signum() * ax)
+        } else {
+            long
+        };
         let Some(d) = crate::grid::dir_of(long) else { return Vec::new() };
         let (dx, dy) = crate::grid::DIRS[d];
         let unit = (dx as f64).hypot(dy as f64);
