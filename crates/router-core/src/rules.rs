@@ -125,6 +125,14 @@ pub struct ManufacturingLimits {
     pub min_microvia_drill: Coord,
     /// Minimum laser microvia pad diameter (nm).
     pub min_microvia_pad: Coord,
+    /// Minimum distance between the walls of two drilled holes (nm). Zero still forbids
+    /// two holes that overlap.
+    #[serde(default)]
+    pub min_hole_to_hole: Coord,
+    /// Minimum distance from copper to the wall of a hole that is not its own (nm). Front
+    /// ends apply it to unplated holes, which have no pad to keep copper away.
+    #[serde(default)]
+    pub min_hole_clearance: Coord,
     /// Reject acute trace-to-pad exit angles (acid traps).
     pub enforce_obtuse_pad_exit: bool,
 }
@@ -138,6 +146,8 @@ impl Default for ManufacturingLimits {
             min_via_pad: 300_000,
             min_microvia_drill: 75_000,
             min_microvia_pad: 200_000,
+            min_hole_to_hole: 0,
+            min_hole_clearance: 0,
             enforce_obtuse_pad_exit: true,
         }
     }

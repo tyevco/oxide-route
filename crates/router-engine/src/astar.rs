@@ -316,6 +316,21 @@ impl<'a> Env<'a> {
         if !self.edge_ok(p, r) {
             return None;
         }
+        // No hole is drilled into another one, or closer to it than the fab allows. Other
+        // nets' vias are kept away by their copper; the net's own are not.
+        if let Some(hole) = pad.drill {
+            let layers: Vec<LayerId> = pad.shapes.iter().map(|(l, _)| *l).collect();
+            let gap = self.board.rules.limits.min_hole_to_hole;
+            // Copper of this job that is not in the index yet (a pair's own vias while its
+            // breakouts are searched): its round pieces are via pads.
+            let round = |it: &&SoftItem| matches!(it.shape.core, router_core::geom::Core::Point(_));
+            if self.board.hole_conflict(Some(net), p, hole, layers.iter().copied().collect())
+                || self.soft.own_hole_near(net, p, hole, gap, &layers)
+                || crate::soft::holes_meet(self.extra.iter().filter(round), net, p, hole, gap, &layers)
+            {
+                return None;
+            }
+        }
         let mut soft = 0;
         for (l, s) in &pad.shapes {
             let shape = s.translated(p);

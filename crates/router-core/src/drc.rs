@@ -31,6 +31,8 @@ pub enum ViolationKind {
     TrackWidth,
     /// A via drill or pad is below the fabrication minimum.
     ViaSize,
+    /// A via's hole overlaps another drilled hole or is closer to it than allowed.
+    HoleToHole,
 }
 
 /// One rule violation.
@@ -175,7 +177,10 @@ fn check_occurrence(board: &Board, item: ItemRef, layer: LayerId, reach: Coord) 
         // what they are for, with or without a net.
         if let (ItemRef::Pad(a), ItemRef::Pad(b)) = (item, other) {
             let (pa, pb) = (board.pad(a), board.pad(b));
-            if pa.component == pb.component && pa.pin == pb.pin {
+            // (A Specctra export has to keep pin names unique and writes the repeats of
+            // pin `1` as `1@1`, `1@2`.)
+            let pin = |name: &'_ str| name.split_once('@').map_or(name, |(base, _)| base).to_owned();
+            if pa.component == pb.component && pin(&pa.pin) == pin(&pb.pin) {
                 continue;
             }
         }
@@ -312,6 +317,39 @@ fn check_items(board: &Board) -> Vec<Violation> {
             });
         }
     }
+    // Holes: a via against every other via and every drilled pad.
+    for (id, v) in board.vias() {
+        let Some(hole) = v.drill else { continue };
+        for (other, at) in board.holes_near(v.position, hole, v.layers) {
+            let theirs = match other {
+                // Each pair of vias once.
+                ItemRef::Via(o) if o <= id => continue,
+                ItemRef::Via(o) => board.via(o).drill,
+                ItemRef::Pad(o) => board.pad(o).drill,
+                _ => None,
+            };
+            let actual = (at - v.position).length() - (hole + theirs.unwrap_or(0)) as f64 / 2.0;
+            let required = limits.min_hole_to_hole;
+            out.push(Violation {
+                kind: ViolationKind::HoleToHole,
+                layer: None,
+                a: ItemRef::Via(id),
+                b: Some(other),
+                location: v.position,
+                required,
+                actual,
+                message: format!(
+                    "hole of {} is {:.4} mm from the hole of {} (min {:.4} mm) near ({:.3}, {:.3}) mm",
+                    describe(board, ItemRef::Via(id)),
+                    to_mm(actual.round() as Coord),
+                    describe(board, other),
+                    to_mm(required),
+                    to_mm(v.position.x),
+                    to_mm(v.position.y)
+                ),
+            });
+        }
+    }
     out
 }
 
@@ -329,6 +367,67 @@ mod tests {
         rules.edge_clearance = 200 * UM;
         let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
         Board::new("drc", Stackup::kicad_signal(2), rules, outline)
+    }
+
+    /// Two holes must not overlap, whatever their nets, nor come closer than the limit.
+    /// Vias in different dielectrics (stacked microvias) do not meet.
+    #[test]
+    fn holes_keep_their_distance() {
+        let mut b = Board::new("holes", Stackup::kicad_signal(4), board().rules.clone(), board().outline().clone());
+        let all = b.stackup().all();
+        let through = b.add_padstack(Padstack::through("via", all, Shape::circle(Point::ORIGIN, 300 * UM), 300 * UM));
+        let a = b.add_net("A", None).unwrap();
+        let at = |x: i64| Point::new(10 * MM + x, 10 * MM);
+        b.add_via(a, at(0), through, None, FixedState::Unfixed).unwrap();
+        assert!(check(&b).is_clean());
+        assert!(b.hole_conflict(Some(a), at(-250 * UM), 300 * UM, all));
+        assert!(!b.hole_conflict(Some(a), at(0), 300 * UM, all), "the same hole of the same net");
+        assert!(b.hole_conflict(None, at(0), 300 * UM, all));
+        // Same net, 0.25 mm apart: 0.3 mm holes overlap.
+        b.add_via(a, at(250 * UM), through, None, FixedState::Unfixed).unwrap();
+        assert_eq!(check(&b).count(ViolationKind::HoleToHole), 1);
+        // 0.4 mm apart the walls are 0.1 mm apart: fine without a limit, not with 0.25 mm.
+        let mut c = Board::new("holes", Stackup::kicad_signal(4), board().rules.clone(), board().outline().clone());
+        let through = c.add_padstack(Padstack::through("via", all, Shape::circle(Point::ORIGIN, 300 * UM), 300 * UM));
+        let a = c.add_net("A", None).unwrap();
+        c.add_via(a, at(0), through, None, FixedState::Unfixed).unwrap();
+        c.add_via(a, at(400 * UM), through, None, FixedState::Unfixed).unwrap();
+        assert!(check(&c).is_clean());
+        c.rules.limits.min_hole_to_hole = 250 * UM;
+        assert_eq!(check(&c).count(ViolationKind::HoleToHole), 1);
+        // Stacked: L1-L2 over L2-L3 at one point share a pad on L2 and no dielectric.
+        c.rules.limits.min_hole_to_hole = 0;
+        let (l1, l2, l3) = (LayerId(0), LayerId(1), LayerId(2));
+        c.add_via(a, at(5 * MM), through, Some((l1, l2)), FixedState::Unfixed).unwrap();
+        c.add_via(a, at(5 * MM), through, Some((l2, l3)), FixedState::Unfixed).unwrap();
+        assert!(check(&c).is_clean(), "{:#?}", check(&c).violations);
+        c.add_via(a, at(5 * MM), through, Some((l1, l3)), FixedState::Unfixed).unwrap();
+        assert_eq!(check(&c).count(ViolationKind::HoleToHole), 2, "a longer via through both");
+    }
+
+    /// A mounting hole drawn as a big pad with a ring of small ones under one number is
+    /// one pin: its pads overlap by design, net or no net. Two different pins that overlap
+    /// are still a short.
+    #[test]
+    fn pads_of_one_pin_may_overlap() {
+        let hole = |names: [&str; 2]| {
+            let mut b = board();
+            let big = b.add_padstack(Padstack::smd("big", LayerId(0), Shape::circle(Point::ORIGIN, 2 * MM)));
+            let small = b.add_padstack(Padstack::smd("small", LayerId(0), Shape::circle(Point::ORIGIN, 300 * UM)));
+            let pin = |name: &str, padstack, x| FootprintPin {
+                name: name.into(),
+                padstack,
+                offset: Point::new(x, 0),
+                rotation_mdeg: 0,
+            };
+            let pins = vec![pin(names[0], big, 0), pin(names[1], small, 1800 * UM)];
+            let fp = b.add_footprint(Footprint { name: "hole".into(), pins, courtyard: None });
+            b.place_component("H1", fp, Placement::front(Point::new(10 * MM, 10 * MM), 0)).unwrap();
+            check(&b)
+        };
+        assert!(hole(["1", "1"]).is_clean());
+        assert!(hole(["1", "1@1"]).is_clean(), "a Specctra export's name for the second pad of pin 1");
+        assert_eq!(hole(["1", "2"]).count(ViolationKind::Short), 1);
     }
 
     #[test]

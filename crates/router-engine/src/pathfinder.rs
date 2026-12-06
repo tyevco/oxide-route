@@ -243,11 +243,12 @@ pub(crate) fn tune(opts: &RouteOptions) -> Tune {
 /// Adds a path to the soft index.
 pub(crate) fn register(board: &Board, soft: &mut SoftIndex, conn: usize, net: NetId, path: &Path) {
     for s in &path.segs {
-        soft.insert(SoftItem { net, conn, layer: s.layer, shape: Shape::track(s.a, s.b, s.width) });
+        soft.insert(SoftItem { net, conn, hole: None, layer: s.layer, shape: Shape::track(s.a, s.b, s.width) });
     }
     for v in &path.vias {
-        for (l, sh) in &board.padstack(v.padstack).shapes {
-            soft.insert(SoftItem { net, conn, layer: *l, shape: sh.translated(v.at) });
+        let ps = board.padstack(v.padstack);
+        for (l, sh) in &ps.shapes {
+            soft.insert(SoftItem { net, conn, hole: ps.drill, layer: *l, shape: sh.translated(v.at) });
         }
     }
 }
@@ -635,7 +636,20 @@ fn commit(board: &mut Board, routes: &[Option<JobRoute>]) -> (usize, usize) {
                 }
             }
             for v in &p.vias {
-                vias += usize::from(board.add_via(net, v.at, v.padstack, None, FixedState::Unfixed).is_ok());
+                // Two routes of a net through one via share it: one hole, not two.
+                let top = board.padstack(v.padstack).shapes.first().map(|(l, _)| *l);
+                let twin = top.is_some_and(|l| {
+                    board.query_rect(l, Rect::new(v.at, v.at)).any(|it| match it {
+                        router_core::ItemRef::Via(o) => {
+                            let o = board.via(o);
+                            o.net == net && o.position == v.at && o.padstack == v.padstack
+                        }
+                        _ => false,
+                    })
+                });
+                if !twin {
+                    vias += usize::from(board.add_via(net, v.at, v.padstack, None, FixedState::Unfixed).is_ok());
+                }
             }
         }
     }

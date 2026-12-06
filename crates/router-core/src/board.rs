@@ -1255,6 +1255,50 @@ impl Board {
         self.index.query(layer, rect)
     }
 
+    /// `true` if a hole of diameter `hole` drilled at `p` through `layers` would overlap
+    /// another drilled hole (a via's or a pad's) or come within the hole-to-hole limit of
+    /// its wall. Holes that share no dielectric (stacked or staggered microvias) do not
+    /// meet. A via of `net` exactly at `p` is the same hole, which the caller reuses.
+    pub fn hole_conflict(&self, net: Option<NetId>, p: Point, hole: Coord, layers: LayerSet) -> bool {
+        self.holes_near(p, hole, layers).any(|(it, at)| match it {
+            ItemRef::Via(v) => !(at == p && net == Some(self.vias[v].net)),
+            _ => true,
+        })
+    }
+
+    /// The drilled holes (vias and pads, with their centres) a hole of diameter `hole` at
+    /// `p` through `layers` is too close to: see [`Board::hole_conflict`].
+    pub fn holes_near(&self, p: Point, hole: Coord, layers: LayerSet) -> impl Iterator<Item = (ItemRef, Point)> + '_ {
+        let gap = self.rules.limits.min_hole_to_hole;
+        let reach = hole / 2 + gap;
+        let rect = Rect::from_center(p, reach, reach);
+        let span = layers.first().zip(layers.last());
+        let mut seen: Vec<ItemRef> = Vec::new();
+        let mut out = Vec::new();
+        for l in layers.iter() {
+            for it in self.index.query(l, rect) {
+                let (at, other, theirs) = match it {
+                    ItemRef::Via(v) => (self.vias[v].position, self.vias[v].drill, self.vias[v].layers),
+                    ItemRef::Pad(q) => (self.pads[q].position, self.pads[q].drill, self.pads[q].layers),
+                    _ => continue,
+                };
+                let (Some(other), Some((lo, hi)), Some((olo, ohi))) = (other, span, theirs.first().zip(theirs.last()))
+                else {
+                    continue;
+                };
+                if lo.max(olo) >= hi.min(ohi) || seen.contains(&it) {
+                    continue;
+                }
+                seen.push(it);
+                let need = ((hole + other) / 2 + gap) as i128;
+                if (at - p).norm2() < need * need {
+                    out.push((it, at));
+                }
+            }
+        }
+        out.into_iter()
+    }
+
     /// `true` if `p` is inside the courtyard of a component with neck-down enabled.
     pub fn in_neckdown_region(&self, p: Point) -> bool {
         self.components.values().any(|c| c.neckdown && c.courtyard.as_ref().is_some_and(|cy| cy.contains(p)))

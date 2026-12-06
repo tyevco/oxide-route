@@ -241,9 +241,16 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
    conditions (`A.inDiffPair`, `A.NetName ==`, `A.NetClass ==`, joined by `||`) with
    `diff_pair_gap`, `diff_pair_uncoupled`, `skew … within_diff_pairs` and `length` are
    applied; every other rule is named in a warning and left alone (clearance and width
-   rules between classes, layer conditions, group skew). Hole-to-hole and hole-to-copper
-   clearances and courtyard overlaps are not read or checked. Diff-pair *width* (separate
-   from track width in KiCad) is not used.
+   rules between classes, layer conditions, group skew). Hole-to-hole is read and kept
+   (see "Closed"); hole-to-copper is applied to unplated holes only (a plated hole's
+   copper clearance is taken to cover it, which fails for annular rings narrower than
+   the difference). Solder-mask rules are not modelled: on designs with wide mask
+   expansion, or mask polygons over solder jumpers, KiCad reports `solder_mask_bridge`
+   for tracks that pass a pad at the copper clearance. Thermal-relief spoke counts
+   (`starved_thermal`) are not checked either: the pour model has no thermals.
+   Courtyard overlaps are not read or checked. Diff-pair *width* (separate from track
+   width in KiCad) is not used. A Specctra file does not carry text on copper layers at
+   all, so tracks routed from a `.dsn` can cross it; route from the `.kicad_pcb`.
 8. **Return paths on imported boards.** KiCad has no stitching-via requirement per net
    class, so none are added, and stitching fences or via shields are not generated.
 9. **Writer scope.** The KiCad writer replaces all routing (imported arcs come back as
@@ -281,6 +288,17 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
   path; the board stopped at 188 of 232 connections and each negotiation pass took longer
   than the last, hunting for ways that did not exist → a long pad that no lattice node
   reaches directly is left through its exits (231 of 231, 2 s).
+* Holes: two routes of one net each dropped their own via a lattice step apart, drills
+  overlapping (KiCad: `hole_to_hole`, 16 to 22 on one board), or both through the same
+  point, committed as two vias → `ManufacturingLimits::min_hole_to_hole` (KiCad's board
+  setup; zero still forbids overlap), `Board::hole_conflict`, a `HoleToHole` DRC check,
+  the search refuses a via whose hole would meet another one of its net (board or
+  tentative), and routes through one point share the via. Unplated holes keep copper
+  away by KiCad's hole clearance (`min_hole_clearance`) where it exceeds the class
+  clearance. *Open:* the KVM cases have not been re-benched since the rule learned about
+  a pair's own vias; the one full run before that had 1 to 6 hole violations per KVM
+  case, all inside pairs, and `bridge-hop+planes` at 160 of 169. `bench/baseline.json`
+  still holds the numbers from before the rule.
 * Found by the external KiCad harness (`benchmarks/`), all in the readers:
   * a KiCad string containing `\"` ended at the escaped quote, and the reader silently
     dropped every footprint up to the next place the quotes lined up again (18 of 28
@@ -295,6 +313,13 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
     halves of an open solder jumper overlapped: a short between its two nets, and no way
     in for either → a custom pad drawn as one polygon keeps its shape (several
     primitives are still a hull, with a warning);
+  * KiCad writes a rounded-rectangle pad to Specctra as a polygon a fraction of a
+    micrometre fat and a nanometre off axis: pads drawn at exactly the clearance read as
+    violating it, and their rows had no exits → the pad is rebuilt at the size its
+    padstack name gives, and the exit logic takes 1 % off axis as on it;
+  * KiCad writes a rule area that only keeps pours out as a plain Specctra keepout; over
+    a memory's pin rows it made every pin unreachable → a keepout that covers connected
+    pads is not applied to routing (warning);
   * a Specctra file whose only vias are below the default fabrication limits (the
     format carries none) had every routed via reported as below the fab minimum → the
     limits give way to the vias the design declares;

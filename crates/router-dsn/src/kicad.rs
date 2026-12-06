@@ -243,7 +243,8 @@ pub fn read_kicad_with_rules(
     let mut padstacks: HashMap<String, router_core::ids::PadstackId> = HashMap::new();
     let mut refdes_seen: HashMap<String, usize> = HashMap::new();
     let default_clearance = board.rules.class(board.rules.default_class()).rule(LayerId(0)).clearance;
-    let hole_clearance = board.rules.limits.min_clearance.max(default_clearance);
+    let limits = board.rules.limits;
+    let hole_clearance = limits.min_clearance.max(default_clearance).max(limits.min_hole_clearance);
     for fp in root.children("footprint") {
         let Some((fx, fy, frot)) = r.at(fp) else {
             r.warn(Some(fp), "footprint without position skipped");
@@ -639,6 +640,12 @@ fn rules_from_project(
         }
         if let Some(v) = nm(r.get("min_through_hole_diameter")).filter(|&v| v > 0) {
             lim.min_via_drill = v;
+        }
+        if let Some(v) = nm(r.get("min_hole_to_hole")).filter(|&v| v > 0) {
+            lim.min_hole_to_hole = v;
+        }
+        if let Some(v) = nm(r.get("min_hole_clearance")).filter(|&v| v > 0) {
+            lim.min_hole_clearance = v;
         }
         if let Some(v) = nm(r.get("min_via_diameter")).filter(|&v| v > 0) {
             lim.min_via_pad = v;

@@ -170,6 +170,11 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   through its exits (`Access::exits`, `Env::exit_landings`): straight along the pad's long
   axis to just past its end, then onto the lattice. Exits are a fallback only, so pads the
   lattice reaches keep their routes.
+- No via is drilled into another hole or within `limits.min_hole_to_hole` of its wall
+  (`Board::hole_conflict`; DRC `HoleToHole`). Other nets' vias are kept apart by their
+  copper; the net's own are refused by the search (`SoftIndex::own_hole_near`), and
+  routes of one net through the same point share one via. Holes that share no dielectric
+  (stacked or staggered microvias) do not meet.
 - Search guides (`router_engine::guide`) use only fixed copper and the outline (cached per
   run) plus per-pass history; single-ended searches use them only after failing from both
   ends (they overestimate, so they cost path quality).
