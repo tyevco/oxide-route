@@ -99,11 +99,12 @@ tier = 1
 status = "unresolved"
 title = "Gameslab (Zynq XC7Z035 + DDR3 handheld) by Craig J. Bishop"
 requested = "Craig J. Bishop's Gameslab (Zynq XC7Z035 + DDR3)"
-reason = """No public KiCad PCB sources found. The author's GitHub account has the gateware, \
-firmware and software (gameslab-hw is a Vivado project, gameslab-smc, gameslab-sw, \
-gameslab-u-boot, gslinux, slabboy), and the project write-up \
-(craigjb.com/2019/11/26/gameslab-overview/) shows schematic images only. Supply the \
-repository URL if the board files are published somewhere else."""
+reason = """No public KiCad PCB sources found. The request's link \
+(craigjb.com/2019/08/15/zynq-ddr3-pcb/) is the author's write-up of the DDR3 layout, a blog \
+post with screenshots; neither it nor the project overview \
+(craigjb.com/2019/11/26/gameslab-overview/) links board files. The author's GitHub account \
+has the gateware, firmware and software only (gameslab-hw is a Vivado project, \
+gameslab-ip-repo, gameslab-smc, gameslab-sw, gameslab-u-boot, gslinux, slabboy)."""
 candidates = ["https://github.com/craigjb/gameslab-hw (FPGA design, no .kicad_pcb)"]
 
 # ------------------------------------------------------------------------------------------
@@ -113,9 +114,9 @@ candidates = ["https://github.com/craigjb/gameslab-hw (FPGA design, no .kicad_pc
 [[board]]
 id = "olimex-ice40hx1k-evb"
 tier = 2
-status = "stand-in"
+status = "resolved"
 title = "OLIMEX iCE40HX1K-EVB rev. B (iCE40HX1K VQ100 QFP, 256Kx16 SRAM bus, 34-pin bus header)"
-requested = "an FPGA QFP fanout/bus board"
+requested = "Olimex iCE40HX1K-EVB (medium-density QFP/VQFP fanout and bus routing)"
 source = "https://github.com/OLIMEX/iCE40HX1K-EVB"
 commit = "91f3b5aff50258ddb40c021a21d4fd871633fc80"
 pcb = "iCE40HX1K-EVB_Rev_B.kicad_pcb"
@@ -123,16 +124,35 @@ files = ["iCE40HX1K-EVB_Rev_B.kicad_pcb", "iCE40HX1K-EVB_Rev_B.pro", "LICENSE"]
 licence = "Apache-2.0"
 redistributable = true
 layers = 4
-notes = """The request did not name a design. This one is a QFP FPGA whose pins fan out to \
-a parallel SRAM and a bus connector (four copper layers; the inner two are named GND and \
-PWR). KiCad 4 file format with a legacy .pro project."""
+notes = """A QFP FPGA whose pins fan out to a parallel SRAM and a bus connector (four copper \
+layers; the inner two are named GND and PWR). KiCad 4 file format with a legacy .pro \
+project."""
+
+[[board]]
+id = "mixed-signal-stm32"
+tier = 2
+status = "resolved"
+title = "Mixed-Signal STM32 Dev Board (Nemesis: STM32, USB-C, SPI ADC and DAC, analog supply)"
+requested = "JacobParent7/Mixed-Signal-STM32-Dev-Board (4-layer, USB pairs, SPI, analog/digital grounds)"
+source = "https://github.com/JacobParent7/Mixed-Signal-STM32-Dev-Board"
+commit = "11229e047ffc60937f12267d1a32b7ef93e1a837"
+pcb = "Nemesis-MixSigPCB.kicad_pcb"
+files = ["Nemesis-MixSigPCB.kicad_pcb", "Nemesis-MixSigPCB.kicad_pro"]
+licence = "none stated"
+licence_ok = false
+redistributable = false
+layers = 4
+notes = """The board the request names. The repository has no licence file and the README \
+states none, so permission to download it for testing could not be confirmed; it is \
+fetched only with `fetch_corpus.py --allow-unlicensed`, and is not in the lock file until \
+someone does. `stm32l475-protoboard` below stands in for it meanwhile."""
 
 [[board]]
 id = "stm32l475-protoboard"
 tier = 2
 status = "stand-in"
 title = "STM32L475 protoboard (LQFP STM32L475, USB, microSD, SPI Ethernet header, ADC filters)"
-requested = "a 4-layer STM32 board with impedance-controlled USB pairs and an analog/digital split"
+requested = "stand-in for mixed-signal-stm32 (4-layer STM32, USB pair, analog front end)"
 source = "https://github.com/llatva/STM32L475-protoboard"
 commit = "31a6cca3b885d1d4e4240d1310cd68b53b7eb256"
 pcb = "STM32L475-protoboard.kicad_pcb"
@@ -140,10 +160,17 @@ files = ["STM32L475-protoboard.kicad_pcb", "STM32L475-protoboard.kicad_pro", "LI
 licence = "CC-BY-NC-4.0"
 redistributable = false
 layers = 4
-notes = """The request did not name a design. This is a four-layer STM32 board with a USB \
-pair and an analog front end; whether its USB pair is impedance-controlled and its grounds \
-are split as in the board the request had in mind was not verified. Non-commercial licence: \
-fine for local testing, not for redistribution in a commercial product."""
+notes = """Chosen before the requested board was known, and kept because that one has no \
+licence: a four-layer STM32 board with a USB pair and an analog front end, under a licence \
+that allows testing. Non-commercial: fine for local testing, not for redistribution in a \
+commercial product."""
+
+# Also named by the request, as places to look rather than boards: the KiCad forum's list of
+# 57 fabricated open-source KiCad projects (CM4/CM5 carriers, SmartKnob, motor controllers;
+# 2 to 8 layers), a source of further Tier 2 boards; and two other routers' test set-ups,
+# https://github.com/parisxmas/fastroute (a Rust port of Freerouting with .dsn/.ses
+# fixtures) and https://github.com/drandyhaas/KiCadRoutingTools (headless routing and
+# DRC / connectivity / length checks on .kicad_pcb files). None is in the corpus yet.
 
 # ------------------------------------------------------------------------------------------
 # Tier 3: standard autorouter suites
