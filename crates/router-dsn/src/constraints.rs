@@ -231,6 +231,12 @@ pub struct NetClassSection {
     pub max_uncoupled_length_nm: Option<Coord>,
     /// Longest via stub allowed (nm).
     pub max_via_stub_nm: Option<Coord>,
+    /// Longest total run beside any one other net within `parallel_gap_nm` (nm): crosstalk,
+    /// warned by DRC.
+    pub max_parallel_length_nm: Option<Coord>,
+    /// Edge-to-edge gap under which runs count for `max_parallel_length_nm` (nm; default:
+    /// the class clearance's double).
+    pub parallel_gap_nm: Option<Coord>,
     /// Allowed intra-pair skew (ps).
     pub intra_pair_skew_tolerance_ps: Option<f64>,
     /// GND stitching via required within this radius of a layer change (nm).
@@ -477,6 +483,8 @@ impl Constraints {
             positive(&format!("net_classes.{name}.diff_pair_gap_nm"), c.diff_pair_gap_nm)?;
             positive(&format!("net_classes.{name}.max_uncoupled_length_nm"), c.max_uncoupled_length_nm)?;
             positive(&format!("net_classes.{name}.max_via_stub_nm"), c.max_via_stub_nm)?;
+            positive(&format!("net_classes.{name}.max_parallel_length_nm"), c.max_parallel_length_nm)?;
+            positive(&format!("net_classes.{name}.parallel_gap_nm"), c.parallel_gap_nm)?;
             positive(
                 &format!("net_classes.{name}.require_stitching_via_radius_nm"),
                 c.require_stitching_via_radius_nm,
@@ -724,6 +732,11 @@ impl Constraints {
                 class.max_vias = spec.max_vias.or(class.max_vias);
                 class.max_uncoupled_length = spec.max_uncoupled_length_nm.or(class.max_uncoupled_length);
                 class.max_via_stub = spec.max_via_stub_nm.or(class.max_via_stub);
+                class.max_parallel_length = spec.max_parallel_length_nm.or(class.max_parallel_length);
+                class.parallel_gap = spec.parallel_gap_nm.or(class.parallel_gap);
+                if class.max_parallel_length.is_some() && class.parallel_gap.is_none() {
+                    class.parallel_gap = Some(2 * class.max_clearance());
+                }
                 class.intra_pair_skew_tolerance_ps =
                     spec.intra_pair_skew_tolerance_ps.or(class.intra_pair_skew_tolerance_ps);
                 class.require_stitching_via_radius =
