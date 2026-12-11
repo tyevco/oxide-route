@@ -224,19 +224,24 @@ reference the same plane.** — **Done.**
 - Sources: Ott pp 654–655; Bogatin SI/PI p 321.
 - Would fit: a report of such vias.
 
-**No fast trace over splits, slots or voids in its reference plane.** — **Partial.**
+**No fast trace over splits, slots or voids in its reference plane.** — **Done.**
 - Sources: Ott pp 650–652; TI pp 6–8; SC 10 pp 37–41; SC 26 pp 30, 44.
-- Have: plane layers.
-- Missing: a per-point cost for missing reference copper. The books disagree: Ritchey v2
-  p 147 doubts the EMI claim.
+- Implementation: `router_core::reference::ReferenceMap` rasterises, per routable layer,
+  where the nearest return plane has no copper. The router prices moves over it for pairs,
+  match-group members and impedance classes (`REF_GAP_COST`). The route report lists those
+  nets' length over gaps (`reference_gaps`).
+- Missing: antipads (merged clearance holes around vias) are not counted as voids. The books
+  disagree: Ritchey v2 p 147 doubts the EMI claim.
 
 **Stay away from the edge of the reference plane: 3h (Bogatin, for impedance), 90 mil (TI)
-or 10H (Russ).** — **Open.**
+or 10H (Russ).** — **Partial.**
 - Sources: Bogatin SI/PI p 337; TI p 9; Russ pp 162–166.
-- Would fit: a per-class margin to the reference area.
+- Have: the gap map is widened by three dielectric heights to the reference (Bogatin).
+- Missing: a per-class margin for the larger EMC figures.
 
-**Stay ≥ 1.5W from voids in the reference plane.** — **Open.**
+**Stay ≥ 1.5W from voids in the reference plane.** — **Partial.**
 - Source: TI p 9.
+- Have: the 3h margin around every void, which is about 1.5W for a 50 Ω trace.
 
 **20H plane pull-back.** — **Out.**
 - Sources: Montrose pp 227–229; Ritchey v2 pp 147–148.

@@ -1176,7 +1176,25 @@ fn finish(
         }
     }
     // Breakout and ribbon vias of one leg are one connection: nothing negotiates them
-    // apart, so a candidate whose own holes clash is rejected here.
+    // apart. A breakout via with a pair via right beside it (a drop, then a hop) becomes
+    // one via; a candidate whose own holes still clash is rejected here.
+    for k in 0..2 {
+        let (net, other) = if k == 0 { (pn, &n_path) } else { (nn, &p_path) };
+        let mine = if k == 0 { &p_path } else { &n_path };
+        if !mine.hole_clash(board) {
+            continue;
+        }
+        let mut e = env.with_extra(Vec::new());
+        e.avoid = bo.copper(other);
+        e.avoid_gaps = bo.pair_clear.clone();
+        if let Some(merged) = mine.clone().merge_clashing_vias(&e, net) {
+            if k == 0 {
+                p_path = merged;
+            } else {
+                n_path = merged;
+            }
+        }
+    }
     if p_path.hole_clash(board) || n_path.hole_clash(board) {
         return Err("vias of one leg too close (hole to hole)".to_owned());
     }

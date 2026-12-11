@@ -415,3 +415,55 @@ fn a_class_stub_limit_hops_on_a_layer_that_uses_the_whole_barrel() {
     assert_eq!(rep.connections[0].vias, 2, "{rep:#?}");
     assert!(b.tracks().all(|(_, t)| t.layer == LayerId(0) || t.layer == LayerId(3)));
 }
+
+/// F.Cu over a GND plane (In1, drawn as a zone) with a 1 mm slot from the bottom edge up to
+/// y = 8 mm at x = 10 mm; one net from (3, 3) to (17, 3) across it.
+fn slotted_plane(impedance: Option<f64>) -> (Board, router_engine::RouteReport) {
+    use router_core::board::Zone;
+    use router_core::layer::Layer;
+    let st = Stackup::new(vec![
+        Layer::signal("F.Cu").with_thickness_below(100 * UM),
+        Layer::plane("In1.Cu", None),
+        Layer::signal("B.Cu"),
+    ]);
+    let rules = Rules::new(NetClass::new("default", LayerRule::new(150 * UM, 150 * UM)));
+    let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, mm(20.0, 20.0)));
+    let mut b = Board::new("slot", st, rules, outline.clone());
+    let d = b.rules.default_class();
+    b.rules.class_mut(d).impedance = impedance;
+    let gnd = b.add_net("GND", None).unwrap();
+    b.add_zone(Zone {
+        name: None,
+        net: gnd,
+        layer: LayerId(1),
+        outline,
+        priority: 0,
+        holes: vec![Polygon::from_rect(&Rect::new(mm(9.5, 0.0), mm(10.5, 8.0)))],
+    })
+    .unwrap();
+    let a = b.add_net("A", None).unwrap();
+    tp(&mut b, "T1", mm(3.0, 3.0), 300 * UM, a);
+    tp(&mut b, "T2", mm(17.0, 3.0), 300 * UM, a);
+    let rep = route_board(&mut b, &RouteOptions::default());
+    assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
+    assert_clean_and_connected(&b);
+    (b, rep)
+}
+
+#[test]
+fn impedance_controlled_nets_go_around_a_slot_in_their_reference_plane() {
+    let crosses = |b: &Board| {
+        b.tracks().any(|(_, t)| {
+            let (lo, hi) = (t.seg.a.x.min(t.seg.b.x), t.seg.a.x.max(t.seg.b.x));
+            lo < 10 * MM && hi > 10 * MM && t.seg.a.y.min(t.seg.b.y) < 8 * MM
+        })
+    };
+    // A plain net takes the straight line over the slot.
+    let (b, rep) = slotted_plane(None);
+    assert!(crosses(&b));
+    assert!(rep.reference_gaps.is_empty(), "only return-sensitive nets are reported");
+    // An impedance-controlled one goes around its end.
+    let (b, rep) = slotted_plane(Some(50.0));
+    assert!(!crosses(&b), "{:?}", b.tracks().map(|(_, t)| t.seg).collect::<Vec<_>>());
+    assert!(rep.reference_gaps.is_empty(), "{:?}", rep.reference_gaps);
+}

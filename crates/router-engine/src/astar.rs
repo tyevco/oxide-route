@@ -108,21 +108,86 @@ impl Path {
     /// (`Board::hole_conflicts`). One connection is not negotiated against itself, so its
     /// own vias are checked here.
     pub fn hole_clash(&self, board: &Board) -> bool {
+        self.clashing_vias(board).is_some()
+    }
+
+    /// The first two vias (indices, in path order) that clash as [`Path::hole_clash`] says.
+    fn clashing_vias(&self, board: &Board) -> Option<(usize, usize)> {
         let gap = board.rules.limits.min_hole_to_hole;
         let info = |v: &ViaAt| {
             let ps = board.padstack(v.padstack);
             (v.at, ps.drill.unwrap_or(0), ps.layers())
         };
-        let vias: Vec<_> = self.vias.iter().map(info).filter(|v| v.1 > 0).collect();
-        vias.iter().enumerate().any(|(i, &(p, dp, lp))| {
-            vias[i + 1..].iter().any(|&(q, dq, lq)| {
+        let vias: Vec<_> = self.vias.iter().map(info).collect();
+        for (i, &(p, dp, lp)) in vias.iter().enumerate() {
+            for (j, &(q, dq, lq)) in vias.iter().enumerate().skip(i + 1) {
                 let (a0, a1, b0, b1) = (lp.first(), lp.last(), lq.first(), lq.last());
                 let overlap =
                     matches!((a0, a1, b0, b1), (Some(a0), Some(a1), Some(b0), Some(b1)) if a0.max(b0) < a1.min(b1));
                 let need = (dp / 2 + dq / 2 + gap) as i128;
-                p != q && overlap && (q - p).norm2() < need * need
-            })
-        })
+                if dp > 0 && dq > 0 && p != q && overlap && (q - p).norm2() < need * need {
+                    return Some((i, j));
+                }
+            }
+        }
+        None
+    }
+
+    /// Merges vias of the path that clash hole-to-hole where one via can do both jobs: two
+    /// vias of one padstack linked by the path's own copper on one layer (a breakout that
+    /// drops to a layer, then a ribbon that hops straight on). The second via goes and the
+    /// link moves to the layer the second via led to. `None` if a clash remains that cannot
+    /// be merged so (other padstacks, no single link, the moved link would not clear).
+    pub fn merge_clashing_vias(mut self, env: &Env<'_>, net: NetId) -> Option<Path> {
+        let board = env.board;
+        while let Some((i, j)) = self.clashing_vias(board) {
+            let (a, b) = (self.vias[i], self.vias[j]);
+            if a.padstack != b.padstack {
+                return None;
+            }
+            let span = board.padstack(a.padstack).layers();
+            let layers_at = |segs: &[Seg], p: Point| -> LayerSet {
+                segs.iter().filter(|s| s.a == p || s.b == p).map(|s| s.layer).collect()
+            };
+            let (la, lb) = (layers_at(&self.segs, a.at), layers_at(&self.segs, b.at));
+            // The link: the path's segments on one layer joining the two vias.
+            let link = la.iter().filter(|m| lb.contains(*m)).find_map(|m| {
+                let mut reached = vec![a.at];
+                let mut used: Vec<usize> = Vec::new();
+                let mut grew = true;
+                while grew && !reached.contains(&b.at) {
+                    grew = false;
+                    for (k, s) in self.segs.iter().enumerate() {
+                        if s.layer != m || used.contains(&k) {
+                            continue;
+                        }
+                        let (ra, rb) = (reached.contains(&s.a), reached.contains(&s.b));
+                        if ra != rb {
+                            reached.push(if ra { s.b } else { s.a });
+                            used.push(k);
+                            grew = true;
+                        }
+                    }
+                }
+                reached.contains(&b.at).then_some((m, used))
+            });
+            let (m, used) = link?;
+            // The layer the second via leads on to.
+            let mut after = lb.iter().filter(|&l| l != m);
+            let (Some(t), None) = (after.next(), after.next()) else {
+                return None;
+            };
+            if !span.contains(t) {
+                return None;
+            }
+            for &k in &used {
+                let s = self.segs[k];
+                let (w, _) = env.seg_eval(net, t, s.a, s.b, 0)?;
+                self.segs[k] = Seg { layer: t, width: w, ..s };
+            }
+            self.vias.remove(j);
+        }
+        Some(self)
     }
 }
 
@@ -201,6 +266,9 @@ pub(crate) struct Env<'a> {
     /// Connections at least this long (straight line) use a guide heuristic when `masks`
     /// is set (0: every connection, e.g. a retry after an exhausted search).
     pub guide_span: Coord,
+    /// Gaps in the reference planes, for connections that need a continuous return path
+    /// (pairs, match groups, impedance-controlled classes): moves over a gap cost more.
+    pub refmap: Option<&'a router_core::reference::ReferenceMap>,
 }
 
 impl<'a> Env<'a> {
@@ -256,6 +324,7 @@ impl<'a> Env<'a> {
             via_limit_off: false,
             ribbon_boost: 1,
             guide_span: GUIDE_MIN_SPAN,
+            refmap: None,
         }
     }
 
@@ -289,6 +358,7 @@ impl<'a> Env<'a> {
             via_limit_off: self.via_limit_off,
             ribbon_boost: self.ribbon_boost,
             guide_span: self.guide_span,
+            refmap: self.refmap,
         }
     }
 
@@ -418,8 +488,12 @@ impl<'a> Env<'a> {
             (_, Some(1 | 3 | 5 | 7)) => 1.15,
             _ => 1.5,
         };
+        // Over a gap in the reference plane the return current detours: priced per length.
+        let gap = self.refmap.map_or(0.0, |m| m.gap_length(self.layers[li], a, b));
+        let reference = if len > 0.0 { 1.0 + REF_GAP_COST * gap / len } else { 1.0 };
         len * self.delay[li]
             * bias
+            * reference
             * (1.0 + self.cong.hist(li, node.0, node.1))
             * (1.0 + self.cong.pf * self.tune.pf_scale * overlaps as f64)
     }
@@ -529,6 +603,9 @@ pub(crate) fn chamfer(env: &Env<'_>, net: NetId, path: Path) -> Path {
 /// A guide overestimates near blocked cells, so it can trade path quality for speed; it is
 /// switched on (`Env::guide_span = 0`) for jobs whose searches failed from both ends.
 pub(crate) const GUIDE_MIN_SPAN: Coord = Coord::MAX;
+/// Extra cost per unit length of a move over a gap in its reference plane (a crossing
+/// costs as much as this many times its length elsewhere, plus one).
+pub(crate) const REF_GAP_COST: f64 = 10.0;
 
 /// Routes `net` from any of `src` to any of `dst`.
 pub(crate) fn route(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Access]) -> Option<Path> {
@@ -962,5 +1039,47 @@ mod hole_tests {
         let m01 = b.add_padstack(Padstack::through("M01", l01, Shape::circle(Point::ORIGIN, 150_000), 100_000));
         let m12 = b.add_padstack(Padstack::through("M12", l12, Shape::circle(Point::ORIGIN, 150_000), 100_000));
         assert!(!path(vec![via(0, m01), via(100_000, m12)]).hole_clash(&b));
+    }
+
+    #[test]
+    fn a_drop_then_a_hop_becomes_one_via() {
+        let rules = Rules::new(NetClass::new("d", LayerRule::new(150_000, 150_000)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(10_000_000, 10_000_000)));
+        let mut b = Board::new("t", Stackup::kicad_signal(4), rules, outline);
+        b.rules.limits.min_hole_to_hole = 250_000;
+        let all = b.stackup().all();
+        let through = b.add_padstack(Padstack::through("V", all, Shape::circle(Point::ORIGIN, 225_000), 250_000));
+        let net = b.add_net("A", None).unwrap();
+        let grid = Grid::aligned(b.outline().bbox(), 200_000, Point::ORIGIN);
+        let soft = crate::soft::SoftIndex::new(b.stackup().len(), b.rules.max_clearance());
+        let cong = Congestion::default();
+        let env =
+            Env::new(&b, &grid, &soft, &cong, crate::pathfinder::tune(&crate::pathfinder::RouteOptions::default()));
+        let pt = |x: i64| Point::new(x, 5_000_000);
+        let seg = |l: u8, a: i64, c: i64| Seg { layer: LayerId(l), a: pt(a), b: pt(c), width: 150_000 };
+        // F.Cu to a via, 0.3 mm on In1, a second via, on along In2: holes 0.05 mm apart.
+        let path = Path {
+            segs: vec![seg(0, 2_000_000, 4_000_000), seg(1, 4_000_000, 4_300_000), seg(2, 4_300_000, 7_000_000)],
+            vias: vec![ViaAt { at: pt(4_000_000), padstack: through }, ViaAt { at: pt(4_300_000), padstack: through }],
+        };
+        assert!(path.hole_clash(&b));
+        let merged = path.merge_clashing_vias(&env, net).expect("mergeable");
+        assert!(!merged.hole_clash(&b));
+        assert_eq!(merged.vias.len(), 1);
+        // The link now runs on In2, the layer the second via led to.
+        assert_eq!(merged.segs[1].layer, LayerId(2));
+        assert!(merged.segs.iter().all(|s| s.layer != LayerId(1)));
+        // Different padstacks are not merged.
+        let mut l01 = LayerSet::EMPTY;
+        l01.insert(LayerId(0));
+        l01.insert(LayerId(1));
+        let blind = b.add_padstack(Padstack::through("B", l01, Shape::circle(Point::ORIGIN, 225_000), 250_000));
+        let env =
+            Env::new(&b, &grid, &soft, &cong, crate::pathfinder::tune(&crate::pathfinder::RouteOptions::default()));
+        let mixed = Path {
+            segs: vec![seg(0, 2_000_000, 4_000_000), seg(1, 4_000_000, 4_300_000), seg(2, 4_300_000, 7_000_000)],
+            vias: vec![ViaAt { at: pt(4_000_000), padstack: blind }, ViaAt { at: pt(4_300_000), padstack: through }],
+        };
+        assert!(mixed.merge_clashing_vias(&env, net).is_none());
     }
 }

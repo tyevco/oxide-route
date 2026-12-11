@@ -277,6 +277,14 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   for the difference (`router_core::voltage`: internal column inside the board, outer
   column by `[board] coating` / `above_3050_m`), inside `Board::required_clearance`, so
   router and DRC share it; neck-down never relaxes it, and `max_clearance` covers it.
+- Reference-plane gaps come from `router_core::reference::ReferenceMap` (per routable
+  layer: where its nearest return plane has no copper, widened by 3 dielectric heights).
+  Only return-sensitive jobs (pairs, match-group members, classes with an impedance
+  target) price moves over it (`REF_GAP_COST`); the route report lists their mm over gaps.
+  Whole-board planes and plane-free stackups have no gaps.
+- A pair leg whose breakout via and ribbon via clash hole-to-hole (a drop, then a hop) is
+  merged into one via when both are the same padstack (`Path::merge_clashing_vias`: the
+  link moves to the layer the second via led to); otherwise the candidate is rejected.
 - Return planes come from `Stackup::return_planes` (a layer's `reference_plane`, else the
   nearest planes on each side); a via joining layers that share one keeps its return path
   and gets no stitching via (`stitch`).
