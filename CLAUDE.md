@@ -200,7 +200,9 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   `[net_classes.<base>]` settings apply to them too (sidecar last, it wins). A clearance
   rule that is not understood and exceeds every class clearance warns `UNENFORCED
   CLEARANCE`; a pad-scoped clearance becomes a ring keepout (`Keepout::net`: its own net
-  may enter).
+  may enter). A `track_width` / `clearance` rule over courtyards
+  (`A.intersectsCourtyard('REF')`) makes those components neck-down courtyards; neck-down
+  only relaxes (DRC requires `min(neck width, class requirement)`), never tightens.
 - `--strip-routing` removes unlocked tracks and vias only; locked KiCad copper stays
   `UserFixed`.
 - Holes of any nets keep `limits.min_hole_to_hole` between walls and never overlap

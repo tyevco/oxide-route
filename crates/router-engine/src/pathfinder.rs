@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use router_core::connectivity::items_by_net;
-use router_core::ids::{DiffPairId, NetId};
+use router_core::ids::{DiffPairId, ItemRef, NetId};
 use router_core::units::{Coord, MM, UM};
 use router_core::{Board, FixedState, LayerId, LayerSet, Point, Rect, Shape};
 
@@ -648,6 +648,26 @@ impl Negotiation<'_> {
     }
 }
 
+/// A connection end for messages: the pad of `net` under the first access point, a zone,
+/// or the point (mm, board coordinates as in DRC messages).
+fn where_is(board: &Board, net: NetId, ends: &[crate::access::Access]) -> String {
+    let Some(a) = ends.first() else { return "?".to_owned() };
+    if let Some(area) = &a.area {
+        return format!("zone on {}", board.stackup().layer(area.layer).name);
+    }
+    let pad = a.layers.iter().find_map(|l| {
+        board.query_rect(l, Rect::from_points([a.point, a.point]).expect("a point")).find_map(|it| match it {
+            ItemRef::Pad(id) if board.pad(id).net == Some(net) => Some(id),
+            _ => None,
+        })
+    });
+    let at = format!("({:.3}, {:.3}) mm", a.point.x as f64 / 1e6, a.point.y as f64 / 1e6);
+    match pad {
+        Some(id) => format!("pad {} {at}", board.pad_label(id)),
+        None => at,
+    }
+}
+
 /// Adds every route to the board as `Unfixed` copper. Returns (tracks, vias) added.
 fn commit(board: &mut Board, routes: &[Option<JobRoute>]) -> (usize, usize) {
     let (mut tracks, mut vias) = (0, 0);
@@ -939,8 +959,13 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
                 narrowed: path.is_some() && narrow[k],
             });
             if path.is_none() {
+                // Where: the two ends of a single-ended connection, so a failure can be found.
+                let ends = match job {
+                    Job::Single(c) => format!(" ({} → {})", where_is(board, net, &c.src), where_is(board, net, &c.dst)),
+                    Job::Pair(_) => String::new(),
+                };
                 report.failed.push(format!(
-                    "{}: {}",
+                    "{}: {}{ends}",
                     board.net(net).name,
                     errors[k].clone().unwrap_or_else(|| "not routed".into())
                 ));

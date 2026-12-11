@@ -263,6 +263,14 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
 
 ## Closed
 
+* Connector pins and big pads that could not be left: every route started at the pad
+  centre, so a shield pad beside a high-voltage clearance ring was unreachable → pads are
+  entered at free points of their own copper when the centre is blocked
+  (`access::pad_points`). Courtyard-scoped KiCad width / clearance rules are read as
+  neck-down courtyards, DRC no longer asks more of a class inside a neck-down courtyard
+  than outside it, and a connection's own vias keep hole-to-hole. Failed connections name
+  their two ends.
+
 * Wide classes (power nets with a KiCad `opt` of several mm) failing wherever the full width
   did not fit, KiCad's `min` discarded, and no notion of current → declared minimum widths
   (KiCad `min`, sidecar `min_trace_width_nm`) enforced by DRC, an IPC-2221 width floor from
