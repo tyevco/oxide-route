@@ -411,3 +411,19 @@ fn sidecar_current_widens_classes_and_sets_their_minimum() {
     assert_eq!(g.narrow_width(b.stackup(), LayerId(0), &b.rules.limits), top);
     assert!(router_dsn::Constraints::from_toml("[net_classes.X]\ncurrent_a = -1\n").is_err());
 }
+
+#[test]
+fn etch_tolerance_sizes_current_widths_for_the_least_material_trace() {
+    let width = |toml: &str| {
+        let mut kb = read_kicad_file(fixture("mini.kicad_pcb"), &KicadOptions::default()).unwrap();
+        router_dsn::Constraints::from_toml(toml).unwrap().apply(&mut kb.board);
+        let b = &kb.board;
+        let class = b.rules.class(b.rules.class_by_name("Ground").unwrap());
+        class.rule(LayerId(0)).trace_width
+    };
+    let plain = width("[net_classes.Ground]\ncurrent_a = 3.0\n");
+    let etched = width("[board]\netch_tolerance = 0.2\n[net_classes.Ground]\ncurrent_a = 3.0\n");
+    // Drawn 1 / 0.8 wider, to the micrometre.
+    assert!((etched as f64 - plain as f64 / 0.8).abs() <= 2000.0, "{plain} {etched}");
+    assert!(router_dsn::Constraints::from_toml("[board]\netch_tolerance = 0.9\n").is_err());
+}

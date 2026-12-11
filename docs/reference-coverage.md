@@ -54,9 +54,10 @@ approximations are 10–25 % off. — **Done.**
 - Sources: SC 21 pp 43–44; SC 25 pp 22–23.
 - Blocked: the library gives the method but not the correction tables.
 
-**Size current widths at the least-material width (etch tolerance ±20 %).** — **Open.**
+**Size current widths at the least-material width (etch tolerance ±20 %).** — **Done.**
 - Sources: SC 04 p 77; EMA Hitchhiker p 89.
-- Would fit: divide the IPC width by (1 − tolerance).
+- Implementation: `[board] etch_tolerance` (fraction, default 0); `NetClass::current_width`
+  divides the IPC-2221 width by (1 − tolerance).
 
 **Via current capacity: several vias for high current.** — **Partial.**
 - Source: SC 20 p 40.

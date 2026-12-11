@@ -151,11 +151,19 @@ impl NetClass {
         self.layer_rules.get(layer.idx()).copied().flatten()
     }
 
-    /// Width the class's current needs on `layer` (0 without a current).
-    pub fn current_width(&self, stackup: &crate::layer::Stackup, layer: LayerId) -> Coord {
+    /// Width the class's current needs on `layer` (0 without a current), drawn wide
+    /// enough that a trace etched `limits.etch_tolerance` narrower still carries it.
+    pub fn current_width(
+        &self,
+        stackup: &crate::layer::Stackup,
+        layer: LayerId,
+        limits: &ManufacturingLimits,
+    ) -> Coord {
         self.current_a.map_or(0, |a| {
             let rise = self.temperature_rise_c.unwrap_or(crate::current::DEFAULT_RISE_C);
-            crate::current::layer_width_for_current(stackup, layer, a, rise)
+            let w = crate::current::layer_width_for_current(stackup, layer, a, rise);
+            let tol = limits.etch_tolerance.clamp(0.0, 0.5);
+            ((w as f64 / (1.0 - tol) / 1000.0).ceil() as Coord) * 1000
         })
     }
 
@@ -178,7 +186,7 @@ impl NetClass {
     pub fn narrow_width(&self, stackup: &crate::layer::Stackup, layer: LayerId, limits: &ManufacturingLimits) -> Coord {
         let nominal = self.rule(layer).trace_width.max(limits.min_trace_width);
         match self.min_trace_width {
-            Some(m) => m.max(self.current_width(stackup, layer)).max(limits.min_trace_width).min(nominal),
+            Some(m) => m.max(self.current_width(stackup, layer, limits)).max(limits.min_trace_width).min(nominal),
             None => nominal,
         }
     }
@@ -246,6 +254,10 @@ pub struct ManufacturingLimits {
     /// asks for 25 µm on average, class 2 for 20 µm).
     #[serde(default = "default_plating")]
     pub via_plating: Coord,
+    /// How much narrower than drawn an etched trace may come out (fraction, e.g. 0.2 for
+    /// ±20 %): current-carrying widths are sized for the least-material width. Default 0.
+    #[serde(default)]
+    pub etch_tolerance: f64,
 }
 
 fn default_plating() -> Coord {
@@ -278,6 +290,7 @@ impl Default for ManufacturingLimits {
             max_microvia_aspect_ratio: default_micro_aspect(),
             max_stacked_microvias: 0,
             via_plating: default_plating(),
+            etch_tolerance: 0.0,
         }
     }
 }
