@@ -543,3 +543,33 @@ fn a_stub_limited_through_hole_pin_is_left_from_the_far_layer() {
     let (b, _) = pin_board(Some(UM));
     assert_eq!(at_pin(&b), [LayerId(3)], "{:?}", b.tracks().map(|(_, t)| (t.layer, t.seg)).collect::<Vec<_>>());
 }
+
+#[test]
+fn an_edge_margin_keeps_a_net_off_the_edge_but_lets_it_reach_edge_pads() {
+    let run = |margin: Option<i64>| {
+        let mut b = board(2, false);
+        let d = b.rules.default_class();
+        b.rules.class_mut(d).edge_margin = margin;
+        let a = b.add_net("A", None).unwrap();
+        tp(&mut b, "T1", mm(3.0, 2.0), 300 * UM, a);
+        tp(&mut b, "T2", mm(17.0, 2.0), 300 * UM, a);
+        let rep = route_board(&mut b, &RouteOptions::default());
+        assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
+        assert_clean_and_connected(&b);
+        // Track length with both ends within 3 mm of the bottom edge (mm).
+        let near: f64 = b
+            .tracks()
+            .filter(|(_, t)| t.seg.a.y < 3 * MM && t.seg.b.y < 3 * MM)
+            .map(|(_, t)| (t.seg.b - t.seg.a).length())
+            .sum::<f64>()
+            / 1e6;
+        let warned = drc::check(&b).warnings.iter().any(|w| w.kind == drc::ViolationKind::EdgeMargin);
+        (near, warned)
+    };
+    let (near, warned) = run(None);
+    assert!(near > 13.0 && !warned, "{near}");
+    // With a 3 mm margin the run climbs away from the edge; only the ends near the pads,
+    // which sit inside the margin, stay there (and DRC still mentions them).
+    let (near, warned) = run(Some(3 * MM));
+    assert!(near < 4.0 && warned, "{near}");
+}

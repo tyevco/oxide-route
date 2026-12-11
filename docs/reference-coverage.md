@@ -261,8 +261,12 @@ or 10H (Russ).** — **Partial.**
 - Sources: SC 26 pp 52–53; SC 13 pp 27–28; SC 20 pp 20–23.
 - Disputed: Ritchey v2 p 147.
 
-**Clocks and fast nets away from the board edge and I/O.** — **Open.**
+**Clocks and fast nets away from the board edge and I/O.** — **Done.**
 - Sources: Ott p 679; Russ p 167; SC 10 p 80.
+- Implementation: sidecar `edge_margin_nm` per class. The router prices moves ending inside
+  it (`EDGE_COST`) and DRC warns with each net's length inside (`drc::edge_margins`). A
+  preference, not a clearance, so nets that start at edge connectors stay routable. TI's
+  90 mil plane-edge margin can be given the same way when planes fill the board.
 
 **Mixed-signal partitioning: one ground, regions per class, bridges.** — **Open.**
 - Sources: Ott pp 684–688; Montrose pp 166–171.

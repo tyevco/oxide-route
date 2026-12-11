@@ -273,6 +273,8 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
 - A class's `max_via_stub` covers through-hole pins too (`Board::pin_stub`: the barrel
   beyond the layers the net uses, the component's side counted as used); routes attach to
   such pins only on layers that keep it (`access::pin_layers`), and DRC checks it.
+- A class's `edge_margin` is a preference, never a clearance: the router prices moves
+  ending inside it and DRC warns, so nets from edge connectors stay routable.
 - Class-to-class clearances (`Rules::class_clearances`, sidecar `[[class_clearance]]`,
   `*` for every class, optional layers) raise `Rules::clearance` between those classes'
   nets; a name covers its `+rules` derived classes too.
