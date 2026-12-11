@@ -233,6 +233,12 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   sidecar `dk_eff` wins. Sidecar `impedance_ohm` / `diff_impedance_ohm` size a class per
   routable layer, never below fab minimums; per-layer sidecar widths / gaps are kept.
   Solver tests must stay fast in debug (the coarse `SYNTH_MESH` / `EFF_MESH` exist for that).
+- A class's `min_trace_width` (KiCad `min` with a larger `opt`, sidecar
+  `min_trace_width_nm`) is what DRC enforces (`NetClass::required_width`). A single-ended
+  connection that fails at its class width retries at once at `NetClass::narrow_width`
+  (declared minimum, never below the IPC-2221 width for the class's `current_a`, nor the
+  fab minimum) and keeps it; pairs never narrow. A sidecar `current_a` widens the class to
+  its IPC-2221 width on every routable layer (`router_core::current`), over impedance.
 - See `docs/architecture.md` for the layering and the ranked list of known gaps; update it
   when one closes.
 - Delay detours (`router_engine::elongate`) only lengthen single-ended members that are

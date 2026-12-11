@@ -285,3 +285,47 @@ fn a_net_boxed_in_by_other_nets_is_not_given_up() {
     // It fails from both ends first; the fallback route then shows up as conflicts.
     assert!(rep.iterations.len() >= 4 && rep.iterations.iter().any(|i| i.conflicts > 0), "{:#?}", rep.iterations);
 }
+
+/// A 1 mm class whose only way through is a 0.6 mm slot (keepouts from wall to wall).
+fn slot_board(min_width: Option<i64>, current_a: Option<f64>) -> (Board, router_engine::RouteReport) {
+    let mut b = board(1, false);
+    let d = b.rules.default_class();
+    let class = b.rules.class_mut(d);
+    class.default_rule.trace_width = MM;
+    class.min_trace_width = min_width;
+    class.current_a = current_a;
+    b.rules.class_width_is_minimum = false;
+    let a = b.add_net("PWR", None).unwrap();
+    tp(&mut b, "T1", mm(2.0, 10.0), 600 * UM, a);
+    tp(&mut b, "T2", mm(18.0, 10.0), 600 * UM, a);
+    keepout(&mut b, mm(9.0, 0.0), mm(11.0, 9.7));
+    keepout(&mut b, mm(9.0, 10.3), mm(11.0, 20.0));
+    let rep = route_board(&mut b, &RouteOptions::default());
+    (b, rep)
+}
+
+#[test]
+fn a_wide_class_falls_back_to_its_minimum_width_where_it_does_not_fit() {
+    let (b, rep) = slot_board(Some(150 * UM), None);
+    assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
+    assert_clean_and_connected(&b);
+    assert!(rep.connections[0].narrowed);
+    assert!(b.tracks().all(|(_, t)| t.width == 150 * UM), "the whole connection at the minimum");
+    // Without a declared minimum there is nothing narrower to fall back to.
+    let (_, rep) = slot_board(None, None);
+    assert!(!rep.failed.is_empty(), "{rep:#?}");
+    // The class's current needs ≈0.78 mm (2 A, 10 °C rise, outer 35 µm): not below that.
+    let (_, rep) = slot_board(Some(150 * UM), Some(2.0));
+    assert!(!rep.failed.is_empty(), "{rep:#?}");
+    // A connection that fits keeps its full width.
+    let mut b = board(1, false);
+    let d = b.rules.default_class();
+    b.rules.class_mut(d).default_rule.trace_width = MM;
+    b.rules.class_mut(d).min_trace_width = Some(150 * UM);
+    let a = b.add_net("PWR", None).unwrap();
+    tp(&mut b, "T1", mm(2.0, 10.0), 600 * UM, a);
+    tp(&mut b, "T2", mm(18.0, 10.0), 600 * UM, a);
+    let rep = route_board(&mut b, &RouteOptions::default());
+    assert!(rep.failed.is_empty() && !rep.connections[0].narrowed, "{rep:#?}");
+    assert!(b.tracks().all(|(_, t)| t.width == MM));
+}

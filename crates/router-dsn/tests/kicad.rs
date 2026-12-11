@@ -388,3 +388,22 @@ fn impedance_targets_without_dielectric_data_warn() {
     // Out-of-range targets are rejected when the sidecar is parsed.
     assert!(router_dsn::Constraints::from_toml("[net_classes.X]\nimpedance_ohm = 0\n").is_err());
 }
+
+#[test]
+fn sidecar_current_widens_classes_and_sets_their_minimum() {
+    let mut kb = load("mini.kicad_pcb");
+    let toml = "[net_classes.Ground]\ncurrent_a = 3.0\nmin_trace_width_nm = 200000\n";
+    let applied = router_dsn::Constraints::from_toml(toml).unwrap().apply(&mut kb.board);
+    let b = &kb.board;
+    let g = b.rules.class(b.rules.class_by_name("Ground").unwrap());
+    assert_eq!((g.current_a, g.min_trace_width), (Some(3.0), Some(200 * UM)));
+    // 3 A at 10 °C on 35 µm: ≈1.37 mm outside, more inside (IPC-2221).
+    let (top, in2) = (g.rule(LayerId(0)).trace_width, g.rule(LayerId(2)).trace_width);
+    assert!((top - 1_366 * UM).abs() < 15 * UM, "{top}");
+    assert!(in2 > 2 * top, "{in2}");
+    let msgs: Vec<&str> = applied.warnings.iter().map(|w| w.message.as_str()).collect();
+    assert!(msgs.iter().any(|m| m.contains("`Ground` on F.Cu: widened from 400 µm")), "{msgs:?}");
+    // The fallback width never drops below what the current needs.
+    assert_eq!(g.narrow_width(b.stackup(), LayerId(0), &b.rules.limits), top);
+    assert!(router_dsn::Constraints::from_toml("[net_classes.X]\ncurrent_a = -1\n").is_err());
+}

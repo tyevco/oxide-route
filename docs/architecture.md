@@ -263,6 +263,12 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
 
 ## Closed
 
+* Wide classes (power nets with a KiCad `opt` of several mm) failing wherever the full width
+  did not fit, KiCad's `min` discarded, and no notion of current → declared minimum widths
+  (KiCad `min`, sidecar `min_trace_width_nm`) enforced by DRC, an IPC-2221 width floor from
+  a class's `current_a`, and a per-connection narrow fallback in the negotiation
+  (`docs/algorithms.md` §I).
+
 * Dk_eff guessed in closed form (outer microstrip about 7 % fast, no solder mask, no way to
   check a class's width or gap against an impedance) → a 2D field solver
   (`router_core::impedance`, `docs/algorithms.md` §H): Dk_eff from the stackup, class

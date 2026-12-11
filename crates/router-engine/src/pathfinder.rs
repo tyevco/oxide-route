@@ -130,6 +130,8 @@ pub struct ConnReport {
     pub delay_ps: f64,
     /// Vias.
     pub vias: usize,
+    /// Routed at its class's narrow width: the class width did not fit.
+    pub narrowed: bool,
 }
 
 /// One differential pair.
@@ -365,6 +367,11 @@ pub(crate) struct Negotiation<'b> {
     pub frozen: Vec<bool>,
     /// Pair jobs that fell back to uncoupled routing (ribbons are not retried).
     pub uncoupled: Vec<bool>,
+    /// Single-ended jobs that did not fit at their class width and route at its narrow
+    /// width (`NetClass::narrow_width`) from then on.
+    pub narrow: Vec<bool>,
+    /// Single-ended jobs whose class has a narrower width to fall back to.
+    narrowable: Vec<bool>,
     /// Pair jobs: ribbon ends whose breakouts failed in earlier passes.
     breakouts: Vec<crate::pair::BreakoutCache>,
     /// Per job: routes a differential pair.
@@ -470,6 +477,7 @@ impl Negotiation<'_> {
                 }
                 let mut shape = None;
                 let mut escalate = false;
+                let mut narrowed = self.narrow[k];
                 let mut result = if let (Some(plan), Job::Single(c)) = (&self.goals[k], &self.jobs[k]) {
                     // A member with a delay goal: plain route or detour, whichever is cheaper
                     // with the shortfall priced in; a full shape search every fourth pass.
@@ -481,7 +489,7 @@ impl Negotiation<'_> {
                         })
                         .ok_or_else(|| "no path".to_owned())
                 } else {
-                    let attempt = |capped: bool| {
+                    let attempt = |capped: bool, narrow: bool| {
                         let mut tn = self.tune;
                         tn.budget = self.tune.budget.saturating_mul(self.boost[k]);
                         // Differential pairs suffer most from detours: they pay less for
@@ -496,6 +504,7 @@ impl Negotiation<'_> {
                             tn.pf_scale = tn.pf_scale.min(self.bound_pf / self.cong.pf);
                         }
                         let mut env = Env::new(board, &self.grid, &self.soft, &self.cong, tn);
+                        env.narrow = narrow;
                         if let Job::Single(c) = &self.jobs[k] {
                             let ends: Vec<&crate::access::Access> = c.src.iter().chain(&c.dst).collect();
                             env.pin_necks = crate::access::pin_necks(board, c.net, &ends);
@@ -529,14 +538,24 @@ impl Negotiation<'_> {
                     // is searched again at once at a capped present factor, crosses what
                     // blocks it, and the conflict is negotiated like any other. It still
                     // counts as a failure for the retry ladder (other end, more budget).
-                    let first = attempt(false);
+                    // A connection that does not fit at its class width (a wide power
+                    // net through a pin field) falls back to the class's narrow width at
+                    // once, and keeps it.
+                    let mut narrow = self.narrow[k];
+                    let mut first = attempt(false, narrow);
+                    if first.is_err() && !narrow && self.narrowable[k] {
+                        narrow = true;
+                        first = attempt(false, true);
+                    }
+                    narrowed = narrow;
                     if first.is_err() && self.boost[k] >= FALLBACK_BOOST {
                         escalate = true;
-                        attempt(true)
+                        attempt(true, narrow)
                     } else {
                         first
                     }
                 };
+                self.narrow[k] |= narrowed;
                 if self.goals[k].is_some() {
                     self.shapes[k] = shape;
                 }
@@ -764,6 +783,21 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         bound_pf: f64::INFINITY,
         max_lost: None,
         uncoupled: vec![false; jobs.len()],
+        narrow: vec![false; jobs.len()],
+        narrowable: jobs
+            .iter()
+            .map(|j| match j {
+                Job::Single(c) => {
+                    let class = board.rules.class(board.net(c.net).class);
+                    let lim = board.rules.limits;
+                    board.stackup().routable().iter().any(|l| {
+                        class.narrow_width(board.stackup(), l, &lim)
+                            < class.rule(l).trace_width.max(lim.min_trace_width)
+                    })
+                }
+                Job::Pair(_) => false,
+            })
+            .collect(),
         masks: crate::guide::Masks::new(board),
         ribbon_memory: vec![(None, LayerSet::EMPTY); jobs.len()],
     };
@@ -860,7 +894,7 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         }
     }
 
-    let Negotiation { mut routes, mut errors, grid, mut soft, .. } = neg;
+    let Negotiation { mut routes, mut errors, grid, mut soft, narrow, .. } = neg;
 
     // Commit. Residual conflicts after the last pass are shoved apart; whatever the shove
     // cannot fix is never committed: the board is restored and the most conflicted
@@ -902,6 +936,7 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
                 length_mm,
                 delay_ps,
                 vias: path.as_ref().map_or(0, |p| p.vias.len()),
+                narrowed: path.is_some() && narrow[k],
             });
             if path.is_none() {
                 report.failed.push(format!(

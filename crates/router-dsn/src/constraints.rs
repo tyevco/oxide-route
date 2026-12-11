@@ -207,6 +207,13 @@ pub struct NetClassSection {
     pub impedance_ohm: Option<f64>,
     /// Differential impedance target (Ω): pair gaps (or widths) solved per layer.
     pub diff_impedance_ohm: Option<f64>,
+    /// Narrowest width the router may fall back to where the class width does not fit
+    /// (nm); DRC enforces it.
+    pub min_trace_width_nm: Option<Coord>,
+    /// Current the class's nets carry (A): widths are raised to what IPC-2221 needs.
+    pub current_a: Option<f64>,
+    /// Allowed temperature rise for `current_a` (°C, default 10).
+    pub temperature_rise_c: Option<f64>,
     /// Member nets (exact names).
     #[serde(default)]
     pub nets: Vec<String>,
@@ -401,6 +408,13 @@ impl Constraints {
                 }
             }
             positive(&format!("net_classes.{name}.trace_width_nm"), c.trace_width_nm)?;
+            positive(&format!("net_classes.{name}.min_trace_width_nm"), c.min_trace_width_nm)?;
+            if c.current_a.is_some_and(|a| !(a > 0.0 && a <= 100.0)) {
+                return bad(format!("net_classes.{name}.current_a must be above 0 and at most 100 A"));
+            }
+            if c.temperature_rise_c.is_some_and(|t| !(t > 0.0 && t <= 200.0)) {
+                return bad(format!("net_classes.{name}.temperature_rise_c must be above 0 and at most 200 °C"));
+            }
             positive(&format!("net_classes.{name}.clearance_nm"), c.clearance_nm)?;
             positive(&format!("net_classes.{name}.diff_pair_gap_nm"), c.diff_pair_gap_nm)?;
             positive(&format!("net_classes.{name}.max_uncoupled_length_nm"), c.max_uncoupled_length_nm)?;
@@ -617,6 +631,8 @@ impl Constraints {
                 Vec::new()
             };
             let mut unsolved: Vec<String> = Vec::new();
+            let stackup = board.stackup().clone();
+            let routable: Vec<LayerId> = stackup.routable().iter().collect();
             for cid in std::iter::once(id).chain(derived) {
                 let class = board.rules.class_mut(cid);
                 if let Some(w) = spec.trace_width_nm {
@@ -692,6 +708,43 @@ impl Constraints {
                         for note in &solved.notes {
                             warn(format!("net class `{name}` on {lname}: {note}"));
                         }
+                    }
+                }
+            }
+            for cid in std::iter::once(id).chain(
+                board
+                    .rules
+                    .classes()
+                    .filter(|(_, c)| {
+                        c.name.strip_prefix(&stem).is_some_and(|k| k.chars().all(|ch| ch.is_ascii_digit()))
+                    })
+                    .map(|(cid, _)| cid)
+                    .collect::<Vec<_>>(),
+            ) {
+                let class = board.rules.class_mut(cid);
+                class.min_trace_width = spec.min_trace_width_nm.or(class.min_trace_width);
+                class.current_a = spec.current_a.or(class.current_a);
+                class.temperature_rise_c = spec.temperature_rise_c.or(class.temperature_rise_c);
+                // Current: no layer narrower than IPC-2221 asks for (it wins over impedance).
+                if class.current_a.is_none() {
+                    continue;
+                }
+                for &l in &routable {
+                    let need = class.current_width(&stackup, l);
+                    let mut r = class.rule(l);
+                    if r.trace_width < need {
+                        if cid == id {
+                            let um = |v: Coord| v as f64 / 1000.0;
+                            warn(format!(
+                                "net class `{name}` on {}: widened from {} µm to {} µm for {} A",
+                                layer_names[l.idx()],
+                                um(r.trace_width),
+                                um(need),
+                                class.current_a.unwrap_or(0.0)
+                            ));
+                        }
+                        r.trace_width = need;
+                        class.set_layer_rule(l, r);
                     }
                 }
             }

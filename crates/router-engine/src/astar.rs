@@ -151,6 +151,9 @@ pub(crate) struct Env<'a> {
     pub pair_jobs: Option<&'a [bool]>,
     /// The pair being routed searches under its length window's maximum first.
     pub length_cap: bool,
+    /// Route at the class's narrow width (`NetClass::narrow_width`): the connection did not
+    /// fit at its full width.
+    pub narrow: bool,
     /// Multiplier of the ribbon search budget (the coupling recovery pass searches longer).
     pub ribbon_boost: usize,
     /// Connections at least this long (straight line) use a guide heuristic when `masks`
@@ -206,6 +209,7 @@ impl<'a> Env<'a> {
             breakouts: None,
             pair_jobs: None,
             length_cap: false,
+            narrow: false,
             ribbon_boost: 1,
             guide_span: GUIDE_MIN_SPAN,
         }
@@ -236,6 +240,7 @@ impl<'a> Env<'a> {
             breakouts: self.breakouts,
             pair_jobs: self.pair_jobs,
             length_cap: self.length_cap,
+            narrow: self.narrow,
             ribbon_boost: self.ribbon_boost,
             guide_span: self.guide_span,
         }
@@ -274,7 +279,12 @@ impl<'a> Env<'a> {
     pub fn width(&self, net: NetId, layer: LayerId, a: Point, b: Point) -> Coord {
         let rules = &self.board.rules;
         let lim = rules.limits;
-        let class = rules.class(self.board.net(net).class).rule(layer).trace_width.max(lim.min_trace_width);
+        let nc = rules.class(self.board.net(net).class);
+        let class = if self.narrow {
+            nc.narrow_width(self.board.stackup(), layer, &lim)
+        } else {
+            nc.rule(layer).trace_width.max(lim.min_trace_width)
+        };
         let near = |p: Point, c: Point, r: Coord| (p - c).norm2() <= r as i128 * r as i128;
         let pin = self.pin_necks.iter().filter(|&&(c, r, _)| near(a, c, r) && near(b, c, r)).map(|n| n.2).min();
         let class = pin.map_or(class, |w| w.min(class));

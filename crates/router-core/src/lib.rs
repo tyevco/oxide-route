@@ -19,6 +19,7 @@
 
 pub mod board;
 pub mod connectivity;
+pub mod current;
 pub mod drc;
 pub mod fill;
 pub mod fixtures;

@@ -195,9 +195,9 @@ pub(crate) fn shove(board: &mut Board, tid: TrackId, side: Point, need: Coord, d
             }
         }
     }
-    // A necked-down width is only legal with both ends inside a neck-down courtyard.
-    let full =
-        board.rules.class(board.net(t.net).class).rule(t.layer).trace_width.max(board.rules.limits.min_trace_width);
+    // Below the class's narrow width (its width, unless it declares a minimum) a track is
+    // only legal with both ends inside a neck-down courtyard.
+    let full = board.rules.class(board.net(t.net).class).narrow_width(board.stackup(), t.layer, &board.rules.limits);
     if add.iter().any(|&(p, q, w)| w < full && !(board.in_neckdown_region(p) && board.in_neckdown_region(q))) {
         return false;
     }
