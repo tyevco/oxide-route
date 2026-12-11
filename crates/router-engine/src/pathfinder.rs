@@ -243,11 +243,12 @@ pub(crate) fn tune(opts: &RouteOptions) -> Tune {
 /// Adds a path to the soft index.
 pub(crate) fn register(board: &Board, soft: &mut SoftIndex, conn: usize, net: NetId, path: &Path) {
     for s in &path.segs {
-        soft.insert(SoftItem { net, conn, layer: s.layer, shape: Shape::track(s.a, s.b, s.width) });
+        soft.insert(SoftItem { net, conn, layer: s.layer, shape: Shape::track(s.a, s.b, s.width), drill: None });
     }
     for v in &path.vias {
         for (l, sh) in &board.padstack(v.padstack).shapes {
-            soft.insert(SoftItem { net, conn, layer: *l, shape: sh.translated(v.at) });
+            let drill = board.padstack(v.padstack).drill;
+            soft.insert(SoftItem { net, conn, layer: *l, shape: sh.translated(v.at), drill });
         }
     }
 }
@@ -588,10 +589,23 @@ impl Negotiation<'_> {
                 conflict_items: items.len(),
                 ms: t.elapsed().as_secs_f64() * 1e3,
             });
+            let lost = (0..n).filter(|&k| self.routes[k].is_none() && self.boost[k] > MAX_BOOST).count();
+            // One line per pass so long runs can be followed (`--log-format json` too).
+            tracing::info!(
+                phase = "route",
+                pass = report.iterations.len(),
+                rerouted = todo.len(),
+                conflicts = conflicts.len(),
+                conflict_items = items.len(),
+                unrouted = (0..n).filter(|&k| self.routes[k].is_none()).count(),
+                lost,
+                jobs = n,
+                pass_s = format_args!("{:.1}", t.elapsed().as_secs_f64()),
+                "negotiation pass"
+            );
             if conflicts.is_empty() && retry.is_empty() {
                 return true;
             }
-            let lost = (0..n).filter(|&k| self.routes[k].is_none() && self.boost[k] > MAX_BOOST).count();
             if self.max_lost.is_some_and(|m| lost > m) {
                 return false;
             }
@@ -635,7 +649,23 @@ fn commit(board: &mut Board, routes: &[Option<JobRoute>]) -> (usize, usize) {
                 }
             }
             for v in &p.vias {
-                vias += usize::from(board.add_via(net, v.at, v.padstack, None, FixedState::Unfixed).is_ok());
+                // A via exactly on one the net already has there (two connections changing
+                // layer at one spot) adds nothing but a co-located hole.
+                let span = board.padstack(v.padstack).shapes.iter().fold(LayerSet::EMPTY, |mut s, (l, _)| {
+                    s.insert(*l);
+                    s
+                });
+                let twin = span.first().is_some_and(|l| {
+                    board.query_rect(l, Rect::from_center(v.at, 0, 0)).any(|it| {
+                        matches!(it, router_core::ids::ItemRef::Via(o) if {
+                            let o = board.via(o);
+                            o.net == net && o.position == v.at && o.layers.union(span) == o.layers
+                        })
+                    })
+                });
+                if !twin {
+                    vias += usize::from(board.add_via(net, v.at, v.padstack, None, FixedState::Unfixed).is_ok());
+                }
             }
         }
     }

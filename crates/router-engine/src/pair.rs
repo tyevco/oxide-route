@@ -1000,7 +1000,7 @@ impl<'e, 'a> BreakoutCtx<'e, 'a> {
                     }
                 };
                 for (l, sh) in self.copper(&path) {
-                    ex.push(SoftItem { net, conn: usize::MAX, layer: l, shape: sh.clone() });
+                    ex.push(SoftItem { net, conn: usize::MAX, layer: l, shape: sh.clone(), drill: None });
                     cu[k].push((l, sh));
                 }
                 got[k] = Some(path);
@@ -1056,7 +1056,13 @@ fn finish(
         }
         let (width, _) = env.seg_eval(nets[k], lyr, a, b, 0).ok_or("leg blocked after mitring")?;
         segs[k].push(Seg { layer: lyr, a, b, width });
-        extra.push(SoftItem { net: nets[k], conn: usize::MAX, layer: lyr, shape: Shape::track(a, b, width) });
+        extra.push(SoftItem {
+            net: nets[k],
+            conn: usize::MAX,
+            layer: lyr,
+            shape: Shape::track(a, b, width),
+            drill: None,
+        });
         copper[k].push((lyr, Shape::track(a, b, width)));
         Ok(())
     };
@@ -1100,7 +1106,7 @@ fn finish(
         coupled_len += pv.k as f64 * grid.pitch as f64;
     }
     for (k, l, sh) in via_copper {
-        extra.push(SoftItem { net: nets[k], conn: usize::MAX, layer: l, shape: sh.clone() });
+        extra.push(SoftItem { net: nets[k], conn: usize::MAX, layer: l, shape: sh.clone(), drill: None });
         copper[k].push((l, sh));
     }
     let [segs_p, segs_n] = segs;
@@ -1130,7 +1136,7 @@ fn finish(
         for (k, p) in found.into_iter().enumerate() {
             let net = bo.nets[k];
             for (l, sh) in bo.copper(&p) {
-                extra.push(SoftItem { net, conn: usize::MAX, layer: l, shape: sh.clone() });
+                extra.push(SoftItem { net, conn: usize::MAX, layer: l, shape: sh.clone(), drill: None });
                 copper[k].push((l, sh));
             }
             let len: f64 = p.segs.iter().map(|s| (s.b - s.a).length()).sum();
@@ -1341,11 +1347,17 @@ pub(crate) fn route_pair(env: &Env<'_>, pj: &PairJob) -> Result<PairRoute, Strin
     let copper_of = |net: NetId, path: &Path| {
         let mut out = Vec::new();
         for s in &path.segs {
-            out.push(SoftItem { net, conn: usize::MAX, layer: s.layer, shape: Shape::track(s.a, s.b, s.width) });
+            out.push(SoftItem {
+                net,
+                conn: usize::MAX,
+                layer: s.layer,
+                shape: Shape::track(s.a, s.b, s.width),
+                drill: None,
+            });
         }
         for v in &path.vias {
             for (l, sh) in &board.padstack(v.padstack).shapes {
-                out.push(SoftItem { net, conn: usize::MAX, layer: *l, shape: sh.translated(v.at) });
+                out.push(SoftItem { net, conn: usize::MAX, layer: *l, shape: sh.translated(v.at), drill: None });
             }
         }
         out

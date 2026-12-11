@@ -316,6 +316,17 @@ impl<'a> Env<'a> {
         if !self.edge_ok(p, r) {
             return None;
         }
+        // Holes of any net (own-net vias included) keep their distance: a via on top of
+        // or beside another one is a hole-to-hole violation, not free copper.
+        if let Some(drill) = pad.drill {
+            let span = pad.shapes.iter().fold(LayerSet::EMPTY, |mut s, (l, _)| {
+                s.insert(*l);
+                s
+            });
+            if !self.board.hole_conflicts(p, drill, span, None).is_empty() {
+                return None;
+            }
+        }
         let mut soft = 0;
         for (l, s) in &pad.shapes {
             let shape = s.translated(p);
@@ -323,6 +334,9 @@ impl<'a> Env<'a> {
                 return None;
             }
             soft += self.overlaps(&shape, *l, net);
+            if let Some(d) = pad.drill {
+                soft += self.soft.hole_clashes(self.board, p, d, *l, net).count();
+            }
         }
         Some(soft)
     }

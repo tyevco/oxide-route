@@ -21,6 +21,9 @@ pub(crate) struct SoftItem {
     pub conn: usize,
     pub layer: LayerId,
     pub shape: Shape,
+    /// Hole diameter of a via's copper (`None` for tracks): holes keep
+    /// `min_hole_to_hole` from each other whatever their nets.
+    pub drill: Option<Coord>,
 }
 
 impl SoftItem {
@@ -125,6 +128,35 @@ impl SoftIndex {
         })
     }
 
+    /// Same-net via items on `layer` whose holes are too close to a hole of diameter
+    /// `drill` at `p` (walls nearer than `min_hole_to_hole`, or overlapping); same-net
+    /// copper has no clearance, so nothing else keeps them apart. A via exactly at `p` is
+    /// not one: commit merges such duplicates.
+    pub fn hole_clashes<'a>(
+        &'a self,
+        board: &'a Board,
+        p: Point,
+        drill: Coord,
+        layer: LayerId,
+        net: NetId,
+    ) -> impl Iterator<Item = (usize, &'a SoftItem)> + 'a {
+        let gap = board.rules.limits.min_hole_to_hole;
+        let r = drill / 2 + gap + self.reach;
+        let env = router_core::Rect::from_center(p, r, r).to_aabb();
+        self.trees[layer.idx()].locate_in_envelope_intersecting(env).filter_map(move |e| {
+            let other = self.items[e.id].as_ref()?;
+            // Other nets' vias cannot come this close without their copper clashing,
+            // which `conflicts` prices already.
+            let d = other.drill.filter(|_| other.net == net)?;
+            let q = other.anchor();
+            if q == p {
+                return None;
+            }
+            let need = (drill / 2 + d / 2 + gap) as i128;
+            ((q - p).norm2() < need * need).then_some((e.id, other))
+        })
+    }
+
     /// Number of other-net items `shape` conflicts with.
     pub fn count(&self, board: &Board, shape: &Shape, layer: LayerId, net: NetId) -> usize {
         self.conflicts(board, shape, layer, net).count()
@@ -139,6 +171,16 @@ impl SoftIndex {
             for (_, other) in self.conflicts(board, &it.shape, it.layer, it.net) {
                 conns.insert(other.conn);
                 hit = true;
+            }
+            // Same-net holes of other connections too close. A connection's own vias are
+            // its search's business.
+            if let Some(d) = it.drill {
+                for (_, other) in self.hole_clashes(board, it.anchor(), d, it.layer, it.net) {
+                    if other.conn != it.conn {
+                        conns.insert(other.conn);
+                        hit = true;
+                    }
+                }
             }
             if hit {
                 conns.insert(it.conn);

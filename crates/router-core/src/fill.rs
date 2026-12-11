@@ -74,6 +74,7 @@ impl Fill {
         for item in board.query_rect(area.layer, reach) {
             let Some(shape) = board.item_shape(item, area.layer) else { continue };
             let d = match item {
+                ItemRef::Keepout(k) if board.keepout(k).exempts(Some(area.net)) => continue,
                 ItemRef::Keepout(k) => match board.keepout(k).kind {
                     // Holes and board cut-outs (their clearance is in the shape already).
                     KeepoutKind::All if board.keepout(k).holes.is_empty() => half,

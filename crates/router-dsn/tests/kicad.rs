@@ -32,8 +32,9 @@ fn layers_stackup_and_rules() {
     assert_eq!(names, ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"], "physical order, not KiCad layer ids");
     assert_eq!(st.layer(LayerId(1)).kind, LayerKind::Plane, "KiCad `power` layers are planes");
     assert_eq!(st.board_thickness(), 1_600_000);
-    assert_eq!(st.layer(LayerId(0)).thickness_below, Some(200 * UM));
-    assert_eq!(st.layer(LayerId(1)).thickness_below, Some(MM));
+    // Copper centre to copper centre: 35 µm copper, half on each side of the dielectric.
+    assert_eq!(st.layer(LayerId(0)).thickness_below, Some(235 * UM));
+    assert_eq!(st.layer(LayerId(1)).thickness_below, Some(MM + 35 * UM));
     assert_eq!(st.layer(LayerId(1)).dk_eff, Some(4.5));
     assert!((st.layer(LayerId(0)).dk_eff.unwrap() - 3.23).abs() < 0.01);
 
@@ -52,6 +53,26 @@ fn layers_stackup_and_rules() {
     // Per-class via padstacks with KiCad-style names.
     let via = r.class(r.class_by_name("Ground").unwrap()).via_padstack.unwrap();
     assert_eq!(b.padstack(via).name, "Via[0-3]_800:400_um");
+}
+
+#[test]
+fn multi_ply_dielectric_is_summed_and_thickness_weighted() {
+    // KiCad writes a three-ply dielectric as one layer with `addsublayer` separators.
+    let src = std::fs::read_to_string(fixture("mini.kicad_pcb")).unwrap();
+    let old = r#"(layer "dielectric 2" (type "core") (thickness 1.0) (epsilon_r 4.5))"#;
+    assert!(src.contains(old));
+    let new = r#"(layer "dielectric 2" (type "prepreg") (thickness 0.1) (material "2116") (epsilon_r 4.0) (loss_tangent 0.02) addsublayer (type "core") (thickness 0.7) (epsilon_r 4.6) addsublayer (thickness 0.1) (epsilon_r 4.0))"#;
+    let pro = std::fs::read_to_string(fixture("mini.kicad_pro")).unwrap();
+    let kb = router_dsn::read_kicad(&src.replace(old, new), Some(&pro), &KicadOptions::default()).unwrap();
+    let st = kb.board.stackup();
+    assert_eq!(st.layer(LayerId(1)).thickness_below, Some(900 * UM + 35 * UM), "all three plies");
+    // In2 sits between the 0.9 mm sandwich and 0.2 mm of εr 4.5, weighted by thickness.
+    let want = (0.2 * 4.0 + 0.7 * 4.6 + 0.2 * 4.5) / 1.1;
+    assert!((st.layer(LayerId(2)).dk_eff.unwrap() - want).abs() < 0.006, "{:?}", st.layer(LayerId(2)).dk_eff);
+    let all = (0.2 * 4.5 + 0.2 * 4.0 + 0.7 * 4.6 + 0.2 * 4.5) / 1.3;
+    assert!((st.via_dk() - all).abs() < 1e-9);
+    // In1 → In2 is now a 0.935 mm barrel, not the first ply's 0.1 mm.
+    assert_eq!(st.layer_z(LayerId(2)) - st.layer_z(LayerId(1)), 935 * UM);
 }
 
 #[test]
@@ -130,12 +151,23 @@ fn kicad9_syntax_reads_the_same_board() {
 }
 
 #[test]
-fn strip_routing_drops_tracks_and_vias() {
-    let kb =
-        read_kicad_file(fixture("mini.kicad_pcb"), &KicadOptions { strip_routing: true, ..KicadOptions::default() })
-            .unwrap();
-    assert_eq!((kb.board.tracks().count(), kb.board.vias().count()), (0, 0));
+fn strip_routing_drops_unlocked_tracks_and_vias_only() {
+    let strip = KicadOptions { strip_routing: true, ..KicadOptions::default() };
+    let kb = read_kicad_file(fixture("mini.kicad_pcb"), &strip).unwrap();
     assert_eq!((kb.original_tracks, kb.original_vias), (2, 1));
+    // The plain segment and via go; the locked arc stays, still locked.
+    assert_eq!(kb.board.vias().count(), 0);
+    assert!(kb.board.tracks().count() > 0, "the locked arc survives the strip");
+    assert!(kb.board.tracks().all(|(_, t)| t.fixed == FixedState::UserFixed));
+
+    // A locked via survives too.
+    let src = std::fs::read_to_string(fixture("mini.kicad_pcb")).unwrap();
+    let src = src
+        .replace("(layers \"F.Cu\" \"B.Cu\") (net \"SIG\"))", "(layers \"F.Cu\" \"B.Cu\") (net \"SIG\") (locked yes))");
+    let pro = std::fs::read_to_string(fixture("mini.kicad_pro")).unwrap();
+    let kb = router_dsn::read_kicad(&src, Some(&pro), &strip).unwrap();
+    assert_eq!(kb.board.vias().count(), 1);
+    assert!(kb.board.vias().all(|(_, v)| v.fixed == FixedState::UserFixed));
 }
 
 #[test]
@@ -243,4 +275,54 @@ fn zone_and_rule_area_cut_outs_are_read() {
     assert!(!kb.warnings.iter().any(|w| w.message.contains("with holes skipped")));
     // The edge ring is still an edge clearance, not a keepout.
     assert!(b.keepouts().all(|(_, k)| k.name.as_deref() != Some("EDGE_KEEPOUT")));
+}
+
+#[test]
+fn pad_scoped_clearance_rule_becomes_a_ring_only_other_nets_must_keep_out_of() {
+    use router_core::board::ProbeKind;
+    use router_core::{ItemRef, Shape};
+    let src = std::fs::read_to_string(fixture("mini.kicad_pcb")).unwrap();
+    let pro = std::fs::read_to_string(fixture("mini.kicad_pro")).unwrap();
+    let dru = r#"(version 1)
+(rule "line side" (layer "F.Cu")
+	(condition "A.memberOfFootprint('J1') && A.Type == 'Pad' && (A.Pad_Number == '1' || A.Pad_Number == '7')")
+	(constraint clearance (min 2.0mm)))"#;
+    let kb = router_dsn::read_kicad_with_rules(&src, Some(&pro), Some(dru), &KicadOptions::default()).unwrap();
+    let b = &kb.board;
+    let rings: Vec<_> =
+        b.keepouts().filter(|(_, k)| k.name.as_deref().is_some_and(|n| n.starts_with("line side"))).collect();
+    assert_eq!(rings.len(), 1, "J1-1 on F.Cu only");
+    let (kid, ring) = rings[0];
+    let pad = b.pad(b.pad_by_pin("J1", "1").unwrap());
+    assert_eq!(ring.net, pad.net);
+    assert_eq!(ring.layers.iter().collect::<Vec<_>>(), [LayerId(0)]);
+    // A GND track 1 mm from the pad edge is blocked; a SIG (own-net) track is not; on B.Cu
+    // the rule does not apply.
+    let at = pad.position;
+    let gnd = b.net_by_name("GND");
+    let track =
+        Shape::track(Point::new(at.x + 1_850 * UM, at.y - MM), Point::new(at.x + 1_850 * UM, at.y + MM), 100 * UM);
+    assert!(b.clearance_conflicts(&track, LayerId(0), gnd, ProbeKind::Track).contains(&ItemRef::Keepout(kid)));
+    assert!(!b.clearance_conflicts(&track, LayerId(0), pad.net, ProbeKind::Track).contains(&ItemRef::Keepout(kid)));
+    assert!(!b.clearance_conflicts(&track, LayerId(3), gnd, ProbeKind::Track).contains(&ItemRef::Keepout(kid)));
+}
+
+#[test]
+fn sidecar_neckdown_marks_named_courtyards() {
+    let mut kb = load("mini.kicad_pcb");
+    let toml = "[board]\nmin_hole_to_hole_nm = 250000\n[neckdown]\ncomponents = [\"R*\", \"J1\", \"Q9\"]\nclearance_nm = 90000\n";
+    let applied = router_dsn::Constraints::from_toml(toml).unwrap().apply(&mut kb.board);
+    let b = &kb.board;
+    let nd = b.rules.neckdown.expect("neck-down rule set");
+    assert_eq!(nd.clearance, 90 * UM);
+    assert_eq!(b.rules.limits.min_hole_to_hole, 250 * UM);
+    let r1 = b.components().find(|(_, c)| c.refdes == "R1").unwrap().1;
+    assert!(r1.neckdown, "R1 has a courtyard");
+    let msgs: Vec<&str> = applied.warnings.iter().map(|w| w.message.as_str()).collect();
+    assert!(msgs.iter().any(|m| m.contains("J1 has no courtyard")), "{msgs:?}");
+    assert!(msgs.iter().any(|m| m.contains("`Q9`")), "{msgs:?}");
+    // Inside R1's courtyard the clearance between two nets relaxes to the neck-down one.
+    let (sig, gnd) = (b.net_by_name("SIG"), b.net_by_name("GND"));
+    let at = b.pad(b.pad_by_pin("R1", "1").unwrap()).position;
+    assert_eq!(b.effective_clearance(LayerId(0), sig, gnd, at, at), 120 * UM, "never below the fab minimum");
 }

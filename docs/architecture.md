@@ -234,13 +234,28 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
    (price a track that severs one) instead of not counting on it.
 6. **Arcs.** Imported arcs become polylines and are written back as segments. The router
    is octilinear only.
-7. **Rules coverage.** Of KiCad's custom rules (`.kicad_dru`) only net-selecting
-   conditions (`A.inDiffPair`, `A.NetName ==`, `A.NetClass ==`, joined by `||`) with
-   `diff_pair_gap`, `diff_pair_uncoupled`, `skew … within_diff_pairs` and `length` are
-   applied; every other rule is named in a warning and left alone (clearance and width
-   rules between classes, layer conditions, group skew). Hole-to-hole and hole-to-copper
-   clearances and courtyard overlaps are not read or checked. Diff-pair *width* (separate
-   from track width in KiCad) is not used.
+7. **Rules coverage.** KiCad custom rules (`.kicad_dru`) are read for conditions over
+   item `A` (`A.inDiffPair`, `AB.isCoupledDiffPair()`, `A.NetName ==`, `A.NetClass ==`,
+   `A.hasNetclass`, `A.memberOfFootprint`, `A.Type == 'Pad'`, `A.Pad_Number ==`, under
+   `&&` / `||` / parentheses) and `(layer outer|inner|"X.Cu")` scopes, with
+   `diff_pair_gap`, `diff_pair_uncoupled`, `skew` (within pairs, or across nets as a match
+   group), `length`, `track_width` and `clearance` (on pads: a clearance ring only other
+   nets must keep out of). Still not read: conditions about `B` (class-to-class
+   clearance), area / courtyard conditions (`intersectsArea`, `intersectsCourtyard`;
+   mark such parts with the sidecar's `[neckdown]` instead), `A.Parent == B.Parent`,
+   `hole_clearance` / `hole_to_hole` / `courtyard_clearance` constraints. A clearance rule
+   that is not understood and asks for more than any class gives is reported as
+   `UNENFORCED CLEARANCE`. Hole-to-hole is checked (`Board::hole_conflicts`, DRC
+   `HoleToHole`, the router's via probe) with `.kicad_pro`'s `min_hole_to_hole`; plain
+   holes keep `min_hole_clearance`. Tentative same-net vias of different connections
+   are negotiated apart (`SoftIndex::hole_clashes`); two vias of *one* connection can
+   still end up too close. `AB.isCoupledDiffPair()` clearance
+   is the leg-to-leg clearance of the pair (`NetClass::diff_pair_clearance`). Pin access
+   starts at the pad centre, so a pad inside another pad's clearance ring (e.g. a
+   connector's shield pad within a 2 mm isolation ring) cannot be reached although a
+   track ending at its far edge would be legal; a `track_width` `opt` is taken as the width, so
+   a 3.6 mm power `opt` can leave the net unroutable. Diff-pair *width* (separate from track width in
+   KiCad) is not used, and intra-pair skew is matched as delay, not KiCad's length.
 8. **Return paths on imported boards.** KiCad has no stitching-via requirement per net
    class, so none are added, and stitching fences or via shields are not generated.
 9. **Writer scope.** The KiCad writer replaces all routing (imported arcs come back as
@@ -288,6 +303,18 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
   through the via row on the array's own grid; that board now routes 185/185, converged.
 * A pair that fell back to uncoupled routing reported only "coupled routing failed in an
   earlier pass" → the report keeps the per-layer reasons of the pass in which it fell back.
+* `--strip-routing` dropped locked KiCad copper too → only unlocked tracks and vias are
+  stripped. Multi-ply dielectrics (`addsublayer`) read as their first ply → plies summed,
+  εr thickness-weighted, per-layer Dk from the dielectrics around the layer, copper
+  thickness in the layer pitch. `.kicad_dru` `(layer outer)` pair gaps applied on every
+  layer (stripline pairs at the microstrip gap) → layer scopes. `hasNetclass(..) &&
+  inDiffPair('*')` rules dropped → `&&` / `||` / parentheses; cross-net skew → match
+  groups; width / clearance rules → derived net classes; sidecar class rules did not reach
+  the classes a `.kicad_dru` derived → they do (`X+rules…`). Pad isolation rules dropped
+  silently → pad clearance rings, and `UNENFORCED CLEARANCE` for what is still not
+  understood. Co-located and too-close same-net vias → hole-to-hole in DRC, the via probe,
+  negotiation, stitching and commit. No neck-down for connectors → sidecar `[neckdown]
+  components`. Silent routing → a `negotiation pass` log line per pass.
 * KiCad pair rules ignored (pairs routed to our defaults) → `.kicad_dru` reader
   (`router_dsn::kicad_dru`): a pair's gap range, uncoupled limit and skew limit go into a
   class derived from its own (`DiffPair::class`), `length` rules become

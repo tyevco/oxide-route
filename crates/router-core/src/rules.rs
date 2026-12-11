@@ -54,6 +54,11 @@ pub struct NetClass {
     pub intra_pair_skew_tolerance_ps: Option<f64>,
     /// A layer change must have a GND stitching via within this radius (nm).
     pub require_stitching_via_radius: Option<Coord>,
+    /// Clearance between the two legs of a pair of this class where they are not running
+    /// coupled (fans to pair vias, breakouts); `None`: the pair gap (KiCad's
+    /// `AB.isCoupledDiffPair()` clearance rule).
+    #[serde(default)]
+    pub diff_pair_clearance: Option<Coord>,
 }
 
 impl NetClass {
@@ -68,6 +73,7 @@ impl NetClass {
             max_uncoupled_length: None,
             intra_pair_skew_tolerance_ps: None,
             require_stitching_via_radius: None,
+            diff_pair_clearance: None,
         }
     }
 
@@ -127,6 +133,14 @@ pub struct ManufacturingLimits {
     pub min_microvia_pad: Coord,
     /// Reject acute trace-to-pad exit angles (acid traps).
     pub enforce_obtuse_pad_exit: bool,
+    /// Minimum gap between the walls of two drilled holes, of any nets (nm). Holes that
+    /// overlap (co-located vias included) always violate, whatever this is.
+    #[serde(default)]
+    pub min_hole_to_hole: Coord,
+    /// Minimum gap from copper to the wall of a hole of another net, or of an unplated
+    /// hole (nm); `0` uses the clearance.
+    #[serde(default)]
+    pub min_hole_clearance: Coord,
 }
 
 impl Default for ManufacturingLimits {
@@ -139,6 +153,8 @@ impl Default for ManufacturingLimits {
             min_microvia_drill: 75_000,
             min_microvia_pad: 200_000,
             enforce_obtuse_pad_exit: true,
+            min_hole_to_hole: 0,
+            min_hole_clearance: 0,
         }
     }
 }

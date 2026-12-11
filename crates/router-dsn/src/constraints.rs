@@ -45,6 +45,23 @@ pub struct Constraints {
     /// `[[match_groups]]`.
     #[serde(default)]
     pub match_groups: Vec<MatchGroupSection>,
+    /// `[neckdown]`: components whose courtyards are neck-down regions (fine-pitch
+    /// connectors and other parts that are not detected as area arrays).
+    #[serde(default)]
+    pub neckdown: Option<NeckdownSection>,
+}
+
+/// `[neckdown]`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NeckdownSection {
+    /// Reference designators (globs: `J4`, `J1?`, `J*`).
+    #[serde(default)]
+    pub components: Vec<String>,
+    /// Neck-down trace width (nm); else `[bga.default]`'s, else the fabrication minimum.
+    pub trace_width_nm: Option<Coord>,
+    /// Neck-down clearance (nm); else `[bga.default]`'s, else the fabrication minimum.
+    pub clearance_nm: Option<Coord>,
 }
 
 /// `[board]`.
@@ -69,6 +86,8 @@ pub struct BoardSection {
     pub edge_clearance_nm: Option<Coord>,
     /// Allow vias inside SMD pads (VIPPO).
     pub allow_via_in_pad: Option<bool>,
+    /// Minimum gap between hole walls, any nets (nm).
+    pub min_hole_to_hole_nm: Option<Coord>,
 }
 
 /// `[stackup]`.
@@ -380,6 +399,7 @@ impl Constraints {
         lim.enforce_obtuse_pad_exit = b.enforce_obtuse_pad_exit.unwrap_or(lim.enforce_obtuse_pad_exit);
         board.rules.edge_clearance = b.edge_clearance_nm.unwrap_or(board.rules.edge_clearance);
         board.rules.allow_via_in_pad = b.allow_via_in_pad.unwrap_or(board.rules.allow_via_in_pad);
+        board.rules.limits.min_hole_to_hole = b.min_hole_to_hole_nm.unwrap_or(board.rules.limits.min_hole_to_hole);
         let limits = board.rules.limits;
 
         // [[stackup.layers]]
@@ -499,32 +519,43 @@ impl Constraints {
                     None => warn(format!("net class `{name}`: layer `{lname}` is not in the design; ignored")),
                 }
             }
-            let class = board.rules.class_mut(id);
-            if let Some(w) = spec.trace_width_nm {
-                class.default_rule.trace_width = w;
+            // Classes a `.kicad_dru` derived from this one (`NAME+rules`, `NAME+rules2`, …) take
+            // the sidecar's settings too: the sidecar is applied last and wins.
+            let stem = format!("{name}+rules");
+            let derived: Vec<NetClassId> = board
+                .rules
+                .classes()
+                .filter(|(_, c)| c.name.strip_prefix(&stem).is_some_and(|k| k.chars().all(|ch| ch.is_ascii_digit())))
+                .map(|(cid, _)| cid)
+                .collect();
+            for cid in std::iter::once(id).chain(derived) {
+                let class = board.rules.class_mut(cid);
+                if let Some(w) = spec.trace_width_nm {
+                    class.default_rule.trace_width = w;
+                }
+                if let Some(c) = spec.clearance_nm {
+                    class.default_rule.clearance = c;
+                }
+                if let Some(g) = spec.diff_pair_gap_nm {
+                    class.default_rule.diff_pair_gap = Some(g);
+                }
+                for &(l, r) in &layer_rules {
+                    let cur = class.rule(l);
+                    let rule = LayerRule {
+                        trace_width: r.trace_width_nm.unwrap_or(cur.trace_width),
+                        clearance: r.clearance_nm.unwrap_or(cur.clearance),
+                        diff_pair_gap: r.diff_pair_gap_nm.or(cur.diff_pair_gap),
+                    };
+                    class.set_layer_rule(l, rule);
+                }
+                class.max_vias = spec.max_vias.or(class.max_vias);
+                class.max_uncoupled_length = spec.max_uncoupled_length_nm.or(class.max_uncoupled_length);
+                class.intra_pair_skew_tolerance_ps =
+                    spec.intra_pair_skew_tolerance_ps.or(class.intra_pair_skew_tolerance_ps);
+                class.require_stitching_via_radius =
+                    spec.require_stitching_via_radius_nm.or(class.require_stitching_via_radius);
+                class.via_padstack = via.or(class.via_padstack);
             }
-            if let Some(c) = spec.clearance_nm {
-                class.default_rule.clearance = c;
-            }
-            if let Some(g) = spec.diff_pair_gap_nm {
-                class.default_rule.diff_pair_gap = Some(g);
-            }
-            for (l, r) in layer_rules {
-                let cur = class.rule(l);
-                let rule = LayerRule {
-                    trace_width: r.trace_width_nm.unwrap_or(cur.trace_width),
-                    clearance: r.clearance_nm.unwrap_or(cur.clearance),
-                    diff_pair_gap: r.diff_pair_gap_nm.or(cur.diff_pair_gap),
-                };
-                class.set_layer_rule(l, rule);
-            }
-            class.max_vias = spec.max_vias.or(class.max_vias);
-            class.max_uncoupled_length = spec.max_uncoupled_length_nm.or(class.max_uncoupled_length);
-            class.intra_pair_skew_tolerance_ps =
-                spec.intra_pair_skew_tolerance_ps.or(class.intra_pair_skew_tolerance_ps);
-            class.require_stitching_via_radius =
-                spec.require_stitching_via_radius_nm.or(class.require_stitching_via_radius);
-            class.via_padstack = via.or(class.via_padstack);
 
             // Sanity: rules below the fabrication minimums.
             let class = board.rules.class(id);
@@ -725,6 +756,37 @@ impl Constraints {
                     neckdown,
                 },
             );
+        }
+        // [neckdown]: after [bga.*], which may set the neck-down rule.
+        if let Some(nd) = &self.neckdown {
+            let base = board.rules.neckdown;
+            let rule = NeckDown {
+                trace_width: nd.trace_width_nm.or(base.map(|b| b.trace_width)).unwrap_or(limits.min_trace_width),
+                clearance: nd.clearance_nm.or(base.map(|b| b.clearance)).unwrap_or(limits.min_clearance),
+            };
+            if base.is_some_and(|b| b != rule) {
+                warn(format!(
+                    "neckdown: {} µm width / {} µm clearance replace [bga.default]'s (one neck-down rule per board)",
+                    to_um(rule.trace_width),
+                    to_um(rule.clearance)
+                ));
+            }
+            board.rules.neckdown = Some(rule);
+            let comps: Vec<(router_core::ids::ComponentId, String, bool)> =
+                board.components().map(|(id, c)| (id, c.refdes.clone(), c.courtyard.is_some())).collect();
+            for pat in &nd.components {
+                let hits: Vec<_> = comps.iter().filter(|(_, r, _)| glob_match(pat, r)).collect();
+                if hits.is_empty() {
+                    warn(format!("neckdown: no component matches `{pat}`"));
+                }
+                for (id, refdes, has_courtyard) in hits {
+                    if *has_courtyard {
+                        board.set_component_neckdown(*id, true);
+                    } else {
+                        warn(format!("neckdown: {refdes} has no courtyard; not a neck-down region"));
+                    }
+                }
+            }
         }
         out.warnings = warnings;
         out

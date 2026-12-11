@@ -154,8 +154,9 @@ pub struct Layer {
     pub reference_plane: Option<LayerId>,
     /// For planes: the net the plane is tied to (e.g. `GND`).
     pub plane_net: Option<String>,
-    /// Dielectric thickness between this layer and the next one down (nm); unknown gaps
-    /// share the rest of the board thickness equally.
+    /// Distance from this layer to the next one down (nm): the dielectric between them,
+    /// plus half of each copper layer when the stackup gives copper thickness. Unknown
+    /// gaps share the rest of the board thickness equally.
     #[serde(default)]
     pub thickness_below: Option<Coord>,
 }
