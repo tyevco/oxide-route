@@ -439,12 +439,13 @@ fn etch_tolerance_sizes_current_widths_for_the_least_material_trace() {
 #[test]
 fn sidecar_loss_budgets_and_loss_tangents() {
     let mut kb = read_kicad_file(fixture("mini.kicad_pcb"), &KicadOptions::default()).unwrap();
-    let toml = "[net_classes.Ground]\nloss_budget_db = 8.0\nloss_frequency_ghz = 2.5\n\
+    let toml = "[net_classes.Ground]\nloss_budget_db = 8.0\nloss_frequency_ghz = 2.5\nrise_time_ps = 150\n\
                 [[stackup.layers]]\nname = \"F.Cu\"\ndielectric_df = 0.004\n";
     router_dsn::Constraints::from_toml(toml).unwrap().apply(&mut kb.board);
     let b = &kb.board;
     let g = b.rules.class(b.rules.class_by_name("Ground").unwrap());
-    assert_eq!((g.loss_budget_db, g.loss_frequency_ghz), (Some(8.0), Some(2.5)));
+    assert_eq!((g.loss_budget_db, g.loss_frequency_ghz, g.rise_time_ps), (Some(8.0), Some(2.5), Some(150.0)));
+    assert!(router_dsn::Constraints::from_toml("[net_classes.X]\nrise_time_ps = 0\n").is_err());
     assert_eq!(b.stackup().loss_tangent(LayerId(0)), 0.004);
     // A budget needs its frequency, and the other way round.
     assert!(router_dsn::Constraints::from_toml("[net_classes.X]\nloss_budget_db = 8.0\n").is_err());

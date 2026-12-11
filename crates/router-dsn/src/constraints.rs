@@ -249,6 +249,8 @@ pub struct NetClassSection {
     pub loss_budget_db: Option<f64>,
     /// Frequency (GHz, usually the Nyquist frequency) the loss budget is measured at.
     pub loss_frequency_ghz: Option<f64>,
+    /// Driver rise time (ps): stubs off a net's path over 20 % of it are DRC warnings.
+    pub rise_time_ps: Option<f64>,
     /// Edge-to-edge gap under which runs count for `max_parallel_length_nm` (nm; default:
     /// the class clearance's double).
     pub parallel_gap_nm: Option<Coord>,
@@ -516,6 +518,9 @@ impl Constraints {
             if c.loss_frequency_ghz.is_some_and(|f| f.is_nan() || f <= 0.0 || f > 200.0) {
                 return bad(format!("net_classes.{name}.loss_frequency_ghz must be above 0 and at most 200"));
             }
+            if c.rise_time_ps.is_some_and(|t| t.is_nan() || t <= 0.0 || t > 1e6) {
+                return bad(format!("net_classes.{name}.rise_time_ps must be above 0 and at most 1e6"));
+            }
             if c.loss_budget_db.is_some() != c.loss_frequency_ghz.is_some() {
                 return bad(format!("net_classes.{name}: loss_budget_db and loss_frequency_ghz go together"));
             }
@@ -774,6 +779,7 @@ impl Constraints {
                 class.edge_margin = spec.edge_margin_nm.or(class.edge_margin);
                 class.loss_budget_db = spec.loss_budget_db.or(class.loss_budget_db);
                 class.loss_frequency_ghz = spec.loss_frequency_ghz.or(class.loss_frequency_ghz);
+                class.rise_time_ps = spec.rise_time_ps.or(class.rise_time_ps);
                 if class.max_parallel_length.is_some() && class.parallel_gap.is_none() {
                     class.parallel_gap = Some(2 * class.max_clearance());
                 }

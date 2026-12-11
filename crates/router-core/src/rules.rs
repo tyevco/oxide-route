@@ -75,6 +75,10 @@ pub struct NetClass {
     /// Frequency (GHz) the loss budget is measured at.
     #[serde(default)]
     pub loss_frequency_ghz: Option<f64>,
+    /// Rise time (ps, 10–90 %) of the class's drivers: stubs off a net's main path longer
+    /// than 20 % of it in delay are DRC warnings (`drc::topology_stubs`).
+    #[serde(default)]
+    pub rise_time_ps: Option<f64>,
     /// Edge-to-edge gap (nm) under which runs count for `max_parallel_length`.
     #[serde(default)]
     pub parallel_gap: Option<Coord>,
@@ -127,6 +131,7 @@ impl NetClass {
             edge_margin: None,
             loss_budget_db: None,
             loss_frequency_ghz: None,
+            rise_time_ps: None,
             parallel_gap: None,
             intra_pair_skew_tolerance_ps: None,
             require_stitching_via_radius: None,
