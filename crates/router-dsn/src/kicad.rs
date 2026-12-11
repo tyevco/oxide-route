@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use router_core::board::{Footprint, FootprintPin, Keepout, KeepoutKind, NetKind, Padstack, Placement, Zone};
-use router_core::layer::{Layer, LayerKind};
+use router_core::layer::{Layer, LayerKind, SolderMask};
 use router_core::rules::{LayerRule, NetClass, Rules};
 use router_core::units::{Coord, MM, UM};
 use router_core::{Board, FixedState, LayerId, LayerSet, NetId, Point, Polygon, Rect, Shape, Stackup};
@@ -146,6 +146,10 @@ pub fn read_kicad_with_rules(
         }
     };
     let (rules, classes) = rules_from_project(project.as_ref(), &mut r.warnings);
+    // Dk_eff from a field solution where the stackup gives the dielectrics (outer layers
+    // under air and solder mask, inner ones between unlike prepreg and core), for the
+    // default class width; the closed-form estimate above stays where it cannot.
+    router_core::impedance::derive_dk_eff(&mut stackup, rules.class(rules.default_class()).default_rule.trace_width);
 
     // Outline and cutouts from Edge.Cuts (board and footprint graphics).
     let (outline, cutouts) = r.board_outline(&root);
@@ -906,6 +910,15 @@ impl Reader<'_> {
             if let Some(i) = copper.iter().position(|c| c == name) {
                 cu_t[i] = l.child("thickness").and_then(|t| t.atom(0)).and_then(|a| self.mm(a).ok()).unwrap_or(0);
                 current = Some(i);
+            } else if ty.contains("Solder Mask") {
+                let t = l.child("thickness").and_then(|t| t.atom(0)).and_then(|a| self.mm(a).ok()).unwrap_or(0);
+                let er = l.child("epsilon_r").and_then(|e| e.atom(0)).and_then(|a| a.text.parse::<f64>().ok());
+                let mask = (t > 0).then(|| SolderMask { thickness: t, er: er.filter(|e| *e >= 1.0).unwrap_or(3.5) });
+                if name.starts_with("B.") {
+                    stackup.solder_mask_bottom = mask;
+                } else {
+                    stackup.solder_mask_top = mask;
+                }
             } else if ty.contains("core") || ty.contains("prepreg") || ty.contains("dielectric") {
                 // A multi-ply dielectric is one layer whose plies are separated by the atom
                 // `addsublayer`, each with its own `(thickness …)` / `(epsilon_r …)`.
@@ -939,10 +952,16 @@ impl Reader<'_> {
             }
         }
         // Copper centre to the next copper centre: half of each copper plus the dielectric.
-        for i in 0..n.saturating_sub(1) {
+        for i in 0..n {
             let g = gap_below[i];
-            if g.t > 0 {
-                stackup.layer_mut(LayerId(i as u8)).thickness_below = Some(cu_t[i] / 2 + g.t + cu_t[i + 1] / 2);
+            let layer = stackup.layer_mut(LayerId(i as u8));
+            if cu_t[i] > 0 {
+                layer.copper_thickness = Some(cu_t[i]);
+            }
+            if i + 1 < n && g.t > 0 {
+                layer.thickness_below = Some(cu_t[i] / 2 + g.t + cu_t[i + 1] / 2);
+                layer.dielectric_thickness = Some(g.t);
+                layer.dielectric_er = g.er();
             }
         }
         let round = |x: f64| (x * 100.0).round() / 100.0;

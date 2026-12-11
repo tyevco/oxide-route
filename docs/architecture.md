@@ -263,6 +263,12 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
 
 ## Closed
 
+* Dk_eff guessed in closed form (outer microstrip about 7 % fast, no solder mask, no way to
+  check a class's width or gap against an impedance) → a 2D field solver
+  (`router_core::impedance`, `docs/algorithms.md` §H): Dk_eff from the stackup, class
+  widths and gaps solved for sidecar impedance targets, and `load --impedance` for a
+  per-class, per-layer report.
+
 * Fanout style picked by hand, failing silently at fine pitch → automatic style per array
   (dog-bones where a via and an escape channel fit, via-in-pad below), blocked surface
   escapes falling back to microvias, and diagnostics naming what is missing.

@@ -15,7 +15,8 @@ use std::path::Path;
 
 use router_core::board::{MatchGroup, NetKind};
 use router_core::ids::{NetClassId, NetId, PadstackId};
-use router_core::layer::LayerKind;
+use router_core::impedance::{self, LayerGeometry, Targets};
+use router_core::layer::{LayerKind, SolderMask};
 use router_core::rules::{LayerRule, NeckDown, NetClass};
 use router_core::units::{Coord, to_um};
 use router_core::{Board, LayerId};
@@ -101,6 +102,10 @@ pub struct StackupSection {
     pub board_thickness_nm: Option<Coord>,
     /// Dielectric constant around via barrels (for via delay).
     pub via_dk: Option<f64>,
+    /// Solder-mask thickness over both outer layers (nm), for impedance.
+    pub solder_mask_thickness_nm: Option<Coord>,
+    /// Solder-mask εr (default 3.5 when only the thickness is given).
+    pub solder_mask_er: Option<f64>,
 }
 
 /// Layer type in the sidecar.
@@ -132,6 +137,13 @@ pub struct StackupLayer {
     pub net: Option<String>,
     /// Dielectric thickness between this layer and the next one down (nm).
     pub thickness_nm: Option<Coord>,
+    /// Copper thickness of this layer (nm), for impedance.
+    pub copper_thickness_nm: Option<Coord>,
+    /// The dielectric alone between this layer and the next (nm), when `thickness_nm` is
+    /// copper centre to centre.
+    pub dielectric_thickness_nm: Option<Coord>,
+    /// εr of the dielectric between this layer and the next one down.
+    pub dielectric_er: Option<f64>,
 }
 
 /// BGA fanout style.
@@ -191,6 +203,10 @@ pub struct NetClassSection {
     pub require_stitching_via_radius_nm: Option<Coord>,
     /// Via padstack for the class.
     pub via_padstack: Option<String>,
+    /// Single-ended impedance target (Ω): widths are solved per layer from the stackup.
+    pub impedance_ohm: Option<f64>,
+    /// Differential impedance target (Ω): pair gaps (or widths) solved per layer.
+    pub diff_impedance_ohm: Option<f64>,
     /// Member nets (exact names).
     #[serde(default)]
     pub nets: Vec<String>,
@@ -272,6 +288,25 @@ pub struct AppliedConstraints {
     pub class_members: BTreeMap<String, usize>,
     /// References the board could not satisfy, suspicious values, …
     pub warnings: Vec<Diagnostic>,
+    /// Rules sized for impedance targets, per class and layer.
+    pub impedance: Vec<ImpedanceRow>,
+}
+
+/// A class rule sized for its impedance targets on one layer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImpedanceRow {
+    /// Class name.
+    pub class: String,
+    /// Layer name.
+    pub layer: String,
+    /// Solved trace width (nm).
+    pub trace_width: Coord,
+    /// Solved pair gap (nm), for a differential target.
+    pub diff_pair_gap: Option<Coord>,
+    /// Single-ended impedance at that width (Ω).
+    pub z0: f64,
+    /// Differential impedance at that width and gap (Ω).
+    pub z_diff: Option<f64>,
 }
 
 /// Default largest BGA pitch (1.27 mm).
@@ -344,6 +379,15 @@ impl Constraints {
             if l.dk_eff.is_some_and(|dk| !(1.0..=100.0).contains(&dk)) {
                 return bad(format!("stackup layer {}: dk_eff must be between 1 and 100", l.name));
             }
+            if l.dielectric_er.is_some_and(|er| !(1.0..=100.0).contains(&er)) {
+                return bad(format!("stackup layer {}: dielectric_er must be between 1 and 100", l.name));
+            }
+            positive(&format!("stackup layer {}: copper_thickness_nm", l.name), l.copper_thickness_nm)?;
+            positive(&format!("stackup layer {}: dielectric_thickness_nm", l.name), l.dielectric_thickness_nm)?;
+        }
+        positive("stackup.solder_mask_thickness_nm", self.stackup.solder_mask_thickness_nm)?;
+        if self.stackup.solder_mask_er.is_some_and(|er| !(1.0..=100.0).contains(&er)) {
+            return bad("stackup.solder_mask_er must be between 1 and 100".into());
         }
         for (name, s) in &self.bga {
             positive(&format!("bga.{name}.max_pitch_nm"), s.max_pitch_nm)?;
@@ -351,6 +395,11 @@ impl Constraints {
             positive(&format!("bga.{name}.neckdown_trace_width_nm"), s.neckdown_trace_width_nm)?;
         }
         for (name, c) in &self.net_classes {
+            for (k, v) in [("impedance_ohm", c.impedance_ohm), ("diff_impedance_ohm", c.diff_impedance_ohm)] {
+                if v.is_some_and(|z| !(1.0..=1000.0).contains(&z)) {
+                    return bad(format!("net_classes.{name}.{k} must be between 1 and 1000 Ω"));
+                }
+            }
             positive(&format!("net_classes.{name}.trace_width_nm"), c.trace_width_nm)?;
             positive(&format!("net_classes.{name}.clearance_nm"), c.clearance_nm)?;
             positive(&format!("net_classes.{name}.diff_pair_gap_nm"), c.diff_pair_gap_nm)?;
@@ -449,6 +498,35 @@ impl Constraints {
             if l.thickness_nm.is_some() {
                 layer.thickness_below = l.thickness_nm;
             }
+            layer.copper_thickness = l.copper_thickness_nm.or(layer.copper_thickness);
+            layer.dielectric_thickness = l.dielectric_thickness_nm.or(layer.dielectric_thickness);
+            layer.dielectric_er = l.dielectric_er.or(layer.dielectric_er);
+        }
+        if let Some(t) = self.stackup.solder_mask_thickness_nm {
+            let mask = Some(SolderMask { thickness: t, er: self.stackup.solder_mask_er.unwrap_or(3.5) });
+            board.stackup_mut().solder_mask_top = mask;
+            board.stackup_mut().solder_mask_bottom = mask;
+        }
+        // Dk_eff from a field solution where the sidecar described the dielectrics and gave
+        // no `dk_eff` of its own.
+        let physical = self.stackup.solder_mask_thickness_nm.is_some()
+            || self.stackup.layers.iter().any(|l| l.dielectric_er.is_some() || l.copper_thickness_nm.is_some());
+        if physical {
+            let explicit: Vec<LayerId> = self
+                .stackup
+                .layers
+                .iter()
+                .filter(|l| l.dk_eff.is_some())
+                .filter_map(|l| board.stackup().by_name(&l.name))
+                .collect();
+            let width = board.rules.class(board.rules.default_class()).default_rule.trace_width;
+            let mut st = board.stackup().clone();
+            impedance::derive_dk_eff(&mut st, width);
+            for id in st.ids() {
+                if !explicit.contains(&id) {
+                    board.stackup_mut().layer_mut(id).dk_eff = st.layer(id).dk_eff;
+                }
+            }
         }
         if self.stackup.board_thickness_nm.is_some() {
             board.stackup_mut().set_board_thickness(self.stackup.board_thickness_nm);
@@ -470,6 +548,9 @@ impl Constraints {
 
         // [net_classes.*]
         let mut class_ids: BTreeMap<&str, NetClassId> = BTreeMap::new();
+        let layer_names: Vec<String> = board.stackup().ids().map(|l| board.stackup().layer(l).name.clone()).collect();
+        #[allow(clippy::type_complexity)]
+        let mut solved_cache: Vec<((LayerId, LayerRule, (bool, bool)), Option<impedance::SolvedRule>)> = Vec::new();
         for (name, spec) in &self.net_classes {
             let existing = board
                 .rules
@@ -528,6 +609,14 @@ impl Constraints {
                 .filter(|(_, c)| c.name.strip_prefix(&stem).is_some_and(|k| k.chars().all(|ch| ch.is_ascii_digit())))
                 .map(|(cid, _)| cid)
                 .collect();
+            let targets = Targets { z0: spec.impedance_ohm, z_diff: spec.diff_impedance_ohm };
+            let geoms: Vec<(LayerId, Option<LayerGeometry>)> = if targets.z0.is_some() || targets.z_diff.is_some() {
+                let st = board.stackup();
+                st.routable().iter().map(|l| (l, LayerGeometry::of(st, l))).collect()
+            } else {
+                Vec::new()
+            };
+            let mut unsolved: Vec<String> = Vec::new();
             for cid in std::iter::once(id).chain(derived) {
                 let class = board.rules.class_mut(cid);
                 if let Some(w) = spec.trace_width_nm {
@@ -555,6 +644,63 @@ impl Constraints {
                 class.require_stitching_via_radius =
                     spec.require_stitching_via_radius_nm.or(class.require_stitching_via_radius);
                 class.via_padstack = via.or(class.via_padstack);
+                if targets.z0.is_some() || targets.z_diff.is_some() {
+                    class.impedance = targets.z0;
+                    class.diff_impedance = targets.z_diff;
+                }
+                // Impedance targets: width / gap per routable layer from the stackup (values
+                // given for that layer in the sidecar are kept).
+                for (l, g) in &geoms {
+                    let Some(g) = g else {
+                        let lname = &layer_names[l.idx()];
+                        if !unsolved.contains(lname) {
+                            unsolved.push(lname.clone());
+                        }
+                        continue;
+                    };
+                    let given = layer_rules.iter().find(|(k, _)| k == l).map(|(_, r)| *r).unwrap_or_default();
+                    let cur = class.rule(*l);
+                    let keep = (given.trace_width_nm.is_some(), given.diff_pair_gap_nm.is_some());
+                    let key = (*l, cur, keep);
+                    let solved = match solved_cache.iter().find(|(k, _)| *k == key) {
+                        Some((_, v)) => v.clone(),
+                        None => {
+                            let v = impedance::solve_rule(
+                                g,
+                                cur,
+                                targets,
+                                (limits.min_trace_width, limits.min_clearance),
+                                keep,
+                                1_000,
+                            );
+                            solved_cache.push((key, v.clone()));
+                            v
+                        }
+                    };
+                    let Some(solved) = solved else { continue };
+                    class.set_layer_rule(*l, solved.rule);
+                    if cid == id {
+                        let lname = &layer_names[l.idx()];
+                        out.impedance.push(ImpedanceRow {
+                            class: name.clone(),
+                            layer: lname.clone(),
+                            trace_width: solved.rule.trace_width,
+                            diff_pair_gap: solved.rule.diff_pair_gap.filter(|_| targets.z_diff.is_some()),
+                            z0: solved.z0,
+                            z_diff: solved.z_diff,
+                        });
+                        for note in &solved.notes {
+                            warn(format!("net class `{name}` on {lname}: {note}"));
+                        }
+                    }
+                }
+            }
+            if !unsolved.is_empty() {
+                warn(format!(
+                    "net class `{name}`: impedance targets not solved on {} (the stackup gives no dielectric \
+                     εr / thickness there); widths and gaps kept",
+                    unsolved.join(", ")
+                ));
             }
 
             // Sanity: rules below the fabrication minimums.

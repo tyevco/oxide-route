@@ -24,6 +24,7 @@ pub mod fill;
 pub mod fixtures;
 pub mod geom;
 pub mod ids;
+pub mod impedance;
 pub mod layer;
 pub mod rules;
 pub mod spatial;

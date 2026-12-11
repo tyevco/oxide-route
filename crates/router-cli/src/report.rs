@@ -235,6 +235,44 @@ pub struct InputSummary {
     /// Session imported with `--import-ses`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub imported_ses: Option<String>,
+    /// Per class and layer impedance (`--impedance`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub impedance: Vec<router_core::impedance::ReportRow>,
+}
+
+/// The `--impedance` rows as a text table (misses of a class target marked `!`).
+pub fn impedance_table(rows: &[router_core::impedance::ReportRow]) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{:<24} {:<8} {:>5} {:>5} {:>8} {:>7} {:>6} {:>7} {:>8} {:>8}  targets",
+        "class", "layer", "nets", "pairs", "w µm", "Z0 Ω", "εeff", "ps/mm", "gap µm", "Zdiff Ω"
+    );
+    for r in rows {
+        let opt = |v: Option<f64>, p: usize| v.map_or_else(|| "-".to_owned(), |v| format!("{v:.p$}"));
+        let targets = match (r.target_z0, r.target_z_diff) {
+            (None, None) => String::new(),
+            (a, b) => format!("{} / {} Ω", opt(a, 0), opt(b, 0)),
+        };
+        let _ = writeln!(
+            out,
+            "{:<24} {:<8} {:>5} {:>5} {:>8.1} {:>7.1} {:>6.2} {:>7.2} {:>8} {:>8}  {}{}",
+            r.class,
+            r.layer,
+            r.nets,
+            r.pairs,
+            r.trace_width_um,
+            r.z0,
+            r.er_eff,
+            r.ps_per_mm,
+            opt(r.diff_pair_gap_um, 1),
+            opt(r.z_diff, 1),
+            targets,
+            if r.off_target { "  ! off target" } else { "" }
+        );
+    }
+    out
 }
 
 /// A written `.ses` file.

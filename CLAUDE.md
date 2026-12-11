@@ -107,6 +107,8 @@ cargo run -p router-cli --release -- load board.kicad_pcb --strip-routing --rout
 # Same, keeping zone-covered inner layers free of tracks (reference planes drawn as zones):
 cargo run -p router-cli --release -- load board.kicad_pcb --strip-routing --infer-planes \
     --route --optimize --out-dir out
+# Impedance of every class on every routable layer (2D field solution from the stackup):
+cargo run -p router-cli --release -- load board.kicad_pcb --infer-planes --impedance --out-dir out
 # Reader check on real KiCad boards outside the repo (connected + DRC-clean as designed):
 OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kicad_external -- --ignored --nocapture
 ```
@@ -224,6 +226,13 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   starts from a pour starts at `Fill::anchor`, a point on the piece, never at the
   outline's centre. Nets with areas are routed: islands not touching an area connect to it (via drop
   on plane layers). Pads linked inside a part (`Board::link_pads`) need no copper.
+- Impedance comes from `router_core::impedance` (2D field solution, `docs/algorithms.md`
+  §H), never a closed-form formula. A trace's references are the nearest `Plane`/`Mixed`
+  layers (or its `reference_plane`); with no planes declared, the adjacent copper. Dk_eff
+  is field-solved wherever the stackup gives the dielectrics (εr and thickness); a
+  sidecar `dk_eff` wins. Sidecar `impedance_ohm` / `diff_impedance_ohm` size a class per
+  routable layer, never below fab minimums; per-layer sidecar widths / gaps are kept.
+  Solver tests must stay fast in debug (the coarse `SYNTH_MESH` / `EFF_MESH` exist for that).
 - See `docs/architecture.md` for the layering and the ranked list of known gaps; update it
   when one closes.
 - Delay detours (`router_engine::elongate`) only lengthen single-ended members that are
