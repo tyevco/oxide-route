@@ -573,3 +573,41 @@ fn an_edge_margin_keeps_a_net_off_the_edge_but_lets_it_reach_edge_pads() {
     let (near, warned) = run(Some(3 * MM));
     assert!(near < 4.0 && warned, "{near}");
 }
+
+#[test]
+fn phase_bumps_rise_at_most_twice_the_pair_gap() {
+    let (w, gap) = (100 * UM, 100 * UM);
+    let mut b = board(2, false);
+    let diff = b.rules.add_class(NetClass::new("DIFF", LayerRule::diff(w, gap, 120 * UM)));
+    b.rules.class_mut(diff).intra_pair_skew_tolerance_ps = Some(0.5);
+    b.rules.class_mut(diff).max_uncoupled_length = Some(MM);
+    let (p, n) = (b.add_net("CLK_P", Some(diff)).unwrap(), b.add_net("CLK_N", Some(diff)).unwrap());
+    b.add_diff_pair("CLK", p, n, Some(diff)).unwrap();
+    tp(&mut b, "P1", mm(2.0, 6.2), 125 * UM, p);
+    tp(&mut b, "N1", mm(2.0, 5.8), 125 * UM, n);
+    tp(&mut b, "P2", mm(13.8, 18.0), 125 * UM, p);
+    tp(&mut b, "N2", mm(14.2, 18.0), 125 * UM, n);
+    let rep = route_board(&mut b, &RouteOptions::default());
+    assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
+    assert_clean_and_connected(&b);
+    let pr = &rep.pairs[0];
+    assert!(pr.coupled && pr.bumps >= 1 && pr.skew_ps.abs() <= 0.5, "{pr:#?}");
+    // The bumped leg (P, inside the bends) never strays more than 2 gaps beyond the coupled
+    // spacing from N, outside the breakouts.
+    let n_segs: Vec<router_core::Segment> = b.tracks().filter(|(_, t)| t.net == n).map(|(_, t)| t.seg).collect();
+    let to_n = |q: Point| n_segs.iter().map(|s| s.dist_to_point(q)).fold(f64::INFINITY, f64::min);
+    // The coupled offset, from the middle of P's longest run (on a diagonal the grid makes
+    // it a little more than w + gap).
+    let run = b.tracks().filter(|(_, t)| t.net == p).map(|(_, t)| t.seg).max_by_key(|s| (s.b - s.a).norm2()).unwrap();
+    let pitch = to_n(Point::new((run.a.x + run.b.x) / 2, (run.a.y + run.b.y) / 2));
+    assert!(pitch < (w + gap) as f64 * 1.5, "{pitch}");
+    for (_, t) in b.tracks().filter(|(_, t)| t.net == p) {
+        for q in [t.seg.a, t.seg.b] {
+            if (q - mm(2.0, 6.2)).length() < 1.5e6 || (q - mm(13.8, 18.0)).length() < 1.5e6 {
+                continue;
+            }
+            let d = to_n(q);
+            assert!(d <= pitch + 2.0 * gap as f64 + 15_000.0, "P vertex {q:?} is {d} nm from N");
+        }
+    }
+}

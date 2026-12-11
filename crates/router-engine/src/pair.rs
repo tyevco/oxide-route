@@ -1460,7 +1460,9 @@ fn steps(a: Point, b: Point, outward: (f64, f64)) -> Option<(Point, Point)> {
 
 /// Inserts trapezoid bumps on the shorter leg to remove skew. `partner` is the other leg
 /// (same vertex count: both are offsets of one centre-line). Bump dimensions are
-/// multiples of `snap`. Returns (bumps, ps added).
+/// multiples of `snap`; a bump rises at most 3 widths and at most twice the pair's gap on
+/// its layer (`gaps`, by layer index), so the legs stay coupled across it. Returns (bumps,
+/// ps added).
 fn phase_match(
     board: &mut Board,
     net: NetId,
@@ -1468,6 +1470,7 @@ fn phase_match(
     partner: &[Point],
     need_ps: f64,
     snap: Coord,
+    gaps: &[Option<Coord>],
 ) -> (usize, f64) {
     let up = |v: Coord| (v + snap - 1) / snap * snap;
     let down = |v: Coord| v / snap * snap;
@@ -1504,7 +1507,11 @@ fn phase_match(
         let q_need = up((remaining / ps_per_nm / gain).ceil() as Coord);
         let units = (b - a).x.abs().max((b - a).y.abs()); // segment length in u-steps
         let lead = up((2 * t.width) / if u.x != 0 && u.y != 0 { 2 } else { 1 });
-        let q_max = down(3 * t.width).max(snap);
+        let mut q_max = down(3 * t.width).max(snap);
+        if let Some(g) = gaps.get(t.layer.idx()).copied().flatten() {
+            // Height of a bump q steps high: q·|o|.
+            q_max = q_max.min(down((2.0 * g as f64 / o.length()) as Coord));
+        }
         let q0 = down(q_need.min(q_max).min((units - 2 * lead) / 3));
         // Try full, half and quarter height before giving up on this segment.
         let mut placed = None;
@@ -1515,7 +1522,10 @@ fn phase_match(
             }
             let p0 = a + u * lead;
             let p1 = p0 + (u + o) * q;
-            let p2 = p1 + u * q;
+            // The flat top adds no length: keep it short (1.5 widths, the shortest meander
+            // segment) so more bumps fit before the coupled run the group tuner needs.
+            let top = up(((3 * t.width / 2) as f64 / ulen).ceil() as Coord).min(q);
+            let p2 = p1 + u * top;
             let p3 = p2 + (u - o) * q;
             let pts = [a, p0, p1, p2, p3, b];
             let clear = pts.windows(2).all(|s| {
@@ -1559,6 +1569,7 @@ pub(crate) fn finish_pair(
     let class = board.rules.class(pj.class);
     let tol = class.intra_pair_skew_tolerance_ps.unwrap_or(1.0);
     let max_unc = class.max_uncoupled_length.map(|m| m as f64 / 1e6);
+    let gaps: Vec<Option<Coord>> = board.stackup().all().iter().map(|l| class.rule(l).diff_pair_gap).collect();
     let Some(JobRoute::Pair(r)) = route else {
         return PairReport {
             name,
@@ -1585,7 +1596,7 @@ pub(crate) fn finish_pair(
             // Coupled: bumps on the shorter leg right where the ribbon meets its breakouts.
             Some((lp, ln)) if r.coupled => {
                 let (net, leg, partner) = if skew < 0.0 { (r.p_net, lp, ln) } else { (r.n_net, ln, lp) };
-                let (b, added) = phase_match(board, net, leg, partner, skew.abs(), opts.snap.max(1));
+                let (b, added) = phase_match(board, net, leg, partner, skew.abs(), opts.snap.max(1), &gaps);
                 bumps = b;
                 added
             }

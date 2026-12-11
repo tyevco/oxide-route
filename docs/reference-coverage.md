@@ -140,8 +140,11 @@ centre-to-centre).** — **Done.**
 - Sources: SC 10 pp 36–37, 93; TI p 6.
 - Have: phase bumps at the escape.
 
-**Phase-bump height ≤ 2 × gap.** — **Open.**
+**Phase-bump height ≤ 2 × gap.** — **Done.**
 - Source: SC 03 p 19.
+- Implementation: `pair::phase_match` caps each bump at twice the pair's gap on its layer
+  (and 3 widths). Bump tops are 1.5 widths, since the top adds no length, so the lower bumps
+  leave the long coupled run free for the group tuner.
 
 **No foreign copper between the legs of a pair.** — **Partial.**
 - Source: SC 10 pp 34, 90.
