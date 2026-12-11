@@ -148,9 +148,11 @@ centre-to-centre).** — **Done.**
   (and 3 widths). Bump tops are 1.5 widths, since the top adds no length, so the lower bumps
   leave the long coupled run free for the group tuner.
 
-**No foreign copper between the legs of a pair.** — **Partial.**
+**No foreign copper between the legs of a pair.** — **Done.**
 - Source: SC 10 pp 34, 90.
-- Implied by the gap unless the gap is wider than a via.
+- Implementation: implied by the gap unless the gap is wide; DRC warns
+  (`drc::between_pair_legs`, `BetweenPairLegs`) where another net's copper lies in the strip
+  between parallel P and N tracks (up to two pair pitches apart).
 
 **Fibre-weave skew: route long pairs off-axis (10–35°) or in zig-zag.** — **Open.**
 - Sources: TI pp 3–5; SC 03 p 25; SC 15 pp 6–7.
