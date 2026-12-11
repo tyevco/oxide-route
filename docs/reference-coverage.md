@@ -72,12 +72,13 @@ approximations are 10–25 % off. — **Done.**
 ## 2. Crosstalk and spacing
 
 **About 2W edge-to-edge spacing between aggressive nets (Montrose's 3W is
-centre-to-centre).** — **Partial.**
+centre-to-centre).** — **Done.**
 - Sources: Bogatin SI/PI pp 527–528; Montrose pp 150–151.
 - Sierra states 3W as edge-to-edge (SC 03 p 16; SC 09 p 31), so the books disagree on what
-  3W means.
-- Have: class clearances, and class-to-class clearance (`[[class_clearance]]`).
-- Missing: a spacing expressed as a multiple of the width.
+  3W means; the setting is a number of widths edge to edge, so either reading fits.
+- Implementation: sidecar `clearance_widths` raises a class's clearance on each layer to
+  that many of its widths there (after impedance and current sizing); class clearances and
+  `[[class_clearance]]` cover the rest.
 
 **Pairs ≥ 5W from other pairs; ≥ 30 mil from other signals; ≥ 50 mil from clocks.** — **Done.**
 - Sources: TI pp 9–10; SC 10 p 34.

@@ -197,3 +197,21 @@ clearance_nm = 1
     assert!(with == without && with < 300 * UM, "{with} {without}");
     assert_eq!(b.rules.max_clearance(), 400 * UM);
 }
+
+#[test]
+fn clearance_widths_sets_spacing_from_each_layers_width() {
+    let mut lb = read_dsn_file(fixture("bga_ddr_fixture.dsn"), &LoadOptions::default()).unwrap();
+    let text = std::fs::read_to_string(fixture("constraints.toml"))
+        .unwrap()
+        .replace("[net_classes.DDR_SE_50OHM]\n", "[net_classes.DDR_SE_50OHM]\nclearance_widths = 3.0\n");
+    let c = Constraints::from_toml(&text).unwrap();
+    c.apply(&mut lb.board);
+    let b = &lb.board;
+    let class = b.rules.class(b.net(b.net_by_name("DDR_DQ0").unwrap()).class);
+    for l in b.stackup().routable().iter() {
+        let r = class.rule(l);
+        assert_eq!(r.clearance, 3 * r.trace_width, "{}", b.stackup().layer(l).name);
+    }
+    let bad = Constraints::from_toml(&text.replace("clearance_widths = 3.0", "clearance_widths = -1.0"));
+    assert!(bad.is_err());
+}

@@ -250,6 +250,10 @@ pub struct NetClassSection {
     pub temperature_rise_c: Option<f64>,
     /// Working voltage (V, DC or AC peak): IPC-2221B spacing to nets at other voltages.
     pub voltage_v: Option<f64>,
+    /// Crosstalk spacing as a multiple of the trace width (edge to edge): the class
+    /// clearance on each layer is raised to this many of its widths there (2 for Bogatin's
+    /// 2W, 3 for the common "3W" taken edge to edge).
+    pub clearance_widths: Option<f64>,
     /// Member nets (exact names).
     #[serde(default)]
     pub nets: Vec<String>,
@@ -459,6 +463,9 @@ impl Constraints {
             positive(&format!("net_classes.{name}.min_trace_width_nm"), c.min_trace_width_nm)?;
             if c.current_a.is_some_and(|a| !(a > 0.0 && a <= 100.0)) {
                 return bad(format!("net_classes.{name}.current_a must be above 0 and at most 100 A"));
+            }
+            if c.clearance_widths.is_some_and(|k| !(k > 0.0 && k <= 20.0)) {
+                return bad(format!("net_classes.{name}.clearance_widths must be above 0 and at most 20"));
             }
             if c.voltage_v.is_some_and(|v| v.is_nan() || v.abs() > 100_000.0) {
                 return bad(format!("net_classes.{name}.voltage_v must be within ±100 kV"));
@@ -789,10 +796,8 @@ impl Constraints {
                 class.temperature_rise_c = spec.temperature_rise_c.or(class.temperature_rise_c);
                 class.voltage = spec.voltage_v.or(class.voltage);
                 // Current: no layer narrower than IPC-2221 asks for (it wins over impedance).
-                if class.current_a.is_none() {
-                    continue;
-                }
-                for &l in &routable {
+                let current = class.current_a.is_some();
+                for &l in routable.iter().filter(|_| current) {
                     let need = class.current_width(&stackup, l);
                     let mut r = class.rule(l);
                     if r.trace_width < need {
@@ -808,6 +813,17 @@ impl Constraints {
                         }
                         r.trace_width = need;
                         class.set_layer_rule(l, r);
+                    }
+                }
+                // Crosstalk spacing: k widths edge to edge, on the final widths.
+                if let Some(k) = spec.clearance_widths {
+                    for &l in &routable {
+                        let mut r = class.rule(l);
+                        let need = (r.trace_width as f64 * k).round() as Coord;
+                        if r.clearance < need {
+                            r.clearance = need;
+                            class.set_layer_rule(l, r);
+                        }
                     }
                 }
             }
