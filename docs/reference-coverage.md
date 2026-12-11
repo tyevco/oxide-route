@@ -169,9 +169,15 @@ centre-to-centre).** — **Done.**
 - Source: Ritchey v1 pp 501–502.
 - Implementation: `elongate` detours, skyline bumps.
 
-**Maximum length from a loss budget (dB per inch per GHz).** — **Open.**
-- Sources: Bogatin SI/PI pp 463, 486; EMA PCIe p 14.
-- Have: length windows.
+**Maximum length from a loss budget (dB per inch per GHz).** — **Partial.**
+- Sources: Bogatin SI/PI pp 460–463, 486; EMA PCIe p 14.
+- Have: `router_core::loss` (Bogatin's estimates: conductor 36/(w·Z0)·√f, dielectric
+  2.3·f·Df·√Dk, per inch). Loss tangents come from KiCad's stackup (`loss_tangent`,
+  thickness-weighted over plies) or the sidecar (`dielectric_df`), default 0.02. A class's
+  `loss_budget_db` at `loss_frequency_ghz` is checked by DRC (`drc::loss_budgets`, a warning
+  with the length that would fit).
+- Missing: the router does not use the budget as a length ceiling; vias, connectors and
+  surface roughness are not counted.
 
 **Stubs (topology) shorter than about t_r in ns × 1 inch; prefer daisy chains.** — **Open.**
 - Sources: Bogatin SI/PI pp 384–386; Montrose pp 138–139.

@@ -68,6 +68,13 @@ pub struct NetClass {
     /// nets that start at edge connectors stay routable. `None`: no preference.
     #[serde(default)]
     pub edge_margin: Option<Coord>,
+    /// Most insertion loss (dB) a net of the class may have at `loss_frequency_ghz` (the
+    /// signal's Nyquist frequency), from its routed copper (`crate::loss`). A DRC warning.
+    #[serde(default)]
+    pub loss_budget_db: Option<f64>,
+    /// Frequency (GHz) the loss budget is measured at.
+    #[serde(default)]
+    pub loss_frequency_ghz: Option<f64>,
     /// Edge-to-edge gap (nm) under which runs count for `max_parallel_length`.
     #[serde(default)]
     pub parallel_gap: Option<Coord>,
@@ -118,6 +125,8 @@ impl NetClass {
             max_via_stub: None,
             max_parallel_length: None,
             edge_margin: None,
+            loss_budget_db: None,
+            loss_frequency_ghz: None,
             parallel_gap: None,
             intra_pair_skew_tolerance_ps: None,
             require_stitching_via_radius: None,

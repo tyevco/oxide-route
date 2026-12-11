@@ -904,15 +904,22 @@ impl Reader<'_> {
             t: Coord,
             er_t: f64,
             t_er: f64,
+            df_t: f64,
+            t_df: f64,
         }
         impl Gap {
             fn er(self) -> Option<f64> {
                 (self.t_er > 0.0).then(|| self.er_t / self.t_er)
             }
+            fn df(self) -> Option<f64> {
+                (self.t_df > 0.0).then(|| self.df_t / self.t_df)
+            }
             fn add(&mut self, o: Gap) {
                 self.t += o.t;
                 self.er_t += o.er_t;
                 self.t_er += o.t_er;
+                self.df_t += o.df_t;
+                self.t_df += o.t_df;
             }
         }
         // Copper layers in stackup order with their own thickness, and the gap below each.
@@ -939,10 +946,10 @@ impl Reader<'_> {
             } else if ty.contains("core") || ty.contains("prepreg") || ty.contains("dielectric") {
                 // A multi-ply dielectric is one layer whose plies are separated by the atom
                 // `addsublayer`, each with its own `(thickness …)` / `(epsilon_r …)`.
-                let mut plies: Vec<(Coord, Option<f64>)> = vec![(0, None)];
+                let mut plies: Vec<(Coord, Option<f64>, Option<f64>)> = vec![(0, None, None)];
                 for node in l.args() {
                     match node {
-                        sexpr::Node::Atom(a) if a.text == "addsublayer" => plies.push((0, None)),
+                        sexpr::Node::Atom(a) if a.text == "addsublayer" => plies.push((0, None, None)),
                         sexpr::Node::List(c) if c.head() == "thickness" => {
                             if let Some(t) = c.atom(0).and_then(|a| self.mm(a).ok()) {
                                 plies.last_mut().expect("one ply").0 = t;
@@ -951,15 +958,23 @@ impl Reader<'_> {
                         sexpr::Node::List(c) if c.head() == "epsilon_r" => {
                             plies.last_mut().expect("one ply").1 = c.atom(0).and_then(|a| a.text.parse::<f64>().ok());
                         }
+                        sexpr::Node::List(c) if c.head() == "loss_tangent" => {
+                            plies.last_mut().expect("one ply").2 = c.atom(0).and_then(|a| a.text.parse::<f64>().ok());
+                        }
                         _ => {}
                     }
                 }
                 let mut g = Gap::default();
-                for (t, er) in plies {
+                for (t, er, df) in plies {
                     g.t += t;
                     if let Some(er) = er.filter(|e| e.is_finite() && *e >= 1.0) {
                         g.er_t += er * t as f64;
                         g.t_er += t as f64;
+                    }
+                    // KiCad writes 0 for "not set".
+                    if let Some(df) = df.filter(|d| d.is_finite() && *d > 0.0 && *d < 1.0) {
+                        g.df_t += df * t as f64;
+                        g.t_df += t as f64;
                     }
                 }
                 all.add(g);
@@ -979,6 +994,7 @@ impl Reader<'_> {
                 layer.thickness_below = Some(cu_t[i] / 2 + g.t + cu_t[i + 1] / 2);
                 layer.dielectric_thickness = Some(g.t);
                 layer.dielectric_er = g.er();
+                layer.dielectric_df = g.df();
             }
         }
         let round = |x: f64| (x * 100.0).round() / 100.0;

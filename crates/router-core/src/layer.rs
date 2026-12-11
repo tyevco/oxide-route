@@ -168,6 +168,9 @@ pub struct Layer {
     /// Relative permittivity of that dielectric (thickness-weighted over its plies).
     #[serde(default)]
     pub dielectric_er: Option<f64>,
+    /// Loss tangent (Df) of that dielectric (thickness-weighted over its plies).
+    #[serde(default)]
+    pub dielectric_df: Option<f64>,
 }
 
 /// A solder-mask coating over an outer layer.
@@ -192,6 +195,7 @@ impl Layer {
             copper_thickness: None,
             dielectric_thickness: None,
             dielectric_er: None,
+            dielectric_df: None,
         }
     }
 
@@ -207,6 +211,7 @@ impl Layer {
             copper_thickness: None,
             dielectric_thickness: None,
             dielectric_er: None,
+            dielectric_df: None,
         }
     }
 
@@ -387,6 +392,19 @@ impl Stackup {
     /// Sets the finished board thickness.
     pub fn set_board_thickness(&mut self, t: Option<Coord>) {
         self.board_thickness = t;
+    }
+
+    /// Loss tangent of the dielectric a trace on `l` runs in: the mean of the dielectrics
+    /// next to it that the stackup describes (below, and above for inner layers), else
+    /// `loss::DEFAULT_DF` (FR4).
+    pub fn loss_tangent(&self, l: LayerId) -> f64 {
+        let below = self.layer(l).dielectric_df.filter(|_| l != self.bottom());
+        let above = (l.0 > 0).then(|| self.layer(LayerId(l.0 - 1)).dielectric_df).flatten();
+        match (below, above) {
+            (Some(a), Some(b)) if l != self.top() && l != self.bottom() => (a + b) / 2.0,
+            (Some(a), _) | (_, Some(a)) => a,
+            _ => crate::loss::DEFAULT_DF,
+        }
     }
 
     /// Dielectric constant of a via barrel's surroundings.
