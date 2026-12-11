@@ -164,12 +164,13 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
      the fanout), so the coupled run stays free for an accordion.
    * Delay detours are single long loops (often with a layer change) where a designer
      would use serpentines, and cost vias. *Plan:* nested bump planning per bundle.
-   * The KVM boards' `+planes` variants (one routing layer fewer) lost ground once the
-     boards' 0.25 mm hole-to-hole rule was read: bridge+planes couples 8/11 pairs, and
-     bridge-hop+planes leaves 6 nets open (both were complete before the rule). Merging a
-     leg's drop-then-hop vias recovered the full-stackup variants. *Plan:* let the ribbon
-     search see its breakouts' vias, so it never plans a pair via within hole-to-hole of
-     them.
+   * The KVM boards' `+planes` variants (one routing layer fewer) have not recovered fully
+     since the boards' 0.25 mm hole-to-hole rule is read: bridge+planes leaves 4 nets
+     open and couples 7/11 pairs (bridge-hop+planes routes everything, 9/11 coupled).
+     The ribbon search no longer plans a pair via within hole-to-hole of its start's
+     breakout vias, and a leg's drop-then-hop vias merge into one, which recovered the
+     full-stackup variants. What is left is congestion: negotiation gives a few pairs up,
+     and small changes move which ones.
    * Pair legs can carry unequal via counts (reported as `leg_vias`): where a pair's ends
      are crossed, one breakout hops a layer (DQS0 on the synthetic board: 3 and 1).
      Rejecting such candidates or pricing them did not help (see

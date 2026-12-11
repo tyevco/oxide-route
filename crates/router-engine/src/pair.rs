@@ -705,6 +705,22 @@ fn ribbon_on(
                 if off_layer >= budget {
                     continue;
                 }
+                // A pair via beside the start's breakout vias would clash hole-to-hole with
+                // them: one connection, so nothing would negotiate them apart later.
+                let mut root = key;
+                while let Some(&p) = parent.get(&root) {
+                    root = p;
+                }
+                let clash = bo.verified.borrow().get(&(root.0, false)).is_some_and(|paths| {
+                    (0..2).any(|k| {
+                        let mut vias = paths[k].vias.clone();
+                        vias.push(crate::astar::ViaAt { at: legs[k].1, padstack: pv.ps });
+                        Path { segs: Vec::new(), vias }.hole_clash(env.board)
+                    })
+                });
+                if clash {
+                    continue;
+                }
                 off_layer += 1;
                 let nets = [pj.p.net, pj.n.net];
                 let Some(ov_via) = *via_sites.entry(st).or_insert_with(|| {
