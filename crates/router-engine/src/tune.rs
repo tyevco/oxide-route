@@ -244,6 +244,9 @@ struct Ctx<'a> {
     max_amp: Coord,
     gap_mult: f64,
     shove: bool,
+    /// Bumps may be as low as the chamfers allow (sides shorter than 1.5 widths), for the
+    /// fine trims that pair phase matching needs.
+    fine: bool,
     _board: std::marker::PhantomData<&'a Board>,
 }
 
@@ -322,6 +325,7 @@ pub(crate) fn lengthen(board: &mut Board, net: NetId, need_ps: f64, snap: Coord)
         max_amp: TuneOptions::default().max_amplitude,
         gap_mult: 3.0,
         shove: true,
+        fine: true,
         _board: std::marker::PhantomData,
     };
     tune_single(board, &cx, net, need_ps, &[])
@@ -578,7 +582,10 @@ fn tune_single(board: &mut Board, cx: &Ctx<'_>, net: NetId, mut need_ps: f64, gu
         let unit_len = if diag { std::f64::consts::SQRT_2 } else { 1.0 };
         // Geometry in direction steps.
         let s = cx.up(((((cx.gap_mult + 1.0) * w as f64) / unit_len).ceil()) as Coord);
-        let c = cx.up((w as f64 / unit_len).ceil() as Coord).min(s / 2);
+        // Every bend segment at least 1.5 widths (Sierra Circuits, High-Speed PCB Design
+        // Guide p 87): a chamfer of c steps is c·√2 steps long.
+        let seg = 1.5 * w as f64 / unit_len;
+        let c = cx.up((seg / std::f64::consts::SQRT_2).ceil() as Coord).min(s / 2);
         let lead = cx.up(((2 * w) as f64 / unit_len).ceil() as Coord).max(c);
         let n_max = ((f1 - f0 - 2 * lead) / (2 * s)).max(0) as usize;
         if n_max == 0 {
@@ -586,8 +593,10 @@ fn tune_single(board: &mut Board, cx: &Ctx<'_>, net: NetId, mut need_ps: f64, gu
         }
         let corner = 4.0 * c as f64 * (2.0 - std::f64::consts::SQRT_2); // steps saved per cycle
         let h_max = cx.down((cx.max_amp as f64 / unit_len) as Coord);
-        // Low bumps are fine (the legs keep their pitch); they allow fine trims.
-        let h_min = cx.up(2 * c + cx.snap);
+        // Low bumps are fine (the legs keep their pitch); they allow fine trims. Their
+        // straight sides stay 1.5 widths long too, except for pair phase matching.
+        let side = if cx.fine { cx.snap } else { seg.ceil() as Coord };
+        let h_min = cx.up(2 * c + side);
         let need_steps = need_ps / ps_per_nm / unit_len;
         // Amplitude that lands exactly on the need with `n` cycles.
         let h_for = |n: usize| ((need_steps / n as f64 + corner) / 2.0).ceil() as Coord;
@@ -789,7 +798,10 @@ fn tune_pair(board: &mut Board, cx: &Ctx<'_>, p: NetId, n: NetId, mut need_ps: f
         let stagger = |q: Point, c: Point| ((q - c).x * u0.x + (q - c).y * u0.y).abs();
         let Some((f0, f1)) = free_span(board, ca, u0, units, cx.up(50_000)) else { continue };
         let s = cx.up((((2.0 * half + w as f64 + cx.gap_mult * w as f64) / unit_len).ceil()) as Coord);
-        let c = cx.up((half / unit_len).ceil() as Coord).min(s / 2);
+        // The inner leg's chamfers are shorter than the centre-line's by 2·tan(22.5°) per
+        // unit of offset: size them so that leg's still reach 1.5 widths.
+        let inner = (1.5 * w as f64 + 2.0 * (std::f64::consts::SQRT_2 - 1.0) * half) / std::f64::consts::SQRT_2;
+        let c = cx.up((half.max(inner) / unit_len).ceil() as Coord).min(s / 2);
         let lead = cx.up(((2.0 * half + 2.0 * w as f64) / unit_len).ceil() as Coord).max(c);
         let n_max = ((f1 - f0 - 2 * lead) / (2 * s)).max(0) as usize;
         if n_max == 0 || stagger(na, ca).max(stagger(nb, cb)) * 2 > lead {
@@ -922,6 +934,7 @@ pub fn tune_match_groups(board: &mut Board, opts: &TuneOptions) -> TuneReport {
             max_amp: opts.max_amplitude,
             gap_mult: g.meander_gap_multiplier.max(1.0),
             shove: opts.shove,
+            fine: false,
             _board: std::marker::PhantomData,
         };
         // A few passes: a member left short can retry once its neighbours have moved.
@@ -1030,6 +1043,7 @@ pub fn tune_length_windows(board: &mut Board, opts: &TuneOptions) -> Vec<WindowT
         max_amp: opts.max_amplitude,
         gap_mult: 3.0,
         shove: opts.shove,
+        fine: false,
         _board: std::marker::PhantomData,
     };
     for w in &windows {

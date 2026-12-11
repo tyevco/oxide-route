@@ -106,6 +106,7 @@ fn synthetic_byte_lane_routes_coupled_and_clean() {
     // Phase 4: mitre, then match the lane on delay. With the rest of the board empty there
     // is room for every member: the whole lane lands within its tolerance, DRC-clean.
     router_engine::optimize(&mut fx.board, Some(&nets), 100);
+    let before: std::collections::HashSet<_> = fx.board.tracks().map(|(_, t)| (t.seg.a, t.seg.b)).collect();
     let tune = router_engine::tune_match_groups(
         &mut fx.board,
         &router_engine::TuneOptions { groups: Some(vec!["DDR_BYTE_LANE_0".into()]), ..Default::default() },
@@ -122,6 +123,19 @@ fn synthetic_byte_lane_routes_coupled_and_clean() {
     assert!(r.is_clean(), "{:#?}", &r.violations[..r.violations.len().min(8)]);
     let rn = ratsnest(&fx.board);
     assert!(rn.airwires.iter().all(|a| !nets.contains(&a.net)), "tuning keeps every lane net connected");
+    // Every segment the tuner drew on a single-ended member, bends included, is at least
+    // 1.5 widths long.
+    for (_, t) in fx.board.tracks().filter(|(_, t)| nets[..9].contains(&t.net) && !before.contains(&(t.seg.a, t.seg.b)))
+    {
+        let len = (t.seg.b - t.seg.a).length();
+        assert!(
+            len >= 1.5 * t.width as f64 - 1.0,
+            "{}: {:?} is {:.2} widths",
+            fx.board.net(t.net).name,
+            t.seg,
+            len / t.width as f64
+        );
+    }
     // Per member (the DQS pair counts as its slower leg; its own skew is phase matching's
     // business and stays within 0.5 ps).
     let delays = router_engine::net_delays(&fx.board, &nets);
