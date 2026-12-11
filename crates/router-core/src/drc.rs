@@ -52,6 +52,9 @@ pub enum ViolationKind {
     /// Two nets run side by side (within the class's `parallel_gap`) for longer in total
     /// than its `max_parallel_length`: crosstalk. A warning (`DrcReport::warnings`).
     ParallelRun,
+    /// The vias at one place of a net whose class carries `current_a` cannot carry it
+    /// (IPC-2221 on the plated barrel): it needs more vias there. A warning.
+    ViaCurrent,
 }
 
 /// One rule violation.
@@ -130,8 +133,87 @@ pub fn check(board: &Board) -> DrcReport {
     violations.dedup_by(|x, y| x.kind == y.kind && x.a == y.a && x.b == y.b);
     let mut warnings = acute_angles(board);
     warnings.extend(parallel_runs(board));
+    warnings.extend(via_currents(board));
     DrcReport { violations, items_checked: occurrences.len(), pairs_checked, warnings }
 }
+
+/// Vias of nets whose class carries `current_a` that cannot carry it between them: vias of
+/// the net within [`VIA_GROUP`] of one another share the current (an array at one layer
+/// change). Only nets without copper areas are checked: on a plane or pour the current
+/// spreads and each drop carries a share no one knows, while on tracks the vias are in
+/// series with the whole current.
+pub fn via_currents(board: &Board) -> Vec<Violation> {
+    let plating = board.rules.limits.via_plating;
+    let areas = board.copper_areas();
+    let mut out = Vec::new();
+    for (net_id, net) in board.nets() {
+        let class = board.rules.class(net.class);
+        let Some(amps) = class.current_a else { continue };
+        if areas.iter().any(|a| a.net == net_id) {
+            continue;
+        }
+        let rise = class.temperature_rise_c.unwrap_or(crate::current::DEFAULT_RISE_C);
+        let vias: Vec<(ViaId, Point, f64)> = board
+            .vias()
+            .filter(|(_, v)| v.net == net_id)
+            .map(|(id, v)| {
+                let drill = v.drill.or(board.padstack(v.padstack).drill).unwrap_or(0);
+                (id, v.position, crate::current::via_current(drill, plating, rise))
+            })
+            .collect();
+        // Groups: vias within VIA_GROUP of one another, transitively.
+        let mut group: Vec<usize> = (0..vias.len()).collect();
+        fn root(g: &mut [usize], mut i: usize) -> usize {
+            while g[i] != i {
+                g[i] = g[g[i]];
+                i = g[i];
+            }
+            i
+        }
+        for i in 0..vias.len() {
+            for j in i + 1..vias.len() {
+                if (vias[i].1 - vias[j].1).norm2() <= (VIA_GROUP as i128) * (VIA_GROUP as i128) {
+                    let (a, b) = (root(&mut group, i), root(&mut group, j));
+                    group[a] = b;
+                }
+            }
+        }
+        let mut cap: std::collections::BTreeMap<usize, (f64, usize)> = std::collections::BTreeMap::new();
+        for (i, v) in vias.iter().enumerate() {
+            let r = root(&mut group, i);
+            let e = cap.entry(r).or_insert((0.0, 0));
+            e.0 += v.2;
+            e.1 += 1;
+        }
+        for (r, (carry, n)) in cap {
+            if carry >= amps {
+                continue;
+            }
+            let need = (amps / (carry / n as f64)).ceil() as usize;
+            out.push(Violation {
+                kind: ViolationKind::ViaCurrent,
+                layer: None,
+                a: ItemRef::Via(vias[r].0),
+                b: None,
+                location: vias[r].1,
+                required: (amps * 1000.0) as Coord,
+                actual: carry * 1000.0,
+                message: format!(
+                    "via current: {} carries {amps:.2} A but its {n} via(s) at ({:.3}, {:.3}) mm carry {carry:.2} A \
+                     ({need} needed, {} µm plating)",
+                    net.name,
+                    to_mm(vias[r].1.x),
+                    to_mm(vias[r].1.y),
+                    plating / 1000
+                ),
+            });
+        }
+    }
+    out
+}
+
+/// Vias of one net closer than this share its current (nm).
+pub const VIA_GROUP: Coord = 1_000_000;
 
 /// Nets of classes with a `max_parallel_length` that share more than that length side by
 /// side with another net: the sum, over the net's tracks, of the stretches where a parallel
@@ -1082,5 +1164,35 @@ mod tests {
         // A tighter gap leaves A and B uncounted.
         b.rules.class_mut(d).parallel_gap = Some(200 * UM);
         assert!(check(&b).warnings.iter().all(|w| w.kind != ViolationKind::ParallelRun));
+    }
+
+    #[test]
+    fn vias_of_a_current_class_must_carry_its_current_between_them() {
+        let mut b = board();
+        let d = b.rules.default_class();
+        b.rules.class_mut(d).current_a = Some(3.0);
+        // 0.3 mm drill, 25 µm plating: about 0.95 A each.
+        let ps = b.add_padstack(crate::board::Padstack::through(
+            "V",
+            b.stackup().all(),
+            Shape::circle(Point::ORIGIN, 300 * UM),
+            300 * UM,
+        ));
+        let p = b.add_net("P", None).unwrap();
+        let mut via = |x: i64, y: i64| {
+            b.add_via(p, Point::new(x * UM, y * UM), ps, None, FixedState::Unfixed).unwrap();
+        };
+        via(3_000, 3_000); // alone: 0.95 A
+        for (x, y) in [(12_000, 12_000), (12_800, 12_000), (12_000, 12_800), (12_800, 12_800)] {
+            via(x, y); // four within 1 mm: 3.8 A
+        }
+        let r = check(&b);
+        let w: Vec<&Violation> = r.warnings.iter().filter(|w| w.kind == ViolationKind::ViaCurrent).collect();
+        assert_eq!(w.len(), 1, "{w:#?}");
+        assert_eq!(w[0].location, Point::new(3 * MM, 3 * MM));
+        assert!(w[0].message.contains("(4 needed"), "{}", w[0].message);
+        // Thinner plating: the array of four falls short too.
+        b.rules.limits.via_plating = 15_000;
+        assert_eq!(check(&b).warnings.iter().filter(|w| w.kind == ViolationKind::ViaCurrent).count(), 2);
     }
 }

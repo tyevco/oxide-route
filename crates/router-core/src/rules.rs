@@ -242,6 +242,14 @@ pub struct ManufacturingLimits {
     /// need fill and planarisation, or staggering.
     #[serde(default)]
     pub max_stacked_microvias: u32,
+    /// Copper plated on via barrels (nm), for their current capacity (IPC-6012 class 3
+    /// asks for 25 µm on average, class 2 for 20 µm).
+    #[serde(default = "default_plating")]
+    pub via_plating: Coord,
+}
+
+fn default_plating() -> Coord {
+    25_000
 }
 
 fn default_aspect() -> f64 {
@@ -269,6 +277,7 @@ impl Default for ManufacturingLimits {
             max_aspect_ratio: default_aspect(),
             max_microvia_aspect_ratio: default_micro_aspect(),
             max_stacked_microvias: 0,
+            via_plating: default_plating(),
         }
     }
 }
