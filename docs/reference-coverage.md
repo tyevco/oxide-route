@@ -62,9 +62,12 @@ approximations are 10–25 % off. — **Done.**
 - Source: SC 20 p 40.
 - Would fit: ⌈I / I_via⌉ vias at each layer change of a `current_a` class.
 
-**Every signal layer next to a plane; tightly coupled planes; symmetric stackup.** — **Open.**
+**Every signal layer next to a plane; tightly coupled planes; symmetric stackup.** — **Done.**
 - Sources: Ott pp 677–678; SC 18 pp 20–26.
-- Would fit: a stackup lint in `load`.
+- Implementation: `Stackup::advice`, reported by `load` as `stackup_advice`. It flags signal
+  layers with no plane beside them, adjacent signal layers, power planes with no ground plane
+  beside them, odd layer counts and asymmetric builds.
+- Advice only, never an error: many good boards trade some of these away.
 
 ## 2. Crosstalk and spacing
 

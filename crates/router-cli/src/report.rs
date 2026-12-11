@@ -235,6 +235,9 @@ pub struct InputSummary {
     /// Session imported with `--import-ses`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub imported_ses: Option<String>,
+    /// What the stackup misses of the usual SI / EMC objectives (`Stackup::advice`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stackup_advice: Vec<String>,
     /// Per class and layer impedance (`--impedance`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub impedance: Vec<router_core::impedance::ReportRow>,
