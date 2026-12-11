@@ -342,6 +342,8 @@ count.** — **Done.**
 - Placement and plane geometry.
 
 **Through-hole connector pins entered from the far layer, so the pin is not a
-stub.** — **Open.**
+stub.** — **Done.**
 - Sources: TI p 10; SC 10 p 91.
-- Would fit: the via-stub limit applied to through-hole pins.
+- Implementation: a class's `max_via_stub` covers through-hole pins too (`Board::pin_stub`,
+  counted from the component's side). Routes attach only on layers that keep it
+  (`access::pin_layers`), and DRC reports pin stubs as `ViaStub`.
