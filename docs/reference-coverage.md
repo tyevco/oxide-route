@@ -108,9 +108,12 @@ centre-to-centre).** — **Partial.**
 - Sources: TI p 12; SC 20 pp 54–55.
 - Implementation: `pair_via_legs`.
 
-**Equal via count on both legs.** — **Open.**
+**Equal via count on both legs.** — **Partial.**
 - Sources: TI p 12; SC 10 p 92.
-- Would fit: reject candidates whose legs differ.
+- Have: the route report gives each pair's vias per leg (`leg_vias`).
+- Missing: enforcement. Rejecting uneven legs left the crossed DQS pairs skewed (0 → 6.7 ps).
+  Pricing uneven breakouts changed no leg counts on the synthetic board: the asymmetry
+  comes from crossed ends, where one leg must hop a layer.
 
 **Return (GND) vias next to pair vias.** — **Partial.**
 - Sources: SC 20 p 55; SC 10 p 39.

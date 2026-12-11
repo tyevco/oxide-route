@@ -1536,6 +1536,7 @@ pub(crate) fn finish_pair(
             skew_ps_before: 0.0,
             skew_ps: 0.0,
             bumps: 0,
+            leg_vias: [0, 0],
             note: Some(err.unwrap_or("not routed").to_owned()),
         };
     };
@@ -1582,6 +1583,7 @@ pub(crate) fn finish_pair(
         skew_ps_before: before,
         skew_ps: skew,
         bumps,
+        leg_vias: [r.p.vias.len(), r.n.vias.len()],
         note: r.note.clone(),
     }
 }

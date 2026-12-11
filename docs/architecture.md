@@ -164,6 +164,10 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
      the fanout), so the coupled run stays free for an accordion.
    * Delay detours are single long loops (often with a layer change) where a designer
      would use serpentines, and cost vias. *Plan:* nested bump planning per bundle.
+   * Pair legs can carry unequal via counts (reported as `leg_vias`): where a pair's ends
+     are crossed, one breakout hops a layer (DQS0 on the synthetic board: 3 and 1).
+     Rejecting such candidates or pricing them did not help (see
+     `docs/reference-coverage.md` §3). *Plan:* uncross ends with a pair via on both legs.
    * Pair vias carry no return vias of their own: stitching is per class
      (`require_stitching_via_radius`), as for any router via. Stitching vias are placed
      only where a via changes return plane (`Stackup::shares_return_plane`), but the
