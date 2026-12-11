@@ -1188,6 +1188,10 @@ fn finish(
         .into_iter()
         .chain(board.rules.class(board.net(nn).class).max_vias)
         .min();
+    let max_stub = board.rules.class(board.net(pn).class).max_via_stub;
+    if max_stub.is_some_and(|m| p_path.max_stub(board).max(n_path.max_stub(board)) > m) {
+        return Err("a leg's via leaves a stub over max_via_stub".to_owned());
+    }
     if max_vias.is_some_and(|m| p_path.vias.len().max(n_path.vias.len()) > m as usize) {
         return Err(format!("a leg needs more than max_vias ({}) vias", max_vias.unwrap_or(0)));
     }

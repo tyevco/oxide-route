@@ -652,6 +652,34 @@ impl Board {
 
     /// Padstack by id.
     #[inline]
+    /// Layers on which copper of the via's own net meets the via: track ends at its centre,
+    /// pads under it, and copper areas (zones, plane layers) of the net at its centre.
+    pub fn via_layers_used(&self, via: &Via) -> LayerSet {
+        let mut used = LayerSet::EMPTY;
+        for (l, s) in &via.shapes {
+            let hit = self.query_rect(*l, s.bbox()).any(|it| match it {
+                ItemRef::Track(t) => {
+                    let t = self.track(t);
+                    t.net == via.net && (t.seg.a == via.position || t.seg.b == via.position)
+                }
+                ItemRef::Pad(p) => {
+                    let p = self.pad(p);
+                    p.net == Some(via.net) && p.shape_on(*l).is_some_and(|ps| ps.intersects(s))
+                }
+                _ => false,
+            });
+            if hit {
+                used.insert(*l);
+            }
+        }
+        for a in self.areas_of(via.net) {
+            if via.layers.contains(a.layer) && a.contains(via.position) {
+                used.insert(a.layer);
+            }
+        }
+        used
+    }
+
     /// `true` if `via` is a laser microvia: its padstack says so, or (unspecified) it spans
     /// exactly one dielectric without being a through via (as it would be on a two-layer
     /// board). Microvias get the microvia fab limits.

@@ -90,6 +90,19 @@ pub(crate) struct Path {
 }
 
 impl Path {
+    /// Longest via stub along the path (nm): each via's barrel beyond the layers the path's
+    /// own segments use at it (`Stackup::via_stub`).
+    pub fn max_stub(&self, board: &Board) -> Coord {
+        self.vias
+            .iter()
+            .map(|v| {
+                let used: LayerSet = self.segs.iter().filter(|s| s.a == v.at || s.b == v.at).map(|s| s.layer).collect();
+                board.stackup().via_stub(board.padstack(v.padstack).layers(), used)
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     /// `true` if two of the path's vias (not at one point: a via reused) drill overlapping
     /// dielectrics closer than `min_hole_to_hole` between walls, the rule DRC applies
     /// (`Board::hole_conflicts`). One connection is not negotiated against itself, so its
@@ -571,6 +584,14 @@ fn search(
     let r = env.tune.landing_radius;
     let via_ps = env.via_padstack(net);
     let stitch = env.board.rules.class(env.board.net(net).class).require_stitching_via_radius;
+    // A via joining layers `a` and `b` must not leave a longer stub than the class allows.
+    let max_stub = env.board.rules.class(env.board.net(net).class).max_via_stub;
+    let stub_ok = |ps: PadstackId, a: LayerId, b: LayerId| {
+        max_stub.is_none_or(|m| {
+            let used: LayerSet = [a, b].into_iter().collect();
+            env.board.stackup().via_stub(env.board.padstack(ps).layers(), used) <= m
+        })
+    };
 
     // Goal nodes: (node, layer) → target access indices.
     let mut goals: FxMap<(i64, i64, usize), Vec<usize>> = FxMap::default();
@@ -677,7 +698,7 @@ fn search(
             }
             if a.via_drop && via_room.is_none_or(|m| nv < m) {
                 // A via here reaches the plane layer; it must clear everything else.
-                if let Some(ps) = via_ps {
+                if let Some(ps) = via_ps.filter(|&ps| stub_ok(ps, env.layers[li], a.layer)) {
                     if env.via_eval(net, ps, here).is_some_and(|ov| ov == 0) {
                         let mut path = build(env, net, st, &parent, vec![here]);
                         path.vias.push(ViaAt { at: here, padstack: ps });
@@ -748,7 +769,7 @@ fn search(
                 cost += env.tune.stitch_penalty;
             }
             for (lj, &layer) in env.layers.iter().enumerate() {
-                if lj == li || !span.contains(layer) {
+                if lj == li || !span.contains(layer) || !stub_ok(ps, env.layers[li], layer) {
                     continue;
                 }
                 let ns = (i, j, lj, 8, if via_room.is_some() { nv + 1 } else { 0 });

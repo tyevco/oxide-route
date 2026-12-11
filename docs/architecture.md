@@ -266,6 +266,12 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
 
 ## Closed
 
+* No notion of via stubs (a through via used F.Cu → In1.Cu leaves the rest of the barrel
+  as a resonant stub) → a per-class `max_via_stub` (sidecar `max_via_stub_nm`), measured
+  from the layers the net actually uses at each via, enforced by DRC and by the search
+  (it hops on layers that use the barrel, or picks a via that ends there). Backdrilling is
+  not modelled: a stub over the limit is reported, not drilled out.
+
 * Vias checked only against a minimum drill and pad diameter, and every one-dielectric via
   taken for a laser microvia → per-layer annular rings, aspect ratios over the drilled
   depth (laser microvias over their dielectric), and stacked-microvia depth in the DRC;

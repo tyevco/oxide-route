@@ -42,6 +42,9 @@ pub enum ViolationKind {
     AspectRatio,
     /// More microvias stacked on one another than `max_stacked_microvias`.
     StackedMicrovias,
+    /// A via leaves a longer unused barrel (stub) than its net's class allows
+    /// (`NetClass::max_via_stub`): it needs another span, or backdrilling.
+    ViaStub,
 }
 
 /// One rule violation.
@@ -116,6 +119,11 @@ pub fn check(board: &Board) -> DrcReport {
     // each (kind, a, b) once.
     violations.dedup_by(|x, y| x.kind == y.kind && x.a == y.a && x.b == y.b);
     DrcReport { violations, items_checked: occurrences.len(), pairs_checked }
+}
+
+fn layer_names(board: &Board, layers: crate::layer::LayerSet) -> String {
+    let names: Vec<&str> = layers.iter().map(|l| board.stackup().layer(l).name.as_str()).collect();
+    if names.is_empty() { "no layer".into() } else { names.join("+") }
 }
 
 fn describe(board: &Board, item: ItemRef) -> String {
@@ -405,6 +413,30 @@ fn check_holes(board: &Board) -> Vec<Violation> {
                     board.padstack(v.padstack).name,
                     to_mm(depth),
                     to_mm(d)
+                ),
+            });
+        }
+    }
+    for (id, v) in board.vias() {
+        let Some(max) = board.rules.class(board.net(v.net).class).max_via_stub else { continue };
+        let used = board.via_layers_used(v);
+        let stub = st.via_stub(v.layers, used);
+        if stub > max {
+            out.push(Violation {
+                kind: ViolationKind::ViaStub,
+                layer: None,
+                a: ItemRef::Via(id),
+                b: None,
+                location: v.position,
+                required: max,
+                actual: stub as f64,
+                message: format!(
+                    "via stub {:.3} mm > {:.3} mm ({} uses {} of {})",
+                    to_mm(stub),
+                    to_mm(max),
+                    board.net(v.net).name,
+                    layer_names(board, used),
+                    layer_names(board, v.layers)
                 ),
             });
         }
