@@ -265,9 +265,14 @@ or 10H (Russ).** — **Partial.**
 ## 7. Power delivery and thermal
 
 **Decoupling capacitor vias at the sides of the pads, short and wide, never shared between
-capacitors.** — **Open.**
+capacitors.** — **Partial.**
 - Sources: Ott pp 469, 480–481; Bogatin SI/PI pp 766–768; Ritchey v1 p 334.
-- Would fit: a capacitor fanout like the BGA plane drops.
+- Have: pads of plane nets connect by their own via drop, found by the search as the
+  nearest free via site in the plane (`astar` area goals). On the dial-me-spinner main board
+  routed from scratch, 170 of 178 GND drops serve one pad; the pad-to-via stub has a median
+  of 0.11 mm and a 90th percentile of 0.89 mm (as designed: median 1.34 mm).
+- Missing: no rule keeps vias at the pad sides rather than the ends, and no rule widens the
+  stub; a few drops (8 of 178) are shared.
 
 **Target impedance V·ripple / I_transient.** — **Out.**
 - Sources: Bogatin SI/PI pp 722–731; Smith & Bogatin.
