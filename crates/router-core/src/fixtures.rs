@@ -165,7 +165,9 @@ pub fn ddr_stackup() -> Stackup {
     let gnd = LayerId(1);
     let vdd = LayerId(4);
     Stackup::new(vec![
-        Layer::signal("F.Cu").with_dk(3.15).with_reference(gnd),
+        // F.Cu–In1.Cu is the sidecar's 0.1 mm prepreg (a laser microvia layer); the other
+        // dielectrics share the rest of the 1.6 mm.
+        Layer::signal("F.Cu").with_dk(3.15).with_reference(gnd).with_thickness_below(100 * UM),
         Layer::plane("In1.Cu", Some("GND")),
         Layer::signal("In2.Cu").with_dk(4.20).with_reference(gnd),
         Layer::signal("In3.Cu").with_dk(4.20).with_reference(vdd),
@@ -739,7 +741,10 @@ pub fn primitives_showcase() -> Board {
         )),
         b.add_padstack(Padstack::through("PTH_1200:700um", all, Shape::circle(o, 600 * UM), 700 * UM)),
     ];
-    let via = b.add_padstack(Padstack::through("Via_600:300um", all, Shape::circle(o, 300 * UM), 300 * UM));
+    // Mechanically drilled, also where it is used as a one-dielectric blind via.
+    let mut via_ps = Padstack::through("Via_600:300um", all, Shape::circle(o, 300 * UM), 300 * UM);
+    via_ps.laser = Some(false);
+    let via = b.add_padstack(via_ps);
     let sot_pad = b.add_padstack(Padstack::smd(
         "Poly_D_Shape",
         f,

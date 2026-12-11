@@ -10,9 +10,9 @@ use std::cmp::Ordering;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::board::{Board, KeepoutKind};
+use crate::board::{Board, KeepoutKind, Via};
 use crate::geom::{Point, Rect, Shape};
-use crate::ids::ItemRef;
+use crate::ids::{ItemRef, ViaId};
 use crate::layer::LayerId;
 use crate::units::{Coord, to_mm};
 
@@ -34,6 +34,14 @@ pub enum ViolationKind {
     /// A via's hole is closer to another hole (any net) than `min_hole_to_hole`, or
     /// overlaps it (co-located vias).
     HoleToHole,
+    /// A plated hole's pad leaves less copper around the drill than `min_annular_ring`
+    /// on some layer.
+    AnnularRing,
+    /// A via drills deeper than its drill diameter allows (`max_aspect_ratio`, or
+    /// `max_microvia_aspect_ratio` for a laser microvia): it cannot be plated reliably.
+    AspectRatio,
+    /// More microvias stacked on one another than `max_stacked_microvias`.
+    StackedMicrovias,
 }
 
 /// One rule violation.
@@ -100,6 +108,7 @@ pub fn check(board: &Board) -> DrcReport {
         pairs_checked += n;
     }
     violations.extend(check_items(board));
+    violations.extend(check_holes(board));
     violations.sort_by(|x, y| {
         (x.kind, x.a, x.b, x.layer).cmp(&(y.kind, y.a, y.b, y.layer)).then(x.location.cmp(&y.location))
     });
@@ -307,11 +316,7 @@ fn check_items(board: &Board) -> Vec<Violation> {
         let pad = v.shapes.iter().map(|(_, s)| s.bbox().width().min(s.bbox().height())).min().unwrap_or(0);
         // A via spanning exactly one dielectric (two adjacent layers) that is not a through
         // via (as it would be on a 2-layer board) is a laser microvia.
-        let st = board.stackup();
-        let through = v.layers.first() == Some(st.top()) && v.layers.last() == Some(st.bottom());
-        let micro = !through
-            && v.layers.count() == 2
-            && v.layers.first().zip(v.layers.last()).is_some_and(|(a, b)| b.0 == a.0 + 1);
+        let micro = board.is_microvia(v);
         let (min_drill, min_pad) = if micro {
             (limits.min_microvia_drill, limits.min_microvia_pad)
         } else {
@@ -335,6 +340,110 @@ fn check_items(board: &Board) -> Vec<Violation> {
                     to_mm(pad)
                 ),
             });
+        }
+    }
+    out
+}
+
+/// Manufacturability of plated holes: annular rings (vias and through-hole pads, every
+/// layer with copper), drill aspect ratios (vias), and microvia stack depth.
+fn check_holes(board: &Board) -> Vec<Violation> {
+    let lim = board.rules.limits;
+    let st = board.stackup();
+    let mut out = Vec::new();
+    let ring_of = |shapes: &[(LayerId, Shape)], at: Point, drill: Coord| {
+        shapes.iter().map(|(l, s)| (*l, s.depth_of(at) - drill as f64 / 2.0)).min_by(|a, b| a.1.total_cmp(&b.1))
+    };
+    let mut ring = |item: ItemRef, shapes: &[(LayerId, Shape)], at: Point, drill: Option<Coord>, min: Coord| {
+        let Some(d) = drill.filter(|&d| d > 0 && min > 0) else { return };
+        let what = if matches!(item, ItemRef::Pad(_)) { "pad" } else { "via" };
+        if let Some((l, r)) = ring_of(shapes, at, d).filter(|&(_, r)| r < min as f64) {
+            out.push(Violation {
+                kind: ViolationKind::AnnularRing,
+                layer: Some(l),
+                a: item,
+                b: None,
+                location: at,
+                required: min,
+                actual: r,
+                message: format!(
+                    "{what} annular ring {:.3} mm < {:.3} mm on {} (drill {:.3} mm)",
+                    r / 1e6,
+                    to_mm(min),
+                    st.layer(l).name,
+                    to_mm(d)
+                ),
+            });
+        }
+    };
+    for (id, p) in board.pads() {
+        ring(ItemRef::Pad(id), &p.shapes, p.position, p.drill, lim.min_pad_annular_ring);
+    }
+    for (id, v) in board.vias() {
+        ring(ItemRef::Via(id), &v.shapes, v.position, v.drill, lim.min_annular_ring);
+    }
+    for (id, v) in board.vias() {
+        let (Some(d), Some(a), Some(b)) = (v.drill.filter(|&d| d > 0), v.layers.first(), v.layers.last()) else {
+            continue;
+        };
+        let micro = board.is_microvia(v);
+        let max = if micro { lim.max_microvia_aspect_ratio } else { lim.max_aspect_ratio };
+        let depth = (st.layer_z(b) - st.layer_z(a)).abs();
+        let ratio = depth as f64 / d as f64;
+        if max > 0.0 && ratio > max * (1.0 + 1e-9) {
+            out.push(Violation {
+                kind: ViolationKind::AspectRatio,
+                layer: None,
+                a: ItemRef::Via(id),
+                b: None,
+                location: v.position,
+                required: (d as f64 * max).round() as Coord,
+                actual: depth as f64,
+                message: format!(
+                    "{} {} drills {:.3} mm with a {:.3} mm drill: aspect ratio {ratio:.2} > {max:.2}",
+                    if micro { "microvia" } else { "via" },
+                    board.padstack(v.padstack).name,
+                    to_mm(depth),
+                    to_mm(d)
+                ),
+            });
+        }
+    }
+    if lim.max_stacked_microvias > 0 {
+        // Microvias of one net whose drills overlap in plan, chained through consecutive
+        // dielectrics, form a stack.
+        let micro: Vec<(ViaId, &Via)> =
+            board.vias().filter(|(_, v)| board.is_microvia(v) && v.drill.is_some()).collect();
+        let stacked = |a: &Via, b: &Via| {
+            let r = (a.drill.unwrap_or(0) + b.drill.unwrap_or(0)) / 2;
+            a.net == b.net && a.position.dist2(b.position) < (r as i128) * (r as i128)
+        };
+        let max = lim.max_stacked_microvias as usize;
+        for &(id, v) in &micro {
+            // Count the stack downward from its topmost via only.
+            let top = v.layers.first();
+            if micro.iter().any(|(_, w)| w.layers.last() == top && stacked(v, w)) {
+                continue;
+            }
+            let (mut depth, mut cur) = (1usize, v);
+            while let Some((_, next)) =
+                micro.iter().find(|(_, w)| w.layers.first() == cur.layers.last() && stacked(cur, w))
+            {
+                depth += 1;
+                cur = next;
+            }
+            if depth > max {
+                out.push(Violation {
+                    kind: ViolationKind::StackedMicrovias,
+                    layer: None,
+                    a: ItemRef::Via(id),
+                    b: None,
+                    location: v.position,
+                    required: max as Coord,
+                    actual: depth as f64,
+                    message: format!("{depth} microvias stacked at this point, at most {max} allowed"),
+                });
+            }
         }
     }
     out
@@ -447,7 +556,7 @@ mod tests {
     fn microvia_limits_apply_to_single_dielectric_spans_only() {
         let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
         let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
-        let mut b = Board::new("micro", Stackup::kicad_signal(4), rules, outline);
+        let mut b = Board::new("micro", hdi4(), rules, outline);
         let a = b.add_net("A", None).unwrap();
         let ps = Padstack::through(
             "Via[0-3]_200:100_um",
@@ -464,6 +573,90 @@ mod tests {
         let r = check(&b);
         assert_eq!(r.count(ViolationKind::ViaSize), 1);
         assert!(r.violations[0].message.starts_with("via "), "{}", r.violations[0].message);
+    }
+
+    /// Four layers with 0.1 mm build-up dielectrics under F.Cu and over B.Cu (1.6 mm board).
+    fn hdi4() -> Stackup {
+        use crate::layer::Layer;
+        Stackup::new(vec![
+            Layer::signal("F.Cu").with_thickness_below(100 * UM),
+            Layer::signal("In1.Cu").with_thickness_below(1_400 * UM),
+            Layer::signal("In2.Cu").with_thickness_below(100 * UM),
+            Layer::signal("B.Cu"),
+        ])
+    }
+
+    fn via_board() -> (Board, crate::ids::NetId) {
+        let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
+        let mut b = Board::new("vias", hdi4(), rules, outline);
+        let a = b.add_net("A", None).unwrap();
+        (b, a)
+    }
+
+    #[test]
+    fn annular_rings_are_measured_on_every_layer_from_the_drill_wall() {
+        let (mut b, a) = via_board();
+        b.rules.limits.min_annular_ring = 100 * UM;
+        // 0.6 mm pad, 0.3 mm drill: a 0.15 mm ring.
+        let ps =
+            b.add_padstack(Padstack::through("v", LayerSet::all(4), Shape::circle(Point::ORIGIN, 300 * UM), 300 * UM));
+        b.add_via(a, Point::new(5 * MM, 5 * MM), ps, None, FixedState::Unfixed).unwrap();
+        assert!(check(&b).is_clean(), "{:#?}", check(&b).violations);
+        // A 0.45 mm square pad around a 0.3 mm drill leaves 0.075 mm at the flats.
+        let sq = Shape::rect(Rect::new(Point::new(-225 * UM, -225 * UM), Point::new(225 * UM, 225 * UM)));
+        let ps2 = b.add_padstack(Padstack::through("sq", LayerSet::all(4), sq, 300 * UM));
+        b.add_via(a, Point::new(10 * MM, 5 * MM), ps2, None, FixedState::Unfixed).unwrap();
+        let r = check(&b);
+        assert_eq!(r.count(ViolationKind::AnnularRing), 1, "{:#?}", r.violations);
+        let v = &r.violations[0];
+        assert!((v.actual - 75_000.0).abs() < 1.0, "{}", v.actual);
+        // Pads have their own limit, unchecked by default.
+        assert_eq!(b.rules.limits.min_pad_annular_ring, 0);
+    }
+
+    #[test]
+    fn aspect_ratios_follow_the_drilled_depth() {
+        let (mut b, a) = via_board();
+        b.rules.limits.min_via_drill = 100 * UM;
+        let ps =
+            b.add_padstack(Padstack::through("v", LayerSet::all(4), Shape::circle(Point::ORIGIN, 200 * UM), 150 * UM));
+        // Through: 1.6 mm / 0.15 mm = 10.7, within the 12:1 default.
+        b.add_via(a, Point::new(5 * MM, 5 * MM), ps, None, FixedState::Unfixed).unwrap();
+        assert!(check(&b).is_clean(), "{:#?}", check(&b).violations);
+        b.rules.limits.max_aspect_ratio = 10.0;
+        assert_eq!(check(&b).count(ViolationKind::AspectRatio), 1);
+        b.rules.limits.max_aspect_ratio = 12.0;
+        // A laser microvia through the 1.4 mm core cannot be plated; over 0.1 mm it can.
+        let mut m = Padstack::through("m", LayerSet::all(4), Shape::circle(Point::ORIGIN, 100 * UM), 100 * UM);
+        m.laser = Some(true);
+        let m = b.add_padstack(m);
+        b.add_via(a, Point::new(10 * MM, 5 * MM), m, Some((LayerId(0), LayerId(1))), FixedState::Unfixed).unwrap();
+        assert!(check(&b).is_clean(), "{:#?}", check(&b).violations);
+        b.add_via(a, Point::new(15 * MM, 5 * MM), m, Some((LayerId(1), LayerId(2))), FixedState::Unfixed).unwrap();
+        let r = check(&b);
+        assert_eq!(r.count(ViolationKind::AspectRatio), 1, "{:#?}", r.violations);
+        assert!(r.violations.iter().any(|v| v.message.starts_with("microvia m drills 1.400 mm")));
+    }
+
+    #[test]
+    fn microvia_stacks_deeper_than_allowed_are_flagged_once() {
+        let (mut b, a) = via_board();
+        b.rules.limits.max_microvia_aspect_ratio = 0.0;
+        let mut m = Padstack::through("m", LayerSet::all(4), Shape::circle(Point::ORIGIN, 100 * UM), 100 * UM);
+        m.laser = Some(true);
+        let m = b.add_padstack(m);
+        let at = Point::new(5 * MM, 5 * MM);
+        for l in 0..3 {
+            b.add_via(a, at, m, Some((LayerId(l), LayerId(l + 1))), FixedState::Unfixed).unwrap();
+        }
+        assert!(check(&b).is_clean(), "unlimited by default");
+        b.rules.limits.max_stacked_microvias = 2;
+        let r = check(&b);
+        assert_eq!(r.count(ViolationKind::StackedMicrovias), 1, "{:#?}", r.violations);
+        assert_eq!(r.violations[0].actual, 3.0);
+        b.rules.limits.max_stacked_microvias = 3;
+        assert!(check(&b).is_clean());
     }
 
     #[test]

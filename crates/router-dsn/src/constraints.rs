@@ -66,7 +66,7 @@ pub struct NeckdownSection {
 }
 
 /// `[board]`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BoardSection {
     /// Minimum trace width (nm).
@@ -89,6 +89,16 @@ pub struct BoardSection {
     pub allow_via_in_pad: Option<bool>,
     /// Minimum gap between hole walls, any nets (nm).
     pub min_hole_to_hole_nm: Option<Coord>,
+    /// Minimum via annular ring, every layer (nm).
+    pub min_annular_ring_nm: Option<Coord>,
+    /// Minimum annular ring of plated through-hole pads (nm).
+    pub min_pad_annular_ring_nm: Option<Coord>,
+    /// Largest depth / drill of a mechanically drilled via (default 12; standard fabs 10).
+    pub max_aspect_ratio: Option<f64>,
+    /// Largest dielectric depth / drill of a laser microvia (default 1).
+    pub max_microvia_aspect_ratio: Option<f64>,
+    /// Most microvias stacked on one another (default: unlimited).
+    pub max_stacked_microvias: Option<u32>,
 }
 
 /// `[stackup]`.
@@ -374,6 +384,18 @@ impl Constraints {
         positive("board.min_via_pad_nm", b.min_via_pad_nm)?;
         positive("board.min_microvia_drill_nm", b.min_microvia_drill_nm)?;
         positive("board.min_microvia_pad_nm", b.min_microvia_pad_nm)?;
+        positive("board.min_annular_ring_nm", b.min_annular_ring_nm)?;
+        positive("board.min_pad_annular_ring_nm", b.min_pad_annular_ring_nm)?;
+        for (name, v) in
+            [("max_aspect_ratio", b.max_aspect_ratio), ("max_microvia_aspect_ratio", b.max_microvia_aspect_ratio)]
+        {
+            if v.is_some_and(|v| !(v > 0.0 && v <= 100.0)) {
+                return bad(format!("board.{name} must be in (0, 100]"));
+            }
+        }
+        if b.max_stacked_microvias == Some(0) {
+            return bad("board.max_stacked_microvias must be at least 1".into());
+        }
         if b.edge_clearance_nm.is_some_and(|v| v < 0) {
             return bad("board.edge_clearance_nm must not be negative".into());
         }
@@ -463,6 +485,12 @@ impl Constraints {
         board.rules.edge_clearance = b.edge_clearance_nm.unwrap_or(board.rules.edge_clearance);
         board.rules.allow_via_in_pad = b.allow_via_in_pad.unwrap_or(board.rules.allow_via_in_pad);
         board.rules.limits.min_hole_to_hole = b.min_hole_to_hole_nm.unwrap_or(board.rules.limits.min_hole_to_hole);
+        let lim = &mut board.rules.limits;
+        lim.min_annular_ring = b.min_annular_ring_nm.unwrap_or(lim.min_annular_ring);
+        lim.min_pad_annular_ring = b.min_pad_annular_ring_nm.unwrap_or(lim.min_pad_annular_ring);
+        lim.max_aspect_ratio = b.max_aspect_ratio.unwrap_or(lim.max_aspect_ratio);
+        lim.max_microvia_aspect_ratio = b.max_microvia_aspect_ratio.unwrap_or(lim.max_microvia_aspect_ratio);
+        lim.max_stacked_microvias = b.max_stacked_microvias.unwrap_or(lim.max_stacked_microvias);
         let limits = board.rules.limits;
 
         // [[stackup.layers]]

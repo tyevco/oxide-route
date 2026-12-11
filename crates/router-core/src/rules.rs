@@ -172,7 +172,7 @@ impl NetClass {
 }
 
 /// Fabrication-house minimums.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ManufacturingLimits {
     /// Minimum trace width (nm).
     pub min_trace_width: Coord,
@@ -196,6 +196,36 @@ pub struct ManufacturingLimits {
     /// hole (nm); `0` uses the clearance.
     #[serde(default)]
     pub min_hole_clearance: Coord,
+    /// Minimum annular ring of a via, on every layer it has copper: from the drill wall to
+    /// the nearest edge of its pad (nm); `0`: unchecked (KiCad `min_via_annular_width`).
+    #[serde(default)]
+    pub min_annular_ring: Coord,
+    /// The same for plated through-hole pads of parts (nm); `0`: unchecked.
+    #[serde(default)]
+    pub min_pad_annular_ring: Coord,
+    /// Largest drilled depth / drill diameter of a mechanically drilled via (through or
+    /// buried); `0.0`: unchecked. Standard fab capability is about 10:1 (8:1 for buried
+    /// vias); the default, 12:1, is what advanced fabs drill, so only vias no fab builds
+    /// are flagged unless a design asks for the standard limit.
+    #[serde(default = "default_aspect")]
+    pub max_aspect_ratio: f64,
+    /// Largest dielectric depth / drill diameter of a laser microvia; `0.0`: unchecked.
+    /// About 0.75 preferred, 1.0 the usual maximum.
+    #[serde(default = "default_micro_aspect")]
+    pub max_microvia_aspect_ratio: f64,
+    /// Most microvias stacked on one another (same net, same place, consecutive
+    /// dielectrics); `0`: unlimited. Reliability data favours two at most; deeper stacks
+    /// need fill and planarisation, or staggering.
+    #[serde(default)]
+    pub max_stacked_microvias: u32,
+}
+
+fn default_aspect() -> f64 {
+    12.0
+}
+
+fn default_micro_aspect() -> f64 {
+    1.0
 }
 
 impl Default for ManufacturingLimits {
@@ -210,6 +240,11 @@ impl Default for ManufacturingLimits {
             enforce_obtuse_pad_exit: true,
             min_hole_to_hole: 0,
             min_hole_clearance: 0,
+            min_annular_ring: 0,
+            min_pad_annular_ring: 0,
+            max_aspect_ratio: default_aspect(),
+            max_microvia_aspect_ratio: default_micro_aspect(),
+            max_stacked_microvias: 0,
         }
     }
 }

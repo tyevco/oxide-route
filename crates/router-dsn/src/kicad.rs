@@ -318,6 +318,7 @@ pub fn read_kicad_with_rules(
                     shapes: layers.iter().map(|l| (l, shape.clone())).collect(),
                     drill: drill.map(|d| d.0.min(d.1)),
                     allow_via_in_pad: false,
+                    laser: None,
                 };
                 if p.shapes.is_empty() {
                     p.shapes.push((LayerId(0), shape.clone()));
@@ -478,14 +479,23 @@ pub fn read_kicad_with_rules(
         let names: Vec<&str> = v.child("layers").map(|l| l.atoms().map(|a| a.text).collect()).unwrap_or_default();
         let span: Vec<LayerId> = layer_set(&names).iter().collect();
         let (Some(&lo), Some(&hi)) = (span.first(), span.last()) else { continue };
-        let key = format!("via|{d}|{drill}|{}|{}", lo.0, hi.0);
+        // KiCad says how the hole is made: `(via micro …)` is laser drilled, `(via blind …)`
+        // mechanical; a plain via is a through via.
+        let laser = v.atoms().find_map(|a| match a.text {
+            "micro" => Some(true),
+            "blind" => Some(false),
+            _ => None,
+        });
+        let key = format!("via|{d}|{drill}|{}|{}|{laser:?}", lo.0, hi.0);
         let ps = *padstacks.entry(key).or_insert_with(|| {
-            board.add_padstack(Padstack::through(
+            let mut p = Padstack::through(
                 via_name(d, drill, lo.idx(), hi.idx()),
                 LayerSet::span(lo, hi),
                 Shape::circle(Point::ORIGIN, d / 2),
                 drill,
-            ))
+            );
+            p.laser = laser;
+            board.add_padstack(p)
         });
         if let Err(e) = board.add_via(net, at, ps, None, fixed(v)) {
             r.warn(Some(v), e.to_string());
@@ -648,6 +658,9 @@ fn rules_from_project(
         }
         if let Some(v) = nm(r.get("min_hole_clearance")).filter(|&v| v > 0) {
             lim.min_hole_clearance = v;
+        }
+        if let Some(v) = nm(r.get("min_via_annular_width")).filter(|&v| v > 0) {
+            lim.min_annular_ring = v;
         }
         if let Some(v) = nm(r.get("min_copper_edge_clearance")).filter(|&v| v > 0) {
             rules.edge_clearance = v;
@@ -1315,7 +1328,7 @@ pub fn write_kicad(board: &Board, ctx: &KicadContext, src: &str) -> Result<Kicad
         let (Some(&lo), Some(&hi)) = (span.first(), span.last()) else { continue };
         let kind = if lo.idx() == 0 && hi.idx() + 1 == n_layers {
             ""
-        } else if hi.idx() == lo.idx() + 1 {
+        } else if board.is_microvia(v) {
             " micro"
         } else {
             " blind"

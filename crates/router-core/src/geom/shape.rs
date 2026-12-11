@@ -170,6 +170,21 @@ impl Shape {
         core_dist_cmp(&Core::Point(p), &self.core, self.inflate) != Ordering::Greater
     }
 
+    /// How far `p` lies inside the shape: the distance from `p` to the nearest point of the
+    /// outline (negative outside). For a pad and its drill centre, this less the drill
+    /// radius is the annular ring.
+    pub fn depth_of(&self, p: Point) -> f64 {
+        let r = self.inflate as f64;
+        match &self.core {
+            Core::Point(c) => r - c.dist(p),
+            Core::Segment(s) => r - s.dist_to_point(p),
+            Core::Polygon(poly) => {
+                let d = poly.edges().map(|e| e.dist_to_point(p)).fold(f64::INFINITY, f64::min);
+                if poly.contains(p) { r + d } else { r - d }
+            }
+        }
+    }
+
     /// Translated copy.
     pub fn translated(&self, v: Point) -> Shape {
         Shape { core: self.core.translated(v), inflate: self.inflate }

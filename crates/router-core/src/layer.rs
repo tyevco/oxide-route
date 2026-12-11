@@ -216,6 +216,12 @@ impl Layer {
         self
     }
 
+    /// Builder: sets the thickness of the dielectric below this layer (to the next copper).
+    pub fn with_thickness_below(mut self, t: Coord) -> Self {
+        self.thickness_below = Some(t);
+        self
+    }
+
     /// Builder: sets the reference plane.
     pub fn with_reference(mut self, plane: LayerId) -> Self {
         self.reference_plane = Some(plane);

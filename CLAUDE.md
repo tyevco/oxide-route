@@ -152,7 +152,14 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   and node budgets are scaled by `Tune::lattice_scale`.
 - The router never commits conflicting copper: when negotiation does not converge,
   conflicts the shove cannot fix are dropped (reported unrouted), so router DRC stays 0.
-- Vias spanning one dielectric (not through) are microvias and use the microvia fab limits.
+- A via is a laser microvia when its padstack says so (`Padstack::laser`, KiCad `via micro` /
+  `via blind`), else when it spans one dielectric and is not through (`Board::is_microvia`);
+  microvias use the microvia fab limits. DRC checks annular rings per layer (vias:
+  `min_annular_ring`, KiCad `min_via_annular_width`; plated pads: `min_pad_annular_ring`),
+  drilled depth / drill (`max_aspect_ratio`, default 12; microvias over their dielectric,
+  `max_microvia_aspect_ratio`, default 1) and microvia stack depth
+  (`max_stacked_microvias`). Fanout stacks drill dielectrics too deep for a laser as one
+  buried mechanical via (`fanout::add_stack`).
 - The two nets of a differential pair only need the pair's `diff_pair_gap` between them
   (`Board::required_clearance`); every other pair of nets needs the class clearance.
 - Pair breakouts keep `Board::required_clearance` of their layer from the partner's copper
