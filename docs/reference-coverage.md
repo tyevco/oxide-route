@@ -1,0 +1,312 @@
+# Rule coverage against the reference library
+
+This file lists the layout rules that the PCB references give for routing, and says how far
+oxide-route covers each one. The rules are paraphrased; nothing is quoted. Each rule cites
+its source by book and page number. The page numbers are PDF page indices, so a book's
+printed numbering can be off by a few pages.
+
+**Status**
+- **Done**: implemented. The entry names the code or setting.
+- **Partial**: some of the rule is implemented; the entry says what is missing.
+- **Open**: nothing yet. The entry says how the rule would fit.
+- **Out**: not a routing concern (placement, assembly, documentation), or it needs data
+  the library does not give.
+
+**Disagreements.** Where the books disagree, oxide-route makes the rule a setting rather
+than a fixed constant, and the entry notes the disagreement.
+
+**Sources**
+- Bogatin SI/PI: *Signal and Power Integrity Simplified*, 3rd ed.
+- Bogatin PG: *Practical Guide to Prototype Breadboard and PCB Design*.
+- Ott: *Electromagnetic Compatibility Engineering*.
+- Montrose: *PCB Design Techniques for EMC Compliance*, 2nd ed.
+- Ritchey: *Right the First Time*, volumes 1 and 2.
+- Russ: *Signal Integrity*, 2nd ed.
+- TI: SPRAAR7J *High-Speed Interface Layout Guidelines*.
+- SC nn: the numbered Sierra Circuits design guides.
+- EMA: the EMA Design Automation e-books.
+
+## 1. Impedance, current and stackup
+
+**Impedance from a field solution, not closed-form approximations.** The closed-form
+approximations are 10–25 % off. — **Done.**
+- Sources: Bogatin SI/PI pp 200–205, 331–336.
+- Implementation: `router_core::impedance` is a 2D Laplace solver checked against Cohn's
+  exact results. `load --impedance` reports the values.
+
+**Class widths and gaps sized for a target impedance on each layer.** — **Done.**
+- Source: SC 09.
+- Settings: sidecar `impedance_ohm` and `diff_impedance_ohm`.
+
+**Dk_eff of outer layers, including solder mask.** — **Done.**
+- Source: Bogatin SI/PI pp 200–205.
+- Implementation: `derive_dk_eff`.
+
+**Dk depends on frequency; quote it at the knee frequency (0.35 / t_r).** — **Open.**
+- Sources: Bogatin SI/PI p 188; SC 12 pp 8, 19.
+- Would fit: `Dk(f)` per dielectric, evaluated at a class rise time.
+
+**Trace width for a current (IPC-2221: k·ΔT^0.44·A^0.725).** — **Done.**
+- Source: SC 21.
+- Implementation: `router_core::current`; sidecar `current_a`.
+
+**IPC-2152 corrections (nearby planes, board thickness).** — **Open.**
+- Sources: SC 21 pp 43–44; SC 25 pp 22–23.
+- Blocked: the library gives the method but not the correction tables.
+
+**Size current widths at the least-material width (etch tolerance ±20 %).** — **Open.**
+- Sources: SC 04 p 77; EMA Hitchhiker p 89.
+- Would fit: divide the IPC width by (1 − tolerance).
+
+**Via current capacity: several vias for high current.** — **Open.**
+- Source: SC 20 p 40.
+- Would fit: ⌈I / I_via⌉ vias at each layer change of a `current_a` class.
+
+**Every signal layer next to a plane; tightly coupled planes; symmetric stackup.** — **Open.**
+- Sources: Ott pp 677–678; SC 18 pp 20–26.
+- Would fit: a stackup lint in `load`.
+
+## 2. Crosstalk and spacing
+
+**About 2W edge-to-edge spacing between aggressive nets (Montrose's 3W is
+centre-to-centre).** — **Partial.**
+- Sources: Bogatin SI/PI pp 527–528; Montrose pp 150–151.
+- Sierra states 3W as edge-to-edge (SC 03 p 16; SC 09 p 31), so the books disagree on what
+  3W means.
+- Have: class clearances.
+- Missing: a multiple of the width per class, and class-to-class clearance.
+
+**Pairs ≥ 5W from other pairs; ≥ 30 mil from other signals; ≥ 50 mil from clocks.** — **Partial.**
+- Sources: TI pp 9–10; SC 10 p 34.
+- Missing: a class-to-class clearance matrix.
+
+**NEXT saturates at L = t_r·v/2; FEXT grows with coupled length on microstrip only.** — **Open.**
+- Sources: Bogatin SI/PI pp 516–518, 534–535; Russ p 139.
+- Would fit: a DRC on parallel-run length per pair of nets on outer layers.
+
+**Adjacent signal layers routed orthogonally (broadside coupling).** — **Partial.**
+- Sources: Ritchey v1 pp 254, 414; TI p 14; SC 18 p 25.
+- Have: inner layers alternate H/V bias (`astar::Bias`).
+- Missing: a DRC on overlap across one dielectric.
+
+**Guard traces: grounded at both ends, vias at most t_r·v/3 apart, never floating.** — **Open.**
+- Sources: Bogatin SI/PI pp 545–550; Montrose pp 152–154.
+- The books disagree on their value: Ritchey v1 p 264 and Russ pp 139–140 credit the extra
+  spacing, not the guard.
+
+## 3. Differential pairs
+
+**Coupled routing at a constant gap; short, symmetric breakouts.** — **Done.**
+- Sources: TI p 10; SC 10 pp 34, 90.
+- Implementation: ribbon router, `max_uncoupled_length`.
+
+**Intra-pair skew budget (5 mil to 20 % of t_r or UI; books differ).** — **Done.**
+- Sources: TI pp 16–18; SC 10 p 42; Bogatin SI/PI p 623; EMA PCIe p 13.
+- Implementation: pin-to-pin skew in ps, `intra_pair_skew_tolerance_ps`.
+
+**Pair vias: both legs, same padstack, symmetric.** — **Done.**
+- Sources: TI p 12; SC 20 pp 54–55.
+- Implementation: `pair_via_legs`.
+
+**Equal via count on both legs.** — **Open.**
+- Sources: TI p 12; SC 10 p 92.
+- Would fit: reject candidates whose legs differ.
+
+**Return (GND) vias next to pair vias.** — **Partial.**
+- Sources: SC 20 p 55; SC 10 p 39.
+- Have: per-class stitching.
+- Missing: symmetric placement between the legs.
+
+**Correct skew near where it arises (within ~15 mm); match each layer segment separately.** — **Partial.**
+- Sources: SC 10 pp 36–37, 93; TI p 6.
+- Have: phase bumps at the escape.
+
+**Phase-bump height ≤ 2 × gap.** — **Open.**
+- Source: SC 03 p 19.
+
+**No foreign copper between the legs of a pair.** — **Partial.**
+- Source: SC 10 pp 34, 90.
+- Implied by the gap unless the gap is wider than a via.
+
+**Fibre-weave skew: route long pairs off-axis (10–35°) or in zig-zag.** — **Open.**
+- Sources: TI pp 3–5; SC 03 p 25; SC 15 pp 6–7.
+- Needs an exception to octilinear routing.
+
+## 4. Length, delay and meanders
+
+**Match delay (ps), not length, across layers.** — **Done.**
+- Source: SC 10 pp 35, 37.
+- Implementation: `router_engine::net_delays`.
+
+**Meander legs ≥ 3–4W apart; segments ≥ 1.5W; 135° bends.** — **Partial.**
+- Source: SC 10 p 88.
+- Have: `meander_gap_multiplier`; the default 3 is a setting because Sierra asks for 4W.
+- Missing: a minimum segment length.
+
+**Prefer lengthening existing segments (trombones) and tune early.** — **Done.**
+- Source: Ritchey v1 pp 501–502.
+- Implementation: `elongate` detours, skyline bumps.
+
+**Maximum length from a loss budget (dB per inch per GHz).** — **Open.**
+- Sources: Bogatin SI/PI pp 463, 486; EMA PCIe p 14.
+- Have: length windows.
+
+**Stubs (topology) shorter than about t_r in ns × 1 inch; prefer daisy chains.** — **Open.**
+- Sources: Bogatin SI/PI pp 384–386; Montrose pp 138–139.
+
+## 5. Vias
+
+**Maximum vias per connection, by interface.** — **Done.**
+- Source: TI pp 16–19.
+- Implementation: `NetClass::max_vias` is a hard limit in the search, detours and pair legs.
+
+**Via stub limit (below about 10–15 mil above a few Gbps), or backdrill.** — **Done.**
+- Sources: TI p 11; Bogatin SI/PI p 482; SC 20 p 49; SC 03 pp 23–24.
+- Implementation: `NetClass::max_via_stub`, DRC `ViaStub`, the search.
+- Missing: backdrill output.
+
+**Antipads on planes: drill + 16 mil, or ≥ 1.2 × pad; no merged antipads (swiss
+cheese).** — **Open.**
+- Sources: TI p 12; SC 20 p 43, 57; Bogatin SI/PI pp 247–248.
+- Would fit: a plane-layer rule per padstack and a DRC on the web between antipads.
+
+**Remove non-functional pads.** — **Open.**
+- Sources: SC 08 p 46; Bogatin PG p 44.
+- The books disagree: Würth asks to keep them on flex.
+
+**Annular ring per layer (IPC-6012 class 2/3).** — **Done.**
+- Sources: SC 04 pp 45–47; SC 21 pp 48–50; SC 11 pp 8–10.
+- Implementation: DRC `AnnularRing`, set by `min_annular_ring` (KiCad `min_via_annular_width`)
+  and `min_pad_annular_ring`.
+- Missing: class presets.
+
+**Aspect ratio: about 10:1 for through vias (8:1 buried), ≤ 1:1 for microvias.** — **Done.**
+- Sources: SC 04 pp 18–19, 46; SC 08 p 16; SC 25 p 19.
+- Implementation: DRC `AspectRatio`.
+- The default is 12:1, what advanced fabs drill; set 10 for standard fabs.
+
+**At most two stacked microvias; deeper stacks filled, or staggered.** — **Done.**
+- Source: SC 20 pp 12–14.
+- Implementation: DRC `StackedMicrovias` with `max_stacked_microvias`.
+
+**Microvias only over thin build-up dielectrics.** — **Done.**
+- Sources: SC 08 pp 14, 26.
+- Implementation: fanout stacks drill deep dielectrics as a buried via.
+
+**Hole to hole.** — **Done.**
+- Sources: SC 04 p 81; SC 25 p 17.
+- Missing: separate values for laser and mechanical drills.
+
+**Drill to copper on inner layers, by layer count.** — **Partial.**
+- Sources: SC 04 pp 20–21; SC 25 p 17.
+- Have: one `min_hole_clearance`.
+
+**Allowed via spans; at most about three sequential laminations.** — **Open.**
+- Sources: SC 08 pp 14, 23; SC 20 p 78.
+
+## 6. Return paths, planes and EMC
+
+**Stitching via next to a signal via that changes plane; none needed when both layers
+reference the same plane.** — **Done.**
+- Sources: Ott pp 654–656; TI p 8; Bogatin SI/PI pp 316–324.
+- Implementation: `require_stitching_via_radius`; `Stackup::shares_return_plane`.
+
+**A plane change between different nets needs a stitching capacitor.** — **Open.**
+- Sources: Ott pp 654–655; Bogatin SI/PI p 321.
+- Would fit: a report of such vias.
+
+**No fast trace over splits, slots or voids in its reference plane.** — **Partial.**
+- Sources: Ott pp 650–652; TI pp 6–8; SC 10 pp 37–41; SC 26 pp 30, 44.
+- Have: plane layers.
+- Missing: a per-point cost for missing reference copper. The books disagree: Ritchey v2
+  p 147 doubts the EMI claim.
+
+**Stay away from the edge of the reference plane: 3h (Bogatin, for impedance), 90 mil (TI)
+or 10H (Russ).** — **Open.**
+- Sources: Bogatin SI/PI p 337; TI p 9; Russ pp 162–166.
+- Would fit: a per-class margin to the reference area.
+
+**Stay ≥ 1.5W from voids in the reference plane.** — **Open.**
+- Source: TI p 9.
+
+**20H plane pull-back.** — **Out.**
+- Sources: Montrose pp 227–229; Ritchey v2 pp 147–148.
+- Disputed, and plane geometry is the designer's choice.
+
+**Perimeter and via-fence stitching at ≤ λ/20.** — **Open.**
+- Sources: SC 26 pp 52–53; SC 13 pp 27–28; SC 20 pp 20–23.
+- Disputed: Ritchey v2 p 147.
+
+**Clocks and fast nets away from the board edge and I/O.** — **Open.**
+- Sources: Ott p 679; Russ p 167; SC 10 p 80.
+
+**Mixed-signal partitioning: one ground, regions per class, bridges.** — **Open.**
+- Sources: Ott pp 684–688; Montrose pp 166–171.
+
+## 7. Power delivery and thermal
+
+**Decoupling capacitor vias at the sides of the pads, short and wide, never shared between
+capacitors.** — **Open.**
+- Sources: Ott pp 469, 480–481; Bogatin SI/PI pp 766–768; Ritchey v1 p 334.
+- Would fit: a capacitor fanout like the BGA plane drops.
+
+**Target impedance V·ripple / I_transient.** — **Out.**
+- Sources: Bogatin SI/PI pp 722–731; Smith & Bogatin.
+- An analysis, not a routing rule.
+
+**Thermal via arrays under exposed pads.** — **Open.**
+- Sources: SC 20 pp 24–27; Bogatin PG p 48.
+
+**Thermal reliefs (spokes sized for the current); none on vias.** — **Open.**
+- Sources: SC 02 pp 34–35; Bogatin PG pp 433–435.
+- Pours are rastered for connectivity only.
+
+## 8. Manufacturing
+
+**Spacing by voltage (IPC-2221B Table 6-1).** — **Done.**
+- Source: SC 25 pp 20–21.
+- Implementation: `router_core::voltage`; sidecar `voltage_v`, `coating`, `above_3050_m`.
+- Missing: the component-lead columns A6/A7 and creepage.
+
+**Minimum trace and space by copper weight; etch compensation.** — **Partial.**
+- Sources: SC 04 p 79; SC 25 pp 6–8, 15.
+- Have: global fab minimums.
+
+**Acute angles (acid traps) at junctions; right angles are not traps.** — **Partial.**
+- Sources: EMA DFM p 5; SC 04 p 87; Ritchey v1 p 224.
+- Have: octilinear routing with ≤ 90° turns, escapes ≥ 135°.
+- Missing: a DRC at T-joins and pad entries.
+
+**Teardrops (class 3, flex).** — **Open.**
+- Sources: SC 04 p 44; SC 21 p 50; SC 07 pp 19–20.
+- Would fit: a post-route fillet pass.
+
+**Copper to edge by layer and edge type (routed, V-score).** — **Partial.**
+- Source: SC 25 pp 8–9.
+- Have: one edge clearance.
+
+**Solder-mask web ≥ 2–4 mil; no exposed foreign copper; via-in-pad filled and capped.** — **Open.**
+- Sources: SC 04 pp 61–68; SC 20 pp 15–18.
+
+**Flex bend areas: no vias, traces perpendicular and staggered, hatched planes.** — **Open.**
+- Sources: SC 07 pp 11–20; Würth pp 15–18.
+
+**Test-point access and spacing.** — **Out.**
+- Source: SC 17 pp 15–22.
+- Placement, not routing.
+
+## 9. Interface specifics (TI appendix A)
+
+**USB2, USB3, PCIe, SATA, HDMI and CSI: impedance, maximum length, skew and via
+count.** — **Done.**
+- Sources: TI pp 16–20; EMA PCIe, USB and MIPI guides.
+- Implementation: classes take impedance targets, length windows, skew and `max_vias`.
+
+**AC capacitors and ESD parts close and symmetric; plane voided under their pads.** — **Out.**
+- Source: TI pp 13, 15.
+- Placement and plane geometry.
+
+**Through-hole connector pins entered from the far layer, so the pin is not a
+stub.** — **Open.**
+- Sources: TI p 10; SC 10 p 91.
+- Would fit: the via-stub limit applied to through-hole pins.
