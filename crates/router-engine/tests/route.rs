@@ -467,3 +467,30 @@ fn impedance_controlled_nets_go_around_a_slot_in_their_reference_plane() {
     assert!(!crosses(&b), "{:?}", b.tracks().map(|(_, t)| t.seg).collect::<Vec<_>>());
     assert!(rep.reference_gaps.is_empty(), "{:?}", rep.reference_gaps);
 }
+
+#[test]
+fn the_optimiser_reshapes_acute_junctions() {
+    let mut b = board(2, false);
+    let a = b.add_net("A", None).unwrap();
+    let c = b.add_net("C", None).unwrap();
+    let l = LayerId(0);
+    let w = 150 * UM;
+    // A: a corner doubling back at 45° at (5, 5) between pads at (2, 5) and (2, 8).
+    tp(&mut b, "A1", mm(2.0, 5.0), 300 * UM, a);
+    tp(&mut b, "A2", mm(2.0, 8.0), 300 * UM, a);
+    b.add_track(a, l, mm(2.0, 5.0), mm(5.0, 5.0), w, FixedState::Unfixed).unwrap();
+    b.add_track(a, l, mm(5.0, 5.0), mm(2.0, 8.0), w, FixedState::Unfixed).unwrap();
+    // C: a track from (14, 16) ending at 45° on the middle of (10, 12)–(18, 12).
+    tp(&mut b, "C1", mm(10.0, 12.0), 300 * UM, c);
+    tp(&mut b, "C2", mm(18.0, 12.0), 300 * UM, c);
+    tp(&mut b, "C3", mm(18.0, 16.0), 300 * UM, c);
+    b.add_track(c, l, mm(10.0, 12.0), mm(18.0, 12.0), w, FixedState::Unfixed).unwrap();
+    b.add_track(c, l, mm(18.0, 16.0), mm(17.0, 16.0), w, FixedState::Unfixed).unwrap();
+    b.add_track(c, l, mm(17.0, 16.0), mm(13.0, 12.0), w, FixedState::Unfixed).unwrap();
+    assert_eq!(drc::check(&b).warnings.len(), 2);
+    let r = router_engine::optimize(&mut b, None, 10 * UM);
+    assert_eq!(r.acute_fixed, 2, "{r:?}");
+    let rep = drc::check(&b);
+    assert!(rep.warnings.is_empty(), "{:#?}", rep.warnings);
+    assert_clean_and_connected(&b);
+}

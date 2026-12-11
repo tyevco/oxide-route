@@ -532,6 +532,8 @@ pub struct OptimizeSummary {
     pub corners_kept: usize,
     /// Redundant vias removed.
     pub vias_removed: usize,
+    /// Acute junctions (acid traps) reshaped.
+    pub acute_fixed: usize,
     /// Wall time (ms).
     pub elapsed_ms: f64,
 }
@@ -543,6 +545,7 @@ impl OptimizeSummary {
             corners_mitred: r.corners_mitred,
             corners_kept: r.corners_kept,
             vias_removed: r.vias_removed,
+            acute_fixed: r.acute_fixed,
             elapsed_ms,
         }
     }

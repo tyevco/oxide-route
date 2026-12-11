@@ -681,6 +681,7 @@ fn run_post(
             corners_mitred = s.corners_mitred,
             corners_kept = s.corners_kept,
             vias_removed = s.vias_removed,
+            acute_fixed = s.acute_fixed,
             elapsed_ms = s.elapsed_ms,
             "post-route optimisation complete"
         );
