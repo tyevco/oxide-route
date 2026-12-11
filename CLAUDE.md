@@ -207,7 +207,9 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   (`Board::hole_conflicts`, DRC `HoleToHole`); stacked microvias drill different
   dielectrics and do not clash. Router via probes, stitching and commit check it, and
   tentative same-net vias of different connections are negotiated apart
-  (`SoftIndex::hole_clashes`). A `.kicad_dru` `AB.isCoupledDiffPair()` clearance is the
+  (`SoftIndex::hole_clashes`); a connection's own vias (a pair leg's breakouts and ribbon
+  vias included) are checked with `Path::hole_clash`, and a candidate that clashes is
+  rejected. A `.kicad_dru` `AB.isCoupledDiffPair()` clearance is the
   pair's leg-to-leg clearance (`NetClass::diff_pair_clearance`), never a net clearance.
 - Length windows (`Board::length_windows`) are lengths in mm (copper plus via barrels), not
   delays: measured with `router_engine::length_windows`, met from below by
