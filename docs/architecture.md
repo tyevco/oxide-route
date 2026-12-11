@@ -266,6 +266,12 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
 
 ## Closed
 
+* No voltage-dependent spacing (a 48 V rail could run 0.1 mm from logic on an outer
+  layer) → classes carry a working voltage and the IPC-2221B table (B1 inside, B2/B3/B4/A5
+  outside by coating and altitude) sets a floor on the clearance between nets, for the
+  router and DRC alike. Component-lead columns (A6/A7) and creepage (IEC 62368-1) are not
+  modelled, and KiCad has no voltage field, so it comes from the sidecar.
+
 * No notion of via stubs (a through via used F.Cu → In1.Cu leaves the rest of the barrel
   as a resonant stub) → a per-class `max_via_stub` (sidecar `max_via_stub_nm`), measured
   from the layers the net actually uses at each via, enforced by DRC and by the search

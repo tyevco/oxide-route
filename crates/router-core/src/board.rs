@@ -786,6 +786,22 @@ impl Board {
     /// (`LayerRule::diff_pair_gap` of the pair's class), never less than the fabrication
     /// minimum: the coupled legs run closer than the class clearance by design.
     pub fn required_clearance(&self, layer: LayerId, a: Option<NetId>, b: Option<NetId>) -> Coord {
+        self.signal_clearance(layer, a, b).max(self.voltage_clearance(layer, a, b))
+    }
+
+    /// Spacing for the voltage between the nets of `a` and `b` (IPC-2221B, by the classes'
+    /// `voltage`; internal or external column by layer). Neck-down never relaxes it.
+    pub fn voltage_clearance(&self, layer: LayerId, a: Option<NetId>, b: Option<NetId>) -> Coord {
+        if a.is_some() && a == b {
+            return 0;
+        }
+        let st = self.stackup();
+        let external = layer == st.top() || layer == st.bottom();
+        self.rules.voltage_spacing(self.class_of(a), self.class_of(b), external)
+    }
+
+    /// [`Board::required_clearance`] without the voltage term.
+    fn signal_clearance(&self, layer: LayerId, a: Option<NetId>, b: Option<NetId>) -> Coord {
         let base = self.rules.clearance(layer, self.class_of(a), self.class_of(b));
         if let (Some(a), Some(b)) = (a, b) {
             if a != b {
@@ -1339,7 +1355,7 @@ impl Board {
         let required = self.required_clearance(layer, a, b);
         match self.rules.neckdown {
             Some(nd) if self.in_neckdown_region(pa) && self.in_neckdown_region(pb) => {
-                required.min(nd.clearance.max(self.rules.limits.min_clearance))
+                required.min(nd.clearance.max(self.rules.limits.min_clearance)).max(self.voltage_clearance(layer, a, b))
             }
             _ => required,
         }
