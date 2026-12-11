@@ -245,6 +245,11 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   (declared minimum, never below the IPC-2221 width for the class's `current_a`, nor the
   fab minimum) and keeps it; pairs never narrow. A sidecar `current_a` widens the class to
   its IPC-2221 width on every routable layer (`router_core::current`), over impedance.
+- A class's `max_vias` is a hard limit on the router vias of one connection (escape vias
+  are the fanout's; a pair counts per leg, breakouts and pair vias included; a detour
+  counts all its legs). `astar::route_search` searches without counting first and counts
+  vias only when that path has too many, so where the limit does not bind results are
+  unchanged.
 - See `docs/architecture.md` for the layering and the ranked list of known gaps; update it
   when one closes.
 - Delay detours (`router_engine::elongate`) only lengthen single-ended members that are

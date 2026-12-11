@@ -178,6 +178,11 @@ pub(crate) struct Env<'a> {
     /// Route at the class's narrow width (`NetClass::narrow_width`): the connection did not
     /// fit at its full width.
     pub narrow: bool,
+    /// Vias this connection already has before this search (earlier legs of a detour):
+    /// they count against the class's `max_vias`.
+    pub vias_spent: u32,
+    /// Ignore the class's `max_vias` (a connection that cannot be routed within it).
+    pub via_limit_off: bool,
     /// Multiplier of the ribbon search budget (the coupling recovery pass searches longer).
     pub ribbon_boost: usize,
     /// Connections at least this long (straight line) use a guide heuristic when `masks`
@@ -234,6 +239,8 @@ impl<'a> Env<'a> {
             pair_jobs: None,
             length_cap: false,
             narrow: false,
+            vias_spent: 0,
+            via_limit_off: false,
             ribbon_boost: 1,
             guide_span: GUIDE_MIN_SPAN,
         }
@@ -265,6 +272,8 @@ impl<'a> Env<'a> {
             pair_jobs: self.pair_jobs,
             length_cap: self.length_cap,
             narrow: self.narrow,
+            vias_spent: self.vias_spent,
+            via_limit_off: self.via_limit_off,
             ribbon_boost: self.ribbon_boost,
             guide_span: self.guide_span,
         }
@@ -447,7 +456,9 @@ impl Ord for F {
     }
 }
 
-type State = (i64, i64, usize, usize);
+/// (node i, node j, layer index, incoming direction (8: none), vias so far). The via count
+/// stays 0 unless the class limits vias (`NetClass::max_vias`).
+type State = (i64, i64, usize, usize, u8);
 /// Per-search cache of planar move evaluations: (node, layer index, direction) → result.
 type EdgeCache = FxMap<(i64, i64, usize, usize), Option<(Coord, usize)>>;
 
@@ -529,7 +540,33 @@ pub(crate) enum NoRoute {
 }
 
 /// [`route_with_cost`], telling a budget stop from a proof that no path exists.
+///
+/// A class's `max_vias` is a hard limit. Counting vias multiplies the search states, so the
+/// search runs without counting first and counts only when the path it found has too many
+/// vias: wherever the limit does not bind, the result is the unlimited search's.
 pub(crate) fn route_search(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Access]) -> Result<(Path, f64), NoRoute> {
+    let room = env
+        .board
+        .rules
+        .class(env.board.net(net).class)
+        .max_vias
+        .filter(|_| !env.via_limit_off)
+        .map(|m| m.saturating_sub(env.vias_spent).min(u8::MAX as u32) as u8);
+    let first = search(env, net, src, dst, None);
+    match (room, &first) {
+        (Some(m), Ok((p, _))) if p.vias.len() > m as usize => search(env, net, src, dst, Some(m)),
+        _ => first,
+    }
+}
+
+/// One A* search; `via_room`: vias it may still place (`None`: unlimited, not counted).
+fn search(
+    env: &Env<'_>,
+    net: NetId,
+    src: &[Access],
+    dst: &[Access],
+    via_room: Option<u8>,
+) -> Result<(Path, f64), NoRoute> {
     let grid = env.grid;
     let r = env.tune.landing_radius;
     let via_ps = env.via_padstack(net);
@@ -607,7 +644,7 @@ pub(crate) fn route_search(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Acc
                 } else {
                     env.start_dir.unwrap_or(8)
                 };
-                let st = (i, j, li, dir);
+                let st = (i, j, li, dir, 0);
                 if g.get(&st).is_none_or(|&old| c < old) {
                     g.insert(st, c);
                     parent.insert(st, (None, Step::Start(poly)));
@@ -625,7 +662,11 @@ pub(crate) fn route_search(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Acc
     let mut via_cache: FxMap<(i64, i64), Option<usize>> = FxMap::default();
     while let Some(Reverse((_, _, st))) = heap.pop() {
         let gc = g[&st];
-        let (i, j, li, dir) = st;
+        let (i, j, li, dir, nv) = st;
+        // A state reached as cheaply with fewer vias was expanded already.
+        if (0..nv).any(|k| g.get(&(i, j, li, dir, k)).is_some_and(|&o| o <= gc)) {
+            continue;
+        }
         let here = grid.pt(i, j);
         for &(a, ali) in &areas {
             if !a.contains(here) {
@@ -634,7 +675,7 @@ pub(crate) fn route_search(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Acc
             if !a.via_drop && ali == Some(li) {
                 return Ok((build(env, net, st, &parent, vec![here]), gc));
             }
-            if a.via_drop {
+            if a.via_drop && via_room.is_none_or(|m| nv < m) {
                 // A via here reaches the plane layer; it must clear everything else.
                 if let Some(ps) = via_ps {
                     if env.via_eval(net, ps, here).is_some_and(|ov| ov == 0) {
@@ -684,7 +725,7 @@ pub(crate) fn route_search(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Acc
                 continue;
             };
             let ng = gc + env.move_cost(li, here, there, ov, (i, j)) + turn_pen[tn];
-            let ns = (ni, nj, li, d);
+            let ns = (ni, nj, li, d, nv);
             if g.get(&ns).is_none_or(|&old| ng < old) {
                 g.insert(ns, ng);
                 parent.insert(ns, (Some(st), Step::Move));
@@ -693,7 +734,7 @@ pub(crate) fn route_search(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Acc
             }
         }
         // Layer changes.
-        if let Some(ps) = via_ps {
+        if let Some(ps) = via_ps.filter(|_| via_room.is_none_or(|m| nv < m)) {
             let span = env.board.padstack(ps).layers();
             if !span.contains(env.layers[li]) {
                 continue;
@@ -709,7 +750,7 @@ pub(crate) fn route_search(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Acc
                 if lj == li || !span.contains(layer) {
                     continue;
                 }
-                let ns = (i, j, lj, 8);
+                let ns = (i, j, lj, 8, if via_room.is_some() { nv + 1 } else { 0 });
                 let ng = gc + cost;
                 if g.get(&ns).is_none_or(|&old| ng < old) {
                     g.insert(ns, ng);
@@ -736,7 +777,7 @@ fn build(
     let mut head: Vec<Point> = Vec::new();
     let mut cur = Some(last);
     while let Some(st) = cur {
-        let (i, j, li, _) = st;
+        let (i, j, li, _, _) = st;
         let (prev, step) = &parent[&st];
         match step {
             Step::Start(poly) => {

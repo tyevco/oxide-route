@@ -200,14 +200,17 @@ pub fn ddr_rules() -> (Rules, DdrClasses) {
         .with_layer_rule(in2, LayerRule::new(95 * UM, 140 * UM))
         .with_layer_rule(in3, LayerRule::new(95 * UM, 140 * UM))
         .with_layer_rule(b, LayerRule::new(135 * UM, 150 * UM));
-    se.max_vias = Some(2);
+    // Router vias per connection (escape vias are the fanout's). The dense full board needs
+    // four on a few single-ended nets and up to six on a pair leg whose crossed ends hop a
+    // layer; tighter limits hold (`max_vias` is hard) at the cost of delay matching.
+    se.max_vias = Some(4);
     se.require_stitching_via_radius = Some(1_500 * UM);
     let mut diff = NetClass::new("DDR_DIFF_85OHM", LayerRule::diff(110 * UM, 115 * UM, 200 * UM))
         .with_layer_rule(f, LayerRule::diff(110 * UM, 115 * UM, 200 * UM))
         .with_layer_rule(in2, LayerRule::diff(85 * UM, 100 * UM, 180 * UM))
         .with_layer_rule(in3, LayerRule::diff(85 * UM, 100 * UM, 180 * UM))
         .with_layer_rule(b, LayerRule::diff(110 * UM, 115 * UM, 200 * UM));
-    diff.max_vias = Some(2);
+    diff.max_vias = Some(6);
     diff.max_uncoupled_length = Some(1_200 * UM);
     diff.intra_pair_skew_tolerance_ps = Some(0.5);
     let classes = DdrClasses { default: rules.default_class(), se: rules.add_class(se), diff: rules.add_class(diff) };
