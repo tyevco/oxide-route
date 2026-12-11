@@ -165,7 +165,12 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
    * Delay detours are single long loops (often with a layer change) where a designer
      would use serpentines, and cost vias. *Plan:* nested bump planning per bundle.
    * Pair vias carry no return vias of their own: stitching is per class
-     (`require_stitching_via_radius`), as for any router via. Changes are taken on
+     (`require_stitching_via_radius`), as for any router via. Stitching vias are placed
+     only where a via changes return plane (`Stackup::shares_return_plane`), but the
+     search still prices every change as if it did: pricing only plane changes made layer
+     hops cheap and the synthetic board's delay stage worse (2 → 71 ps outside
+     tolerance). A change between planes of different nets (GND to power) needs a
+     stitching capacitor, which is neither placed nor reported. Changes are taken on
      axis-aligned headings only, and a ribbon still starts and ends on one chosen layer.
    * Length windows (KiCad `length` rules) are met from below by the tuner and from above
      by the length repair (`docs/algorithms.md` §B): a pair that comes out over its
