@@ -536,8 +536,22 @@ pub fn parallel_runs(board: &Board) -> Vec<Violation> {
     use std::collections::HashMap;
     let partner: HashMap<crate::ids::NetId, crate::ids::NetId> =
         board.diff_pairs().flat_map(|(_, p)| [(p.p, p.n), (p.n, p.p)]).collect();
-    // (net, other) -> (total nm, longest single run nm, its tracks and place)
-    type Run = (f64, f64, ItemRef, ItemRef, Point, LayerId);
+    // (net, other) -> (total nm, longest single run nm, its tracks and place, broadside)
+    type Run = (f64, f64, ItemRef, ItemRef, Point, LayerId, bool);
+    let st = board.stackup();
+    let routable = st.routable();
+    // A track couples to the tracks beside it and, across one dielectric with no plane
+    // between, to those above and below it (broadside): the layers' separation counts like
+    // the lateral gap, so a thick core keeps the two sides of a board apart.
+    let near_layers = |l: LayerId| -> Vec<LayerId> {
+        let mut v = vec![l];
+        for k in [l.0.checked_sub(1), l.0.checked_add(1)].into_iter().flatten() {
+            if (k as usize) < st.len() && routable.contains(LayerId(k)) && routable.contains(l) {
+                v.push(LayerId(k));
+            }
+        }
+        v
+    };
     let mut runs: HashMap<(crate::ids::NetId, crate::ids::NetId), Run> = HashMap::new();
     for (id, t) in board.tracks() {
         let class = board.rules.class(board.net(t.net).class);
@@ -553,10 +567,10 @@ pub fn parallel_runs(board: &Board) -> Vec<Violation> {
             Point::new(bbox.min.x - reach, bbox.min.y - reach),
             Point::new(bbox.max.x + reach, bbox.max.y + reach),
         );
-        for it in board.query_rect(t.layer, area) {
+        for (l, it) in near_layers(t.layer).into_iter().flat_map(|l| board.query_rect(l, area).map(move |it| (l, it))) {
             let ItemRef::Track(o) = it else { continue };
             let ot = board.track(o);
-            if ot.net == t.net || ot.layer != t.layer || partner.get(&t.net) == Some(&ot.net) {
+            if ot.net == t.net || ot.layer != l || partner.get(&t.net) == Some(&ot.net) {
                 continue;
             }
             let e = ot.seg.b - ot.seg.a;
@@ -564,7 +578,9 @@ pub fn parallel_runs(board: &Board) -> Vec<Violation> {
                 continue; // not parallel
             }
             let centre = (d.cross(ot.seg.a - t.seg.a) as f64).abs() / len;
-            if centre - (t.width + ot.width) as f64 / 2.0 > gap as f64 {
+            let edge = (centre - (t.width + ot.width) as f64 / 2.0).max(0.0);
+            let rise = (st.layer_z(l) - st.layer_z(t.layer)).abs() as f64;
+            if edge.hypot(rise) > gap as f64 {
                 continue;
             }
             let along = |p: Point| d.dot(p - t.seg.a) as f64 / len;
@@ -578,10 +594,11 @@ pub fn parallel_runs(board: &Board) -> Vec<Violation> {
                     (d.x as f64 * s0.min(s1).max(0.0) / len) as Coord,
                     (d.y as f64 * s0.min(s1).max(0.0) / len) as Coord,
                 );
-            let r = runs.entry((t.net, ot.net)).or_insert((0.0, 0.0, ItemRef::Track(id), it, at, t.layer));
+            let broadside = l != t.layer;
+            let r = runs.entry((t.net, ot.net)).or_insert((0.0, 0.0, ItemRef::Track(id), it, at, t.layer, broadside));
             r.0 += overlap;
             if overlap > r.1 {
-                *r = (r.0, overlap, ItemRef::Track(id), it, at, t.layer);
+                *r = (r.0, overlap, ItemRef::Track(id), it, at, t.layer, broadside);
             }
         }
     }
@@ -589,7 +606,7 @@ pub fn parallel_runs(board: &Board) -> Vec<Violation> {
     keys.sort();
     let mut out = Vec::new();
     for (n, m) in keys {
-        let (total, _, a, b, at, layer) = runs[&(n, m)];
+        let (total, _, a, b, at, layer, broadside) = runs[&(n, m)];
         let limit = board.rules.class(board.net(n).class).max_parallel_length.unwrap_or(Coord::MAX);
         // Both nets limited: one warning for the pair, from the stricter side.
         if let Some(&(back, ..)) = runs.get(&(m, n)) {
@@ -610,9 +627,10 @@ pub fn parallel_runs(board: &Board) -> Vec<Violation> {
             required: limit,
             actual: total,
             message: format!(
-                "parallel run: {} runs {:.2} mm beside {} (limit {:.2} mm)",
+                "parallel run: {} runs {:.2} mm {} {} (limit {:.2} mm)",
                 board.net(n).name,
                 total / 1e6,
+                if broadside { "over or under (broadside)" } else { "beside" },
                 board.net(m).name,
                 to_mm(limit)
             ),
@@ -1641,5 +1659,31 @@ mod tests {
         assert!(w[0].message.starts_with("stub: A has a"), "{}", w[0].message);
         // 2 mm: within it.
         assert!(stubs(2).0.is_empty());
+    }
+
+    #[test]
+    fn broadside_runs_across_a_thin_dielectric_count_as_parallel() {
+        let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
+        // F.Cu / In1.Cu 100 µm apart, In1.Cu / In2.Cu 1.4 mm, In2.Cu / B.Cu 100 µm.
+        let mut b = Board::new("broadside", hdi4(), rules, outline);
+        let d = b.rules.default_class();
+        b.rules.class_mut(d).max_parallel_length = Some(5 * MM);
+        b.rules.class_mut(d).parallel_gap = Some(300 * UM);
+        let (x, y, z) = (b.add_net("X", None).unwrap(), b.add_net("Y", None).unwrap(), b.add_net("Z", None).unwrap());
+        let run = |b: &mut Board, n, l: u8, y: i64| {
+            b.add_track(n, LayerId(l), Point::new(2 * MM, y), Point::new(12 * MM, y), 100 * UM, FixedState::Unfixed)
+                .unwrap();
+        };
+        // X on F.Cu right over Y on In1.Cu for 10 mm.
+        run(&mut b, x, 0, 5 * MM);
+        run(&mut b, y, 1, 5 * MM);
+        // Z on In2.Cu under Y, but 1.4 mm down: too far to count.
+        run(&mut b, z, 2, 5 * MM);
+        let w: Vec<Violation> =
+            check(&b).warnings.into_iter().filter(|w| w.kind == ViolationKind::ParallelRun).collect();
+        assert_eq!(w.len(), 1, "{w:#?}");
+        assert!(w[0].message.contains("X runs 10.00 mm over or under (broadside)"), "{}", w[0].message);
+        assert!(w[0].message.contains(" Y "), "{}", w[0].message);
     }
 }
