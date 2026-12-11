@@ -45,6 +45,10 @@ pub enum ViolationKind {
     /// A via leaves a longer unused barrel (stub) than its net's class allows
     /// (`NetClass::max_via_stub`): it needs another span, or backdrilling.
     ViaStub,
+    /// Two tracks of one net meet at an acute angle (under 90°): the narrow wedge between
+    /// them can trap etchant (an acid trap). A warning (`DrcReport::warnings`), not a
+    /// violation: fabs disagree on whether it still matters.
+    AcuteAngle,
 }
 
 /// One rule violation.
@@ -77,6 +81,9 @@ pub struct DrcReport {
     pub items_checked: usize,
     /// Number of exact pairwise shape tests performed.
     pub pairs_checked: usize,
+    /// Manufacturability warnings that do not make the board unclean (acute angles).
+    #[serde(default)]
+    pub warnings: Vec<Violation>,
 }
 
 impl DrcReport {
@@ -118,7 +125,82 @@ pub fn check(board: &Board) -> DrcReport {
     // Multi-layer items (through-hole pads, vias) violate on every layer they span; report
     // each (kind, a, b) once.
     violations.dedup_by(|x, y| x.kind == y.kind && x.a == y.a && x.b == y.b);
-    DrcReport { violations, items_checked: occurrences.len(), pairs_checked }
+    DrcReport { violations, items_checked: occurrences.len(), pairs_checked, warnings: acute_angles(board) }
+}
+
+/// Tracks of one net meeting at an acute angle: at a shared end point, or where one ends on
+/// the other (a T-join). The wedge between them can trap etchant (EMA DFM guide p 5; Sierra
+/// Circuits DFM handbook p 87); right angles are not traps (Ritchey, *Right the First
+/// Time* v1 p 224). Exact integer test: the two directions away from the junction have a
+/// positive dot product and are not parallel.
+pub fn acute_angles(board: &Board) -> Vec<Violation> {
+    let mut out = Vec::new();
+    let mut seen: std::collections::HashSet<(ItemRef, ItemRef)> = std::collections::HashSet::new();
+    for (_, t) in board.tracks() {
+        for p in [t.seg.a, t.seg.b] {
+            // Under a pad or via of the net the copper fills the wedge.
+            let covered = board.query_rect(t.layer, Rect::from_center(p, 1, 1)).any(|it| {
+                matches!(it, ItemRef::Pad(_) | ItemRef::Via(_))
+                    && board.item_net(it) == Some(t.net)
+                    && board.item_shape(it, t.layer).is_some_and(|sh| sh.intersects(&Shape::circle(p, 0)))
+            });
+            if covered {
+                continue;
+            }
+            // Directions away from `p` along each track of the net touching it.
+            let mut rays: Vec<(ItemRef, Point)> = Vec::new();
+            for it in board.query_rect(t.layer, Rect::from_center(p, 1, 1)) {
+                let ItemRef::Track(o) = it else { continue };
+                let ot = board.track(o);
+                if ot.net != t.net || ot.layer != t.layer {
+                    continue;
+                }
+                let s = ot.seg;
+                if s.a == s.b {
+                    continue;
+                }
+                if p == s.a {
+                    rays.push((it, s.b - s.a));
+                } else if p == s.b {
+                    rays.push((it, s.a - s.b));
+                } else if s.contains_point(p) {
+                    rays.push((it, s.b - s.a));
+                    rays.push((it, s.a - s.b));
+                }
+            }
+            for (i, &(ia, ra)) in rays.iter().enumerate() {
+                for &(ib, rb) in &rays[i + 1..] {
+                    if ia == ib || ra.dot(rb) <= 0 || ra.cross(rb) == 0 {
+                        continue;
+                    }
+                    let key = if ia < ib { (ia, ib) } else { (ib, ia) };
+                    if !seen.insert(key) {
+                        continue;
+                    }
+                    let deg = (ra.cross(rb) as f64).atan2(ra.dot(rb) as f64).abs().to_degrees();
+                    out.push(Violation {
+                        kind: ViolationKind::AcuteAngle,
+                        layer: Some(t.layer),
+                        a: key.0,
+                        b: Some(key.1),
+                        location: p,
+                        required: 90,
+                        actual: deg,
+                        message: format!(
+                            "{}: tracks of {} meet at {deg:.0}° on {} at ({:.3}, {:.3}) mm (acid trap)",
+                            "acute angle",
+                            board.net(t.net).name,
+                            board.stackup().layer(t.layer).name,
+                            to_mm(p.x),
+                            to_mm(p.y)
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    out.sort_by_key(|x| (x.a, x.b));
+    out
 }
 
 fn layer_names(board: &Board, layers: crate::layer::LayerSet) -> String {
@@ -833,5 +915,40 @@ mod tests {
         b.rules.class_width_is_minimum = false;
         let r = check(&b);
         assert_eq!(r.count(ViolationKind::TrackWidth), 0, "{:#?}", r.violations);
+    }
+
+    #[test]
+    fn acute_junctions_are_warnings_right_and_obtuse_ones_are_not() {
+        let mut b = board();
+        let l = LayerId(0);
+        let pt = |x: i64, y: i64| Point::new(x * MM, y * MM);
+        let mut tr = |net: &str, a: Point, c: Point| {
+            let n = b.net_by_name(net).unwrap_or_else(|| b.add_net(net, None).unwrap());
+            b.add_track(n, l, a, c, 100 * UM, FixedState::Unfixed).unwrap();
+        };
+        // A: two tracks forking from one point at about 22°.
+        tr("A", pt(1, 1), pt(6, 1));
+        tr("A", pt(1, 1), pt(6, 3));
+        // B: a right-angle T-join.
+        tr("B", pt(1, 10), pt(9, 10));
+        tr("B", pt(5, 10), pt(5, 15));
+        // C: a 45° turn (135° inside).
+        tr("C", pt(1, 16), pt(5, 16));
+        tr("C", pt(5, 16), pt(8, 19));
+        // D: a 45° T-join: acute on one side.
+        tr("D", pt(10, 1), pt(18, 1));
+        tr("D", pt(14, 1), pt(17, 4));
+        let r = check(&b);
+        assert!(r.is_clean(), "{:#?}", r.violations);
+        let nets: Vec<String> = r
+            .warnings
+            .iter()
+            .map(|w| {
+                assert_eq!(w.kind, ViolationKind::AcuteAngle);
+                b.net(b.item_net(w.a).unwrap()).name.clone()
+            })
+            .collect();
+        assert_eq!(nets, ["A", "D"], "{:#?}", r.warnings);
+        assert!((r.warnings[0].actual - 21.8).abs() < 0.1 && (r.warnings[1].actual - 45.0).abs() < 1e-6);
     }
 }

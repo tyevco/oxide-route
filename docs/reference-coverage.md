@@ -286,10 +286,13 @@ capacitors.** — **Open.**
 - Sources: SC 04 p 79; SC 25 pp 6–8, 15.
 - Have: global fab minimums.
 
-**Acute angles (acid traps) at junctions; right angles are not traps.** — **Partial.**
+**Acute angles (acid traps) at junctions; right angles are not traps.** — **Done.**
 - Sources: EMA DFM p 5; SC 04 p 87; Ritchey v1 p 224.
-- Have: octilinear routing with ≤ 90° turns, escapes ≥ 135°.
-- Missing: a DRC at T-joins and pad entries.
+- Implementation: `drc::acute_angles` flags tracks of one net meeting under 90° (shared
+  ends and T-joins), except under a pad or via of that net. They are DRC warnings
+  (`DrcReport::warnings`), not violations.
+- The books disagree on whether acid traps still matter with modern etching, hence a
+  warning only.
 
 **Teardrops (class 3, flex).** — **Open.**
 - Sources: SC 04 p 44; SC 21 p 50; SC 07 pp 19–20.
