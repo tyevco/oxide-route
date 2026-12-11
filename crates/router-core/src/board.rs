@@ -650,6 +650,16 @@ impl Board {
         self.padstacks.insert(ps)
     }
 
+    /// `true` if `net` needs a continuous return path: a differential-pair net, a member or
+    /// reference of a match group, or a net of a class with an impedance target.
+    pub fn return_sensitive(&self, net: NetId) -> bool {
+        let class = self.rules.class(self.net(net).class);
+        class.impedance.is_some()
+            || class.diff_impedance.is_some()
+            || self.diff_pairs().any(|(_, p)| p.p == net || p.n == net)
+            || self.match_groups.iter().any(|g| g.nets.contains(&net) || g.reference == Some(net))
+    }
+
     /// Layers on which copper of a pad's net meets the pad: track ends on its copper and
     /// copper areas of the net at its centre.
     pub fn pad_layers_used(&self, id: PadId) -> LayerSet {

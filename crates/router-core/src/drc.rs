@@ -57,6 +57,10 @@ pub enum ViolationKind {
     ViaCurrent,
     /// Copper of a net whose class keeps an `edge_margin` runs inside it. A warning.
     EdgeMargin,
+    /// A return-sensitive signal changes layer between references of different nets (say
+    /// GND and a supply plane): a stitching via cannot carry the return across; it needs a
+    /// stitching capacitor between the two planes nearby. A warning.
+    StitchingCapacitor,
 }
 
 /// One rule violation.
@@ -137,7 +141,78 @@ pub fn check(board: &Board) -> DrcReport {
     warnings.extend(parallel_runs(board));
     warnings.extend(via_currents(board));
     warnings.extend(edge_margins(board));
+    warnings.extend(stitching_capacitors(board));
     DrcReport { violations, items_checked: occurrences.len(), pairs_checked, warnings }
+}
+
+/// Vias of return-sensitive nets (`Board::return_sensitive`) whose layers' nearest return
+/// planes carry no common net at the via: the return current has to cross from one plane
+/// net to another, which only a capacitor between them can carry at speed (Ott, *EMC
+/// Engineering* pp 654–655; Bogatin, *SI/PI Simplified* p 321). Plane nets are read where
+/// the via is: a plane layer's net, or the nets of the copper areas covering the point.
+pub fn stitching_capacitors(board: &Board) -> Vec<Violation> {
+    let st = board.stackup();
+    let areas = board.copper_areas();
+    let nets_at = |layer: LayerId, p: Point| -> Vec<crate::ids::NetId> {
+        let mut v: Vec<_> = areas.iter().filter(|a| a.layer == layer && a.contains(p)).map(|a| a.net).collect();
+        v.sort();
+        v.dedup();
+        v
+    };
+    let mut out = Vec::new();
+    for (id, v) in board.vias() {
+        if !board.return_sensitive(v.net) {
+            continue;
+        }
+        let used = board.via_layers_used(v);
+        if used.count() < 2 {
+            continue;
+        }
+        // Per used layer, the nets of its nearest return planes at the via.
+        let mut refs: Vec<(LayerId, Vec<crate::ids::NetId>)> = Vec::new();
+        for l in used.iter() {
+            let z = st.layer_z(l);
+            let planes = st.return_planes(l);
+            let Some(h) = planes.iter().map(|&r| (st.layer_z(r) - z).abs()).min() else { continue };
+            let nets: Vec<_> = planes
+                .iter()
+                .filter(|&&r| (st.layer_z(r) - z).abs() == h)
+                .flat_map(|&r| nets_at(r, v.position))
+                .collect();
+            if !nets.is_empty() {
+                refs.push((l, nets));
+            }
+        }
+        if refs.len() < 2 {
+            continue;
+        }
+        let common = refs[0].1.iter().any(|n| refs[1..].iter().all(|(_, ns)| ns.contains(n)));
+        if common {
+            continue;
+        }
+        let mut names: Vec<&str> =
+            refs.iter().flat_map(|(_, ns)| ns.iter().map(|&n| board.net(n).name.as_str())).collect();
+        names.sort();
+        names.dedup();
+        out.push(Violation {
+            kind: ViolationKind::StitchingCapacitor,
+            layer: None,
+            a: ItemRef::Via(id),
+            b: None,
+            location: v.position,
+            required: 0,
+            actual: 0.0,
+            message: format!(
+                "stitching capacitor: {} changes reference at ({:.3}, {:.3}) mm between {}; place a capacitor \
+                 between them nearby",
+                board.net(v.net).name,
+                to_mm(v.position.x),
+                to_mm(v.position.y),
+                names.join(" and ")
+            ),
+        });
+    }
+    out
 }
 
 /// Nets whose class keeps an `edge_margin` with tracks inside it: one warning per net, with
@@ -1270,5 +1345,45 @@ mod tests {
         // Thinner plating: the array of four falls short too.
         b.rules.limits.via_plating = 15_000;
         assert_eq!(check(&b).warnings.iter().filter(|w| w.kind == ViolationKind::ViaCurrent).count(), 2);
+    }
+
+    #[test]
+    fn a_reference_change_between_plane_nets_asks_for_a_stitching_capacitor() {
+        use crate::layer::Layer;
+        let st = Stackup::new(vec![
+            Layer::signal("F.Cu").with_thickness_below(200 * UM),
+            Layer::plane("In1.Cu", Some("GND")).with_thickness_below(200 * UM),
+            Layer::signal("In2.Cu").with_thickness_below(200 * UM),
+            Layer::plane("In3.Cu", Some("VCC")).with_thickness_below(200 * UM),
+            Layer::signal("B.Cu"),
+        ]);
+        let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
+        let mut b = Board::new("refs", st, rules, outline);
+        b.add_net("GND", None).unwrap();
+        b.add_net("VCC", None).unwrap();
+        let a = b.add_net("A", None).unwrap();
+        let all = b.stackup().all();
+        let ps =
+            b.add_padstack(crate::board::Padstack::through("V", all, Shape::circle(Point::ORIGIN, 300 * UM), 300 * UM));
+        let hop = |b: &mut Board, y: i64, to: LayerId| {
+            let (p, q, r) = (Point::new(2 * MM, y * MM), Point::new(5 * MM, y * MM), Point::new(8 * MM, y * MM));
+            b.add_track(a, LayerId(0), p, q, 100 * UM, FixedState::Unfixed).unwrap();
+            b.add_via(a, q, ps, None, FixedState::Unfixed).unwrap();
+            b.add_track(a, to, q, r, 100 * UM, FixedState::Unfixed).unwrap();
+        };
+        hop(&mut b, 5, LayerId(2)); // F.Cu (GND) to In2.Cu (GND and VCC): GND carries on
+        hop(&mut b, 12, LayerId(4)); // F.Cu (GND) to B.Cu (VCC): needs a capacitor
+        let caps = |b: &Board| {
+            check(b).warnings.into_iter().filter(|w| w.kind == ViolationKind::StitchingCapacitor).collect::<Vec<_>>()
+        };
+        // A plain net is not return-sensitive.
+        assert!(caps(&b).is_empty());
+        let d = b.rules.default_class();
+        b.rules.class_mut(d).impedance = Some(50.0);
+        let w = caps(&b);
+        assert_eq!(w.len(), 1, "{w:#?}");
+        assert_eq!(w[0].location, Point::new(5 * MM, 12 * MM));
+        assert!(w[0].message.contains("GND and VCC"), "{}", w[0].message);
     }
 }
