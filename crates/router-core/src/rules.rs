@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use slotmap::SlotMap;
 
 use crate::ids::{NetClassId, PadstackId};
-use crate::layer::{LayerId, MAX_LAYERS};
+use crate::layer::{LayerId, LayerSet, MAX_LAYERS};
 use crate::units::Coord;
 
 /// Width / spacing rule for one net class on one layer.
@@ -262,6 +262,29 @@ impl Default for ManufacturingLimits {
     }
 }
 
+/// A clearance between the nets of two classes (or of one class and every class), over
+/// the classes' own: crosstalk spacing (high-speed pairs from other signals, clocks from
+/// everything).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClassClearance {
+    /// One class.
+    pub a: NetClassId,
+    /// The other class; `None`: nets of every class (`a` included).
+    pub b: Option<NetClassId>,
+    /// Clearance (nm).
+    pub clearance: Coord,
+    /// Layers it applies on; `None`: all.
+    pub layers: Option<LayerSet>,
+}
+
+impl ClassClearance {
+    /// `true` if it applies between classes `x` and `y` on `layer`.
+    pub fn applies(&self, layer: LayerId, x: NetClassId, y: NetClassId) -> bool {
+        let pair = |p: NetClassId, q: NetClassId| p == self.a && self.b.is_none_or(|b| b == q);
+        self.layers.is_none_or(|ls| ls.contains(layer)) && (pair(x, y) || pair(y, x))
+    }
+}
+
 /// Reduced width/clearance allowed inside neck-down regions (BGA courtyards).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NeckDown {
@@ -292,6 +315,9 @@ pub struct Rules {
     /// Coating and altitude, for voltage spacing on outer layers.
     #[serde(default)]
     pub voltage_env: crate::voltage::VoltageEnvironment,
+    /// Clearances between classes over their own (`Rules::clearance` takes the largest).
+    #[serde(default)]
+    pub class_clearances: Vec<ClassClearance>,
 }
 
 impl Rules {
@@ -310,6 +336,7 @@ impl Rules {
             edge_clearance: 250_000,
             class_width_is_minimum: true,
             voltage_env: Default::default(),
+            class_clearances: Vec::new(),
         }
     }
 
@@ -357,7 +384,13 @@ impl Rules {
     /// below the fabrication minimum).
     #[inline]
     pub fn clearance(&self, layer: LayerId, a: NetClassId, b: NetClassId) -> Coord {
-        self.classes[a].rule(layer).clearance.max(self.classes[b].rule(layer).clearance).max(self.limits.min_clearance)
+        let own = self.classes[a].rule(layer).clearance.max(self.classes[b].rule(layer).clearance);
+        self.class_clearances
+            .iter()
+            .filter(|c| c.applies(layer, a, b))
+            .map(|c| c.clearance)
+            .fold(own, Coord::max)
+            .max(self.limits.min_clearance)
     }
 
     /// Largest clearance any class requires on any layer — the safe inflation radius for
@@ -366,6 +399,7 @@ impl Rules {
         self.classes
             .values()
             .map(NetClass::max_clearance)
+            .chain(self.class_clearances.iter().map(|c| c.clearance))
             .fold(self.limits.min_clearance, Coord::max)
             .max(self.max_voltage_spacing())
     }
