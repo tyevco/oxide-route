@@ -97,6 +97,9 @@ struct LoadArgs {
     /// Remove existing unlocked tracks and vias before anything else (route from scratch).
     #[arg(long)]
     strip_routing: bool,
+    /// With `--strip-routing`, remove locked tracks and vias too (route the whole board).
+    #[arg(long, requires = "strip_routing")]
+    strip_locked: bool,
     /// KiCad boards: take inner layers the design keeps as reference planes (one zone over
     /// the whole layer, no tracks on it) as planes, and do not route on them. By default
     /// every `signal` layer is routable.
@@ -751,10 +754,14 @@ fn run_post(
 fn read_kicad_as_loaded(
     path: &std::path::Path,
     strip: bool,
+    strip_locked: bool,
     infer_planes: bool,
 ) -> Result<(router_dsn::LoadedBoard, router_dsn::KicadContext)> {
-    let kb = router_dsn::read_kicad_file(path, &router_dsn::KicadOptions { strip_routing: strip, infer_planes })
-        .with_context(|| format!("loading {}", path.display()))?;
+    let kb = router_dsn::read_kicad_file(
+        path,
+        &router_dsn::KicadOptions { strip_routing: strip, strip_locked, infer_planes },
+    )
+    .with_context(|| format!("loading {}", path.display()))?;
     info!(
         phase = "kicad",
         version = kb.context.version,
@@ -782,7 +789,7 @@ fn load(a: &LoadArgs) -> Result<RunSummary> {
     let kicad = a.dsn.extension().is_some_and(|e| e == "kicad_pcb");
     let mut kicad_ctx = None;
     let mut lb = if kicad {
-        let (lb, ctx) = read_kicad_as_loaded(&a.dsn, a.strip_routing, a.infer_planes)?;
+        let (lb, ctx) = read_kicad_as_loaded(&a.dsn, a.strip_routing, a.strip_locked, a.infer_planes)?;
         kicad_ctx = Some(ctx);
         lb
     } else {

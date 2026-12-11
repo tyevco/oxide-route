@@ -180,6 +180,10 @@ fn strip_routing_drops_unlocked_tracks_and_vias_only() {
     let kb = router_dsn::read_kicad(&src, Some(&pro), &strip).unwrap();
     assert_eq!(kb.board.vias().count(), 1);
     assert!(kb.board.vias().all(|(_, v)| v.fixed == FixedState::UserFixed));
+    // Unless locked copper is stripped too.
+    let all = KicadOptions { strip_routing: true, strip_locked: true, ..KicadOptions::default() };
+    let kb = router_dsn::read_kicad(&src, Some(&pro), &all).unwrap();
+    assert_eq!((kb.board.vias().count(), kb.board.tracks().count()), (0, 0));
 }
 
 #[test]
@@ -244,7 +248,7 @@ fn zone_covered_inner_layers_can_be_taken_as_planes() {
     assert_eq!(inferred[2].0, Signal);
     assert!(warned);
     // A stripped read infers from the design's tracks all the same.
-    let (stripped, _) = kinds(&KicadOptions { infer_planes: true, strip_routing: true });
+    let (stripped, _) = kinds(&KicadOptions { infer_planes: true, strip_routing: true, ..KicadOptions::default() });
     assert_eq!(stripped[1].0, Plane);
 }
 
