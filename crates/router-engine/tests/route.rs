@@ -329,3 +329,27 @@ fn a_wide_class_falls_back_to_its_minimum_width_where_it_does_not_fit() {
     assert!(rep.failed.is_empty() && !rep.connections[0].narrowed, "{rep:#?}");
     assert!(b.tracks().all(|(_, t)| t.width == MM));
 }
+
+#[test]
+fn a_big_pad_whose_centre_is_blocked_is_reached_from_its_free_side() {
+    // T1's centre is under a track keepout that leaves its left edge free (a 2.4 mm shield
+    // pad beside a high-voltage pin's clearance ring, in miniature).
+    let mut b = board(1, false);
+    let a = b.add_net("SH", None).unwrap();
+    tp(&mut b, "T1", mm(5.0, 10.0), 1_200 * UM, a);
+    tp(&mut b, "T2", mm(1.0, 10.0), 300 * UM, a);
+    let layers = b.stackup().all();
+    b.add_keepout(Keepout {
+        name: None,
+        shape: Shape::rect(Rect::new(mm(4.5, 0.0), mm(20.0, 20.0))),
+        layers,
+        kind: KeepoutKind::Track,
+        holes: Vec::new(),
+        net: None,
+    })
+    .unwrap();
+    let rep = route_board(&mut b, &RouteOptions::default());
+    assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
+    assert_clean_and_connected(&b);
+    assert!(b.tracks().all(|(_, t)| t.seg.a.x < mm(4.5, 0.0).x && t.seg.b.x < mm(4.5, 0.0).x));
+}

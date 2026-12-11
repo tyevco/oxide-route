@@ -226,7 +226,9 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   count pours on routable layers (routing cuts them; `RouteOptions::trust_pours` is for
   the repair rounds), and the result is always judged with `net_islands`. A route that
   starts from a pour starts at `Fill::anchor`, a point on the piece, never at the
-  outline's centre. Nets with areas are routed: islands not touching an area connect to it (via drop
+  outline's centre. A pad is entered at its centre unless a track end cannot sit there
+  (keepout or another net's clearance): then at the free points of the pad itself
+  (`access::pad_points`). Nets with areas are routed: islands not touching an area connect to it (via drop
   on plane layers). Pads linked inside a part (`Board::link_pads`) need no copper.
 - Impedance comes from `router_core::impedance` (2D field solution, `docs/algorithms.md`
   §H), never a closed-form formula. A trace's references are the nearest `Plane`/`Mixed`
