@@ -377,9 +377,14 @@ capacitors.** — **Partial.**
 - The books disagree on whether acid traps still matter with modern etching, hence a
   warning only.
 
-**Teardrops (class 3, flex).** — **Open.**
-- Sources: SC 04 p 44; SC 21 p 50; SC 07 pp 19–20.
-- Would fit: a post-route fillet pass.
+**Teardrops (class 3, flex).** — **Blocked.**
+- Sources: SC 04 p 44 (mandatory on class 3); SC 21 p 50; SC 07 pp 19–20 (all flex);
+  Ritchey v1 p 514 (only on pads of 24 mil and smaller).
+- Blocked: the board holds tracks, pads and vias only. Teardrops drawn as extra tracks
+  would count as signal copper in lengths and delays (and the tuner would undo them), and
+  KiCad builds its own from per-pad / per-via settings whose file syntax none of the
+  boards or references here shows, so the writer cannot request them safely. KiCad
+  teardrop zones are dropped on reading (they are regenerated on refill).
 
 **Copper to edge by layer and edge type (routed, V-score).** — **Partial.**
 - Source: SC 25 pp 8–9.
