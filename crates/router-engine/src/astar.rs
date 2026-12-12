@@ -211,6 +211,11 @@ pub(crate) struct Tune {
     pub pf_scale: f64,
 }
 
+/// Price of each other-net hole a via's plane void would merge with, in vias.
+const ANTIPAD_COST: f64 = 1.0;
+/// Largest pad half-width looked for around a via (nm) by the antipad price.
+const MAX_ANTIPAD_PAD: Coord = 1_500_000;
+
 /// Everything a search needs, shared across searches.
 pub(crate) struct Env<'a> {
     pub board: &'a Board,
@@ -298,6 +303,9 @@ pub(crate) struct Env<'a> {
     /// `drc::DECAP_REACH`) cost more, so the drop via lands beside the pad (Ott, *EMC
     /// Engineering* pp 480–481).
     pub decap: Option<(Point, Point)>,
+    /// Plane layers (`Plane` / `Mixed`) and their nets, for the antipad price of vias;
+    /// empty on boards with match groups or length windows.
+    planes: Vec<(LayerId, Option<NetId>)>,
 }
 
 /// A job's nets and, per routable layer, the layers a move there couples to with their
@@ -343,6 +351,15 @@ impl<'a> Env<'a> {
         } else {
             Vec::new()
         };
+        // Off on boards with match groups or length windows: moving vias off crowded
+        // antipads reshuffles the routes the delay stage, tuner and length repair balance
+        // (a DDR address group lost its window, a USB board two connections).
+        let planes = st
+            .ids()
+            .filter(|_| board.match_groups.is_empty() && board.length_windows.is_empty())
+            .filter(|&l| st.layer(l).kind != router_core::layer::LayerKind::Signal)
+            .map(|l| (l, st.layer(l).plane_net.as_deref().and_then(|n| board.net_by_name(n))))
+            .collect();
         Env {
             board,
             grid,
@@ -387,6 +404,7 @@ impl<'a> Env<'a> {
             weave: false,
             stagger: None,
             decap: None,
+            planes,
         }
     }
 
@@ -428,6 +446,7 @@ impl<'a> Env<'a> {
             weave: self.weave,
             stagger: self.stagger,
             decap: self.decap,
+            planes: self.planes.clone(),
         }
     }
 
@@ -552,6 +571,80 @@ impl<'a> Env<'a> {
             }
             _ => false,
         })
+    }
+
+    /// `true` if `net` has no delay or impedance to keep: not a pair leg, match-group
+    /// member or reference, nor of a class with an impedance target.
+    pub fn delay_free(&self, net: NetId) -> bool {
+        let b = self.board;
+        let class = b.rules.class(b.net(net).class);
+        b.diff_pair_of(net).is_none()
+            && class.impedance.is_none()
+            && class.diff_impedance.is_none()
+            && !b.match_groups.iter().any(|g| g.nets.contains(&net) || g.reference == Some(net))
+    }
+
+    /// Holes of other nets whose clearance voids in a plane the via `ps` at `p` crosses
+    /// would merge with its own or leave less than `min_trace_width` of plane between them
+    /// (the rule `drc::antipad_webs` warns about): fixed copper and tentative vias. Nets
+    /// the plane carries make no void.
+    pub fn antipad_crowding(&self, net: NetId, ps: PadstackId, p: Point) -> usize {
+        let b = self.board;
+        let pad = b.padstack(ps);
+        let web = b.rules.limits.min_trace_width;
+        let mut n = 0;
+        for &(l, plane) in &self.planes {
+            if plane == Some(net) {
+                continue;
+            }
+            let Some(own) = pad
+                .shapes
+                .iter()
+                .find(|(pl, _)| *pl == l)
+                .map(|(_, s)| s.bbox().width() / 2)
+                .or(pad.drill.map(|d| d / 2))
+            else {
+                continue;
+            };
+            let void = own + b.required_clearance(l, plane, Some(net));
+            let reach = void + web + b.rules.max_clearance() + MAX_ANTIPAD_PAD;
+            let crowds = |q: Point, other: NetId, r: Coord| {
+                if other == net || Some(other) == plane {
+                    return false;
+                }
+                let need = (void + web + r + b.required_clearance(l, plane, Some(other))) as i128;
+                (q - p).norm2() < need * need
+            };
+            for it in b.query_rect(l, Rect::from_center(p, reach, reach)) {
+                let (q, other, r) = match it {
+                    router_core::ItemRef::Via(v) => {
+                        let v = b.via(v);
+                        (
+                            v.position,
+                            Some(v.net),
+                            v.shape_on(l).map(|s| s.bbox().width() / 2).or(v.drill.map(|d| d / 2)),
+                        )
+                    }
+                    router_core::ItemRef::Pad(id) => {
+                        let pd = b.pad(id);
+                        if pd.drill.is_none_or(|d| d == 0) {
+                            continue;
+                        }
+                        (pd.position, pd.net, pd.shape_on(l).map(|s| s.bbox().width() / 2).or(pd.drill.map(|d| d / 2)))
+                    }
+                    _ => continue,
+                };
+                if let (Some(other), Some(r)) = (other, r) {
+                    n += usize::from(crowds(q, other, r));
+                }
+            }
+            n += self
+                .soft
+                .holes_near(l, p, reach)
+                .filter(|it| crowds(it.anchor(), it.net, it.shape.bbox().width() / 2))
+                .count();
+        }
+        n
     }
 
     /// `true` if a GND via lies within `radius` of `p`.
@@ -966,7 +1059,7 @@ fn search(
     let turn_pen = [0.0, 0.1 * pitch, 0.6 * pitch];
     let mut expanded = 0usize;
     let mut cache: EdgeCache = FxMap::default();
-    let mut via_cache: FxMap<(i64, i64), Option<usize>> = FxMap::default();
+    let mut via_cache: FxMap<(i64, i64), Option<(usize, usize)>> = FxMap::default();
     while let Some(Reverse((_, _, st))) = heap.pop() {
         let gc = g[&st];
         let (i, j, li, dir, nv) = st;
@@ -1049,8 +1142,18 @@ fn search(
             if !span.contains(env.layers[li]) {
                 continue;
             }
-            let Some(ov) = *via_cache.entry((i, j)).or_insert_with(|| env.via_eval(net, ps, here)) else { continue };
+            let Some((ov, crowd)) = *via_cache.entry((i, j)).or_insert_with(|| {
+                // Return-sensitive jobs (pairs, match groups, impedance classes) keep the
+                // routes their delays were matched on.
+                let crowd = |ov| (ov, if env.delay_free(net) { env.antipad_crowding(net, ps, here) } else { 0 });
+                env.via_eval(net, ps, here).map(crowd)
+            }) else {
+                continue;
+            };
             let mut cost = env.tune.via_cost * (1.0 + env.cong.pf * env.tune.pf_scale * ov as f64);
+            // A via whose plane void merges with another net's slots the plane: kept apart
+            // where there is room (Bogatin, *SI/PI Simplified* pp 247–248).
+            cost += env.tune.via_cost * ANTIPAD_COST * crowd as f64;
             // Every change is priced as if it changed return plane, also one that keeps a
             // plane (which needs no stitching via, and gets none: see `stitch`): pricing
             // only plane changes made layer hops cheap and the delay stage worse.

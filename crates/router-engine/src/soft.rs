@@ -197,6 +197,15 @@ impl SoftIndex {
         })
     }
 
+    /// Via items (with a drill) on `layer` whose bounding boxes meet the square of half
+    /// side `r` around `p`.
+    pub fn holes_near(&self, layer: LayerId, p: Point, r: Coord) -> impl Iterator<Item = &SoftItem> + '_ {
+        let env = router_core::Rect::from_center(p, r + self.reach, r + self.reach).to_aabb();
+        self.trees[layer.idx()]
+            .locate_in_envelope_intersecting(env)
+            .filter_map(move |e| self.items[e.id].as_ref().filter(|it| it.drill.is_some()))
+    }
+
     /// Number of other-net items `shape` conflicts with.
     pub fn count(&self, board: &Board, shape: &Shape, layer: LayerId, net: NetId) -> usize {
         self.conflicts(board, shape, layer, net).count()
