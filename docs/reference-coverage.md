@@ -264,8 +264,14 @@ cheese).** — **Partial.**
   overrides it. Pours are left to the antipad check. The real boards are clean as
   designed: they keep a pad on every layer, so normal clearances already hold it.
 
-**Allowed via spans; at most about three sequential laminations.** — **Open.**
+**Allowed via spans; at most about three sequential laminations.** — **Done.**
 - Sources: SC 08 pp 14, 23; SC 20 p 78.
+- Implementation: the router and fanout only drill the spans of the design's via
+  padstacks. `drc::lamination_cycles` counts the presses those holes need. A hole is
+  drilled in the sub-composite whose faces sit at its depth from the nearer surface, so
+  each distinct depth is one press (1-N-1: two, 3-N-3: four). DRC warns
+  (`SequentialLaminations`) above `max_sequential_laminations`, 3 by default, or the
+  sidecar's `[board] max_sequential_laminations`.
 
 ## 6. Return paths, planes and EMC
 

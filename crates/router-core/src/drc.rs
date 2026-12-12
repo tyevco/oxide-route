@@ -91,6 +91,8 @@ pub enum ViolationKind {
     /// Copper of another net on an inner layer closer to a drilled hole's wall than the fab
     /// can register it (`drill_to_copper`).
     DrillToCopper,
+    /// The holes need more sequential laminations than `max_sequential_laminations`.
+    SequentialLaminations,
 }
 
 /// One rule violation.
@@ -182,6 +184,7 @@ pub fn check(board: &Board) -> DrcReport {
     warnings.extend(solder_mask(board));
     warnings.extend(via_fence(board));
     warnings.extend(drill_to_copper_checks(board));
+    warnings.extend(sequential_laminations(board));
     DrcReport { violations, items_checked: occurrences.len(), pairs_checked, warnings }
 }
 
@@ -848,6 +851,71 @@ pub fn drill_to_copper_checks(board: &Board) -> Vec<Violation> {
         }
     }
     out
+}
+
+/// Sequential laminations the board's holes default to when no limit is given: more
+/// than three is a last resort (Sierra Circuits, *HDI Design Guide* p 14; p 23: a 3-N-3
+/// build takes four lamination cycles and costs the most).
+pub const DEFAULT_MAX_SEQUENTIAL_LAMINATIONS: u32 = 3;
+
+/// Lamination cycles the board's holes need, and for each cycle after the first one hole
+/// that needs it. A hole is drilled in the sub-composite whose faces are its own depth
+/// from the nearer surface (`min(top, n − 1 − bottom)` in copper layers): through holes
+/// and blind holes from the outside at depth 0, the final press; a 1-N-1 microvia L2–L3
+/// or a buried core via at their depth. Each distinct depth is one press, the final one
+/// always counted (a 2-N-2 build: three).
+pub fn lamination_cycles(board: &Board) -> (usize, Vec<(usize, ItemRef, Point)>) {
+    let st = board.stackup();
+    let n = st.len();
+    let mut depths: std::collections::BTreeMap<usize, (ItemRef, Point)> = Default::default();
+    let holes = board
+        .vias()
+        .filter(|(_, v)| v.drill.is_some_and(|d| d > 0))
+        .map(|(id, v)| (ItemRef::Via(id), v.position, v.layers))
+        .chain(
+            board
+                .pads()
+                .filter(|(_, p)| p.drill.is_some_and(|d| d > 0))
+                .map(|(id, p)| (ItemRef::Pad(id), p.position, p.layers)),
+        );
+    for (item, at, span) in holes {
+        let ids: Vec<usize> = span.iter().map(|l| l.idx()).collect();
+        let (Some(&top), Some(&bottom)) = (ids.iter().min(), ids.iter().max()) else { continue };
+        let depth = top.min(n.saturating_sub(1).saturating_sub(bottom));
+        depths.entry(depth).or_insert((item, at));
+    }
+    let cycles = depths.len() + usize::from(!depths.contains_key(&0));
+    (cycles, depths.into_iter().filter(|(d, _)| *d > 0).map(|(d, (i, p))| (d, i, p)).collect())
+}
+
+/// One warning when the board's holes need more sequential laminations than
+/// `limits.max_sequential_laminations` (default [`DEFAULT_MAX_SEQUENTIAL_LAMINATIONS`]),
+/// anchored at a hole of the deepest press.
+pub fn sequential_laminations(board: &Board) -> Vec<Violation> {
+    let max = match board.rules.limits.max_sequential_laminations {
+        0 => DEFAULT_MAX_SEQUENTIAL_LAMINATIONS,
+        m => m,
+    } as usize;
+    let (cycles, inner) = lamination_cycles(board);
+    let sequential = cycles - 1;
+    if sequential <= max {
+        return Vec::new();
+    }
+    let Some(&(depth, item, at)) = inner.last() else { return Vec::new() };
+    vec![Violation {
+        kind: ViolationKind::SequentialLaminations,
+        layer: None,
+        a: item,
+        b: None,
+        location: at,
+        required: max as Coord,
+        actual: sequential as f64,
+        message: format!(
+            "sequential laminations: the holes need {sequential} presses after the first (at most {max}); the deepest is {depth} layers in, at ({:.3}, {:.3}) mm",
+            to_mm(at.x),
+            to_mm(at.y),
+        ),
+    }]
 }
 
 /// Vias of return-sensitive nets (`Board::return_sensitive`) whose layers' nearest return
@@ -2173,6 +2241,47 @@ mod tests {
         b.add_via(gnd, m, micro, Some((LayerId(0), LayerId(1))), FixedState::Unfixed).unwrap();
         b.add_via(gnd, m, micro, Some((LayerId(1), LayerId(2))), FixedState::Unfixed).unwrap();
         assert_eq!(check(&b).count(ViolationKind::HoleToHole), 3);
+    }
+
+    #[test]
+    fn lamination_cycles_follow_hole_depths() {
+        let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(40 * MM, 40 * MM)));
+        let mut b = Board::new("lam", Stackup::kicad_signal(10), rules, outline);
+        let gnd = b.add_net("GND", None).unwrap();
+        let ps = b.add_padstack(Padstack::through(
+            "Via_400:200_um",
+            LayerSet::all(10),
+            Shape::circle(Point::ORIGIN, 200 * UM),
+            200 * UM,
+        ));
+        let count =
+            |b: &Board| check(b).warnings.iter().filter(|w| w.kind == ViolationKind::SequentialLaminations).count();
+        let mut x = 2 * MM;
+        let mut via = |b: &mut Board, span: Option<(u8, u8)>| {
+            x += 2 * MM;
+            b.add_via(gnd, Point::new(x, 5 * MM), ps, span.map(|(a, c)| (LayerId(a), LayerId(c))), FixedState::Unfixed)
+                .unwrap();
+        };
+        via(&mut b, None);
+        assert_eq!(lamination_cycles(&b).0, 1);
+        // 1-N-1: microvias L1-L2 and L9-L10 at depth 0, a buried core via L2-L9 at 1.
+        via(&mut b, Some((0, 1)));
+        via(&mut b, Some((8, 9)));
+        via(&mut b, Some((1, 8)));
+        assert_eq!(lamination_cycles(&b).0, 2);
+        // 2-N-2: the L2-L3 microvia is drilled in the depth-1 composite; the core at 2.
+        via(&mut b, Some((1, 2)));
+        via(&mut b, Some((2, 7)));
+        assert_eq!(lamination_cycles(&b).0, 3);
+        assert_eq!(count(&b), 0);
+        // 4-N-4: four presses after the first, one over the default three.
+        via(&mut b, Some((3, 6)));
+        via(&mut b, Some((4, 5)));
+        assert_eq!(lamination_cycles(&b).0, 5);
+        assert_eq!(count(&b), 1);
+        b.rules.limits.max_sequential_laminations = 4;
+        assert_eq!(count(&b), 0);
     }
 
     #[test]
