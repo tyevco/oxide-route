@@ -253,6 +253,8 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   is field-solved wherever the stackup gives the dielectrics (εr and thickness); a
   sidecar `dk_eff` wins. Sidecar `impedance_ohm` / `diff_impedance_ohm` size a class per
   routable layer, never below fab minimums; per-layer sidecar widths / gaps are kept.
+  εr are quoted at `[stackup] dk_frequency_ghz` (default 1 GHz); a class with a rise time
+  is sized and reported at its knee frequency (`Stackup::at_frequency`, `loss::dk_at`).
   Solver tests must stay fast in debug (the coarse `SYNTH_MESH` / `EFF_MESH` exist for that).
 - A class's `min_trace_width` (KiCad `min` with a larger `opt`, sidecar
   `min_trace_width_nm`) is what DRC enforces (`NetClass::required_width`). A single-ended

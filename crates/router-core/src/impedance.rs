@@ -835,8 +835,30 @@ pub fn class_report(board: &crate::board::Board) -> Vec<ReportRow> {
     for (_, p) in board.diff_pairs() {
         *pairs.entry(p.class.unwrap_or(board.net(p.p).class)).or_default() += 1;
     }
-    let geoms: Vec<(LayerId, LayerGeometry)> =
-        st.routable().iter().filter_map(|l| Some((l, LayerGeometry::of(st, l)?))).collect();
+    // Geometries per routable layer, with the dielectrics as quoted and, for each rise time
+    // a class in use gives, at its knee frequency (classes with a rise time are judged
+    // there, as they are sized).
+    let mut rises: Vec<Option<u64>> = vec![None];
+    for (cid, class) in rules.classes() {
+        let used = nets.contains_key(&cid) || pairs.contains_key(&cid);
+        if let Some(t) = class.rise_time_ps.filter(|_| used) {
+            if !rises.contains(&Some(t.to_bits())) {
+                rises.push(Some(t.to_bits()));
+            }
+        }
+    }
+    let mut geoms: Vec<(LayerId, LayerGeometry)> = Vec::new();
+    let mut geom_rise: Vec<Option<u64>> = Vec::new();
+    for &rise in &rises {
+        let at = rise.map(|t| st.at_frequency(crate::loss::knee_ghz(f64::from_bits(t))));
+        let s = at.as_ref().unwrap_or(st);
+        for l in st.routable().iter() {
+            if let Some(g) = LayerGeometry::of(s, l) {
+                geoms.push((l, g));
+                geom_rise.push(rise);
+            }
+        }
+    }
     // (class, layer, width, gap if pairs) for every class in use.
     let mut jobs = Vec::new();
     for (cid, class) in rules.classes() {
@@ -844,7 +866,8 @@ pub fn class_report(board: &crate::board::Board) -> Vec<ReportRow> {
         if n == 0 && p == 0 {
             continue;
         }
-        for (gi, (l, _)) in geoms.iter().enumerate() {
+        let rise = class.rise_time_ps.map(f64::to_bits);
+        for (gi, (l, _)) in geoms.iter().enumerate().filter(|(gi, _)| geom_rise[*gi] == rise) {
             let r = class.rule(*l);
             let gap = r.diff_pair_gap.filter(|_| p > 0 || class.diff_impedance.is_some());
             jobs.push((cid, n, p, gi, r.trace_width, gap));

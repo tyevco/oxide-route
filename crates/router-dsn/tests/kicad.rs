@@ -401,6 +401,21 @@ fn impedance_targets_without_dielectric_data_warn() {
     assert!(router_dsn::Constraints::from_toml("[net_classes.X]\nimpedance_ohm = 0\n").is_err());
 }
 
+/// A class with a rise time is sized at its knee frequency, where FR4's Dk is lower: the
+/// same 50 Ω takes a wider trace than at the 1 GHz the εr is quoted at.
+#[test]
+fn impedance_is_sized_at_the_knee_frequency() {
+    use router_core::impedance::LayerGeometry;
+    let mut kb = load("mini.kicad_pcb");
+    let quoted = LayerGeometry::of(kb.board.stackup(), LayerId(0)).unwrap().width_for(50.0, 1_000).unwrap();
+    let toml = "[net_classes.Default]\nimpedance_ohm = 50\nrise_time_ps = 35\n";
+    let applied = router_dsn::Constraints::from_toml(toml).unwrap().apply(&mut kb.board);
+    let row = applied.impedance.iter().find(|r| r.class == "Default" && r.layer == "F.Cu").unwrap();
+    assert!(row.trace_width > quoted, "{} vs {quoted}", row.trace_width);
+    assert!((row.z0 - 50.0).abs() < 1.0, "{}", row.z0);
+    assert!(router_dsn::Constraints::from_toml("[stackup]\ndk_frequency_ghz = 0\n").is_err());
+}
+
 #[test]
 fn sidecar_current_widens_classes_and_sets_their_minimum() {
     let mut kb = load("mini.kicad_pcb");
