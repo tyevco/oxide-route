@@ -101,6 +101,8 @@ pub enum ViolationKind {
     FabEdgeClearance,
     /// A via drilled into an SMD pad that is not filled and capped.
     OpenViaInPad,
+    /// A via shared between decoupling capacitors.
+    SharedDecouplingVia,
 }
 
 /// One rule violation.
@@ -196,6 +198,7 @@ pub fn check(board: &Board) -> DrcReport {
     warnings.extend(copper_weights(board));
     warnings.extend(fab_edge_clearances(board));
     warnings.extend(open_vias_in_pads(board));
+    warnings.extend(shared_decoupling_vias(board));
     DrcReport { violations, items_checked: occurrences.len(), pairs_checked, warnings }
 }
 
@@ -1050,6 +1053,107 @@ pub fn seal_vias_in_pads(board: &mut Board, pick: impl Fn(crate::ids::ViaId, &cr
         board.set_via_finish(id, crate::board::ViaFinish { filled: Some(true), capped: Some(true), ..finish });
     }
     seal.len()
+}
+
+/// How far along its tracks a capacitor pad's via may be and still count as its drop.
+pub const DECAP_REACH: Coord = 3_000_000;
+
+/// `true` for a two-terminal capacitor (`C…` reference designator, two pads).
+pub fn is_capacitor(board: &Board, c: crate::ids::ComponentId) -> bool {
+    let comp = board.component(c);
+    let mut chars = comp.refdes.chars();
+    comp.pads.len() == 2 && chars.next() == Some('C') && chars.next().is_some_and(|ch| ch.is_ascii_digit())
+}
+
+/// The vias of a pad's net reached from the pad over its own tracks within
+/// [`DECAP_REACH`] of track length (a via touching the pad at 0), with that length.
+pub fn pad_drop_vias(board: &Board, pad: crate::ids::PadId) -> Vec<(crate::ids::ViaId, f64)> {
+    let p = board.pad(pad);
+    let Some(net) = p.net else { return Vec::new() };
+    let mut out: Vec<(crate::ids::ViaId, f64)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut stack: Vec<(LayerId, Shape, f64)> = p.shapes.iter().map(|(l, s)| (*l, s.clone(), 0.0)).collect();
+    while let Some((layer, shape, at)) = stack.pop() {
+        for it in board.query_rect(layer, shape.bbox()) {
+            match it {
+                ItemRef::Track(t) if !seen.contains(&it) => {
+                    let tr = board.track(t);
+                    let len = at + (tr.seg.b - tr.seg.a).length();
+                    if tr.net == net && len <= DECAP_REACH as f64 && tr.shape().dist_cmp(&shape, 0) != Ordering::Greater
+                    {
+                        seen.insert(it);
+                        stack.push((layer, tr.shape(), len));
+                    }
+                }
+                ItemRef::Via(v) => {
+                    let via = board.via(v);
+                    let touches = via.shape_on(layer).is_some_and(|s| s.dist_cmp(&shape, 0) != Ordering::Greater);
+                    if via.net == net && touches {
+                        match out.iter_mut().find(|(id, _)| *id == v) {
+                            Some(e) => e.1 = e.1.min(at),
+                            None => out.push((v, at)),
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Vias shared between decoupling capacitors: each capacitor pad on a net with a copper
+/// area (plane or pour) should drop to it by its own via, since a shared via carries both
+/// capacitors' current through one inductance (Ott, *EMC Engineering* pp 457–458; Bogatin,
+/// *SI/PI Simplified* pp 766–768). A pad's drops are the vias of its net its tracks reach
+/// within [`DECAP_REACH`]; one warning per via serving pads of two or more capacitors.
+pub fn shared_decoupling_vias(board: &Board) -> Vec<Violation> {
+    let with_area: std::collections::HashSet<_> = board.copper_areas().iter().map(|a| a.net).collect();
+    let mut served: std::collections::BTreeMap<crate::ids::ViaId, Vec<crate::ids::PadId>> = Default::default();
+    for (c, comp) in board.components() {
+        if !is_capacitor(board, c) {
+            continue;
+        }
+        for &pad in &comp.pads {
+            if !board.pad(pad).net.is_some_and(|n| with_area.contains(&n)) {
+                continue;
+            }
+            for (v, _) in pad_drop_vias(board, pad) {
+                served.entry(v).or_default().push(pad);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (v, pads) in served {
+        let mut comps: Vec<_> = pads.iter().map(|&p| board.pad(p).component).collect();
+        comps.sort();
+        comps.dedup();
+        if comps.len() < 2 {
+            continue;
+        }
+        let via = board.via(v);
+        let names: Vec<String> = pads
+            .iter()
+            .map(|&p| format!("{}-{}", board.component(board.pad(p).component).refdes, board.pad(p).pin))
+            .collect();
+        out.push(Violation {
+            kind: ViolationKind::SharedDecouplingVia,
+            layer: None,
+            a: ItemRef::Via(v),
+            b: Some(ItemRef::Pad(pads[1])),
+            location: via.position,
+            required: 0,
+            actual: comps.len() as f64,
+            message: format!(
+                "shared decoupling via: the {} via at ({:.3}, {:.3}) mm serves {}; give each capacitor its own",
+                board.net(via.net).name,
+                to_mm(via.position.x),
+                to_mm(via.position.y),
+                names.join(", ")
+            ),
+        });
+    }
+    out
 }
 
 /// Thickness of 1 oz/ft² copper (nm).
@@ -2730,6 +2834,74 @@ mod tests {
         let sig = b.add_net("SIG", None).unwrap();
         b.add_via(sig, at - Point::new(1250 * UM, 0), ps, None, FixedState::Unfixed).unwrap();
         assert_eq!(mask(&b), 1);
+    }
+
+    #[test]
+    fn decoupling_capacitors_do_not_share_plane_vias() {
+        use crate::board::Zone;
+        let mut b = Board::new(
+            "decap",
+            Stackup::kicad_signal(4),
+            Rules::new(NetClass::new("DEFAULT", LayerRule::new(200 * UM, 100 * UM))),
+            Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM))),
+        );
+        let gnd = b.add_net("GND", None).unwrap();
+        b.add_zone(Zone {
+            name: None,
+            net: gnd,
+            layer: LayerId(1),
+            outline: Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM))),
+            priority: 0,
+            holes: Vec::new(),
+            thermal: None,
+        })
+        .unwrap();
+        let smd = b.add_padstack(Padstack::smd(
+            "P",
+            LayerId(0),
+            Shape::rect(Rect::from_center(Point::ORIGIN, 250 * UM, 250 * UM)),
+        ));
+        let fp = b.add_footprint(Footprint {
+            name: "C_0402".into(),
+            pins: vec![
+                FootprintPin { name: "1".into(), padstack: smd, offset: Point::new(-500 * UM, 0), rotation_mdeg: 0 },
+                FootprintPin { name: "2".into(), padstack: smd, offset: Point::new(500 * UM, 0), rotation_mdeg: 0 },
+            ],
+            courtyard: None,
+        });
+        let all = b.stackup().all();
+        let ps = b.add_padstack(Padstack::through("V", all, Shape::circle(Point::ORIGIN, 200 * UM), 200 * UM));
+        // C1 and C2 side by side; their GND pads both run to one via between them.
+        for (r, x) in [("C1", 5 * MM), ("C2", 7 * MM)] {
+            b.place_component(r, fp, Placement::front(Point::new(x, 10 * MM), 0)).unwrap();
+        }
+        let (c1, c2) = (b.pad_by_pin("C1", "2").unwrap(), b.pad_by_pin("C2", "1").unwrap());
+        b.connect_pad(c1, gnd).unwrap();
+        b.connect_pad(c2, gnd).unwrap();
+        let mid = Point::new(6 * MM, 11 * MM);
+        b.add_via(gnd, mid, ps, None, FixedState::Unfixed).unwrap();
+        let t = |b: &mut Board, from: Point| {
+            b.add_track(gnd, LayerId(0), from, mid, 200 * UM, FixedState::Unfixed).unwrap()
+        };
+        t(&mut b, Point::new(5_500 * UM, 10 * MM));
+        assert!(shared_decoupling_vias(&b).is_empty(), "one capacitor per via");
+        let second = t(&mut b, Point::new(6_500 * UM, 10 * MM));
+        let w = shared_decoupling_vias(&b);
+        assert_eq!(w.len(), 1, "{w:#?}");
+        assert!(w[0].message.contains("C1-2") && w[0].message.contains("C2-1"), "{}", w[0].message);
+        // Each on its own via: fine again.
+        b.remove_track(second);
+        b.add_via(gnd, Point::new(7 * MM, 11 * MM), ps, None, FixedState::Unfixed).unwrap();
+        b.add_track(
+            gnd,
+            LayerId(0),
+            Point::new(6_500 * UM, 10 * MM),
+            Point::new(7 * MM, 11 * MM),
+            200 * UM,
+            FixedState::Unfixed,
+        )
+        .unwrap();
+        assert!(shared_decoupling_vias(&b).is_empty());
     }
 
     #[test]

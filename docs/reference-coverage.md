@@ -368,8 +368,14 @@ capacitors.** — **Partial.**
   nearest free via site in the plane (`astar` area goals). On the dial-me-spinner main board
   routed from scratch, 170 of 178 GND drops serve one pad; the pad-to-via stub has a median
   of 0.11 mm and a 90th percentile of 0.89 mm (as designed: median 1.34 mm).
-- Missing: no rule keeps vias at the pad sides rather than the ends, and no rule widens the
-  stub; a few drops (8 of 178) are shared.
+- DRC warning `SharedDecouplingVia` (`drc::shared_decoupling_vias`). A capacitor's pad
+  on a net with a copper area drops by the vias its own tracks reach within 3 mm
+  (`drc::pad_drop_vias`). A via serving pads of two capacitors is reported. As designed,
+  the dial-me-spinner main board has 4 and the caliper slider 3. Routed from scratch, the
+  main board has 3: back-to-back capacitors on opposite sides land on one via site.
+- Missing: the router does not keep capacitor drops apart (they join through the outer
+  GND pours as well as the planes). No rule keeps vias at the pad sides rather than the
+  ends, and no rule widens the stub.
 
 **Target impedance V·ripple / I_transient.** — **Out.**
 - Sources: Bogatin SI/PI pp 722–731; Smith & Bogatin.
