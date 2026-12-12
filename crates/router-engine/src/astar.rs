@@ -274,6 +274,10 @@ pub(crate) struct Env<'a> {
     /// Mixed-signal sections (`Board::partitions`): moves ending outside every `home`
     /// section (when there are any) or inside an `away` one cost more.
     pub sections: Sections<'a>,
+    /// Flex bend areas whose fold line an octilinear move can cross square: (outline,
+    /// angle of the crossing direction in radians, modulo π). Moves inside one in any
+    /// other direction cost more (Sierra Circuits, *Flex Design Guide* pp 14–15).
+    pub bends: Vec<(&'a router_core::Polygon, f64)>,
 }
 
 /// The job's mixed-signal sections: where its signals belong, and where they do not.
@@ -346,6 +350,15 @@ impl<'a> Env<'a> {
             refmap: None,
             edge_margin: 0,
             sections: Sections::default(),
+            bends: board
+                .bend_areas
+                .iter()
+                .filter_map(|b| {
+                    let perp = ((b.axis_mdeg as f64 / 1000.0 + 90.0).rem_euclid(180.0)).to_radians();
+                    let step = std::f64::consts::FRAC_PI_4;
+                    ((perp / step).round() * step - perp).abs().le(&BEND_SQUARE).then_some((&b.outline, perp))
+                })
+                .collect(),
         }
     }
 
@@ -382,6 +395,7 @@ impl<'a> Env<'a> {
             refmap: self.refmap,
             edge_margin: self.edge_margin,
             sections: self.sections.clone(),
+            bends: self.bends.clone(),
         }
     }
 
@@ -520,6 +534,19 @@ impl<'a> Env<'a> {
             if self.edge_margin > 0 && !edge_ok(self.board, b, self.edge_margin) { 1.0 + EDGE_COST } else { 1.0 };
         // Outside its mixed-signal section: priced like the edge margin, a preference.
         let edge = if self.sections.stray(b) { edge * (1.0 + EDGE_COST) } else { edge };
+        // Across a flex bend: square to the fold line, else priced like the edge margin.
+        let edge = if self.bends.iter().any(|&(o, perp)| {
+            (o.contains(a) || o.contains(b)) && {
+                let d = b - a;
+                let ang = (d.y as f64).atan2(d.x as f64).rem_euclid(std::f64::consts::PI);
+                let off = (ang - perp).abs();
+                off.min(std::f64::consts::PI - off) > BEND_SQUARE
+            }
+        }) {
+            edge * (1.0 + EDGE_COST)
+        } else {
+            edge
+        };
         len * self.delay[li]
             * bias
             * reference
@@ -676,6 +703,8 @@ pub(crate) const GUIDE_MIN_SPAN: Coord = Coord::MAX;
 pub(crate) const REF_GAP_COST: f64 = 10.0;
 /// Extra cost per unit length of a move ending inside its class's edge margin.
 pub(crate) const EDGE_COST: f64 = 4.0;
+/// How far from square to a flex bend's fold line a move may run (1°, as `drc::flex_bends`).
+const BEND_SQUARE: f64 = std::f64::consts::PI / 180.0;
 
 /// Routes `net` from any of `src` to any of `dst`.
 pub(crate) fn route(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Access]) -> Option<Path> {
