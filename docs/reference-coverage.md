@@ -99,7 +99,7 @@ centre-to-centre).** — **Done.**
 - Inside neck-down courtyards it relaxes like any clearance; TI exempts the package
   escape.
 
-**NEXT saturates at L = t_r·v/2; FEXT grows with coupled length on microstrip only.** — **Partial.**
+**NEXT saturates at L = t_r·v/2; FEXT grows with coupled length on microstrip only.** — **Done.**
 - Sources: Bogatin SI/PI pp 516–518, 534–535; Russ p 139.
 - Have: sidecar `max_parallel_length_nm` / `parallel_gap_nm` per class. DRC warns
   (`drc::parallel_runs`) when a net shares more than that length side by side with one
@@ -110,8 +110,8 @@ centre-to-centre).** — **Done.**
   none, since far-end crosstalk nearly cancels there.
 - The router prices moves that run beside another net's tentative track within the rule's
   gap (`SoftIndex::runs_beside`, ×5 like the edge margin; a pair's partner excluded), so
-  neighbours spread apart where there is room. Runs beside fixed copper (escapes) are not
-  priced.
+  neighbours spread apart where there is room; tracks already on the board (escapes,
+  locked wiring) count too (`Env::fixed_beside`).
 
 **Adjacent signal layers routed orthogonally (broadside coupling).** — **Partial.**
 - Sources: Ritchey v1 pp 254, 414; TI p 14; SC 18 p 25.
