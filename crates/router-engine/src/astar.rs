@@ -354,7 +354,12 @@ impl<'a> Env<'a> {
             })
             .collect();
         let neck = if board.rules.neckdown.is_some() {
-            board.components().filter(|(_, c)| c.neckdown).filter_map(|(_, c)| c.courtyard.clone()).collect()
+            board
+                .components()
+                .filter(|(_, c)| c.neckdown)
+                .filter_map(|(_, c)| c.courtyard.clone())
+                .chain(board.neckdown_areas.iter().cloned())
+                .collect()
         } else {
             Vec::new()
         };

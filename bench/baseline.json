@@ -29,6 +29,14 @@
     "outside_ps": 1.423845035863451,
     "window_nets": 0,
     "window_misses": 0,
+    "warnings": {
+      "AcuteAngle": 8,
+      "AntipadSize": 2,
+      "AntipadWeb": 171,
+      "LayerSkew": 3,
+      "PairViaCount": 1,
+      "StitchingCapacitor": 82
+    },
     "vias": 193,
     "length_mm": 2524.1846583340543,
     "converged": true,
@@ -56,6 +64,13 @@
     "outside_ps": 0,
     "window_nets": 0,
     "window_misses": 0,
+    "warnings": {
+      "AntipadSize": 2,
+      "AntipadWeb": 13,
+      "LayerSkew": 2,
+      "PairViaCount": 1,
+      "StitchingCapacitor": 14
+    },
     "vias": 13,
     "length_mm": 161.55835848575504,
     "converged": true,
@@ -83,6 +98,13 @@
     "outside_ps": 0,
     "window_nets": 0,
     "window_misses": 0,
+    "warnings": {
+      "AntipadSize": 2,
+      "AntipadWeb": 51,
+      "LayerSkew": 2,
+      "PairViaCount": 1,
+      "StitchingCapacitor": 16
+    },
     "vias": 15,
     "length_mm": 173.31850292940135,
     "converged": true,
@@ -110,6 +132,14 @@
     "outside_ps": 0,
     "window_nets": 0,
     "window_misses": 0,
+    "warnings": {
+      "AcuteAngle": 2,
+      "AntipadSize": 2,
+      "AntipadWeb": 553,
+      "DrillToCopper": 2,
+      "LayerSkew": 2,
+      "StitchingCapacitor": 9
+    },
     "vias": 18,
     "length_mm": 169.63399107742998,
     "converged": true,
@@ -137,6 +167,12 @@
     "outside_ps": 0,
     "window_nets": 0,
     "window_misses": 0,
+    "warnings": {
+      "AntipadSize": 2,
+      "AntipadWeb": 1209,
+      "LayerSkew": 2,
+      "StitchingCapacitor": 12
+    },
     "vias": 17,
     "length_mm": 163.22326850758253,
     "converged": true,
@@ -164,6 +200,13 @@
     "outside_ps": 0,
     "window_nets": 0,
     "window_misses": 0,
+    "warnings": {
+      "AcuteAngle": 1,
+      "AntipadSize": 2,
+      "AntipadWeb": 7,
+      "LayerSkew": 2,
+      "StitchingCapacitor": 4
+    },
     "vias": 27,
     "length_mm": 255.5219008148397,
     "converged": true,
@@ -185,6 +228,7 @@
     "outside_ps": 0,
     "window_nets": 0,
     "window_misses": 0,
+    "warnings": {},
     "vias": 2,
     "length_mm": 8.435533905932738,
     "converged": true,
@@ -206,6 +250,10 @@
     "outside_ps": 0,
     "window_nets": 0,
     "window_misses": 0,
+    "warnings": {
+      "AntipadWeb": 2,
+      "DecouplingViaAtEnd": 1
+    },
     "vias": 64,
     "length_mm": 453.55499783561794,
     "converged": true,
@@ -227,6 +275,10 @@
     "outside_ps": 0,
     "window_nets": 0,
     "window_misses": 0,
+    "warnings": {
+      "DecouplingViaAtEnd": 2,
+      "SharedDecouplingVia": 2
+    },
     "vias": 130,
     "length_mm": 1155.0316252188934,
     "converged": true,
@@ -248,6 +300,7 @@
     "outside_ps": 0,
     "window_nets": 0,
     "window_misses": 0,
+    "warnings": {},
     "vias": 0,
     "length_mm": 82.99994688046927,
     "converged": true,
@@ -269,6 +322,7 @@
     "outside_ps": 0,
     "window_nets": 0,
     "window_misses": 0,
+    "warnings": {},
     "vias": 0,
     "length_mm": 0,
     "converged": true,
@@ -290,6 +344,12 @@
     "outside_ps": 0,
     "window_nets": 0,
     "window_misses": 0,
+    "warnings": {
+      "AcuteAngle": 1,
+      "AntipadWeb": 2,
+      "DecouplingViaAtEnd": 3,
+      "SharedDecouplingVia": 2
+    },
     "vias": 445,
     "length_mm": 2077.607421840335,
     "converged": true,
@@ -311,6 +371,7 @@
     "outside_ps": 0,
     "window_nets": 0,
     "window_misses": 0,
+    "warnings": {},
     "vias": 0,
     "length_mm": 0,
     "converged": true,
@@ -332,6 +393,13 @@
     "outside_ps": 0,
     "window_nets": 0,
     "window_misses": 0,
+    "warnings": {
+      "AcuteAngle": 1,
+      "AntipadWeb": 9,
+      "DecouplingViaAtEnd": 4,
+      "FabEdgeClearance": 1,
+      "SharedDecouplingVia": 3
+    },
     "vias": 506,
     "length_mm": 2821.9278745386678,
     "converged": true,
@@ -353,6 +421,12 @@
     "outside_ps": 0,
     "window_nets": 16,
     "window_misses": 2,
+    "warnings": {
+      "AcuteAngle": 8,
+      "FabEdgeClearance": 23,
+      "LayerSkew": 7,
+      "PairViaCount": 4
+    },
     "vias": 192,
     "length_mm": 2808.9495671824675,
     "converged": true,
@@ -374,6 +448,13 @@
     "outside_ps": 0,
     "window_nets": 16,
     "window_misses": 4,
+    "warnings": {
+      "AcuteAngle": 5,
+      "AntipadWeb": 390,
+      "FabEdgeClearance": 10,
+      "LayerSkew": 9,
+      "PairViaCount": 6
+    },
     "vias": 207,
     "length_mm": 2823.632782076935,
     "converged": true,
@@ -395,6 +476,12 @@
     "outside_ps": 0,
     "window_nets": 16,
     "window_misses": 0,
+    "warnings": {
+      "AcuteAngle": 12,
+      "FabEdgeClearance": 15,
+      "LayerSkew": 6,
+      "PairViaCount": 4
+    },
     "vias": 185,
     "length_mm": 9579.83922821006,
     "converged": true,
@@ -416,6 +503,13 @@
     "outside_ps": 0,
     "window_nets": 16,
     "window_misses": 12,
+    "warnings": {
+      "AcuteAngle": 7,
+      "AntipadWeb": 444,
+      "FabEdgeClearance": 12,
+      "LayerSkew": 7,
+      "PairViaCount": 4
+    },
     "vias": 238,
     "length_mm": 9431.558491046511,
     "converged": true,

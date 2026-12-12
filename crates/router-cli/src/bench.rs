@@ -9,6 +9,7 @@
 //!
 //! Quality metrics are deterministic; times depend on the machine and its load.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -105,6 +106,11 @@ pub struct Metrics {
     /// Of those, nets routed outside their window.
     #[serde(default)]
     pub window_misses: usize,
+    /// DRC warnings on the finished board, by kind (layout advice from the references:
+    /// shared decoupling vias, antipad webs, acute angles, …). `None` in baselines recorded
+    /// before warnings were counted; such a baseline is not compared on them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warnings: Option<BTreeMap<String, usize>>,
     /// Router vias on the finished board.
     pub vias: usize,
     /// Router track length on the finished board (mm).
@@ -366,7 +372,12 @@ fn measure(
     };
     let ours =
         |it: ItemRef| matches!(it, ItemRef::Track(_) | ItemRef::Via(_)) && board.item_fixed(it) == FixedState::Unfixed;
-    let router_drc = drc::check(board).violations.iter().filter(|v| ours(v.a) || v.b.is_some_and(ours)).count();
+    let report = drc::check(board);
+    let router_drc = report.violations.iter().filter(|v| ours(v.a) || v.b.is_some_and(ours)).count();
+    let warnings = report.warnings.iter().fold(BTreeMap::new(), |mut m, w| {
+        *m.entry(format!("{:?}", w.kind)).or_insert(0) += 1;
+        m
+    });
     let (mut groups_out, mut outside) = (Vec::new(), 0.0);
     for g in tune.iter().flat_map(|t| &t.groups) {
         groups_out.push(GroupMetric { name: g.name.clone(), spread_ps: g.spread_after_ps, within: g.within });
@@ -385,6 +396,7 @@ fn measure(
         outside_ps: outside,
         window_nets: windows.iter().map(|w| w.nets.len()).sum(),
         window_misses: windows.iter().flat_map(|w| &w.nets).filter(|n| n.off_mm != 0.0).count(),
+        warnings: Some(warnings),
         vias: board.vias().filter(|(_, v)| v.fixed == FixedState::Unfixed).count(),
         length_mm: board
             .tracks()
@@ -431,6 +443,18 @@ pub fn compare(new: &Metrics, old: &Metrics) -> (Vec<String>, Vec<String>) {
             better.push(format!("{name} {} → {}{unit}", show(o), show(n)));
         }
     }
+    // Warnings: any kind that grows is a regression (they are counts of the same board).
+    if let (Some(o), Some(n)) = (&old.warnings, &new.warnings) {
+        let kinds: std::collections::BTreeSet<&String> = o.keys().chain(n.keys()).collect();
+        for k in kinds {
+            let (a, b) = (o.get(k).copied().unwrap_or(0), n.get(k).copied().unwrap_or(0));
+            if b > a {
+                worse.push(format!("{k} warnings {a} → {b}"));
+            } else if b < a {
+                better.push(format!("{k} warnings {a} → {b}"));
+            }
+        }
+    }
     match (old.converged, new.converged) {
         (true, false) => worse.push("no longer converges".into()),
         (false, true) => better.push("converges".into()),
@@ -459,13 +483,13 @@ const OUTSIDE_SLACK_PS: f64 = 5.0;
 pub fn table(results: &[Metrics], baseline: Option<&[Metrics]>) -> String {
     let find = |name: &str| baseline.and_then(|b| b.iter().find(|m| m.name == name));
     let mut s = String::from(
-        "| Board | Connections | Open nets | Router DRC | Pairs coupled | Worst skew (ps) | Outside tol (ps) | Vias | Length (mm) | Route (s) |",
+        "| Board | Connections | Open nets | Router DRC | Pairs coupled | Worst skew (ps) | Outside tol (ps) | Warnings | Vias | Length (mm) | Route (s) |",
     );
     if baseline.is_some() {
         s.push_str(" Verdict |");
     }
     s.push('\n');
-    s.push_str("|---|---|---|---|---|---|---|---|---|---|");
+    s.push_str("|---|---|---|---|---|---|---|---|---|---|---|");
     if baseline.is_some() {
         s.push_str("---|");
     }
@@ -473,7 +497,7 @@ pub fn table(results: &[Metrics], baseline: Option<&[Metrics]>) -> String {
     for m in results {
         let old = find(&m.name);
         if let Some(e) = &m.error {
-            s.push_str(&format!("| {} | error: {e} |||||||||{}\n", m.name, if baseline.is_some() { "|" } else { "" }));
+            s.push_str(&format!("| {} | error: {e} ||||||||||{}\n", m.name, if baseline.is_some() { "|" } else { "" }));
             continue;
         }
         // One metric's cell: a value that changed since the baseline shows the old one first.
@@ -488,7 +512,7 @@ pub fn table(results: &[Metrics], baseline: Option<&[Metrics]>) -> String {
         let skew = |x: &Metrics| if x.pairs == 0 { "–".into() } else { format!("{:.2}", x.worst_skew_ps) };
         let outside = |x: &Metrics| if x.groups.is_empty() { "–".into() } else { format!("{:.0}", x.outside_ps) };
         s.push_str(&format!(
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             m.name,
             cell(&|x| format!("{}/{}", x.routed, x.connections)),
             cell(&|x| format!("{}/{}", x.open_nets, x.routable_nets)),
@@ -496,6 +520,7 @@ pub fn table(results: &[Metrics], baseline: Option<&[Metrics]>) -> String {
             cell(&pairs),
             cell(&skew),
             cell(&outside),
+            cell(&|x| x.warnings.as_ref().map_or("–".into(), |w| w.values().sum::<usize>().to_string())),
             cell(&|x| x.vias.to_string()),
             cell(&|x| format!("{:.0}", x.length_mm)),
             match old.filter(|o| o.error.is_none() && time_changed(o.route_s, m.route_s)) {
@@ -553,6 +578,20 @@ mod tests {
         let t = table(std::slice::from_ref(&old), Some(&[worse]));
         assert!(t.contains("✓ routed 9 → 10; outside tolerance 30 → 10 ps"), "{t}");
         assert!(table(&[old], None).lines().count() == 3);
+    }
+
+    #[test]
+    fn warning_counts_are_compared_per_kind() {
+        let kinds = |a: usize, b: usize| Some(BTreeMap::from([("AcuteAngle".to_string(), a), ("ViaStub".into(), b)]));
+        let old = Metrics { warnings: kinds(2, 3), ..metrics("a", 10, 0.0) };
+        let new = Metrics { warnings: kinds(1, 4), ..metrics("a", 10, 0.0) };
+        let (worse, better) = compare(&new, &old);
+        assert_eq!(worse, ["ViaStub warnings 3 → 4"]);
+        assert_eq!(better, ["AcuteAngle warnings 2 → 1"]);
+        // A baseline without warning counts is not compared on them.
+        assert!(regressions(&new, &Metrics { warnings: None, ..old }).is_empty());
+        let t = table(std::slice::from_ref(&new), None);
+        assert!(t.contains("| 5 |"), "{t}");
     }
 
     #[test]

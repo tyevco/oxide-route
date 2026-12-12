@@ -12,6 +12,8 @@
 //! | `A.NetClass == 'NAME'`, `A.hasNetclass('NAME')` | nets of that class |
 //! | `A.memberOfFootprint('REF')`, `A.Type == 'Pad'`, `A.Pad_Number == 'N'` | pads |
 //! | `A.intersectsCourtyard('REF')`, `A.insideCourtyard('REF')` (also `…Front…` / `…Back…`) | copper in that component's courtyard |
+//! | `A.intersectsArea('NAME')`, `A.insideArea('NAME')` | copper in that rule area |
+//! | `A.Type != 'Zone'` | copper other than pours (all the router places) |
 //!
 //! Of the constraints, these are applied:
 //!
@@ -25,10 +27,12 @@
 //! | `track_width (min/opt/max)` | the nets' trace width, moved into the range |
 //! | `clearance (min)` | the nets' clearance; on pads, a clearance ring ([`Keepout::net`]) |
 //!
-//! A `track_width` / `clearance` rule over courtyards (alone or with `A.Type == 'Track'`)
-//! makes those components neck-down courtyards: inside them tracks take the rule's width
-//! (`opt`, else `min`) and, if it gives one, its clearance (one neck-down rule per board,
-//! the narrowest wins).
+//! A `track_width` / `clearance` rule over courtyards or rule areas (alone or with
+//! `A.Type == 'Track'` / `A.Type != 'Zone'`) makes those components neck-down courtyards
+//! and those areas neck-down areas: inside them tracks take the rule's width (`opt`, else
+//! `min`) and, if it gives one, its clearance (one neck-down rule per board, the narrowest
+//! wins). An area clearance above every class clearance is not a neck-down: it stays
+//! unenforced, and loud.
 //!
 //! `(layer outer)`, `(layer inner)` and `(layer "X.Cu")` limit a rule to those layers.
 //! Pair constraints land in a class derived from the pair's own (`DiffPair::class`), so
@@ -80,6 +84,10 @@ pub enum Selector {
     /// Copper in the courtyard of the component whose reference matches the glob
     /// (`A.intersectsCourtyard('REF')`, `A.insideCourtyard('REF')`).
     Courtyard(String),
+    /// Copper in the rule area whose name matches the glob (`A.intersectsArea('NAME')`).
+    Area(String),
+    /// `A.Type != 'Zone'`: everything the router places (pours are not obstacles).
+    NotZone,
     /// No condition: everything.
     Any,
     /// Every one of these (`&&`).
@@ -100,19 +108,21 @@ impl Selector {
     /// at most.
     fn is_courtyard_term(&self) -> bool {
         match self {
-            Selector::Courtyard(_) => true,
+            Selector::Courtyard(_) | Selector::Area(_) => true,
             Selector::All(v) => {
-                v.iter().any(|s| matches!(s, Selector::Courtyard(_)))
-                    && v.iter().all(|s| matches!(s, Selector::Courtyard(_) | Selector::Track))
+                v.iter().any(|s| matches!(s, Selector::Courtyard(_) | Selector::Area(_)))
+                    && v.iter().all(|s| {
+                        matches!(s, Selector::Courtyard(_) | Selector::Area(_) | Selector::Track | Selector::NotZone)
+                    })
             }
             _ => false,
         }
     }
 
-    /// `true` if a courtyard selector is part of the term.
+    /// `true` if a courtyard or rule-area selector is part of the term.
     fn has_courtyard(&self) -> bool {
         match self {
-            Selector::Courtyard(_) => true,
+            Selector::Courtyard(_) | Selector::Area(_) => true,
             Selector::All(v) => v.iter().any(Selector::has_courtyard),
             _ => false,
         }
@@ -259,6 +269,12 @@ fn eq_arg<'t>(term: &'t str, name: &str) -> Option<&'t str> {
     rest.trim().strip_prefix('\'')?.strip_suffix('\'')
 }
 
+/// `NAME != 'X'` → `X`.
+fn ne_arg<'t>(term: &'t str, name: &str) -> Option<&'t str> {
+    let rest = term.strip_prefix(name)?.trim_start().strip_prefix("!=")?.trim();
+    rest.strip_prefix('\'')?.strip_suffix('\'')
+}
+
 /// One condition term, or `None` if it is not one this reader knows.
 fn term(t: &str) -> Option<Selector> {
     let compact: String = t.chars().filter(|c| !c.is_whitespace()).collect();
@@ -271,6 +287,12 @@ fn term(t: &str) -> Option<Selector> {
     }
     if eq_arg(t, "A.Type").is_some_and(|ty| ty.eq_ignore_ascii_case("track")) {
         return Some(Selector::Track);
+    }
+    if ne_arg(t, "A.Type").is_some_and(|ty| ty.eq_ignore_ascii_case("zone")) {
+        return Some(Selector::NotZone);
+    }
+    if let Some(g) = call_arg(t, "A.intersectsArea").or_else(|| call_arg(t, "A.insideArea")) {
+        return Some(Selector::Area(own(g)));
     }
     call_arg(t, "A.inDiffPair")
         .map(|g| Selector::InDiffPair(own(g)))
@@ -581,9 +603,9 @@ pub fn apply_custom_rules(board: &mut Board, rules: &CustomRules) -> Vec<Diagnos
                 Selector::NetName(g) => glob_match(g, name),
                 Selector::NetClass(c) => c == class,
                 Selector::CoupledPair => board.diff_pair_of(id).is_some(),
-                Selector::Track | Selector::Any => true,
+                Selector::Track | Selector::NotZone | Selector::Any => true,
                 Selector::All(v) => v.iter().all(|s| go(board, s, id, name, class)),
-                Selector::Courtyard(_) => false,
+                Selector::Courtyard(_) | Selector::Area(_) => false,
                 Selector::Footprint(_) | Selector::Pad | Selector::PadNumber(_) | Selector::ExceptFootprint(_) => false,
             }
         }
@@ -597,8 +619,8 @@ pub fn apply_custom_rules(board: &mut Board, rules: &CustomRules) -> Vec<Diagnos
                 Selector::Footprint(g) => glob_match(g, &board.component(p.component).refdes),
                 Selector::Pad => true,
                 Selector::PadNumber(g) => glob_match(g, &p.pin),
-                Selector::ExceptFootprint(_) | Selector::Any => true,
-                Selector::Track | Selector::Courtyard(_) => false,
+                Selector::ExceptFootprint(_) | Selector::NotZone | Selector::Any => true,
+                Selector::Track | Selector::Courtyard(_) | Selector::Area(_) => false,
                 Selector::All(v) => v.iter().all(|s| go(board, s, pad, net)),
                 other => net(other),
             }
@@ -654,22 +676,48 @@ pub fn apply_custom_rules(board: &mut Board, rules: &CustomRules) -> Vec<Diagnos
                 );
                 continue;
             }
-            fn globs<'a>(s: &'a Selector, out: &mut Vec<&'a str>) {
+            fn globs<'a>(s: &'a Selector, cy: &mut Vec<&'a str>, ar: &mut Vec<&'a str>) {
                 match s {
-                    Selector::Courtyard(g) => out.push(g),
-                    Selector::All(v) => v.iter().for_each(|s| globs(s, out)),
+                    Selector::Courtyard(g) => cy.push(g),
+                    Selector::Area(g) => ar.push(g),
+                    Selector::All(v) => v.iter().for_each(|s| globs(s, cy, ar)),
                     _ => {}
                 }
             }
-            let mut pats = Vec::new();
-            rule.selectors.iter().for_each(|s| globs(s, &mut pats));
+            let (mut pats, mut area_pats) = (Vec::new(), Vec::new());
+            rule.selectors.iter().for_each(|s| globs(s, &mut pats, &mut area_pats));
             let comps: Vec<_> = board
                 .components()
                 .filter(|(_, c)| c.courtyard.is_some() && pats.iter().any(|g| glob_match(g, &c.refdes)))
                 .map(|(id, _)| id)
                 .collect();
-            if comps.is_empty() {
-                warn(&mut warnings, format!("custom rule `{}` selects no component with a courtyard", rule.name));
+            let areas: Vec<router_core::Polygon> = board
+                .rule_areas
+                .iter()
+                .filter(|a| area_pats.iter().any(|g| glob_match(g, &a.name)))
+                .map(|a| a.outline.clone())
+                .collect();
+            if !area_pats.is_empty() {
+                // An area clearance above every class's is an isolation rule, not a neck-down.
+                let wide = rule.constraints.iter().any(|c| matches!(*c, Constraint::Clearance(cl) if cl > class_max));
+                if wide {
+                    warn(
+                        &mut warnings,
+                        format!(
+                            "UNENFORCED CLEARANCE: custom rule `{}` asks for more than any net class's {} mm \
+                             in a rule area; the router will not keep it",
+                            rule.name,
+                            class_max as f64 / 1e6
+                        ),
+                    );
+                    continue;
+                }
+            }
+            if comps.is_empty() && areas.is_empty() {
+                warn(
+                    &mut warnings,
+                    format!("custom rule `{}` selects no component with a courtyard and no rule area", rule.name),
+                );
                 continue;
             }
             let base = board.rules.neckdown;
@@ -697,14 +745,29 @@ pub fn apply_custom_rules(board: &mut Board, rules: &CustomRules) -> Vec<Diagnos
             if !applied {
                 continue;
             }
-            // A rule that gives no clearance relaxes none (neck-down clearance only lowers).
+            // A rule that gives no clearance relaxes none, and one that gives no width
+            // narrows nothing (neck-down values only lower the class's).
             let max_clear = board.rules.max_clearance();
+            let widest = {
+                let layers: Vec<LayerId> = board.stackup().ids().collect();
+                board
+                    .rules
+                    .classes()
+                    .flat_map(|(_, c)| layers.iter().map(move |&l| c.rule(l).trace_width))
+                    .max()
+                    .unwrap_or(board.rules.limits.min_trace_width)
+            };
             board.rules.neckdown = Some(router_core::rules::NeckDown {
-                trace_width: width.unwrap_or(board.rules.limits.min_trace_width),
+                trace_width: width.unwrap_or(widest),
                 clearance: clearance.unwrap_or(max_clear),
             });
             for id in comps {
                 board.set_component_neckdown(id, true);
+            }
+            for a in areas {
+                if !board.neckdown_areas.contains(&a) {
+                    board.neckdown_areas.push(a);
+                }
             }
             continue;
         }
@@ -1122,6 +1185,30 @@ mod tests {
         assert_eq!(nd.clearance, b.rules.max_clearance(), "no clearance given: none relaxed");
         assert!(b.in_neckdown_region(Point::new(5 * MM, 5 * MM)) && b.in_neckdown_region(Point::new(10 * MM, 5 * MM)));
         assert!(!b.in_neckdown_region(Point::new(15 * MM, 5 * MM)), "U9's rule was not applied");
+    }
+
+    #[test]
+    fn rule_area_clearances_become_neck_down_areas() {
+        use router_core::board::RuleArea;
+        use router_core::{Point, Polygon, Rect};
+        let (mut b, _, _) = hs_board();
+        let fan = Polygon::from_rect(&Rect::from_center(Point::new(5 * MM, 5 * MM), 2 * MM, 2 * MM));
+        b.rule_areas.push(RuleArea { name: "FAN".into(), outline: fan });
+        let src = r#"(version 1)
+(rule "fanout" (condition "A.Type != 'Zone' && (A.intersectsArea('FAN') || A.intersectsCourtyard('J9'))")
+  (constraint clearance (min 0.09mm)))
+(rule "iso" (condition "A.intersectsArea('FAN')") (constraint clearance (min 2.0mm)))
+"#;
+        let w = apply_custom_rules(&mut b, &parse_custom_rules(src));
+        let nd = b.rules.neckdown.expect("neck-down rule");
+        assert_eq!(nd.clearance, 90 * UM, "{w:?}");
+        // No width in the rule: no track is narrowed.
+        let widest = b.rules.classes().map(|(_, c)| c.rule(LayerId(0)).trace_width).max().unwrap();
+        assert!(nd.trace_width >= widest);
+        assert!(b.in_neckdown_region(Point::new(5 * MM, 5 * MM)));
+        assert!(!b.in_neckdown_region(Point::new(8 * MM, 5 * MM)));
+        // An isolation clearance in an area is not a neck-down: it stays unenforced, loudly.
+        assert!(w.iter().any(|w| w.message.starts_with("UNENFORCED CLEARANCE: custom rule `iso`")), "{w:?}");
     }
 
     #[test]
