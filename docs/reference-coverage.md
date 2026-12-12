@@ -140,8 +140,12 @@ centre-to-centre).** — **Done.**
 
 **Equal via count on both legs.** — **Partial.**
 - Sources: TI p 12; SC 10 p 92.
-- Have: the route report gives each pair's vias per leg (`leg_vias`).
-- Missing: enforcement. Rejecting uneven legs left the crossed DQS pairs skewed (0 → 6.7 ps).
+- Have: the route report gives each pair's vias per leg (`leg_vias`). DRC warns
+  (`PairViaCount`, `drc::pair_via_counts`) at a pair whose legs' nets have different via
+  counts, escapes included. The routed synthetic board has one (DQS0, 4 against 2:
+  crossed ends); as designed, the dial-me-spinner main board has one, an inferred
+  buzzer pair.
+- Missing: enforcement in the router. Rejecting uneven legs left the crossed DQS pairs skewed (0 → 6.7 ps).
   Pricing uneven breakouts changed no leg counts on the synthetic board: the asymmetry
   comes from crossed ends, where one leg must hop a layer.
 

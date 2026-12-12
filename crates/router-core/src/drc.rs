@@ -111,6 +111,8 @@ pub enum ViolationKind {
     FlexBend,
     /// Signal copper in another mixed-signal section than its class's.
     Partition,
+    /// The two legs of a differential pair pass through different numbers of vias.
+    PairViaCount,
 }
 
 /// One rule violation.
@@ -211,6 +213,7 @@ pub fn check(board: &Board) -> DrcReport {
     warnings.extend(weave_runs(board));
     warnings.extend(flex_bends(board));
     warnings.extend(partitions(board));
+    warnings.extend(pair_via_counts(board));
     DrcReport { violations, items_checked: occurrences.len(), pairs_checked, warnings }
 }
 
@@ -752,6 +755,46 @@ pub fn guard_traces(board: &Board) -> Vec<Violation> {
                 st.layer(l).name,
                 to_mm(q.x),
                 to_mm(q.y),
+            ),
+        });
+    }
+    out
+}
+
+/// Differential pairs whose legs pass through different numbers of vias: each via is a
+/// discontinuity and a delay, so the legs should take the same number (TI, *High-Speed
+/// Interface Layout Guidelines* p 12; Sierra Circuits, *High-Speed PCB Design Guide*
+/// p 92). Every via of each leg's net counts, escapes included. One warning per pair.
+pub fn pair_via_counts(board: &Board) -> Vec<Violation> {
+    let mut count: std::collections::HashMap<crate::ids::NetId, (usize, Option<crate::ids::ViaId>)> =
+        Default::default();
+    for (id, v) in board.vias() {
+        let e = count.entry(v.net).or_default();
+        e.0 += 1;
+        e.1.get_or_insert(id);
+    }
+    let mut out = Vec::new();
+    for (_, pair) in board.diff_pairs() {
+        let (p, n) = (count.get(&pair.p).copied().unwrap_or_default(), count.get(&pair.n).copied().unwrap_or_default());
+        if p.0 == n.0 {
+            continue;
+        }
+        let Some(via) = (if p.0 > n.0 { p.1 } else { n.1 }) else { continue };
+        out.push(Violation {
+            kind: ViolationKind::PairViaCount,
+            layer: None,
+            a: ItemRef::Via(via),
+            b: None,
+            location: board.via(via).position,
+            required: 0,
+            actual: p.0.abs_diff(n.0) as f64,
+            message: format!(
+                "pair via count: {} has {} via(s) on {} and {} on {}",
+                pair.name,
+                p.0,
+                board.net(pair.p).name,
+                n.0,
+                board.net(pair.n).name
             ),
         });
     }
@@ -3331,6 +3374,22 @@ mod tests {
         assert_eq!(w.len(), 2, "{msgs:#?}");
         assert!(msgs.iter().any(|m| m.starts_with("partition: AIN (ANALOG) runs 6.3 mm outside ANALOG")), "{msgs:#?}");
         assert!(msgs.iter().any(|m| m.starts_with("partition: CLK (DEFAULT) runs 6.0 mm inside ANALOG")), "{msgs:#?}");
+    }
+
+    #[test]
+    fn pair_legs_take_the_same_number_of_vias() {
+        let mut b = board();
+        let (p, n) = (b.add_net("D_P", None).unwrap(), b.add_net("D_N", None).unwrap());
+        b.add_diff_pair("D", p, n, None).unwrap();
+        let all = b.stackup().all();
+        let ps = b.add_padstack(Padstack::through("V", all, Shape::circle(Point::ORIGIN, 200 * UM), 200 * UM));
+        b.add_via(p, Point::new(5 * MM, 5 * MM), ps, None, FixedState::Unfixed).unwrap();
+        b.add_via(n, Point::new(5 * MM, 6 * MM), ps, None, FixedState::Unfixed).unwrap();
+        assert!(pair_via_counts(&b).is_empty());
+        b.add_via(p, Point::new(10 * MM, 5 * MM), ps, None, FixedState::Unfixed).unwrap();
+        let w = pair_via_counts(&b);
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].message, "pair via count: D has 2 via(s) on D_P and 1 on D_N");
     }
 
     #[test]
