@@ -386,8 +386,10 @@ or 10H (Russ).** — **Done.**
   each net's stray track length. Power, ground and area nets go anywhere.
 - Already covered: a trace over a split plane is priced and reported through the
   reference-plane gaps (`reference::ReferenceMap`), which is what a bridge avoids.
-- Missing: no check that parts straddling a partition (converters) sit on its boundary;
-  split ground nets are not flagged as such.
+- DRC `PartitionPlacement` (`drc::partition_placements`, Ott pp 686–688) counts each
+  part's signal pins outside their nets' section, so a converter joining an analog and a
+  digital class must straddle the boundary.
+- Missing: split ground nets are not flagged as such.
 
 ## 7. Power delivery and thermal
 
