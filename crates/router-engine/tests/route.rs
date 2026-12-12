@@ -714,3 +714,18 @@ fn pins_of_a_fine_pitch_row_off_the_lattice_are_reached_through_their_pad_exits(
         assert!((stub.seg.a.y - stub.seg.b.y).abs() >= (750 + 200 + 125) * UM);
     }
 }
+
+#[test]
+fn digital_nets_go_around_the_analog_section() {
+    let mut b = board(2, true);
+    let clk = b.add_net("CLK", None).unwrap();
+    tp(&mut b, "TP1", mm(2.0, 10.0), 300 * UM, clk);
+    tp(&mut b, "TP2", mm(18.0, 10.0), 300 * UM, clk);
+    let analog = b.rules.add_class(NetClass::new("ANALOG", LayerRule::new(150 * UM, 150 * UM)));
+    let section = Polygon::from_rect(&Rect::new(mm(6.0, 6.0), mm(14.0, 14.0)));
+    b.partitions.push(router_core::board::Partition { name: "ANALOG".into(), outline: section, classes: vec![analog] });
+    route_board(&mut b, &RouteOptions::default());
+    assert_clean_and_connected(&b);
+    let w: Vec<_> = drc::partitions(&b);
+    assert!(w.is_empty(), "the clock crosses the analog section: {w:#?}");
+}

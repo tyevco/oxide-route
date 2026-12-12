@@ -414,6 +414,18 @@ pub struct Zone {
     pub hatched: bool,
 }
 
+/// A section of a mixed-signal board (sidecar `[[partitions]]`): the signals of its
+/// classes are routed only inside it, and other signals stay out (`drc::partitions`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Partition {
+    /// Name (`ANALOG`).
+    pub name: String,
+    /// Outline.
+    pub outline: Polygon,
+    /// Classes whose signals belong here.
+    pub classes: Vec<crate::ids::NetClassId>,
+}
+
 /// Where a flex circuit bends (sidecar `[[bend_areas]]`): no holes, conductors across it
 /// at right angles to the bend axis, planes cross-hatched (`drc::flex_bends`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -663,6 +675,8 @@ pub struct Board {
     pub length_windows: Vec<LengthWindow>,
     /// Flex bend areas.
     pub bend_areas: Vec<BendArea>,
+    /// Mixed-signal sections.
+    pub partitions: Vec<Partition>,
     stackup: Stackup,
     outline: Polygon,
     /// Edge index of the outline (shared by clones: the outline never changes).
@@ -699,6 +713,7 @@ impl Board {
             match_groups: Vec::new(),
             length_windows: Vec::new(),
             bend_areas: Vec::new(),
+            partitions: Vec::new(),
             stackup,
             outline_index: std::sync::Arc::new(crate::geom::EdgeIndex::new(&outline)),
             outline,

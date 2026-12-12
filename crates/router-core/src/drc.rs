@@ -109,6 +109,8 @@ pub enum ViolationKind {
     WeaveRun,
     /// A hole, an angled conductor or a solid pour in a flex bend area.
     FlexBend,
+    /// Signal copper in another mixed-signal section than its class's.
+    Partition,
 }
 
 /// One rule violation.
@@ -208,6 +210,7 @@ pub fn check(board: &Board) -> DrcReport {
     warnings.extend(antipad_sizes(board));
     warnings.extend(weave_runs(board));
     warnings.extend(flex_bends(board));
+    warnings.extend(partitions(board));
     DrcReport { violations, items_checked: occurrences.len(), pairs_checked, warnings }
 }
 
@@ -749,6 +752,61 @@ pub fn guard_traces(board: &Board) -> Vec<Violation> {
                 st.layer(l).name,
                 to_mm(q.x),
                 to_mm(q.y),
+            ),
+        });
+    }
+    out
+}
+
+/// Mixed-signal sections (`Board::partitions`): with one ground plane, the board is
+/// divided into analog and digital sections and each class's signals are routed only in
+/// its own section, on every layer, so return currents stay under their traces and out of
+/// the other section's ground (Ott, *EMC Engineering* pp 684–686; Montrose, *PCB Design
+/// Techniques for EMC* pp 166–171). A net of a partition's class with track length outside
+/// it, or a net of no partition's class with track length inside one, is reported once
+/// with that length. Power and ground nets, and nets with copper areas, are not judged.
+pub fn partitions(board: &Board) -> Vec<Violation> {
+    let mut out = Vec::new();
+    if board.partitions.is_empty() {
+        return out;
+    }
+    let with_area: std::collections::HashSet<_> = board.copper_areas().iter().map(|a| a.net).collect();
+    let mut stray: std::collections::BTreeMap<crate::ids::NetId, (f64, crate::ids::TrackId, Point, String)> =
+        Default::default();
+    for (id, t) in board.tracks() {
+        let net = board.net(t.net);
+        if net.kind != crate::board::NetKind::Signal || with_area.contains(&t.net) {
+            continue;
+        }
+        let home: Vec<_> = board.partitions.iter().filter(|p| p.classes.contains(&net.class)).collect();
+        let mid = t.seg.a.midpoint(t.seg.b);
+        let why = if home.is_empty() {
+            board.partitions.iter().find(|p| p.outline.contains(mid)).map(|p| format!("inside {}", p.name))
+        } else if home.iter().any(|p| p.outline.contains(mid)) {
+            None
+        } else {
+            Some(format!("outside {}", home.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(" / ")))
+        };
+        let Some(why) = why else { continue };
+        let e = stray.entry(t.net).or_insert((0.0, id, mid, why));
+        e.0 += (t.seg.b - t.seg.a).length();
+    }
+    for (net, (len, track, at, why)) in stray {
+        out.push(Violation {
+            kind: ViolationKind::Partition,
+            layer: Some(board.track(track).layer),
+            a: ItemRef::Track(track),
+            b: None,
+            location: at,
+            required: 0,
+            actual: len,
+            message: format!(
+                "partition: {} ({}) runs {:.1} mm {why}, from ({:.3}, {:.3}) mm",
+                board.net(net).name,
+                board.rules.class(board.net(net).class).name,
+                len / 1e6,
+                to_mm(at.x),
+                to_mm(at.y)
             ),
         });
     }
@@ -3244,6 +3302,35 @@ mod tests {
         assert!(msgs[0].contains("1 plated hole(s)"), "{}", msgs[0]);
         assert!(msgs[1].contains("1 track(s)"), "{}", msgs[1]);
         assert!(msgs[2].contains("solid pour"), "{}", msgs[2]);
+    }
+
+    #[test]
+    fn mixed_signal_nets_stay_in_their_section() {
+        use crate::board::Partition;
+        let mut b = board();
+        let analog = b.rules.add_class(NetClass::new("ANALOG", LayerRule::new(100 * UM, 100 * UM)));
+        let ain = b.add_net("AIN", Some(analog)).unwrap();
+        let clk = b.add_net("CLK", None).unwrap();
+        let gnd = b.add_net("GND", None).unwrap();
+        // The left half is the analog section.
+        let left = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(10 * MM, 20 * MM)));
+        b.partitions.push(Partition { name: "ANALOG".into(), outline: left, classes: vec![analog] });
+        let t = |b: &mut Board, net, a: Point, c: Point| {
+            b.add_track(net, LayerId(0), a, c, 100 * UM, FixedState::Unfixed).unwrap();
+        };
+        t(&mut b, ain, Point::new(2 * MM, 5 * MM), Point::new(8 * MM, 5 * MM));
+        t(&mut b, clk, Point::new(12 * MM, 5 * MM), Point::new(18 * MM, 5 * MM));
+        // Ground goes anywhere.
+        t(&mut b, gnd, Point::new(2 * MM, 15 * MM), Point::new(18 * MM, 15 * MM));
+        assert!(partitions(&b).is_empty(), "{:#?}", partitions(&b));
+        // The analog input wanders into the digital half; the clock into the analog one.
+        t(&mut b, ain, Point::new(8 * MM, 5 * MM), Point::new(14 * MM, 7 * MM));
+        t(&mut b, clk, Point::new(12 * MM, 9 * MM), Point::new(6 * MM, 9 * MM));
+        let w = partitions(&b);
+        let msgs: Vec<&str> = w.iter().map(|v| v.message.as_str()).collect();
+        assert_eq!(w.len(), 2, "{msgs:#?}");
+        assert!(msgs.iter().any(|m| m.starts_with("partition: AIN (ANALOG) runs 6.3 mm outside ANALOG")), "{msgs:#?}");
+        assert!(msgs.iter().any(|m| m.starts_with("partition: CLK (DEFAULT) runs 6.0 mm inside ANALOG")), "{msgs:#?}");
     }
 
     #[test]

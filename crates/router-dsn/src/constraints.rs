@@ -59,6 +59,23 @@ pub struct Constraints {
     /// `[[bend_areas]]`: where a flex circuit bends.
     #[serde(default)]
     pub bend_areas: Vec<BendAreaSection>,
+    /// `[[partitions]]`: sections of a mixed-signal board.
+    #[serde(default)]
+    pub partitions: Vec<PartitionSection>,
+}
+
+/// `[[partitions]]`: `name`, `points_mm = [[x, y], …]` (board coordinates, as for bend
+/// areas) and `classes`, whose signals are routed only inside it; signals of classes no
+/// partition names stay out of every partition. A name covers its `+rules` classes.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PartitionSection {
+    /// Name, for reports.
+    pub name: String,
+    /// Outline vertices (mm).
+    pub points_mm: Vec<[f64; 2]>,
+    /// Classes routed in this section.
+    pub classes: Vec<String>,
 }
 
 /// `[[bend_areas]]`: `points_mm = [[x, y], …]` in board coordinates (y up, as the reports
@@ -1312,6 +1329,33 @@ impl Constraints {
                 outline,
                 axis_mdeg: (ba.axis_deg * 1000.0).round() as i64,
             });
+        }
+        // [[partitions]]
+        for (k, pt) in self.partitions.iter().enumerate() {
+            let pts: Vec<Point> = pt
+                .points_mm
+                .iter()
+                .map(|&[x, y]| Point::new((x * 1e6).round() as Coord, (y * 1e6).round() as Coord))
+                .collect();
+            let Some(outline) = Polygon::try_new(pts) else {
+                warn(format!("partitions[{k}]: needs three or more points enclosing an area; ignored"));
+                continue;
+            };
+            let mut classes = Vec::new();
+            for n in &pt.classes {
+                let prefix = format!("{n}+rules");
+                let ids: Vec<_> = board
+                    .rules
+                    .classes()
+                    .filter(|(_, c)| &c.name == n || c.name.starts_with(&prefix))
+                    .map(|(id, _)| id)
+                    .collect();
+                if ids.is_empty() {
+                    warn(format!("partitions[{k}]: no class named `{n}`"));
+                }
+                classes.extend(ids);
+            }
+            board.partitions.push(router_core::board::Partition { name: pt.name.clone(), outline, classes });
         }
         // [neckdown]: after [bga.*], which may set the neck-down rule.
         if let Some(nd) = &self.neckdown {

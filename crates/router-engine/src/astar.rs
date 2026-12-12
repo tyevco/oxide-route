@@ -271,6 +271,23 @@ pub(crate) struct Env<'a> {
     pub refmap: Option<&'a router_core::reference::ReferenceMap>,
     /// The class's `edge_margin` (0: none): moves ending closer to the board edge cost more.
     pub edge_margin: Coord,
+    /// Mixed-signal sections (`Board::partitions`): moves ending outside every `home`
+    /// section (when there are any) or inside an `away` one cost more.
+    pub sections: Sections<'a>,
+}
+
+/// The job's mixed-signal sections: where its signals belong, and where they do not.
+#[derive(Clone, Default)]
+pub(crate) struct Sections<'a> {
+    pub home: Vec<&'a router_core::Polygon>,
+    pub away: Vec<&'a router_core::Polygon>,
+}
+
+impl Sections<'_> {
+    /// `true` if `p` is where the job's signals should not be.
+    fn stray(&self, p: Point) -> bool {
+        (!self.home.is_empty() && !self.home.iter().any(|h| h.contains(p))) || self.away.iter().any(|a| a.contains(p))
+    }
 }
 
 impl<'a> Env<'a> {
@@ -328,6 +345,7 @@ impl<'a> Env<'a> {
             guide_span: GUIDE_MIN_SPAN,
             refmap: None,
             edge_margin: 0,
+            sections: Sections::default(),
         }
     }
 
@@ -363,6 +381,7 @@ impl<'a> Env<'a> {
             guide_span: self.guide_span,
             refmap: self.refmap,
             edge_margin: self.edge_margin,
+            sections: self.sections.clone(),
         }
     }
 
@@ -499,6 +518,8 @@ impl<'a> Env<'a> {
         // Inside the class's edge margin: kept off where there is another way.
         let edge =
             if self.edge_margin > 0 && !edge_ok(self.board, b, self.edge_margin) { 1.0 + EDGE_COST } else { 1.0 };
+        // Outside its mixed-signal section: priced like the edge margin, a preference.
+        let edge = if self.sections.stray(b) { edge * (1.0 + EDGE_COST) } else { edge };
         len * self.delay[li]
             * bias
             * reference

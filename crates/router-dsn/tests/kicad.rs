@@ -659,3 +659,14 @@ fn hatched_zones_are_read() {
     assert!(hatched("GND_PLANE"));
     assert!(!hatched("GND_POUR"));
 }
+
+#[test]
+fn sidecar_partitions_name_their_classes() {
+    let mut kb = read_kicad_file(fixture("mini.kicad_pcb"), &KicadOptions::default()).unwrap();
+    let toml = "[[partitions]]\nname = \"ANALOG\"\npoints_mm = [[100, -100], [115, -100], [115, -125], [100, -125]]\nclasses = [\"Ground\", \"NOPE\"]\n";
+    let applied = router_dsn::Constraints::from_toml(toml).unwrap().apply(&mut kb.board);
+    assert_eq!(applied.warnings.len(), 1, "{:?}", applied.warnings);
+    let b = &kb.board;
+    assert_eq!(b.partitions.len(), 1);
+    assert_eq!(b.partitions[0].classes, vec![b.rules.class_by_name("Ground").unwrap()]);
+}
