@@ -779,6 +779,13 @@ pub fn guard_traces(board: &Board) -> Vec<Violation> {
 /// discontinuity and a delay, so the legs should take the same number (TI, *High-Speed
 /// Interface Layout Guidelines* p 12; Sierra Circuits, *High-Speed PCB Design Guide*
 /// p 92). Every via of each leg's net counts, escapes included. One warning per pair.
+/// `true` if both legs of a pair are point to point (at most two pads each): the pair
+/// rules that compare legs (via counts, per-layer skew) assume it, and the router couples
+/// only such pairs. A multi-drop net named `_P` / `_N` is routed single-ended.
+fn point_to_point(board: &Board, pair: &crate::board::DiffPair) -> bool {
+    board.net(pair.p).pads.len() <= 2 && board.net(pair.n).pads.len() <= 2
+}
+
 pub fn pair_via_counts(board: &Board) -> Vec<Violation> {
     let mut count: std::collections::HashMap<crate::ids::NetId, (usize, Option<crate::ids::ViaId>)> =
         Default::default();
@@ -788,7 +795,7 @@ pub fn pair_via_counts(board: &Board) -> Vec<Violation> {
         e.1.get_or_insert(id);
     }
     let mut out = Vec::new();
-    for (_, pair) in board.diff_pairs() {
+    for (_, pair) in board.diff_pairs().filter(|(_, d)| point_to_point(board, d)) {
         let (p, n) = (count.get(&pair.p).copied().unwrap_or_default(), count.get(&pair.n).copied().unwrap_or_default());
         if p.0 == n.0 {
             continue;
@@ -835,7 +842,7 @@ pub fn layer_skews(board: &Board) -> Vec<Violation> {
         e.1.get_or_insert(id);
     }
     let mut out = Vec::new();
-    for (_, pair) in board.diff_pairs() {
+    for (_, pair) in board.diff_pairs().filter(|(_, d)| point_to_point(board, d)) {
         let class = board.rules.class(pair.class.unwrap_or(board.net(pair.p).class));
         let limit = class.intra_pair_skew_tolerance_ps.unwrap_or(0.0).max(LAYER_SKEW_FLOOR_PS);
         let mut worst: Option<(f64, LayerId, crate::ids::TrackId)> = None;
@@ -3684,6 +3691,20 @@ mod tests {
         let w = pair_via_counts(&b);
         assert_eq!(w.len(), 1);
         assert_eq!(w[0].message, "pair via count: D has 2 via(s) on D_P and 1 on D_N");
+        // A multi-drop pair (three pads on a leg) is routed single-ended: not compared.
+        let smd = b.add_padstack(Padstack::smd("P", LayerId(0), Shape::circle(Point::ORIGIN, 300 * UM)));
+        let fp = b.add_footprint(Footprint {
+            name: "TP".into(),
+            pins: vec![FootprintPin { name: "1".into(), padstack: smd, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+            courtyard: None,
+        });
+        for k in 0..3 {
+            let name = format!("TP{k}");
+            b.place_component(&name, fp, Placement::front(Point::new((12 + 2 * k) * MM, 12 * MM), 0)).unwrap();
+            let pad = b.pad_by_pin(&name, "1").unwrap();
+            b.connect_pad(pad, p).unwrap();
+        }
+        assert!(pair_via_counts(&b).is_empty());
     }
 
     #[test]
