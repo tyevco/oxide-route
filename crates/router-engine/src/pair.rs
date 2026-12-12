@@ -754,7 +754,10 @@ fn ribbon_on(
                     + 2.0 * env.move_cost(aux, m, b, ov_new, nb)
                     + env.tune.via_cost * (2.0 + env.cong.pf * env.tune.pf_scale * ov_via as f64);
                 let nkey = ((nb.0, nb.1, dir, p_left), aux);
-                let nlen = glen.get(&key).copied().unwrap_or(0.0) + octile(a, b);
+                // A length rule measures the barrels too: the hop's runs between the layers.
+                let st = board.stackup();
+                let barrel = (st.layer_z(env.layers[lk]) - st.layer_z(env.layers[aux])).abs() as f64;
+                let nlen = glen.get(&key).copied().unwrap_or(0.0) + octile(a, b) + barrel;
                 if cap.is_some_and(|c| nlen + to_goal(b) > c) {
                     continue;
                 }
