@@ -492,6 +492,12 @@ capacitors.** — **Partial.**
 - The optimiser reshapes the router's own: a corner is cut square to its axis-aligned leg,
   and a 45° T-join is bent to arrive square. Pair legs are left alone (phase-matched), as
   are joins whose stub is locked (on the synthetic board 24 → 5).
+- It also breaks loops in a net's router copper (`optimize::remove_loops`): two routes
+  leaving one pad a fraction of a millimetre apart and rejoining make a sliver whose
+  corners are traps. The longest tracks are kept, the stubs left bare are pruned, and a
+  net's removals are kept only if it stays as connected (pairs, match-group and
+  length-window nets are skipped). Routed from scratch: caliper slider 5 → 1 warnings,
+  dial-me-spinner main 2 → 1; the slider's shared decoupling vias fall 7 → 3 too.
 - The books disagree on whether acid traps still matter with modern etching, hence a
   warning only.
 

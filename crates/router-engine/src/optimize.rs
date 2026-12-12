@@ -22,6 +22,212 @@ pub struct OptimizeReport {
     pub vias_removed: usize,
     /// Acute junctions (acid traps, `drc::acute_angles`) reshaped to 90° / 135°.
     pub acute_fixed: usize,
+    /// Redundant tracks removed: ones closing a loop in a net's copper, and the stubs
+    /// that left dangling.
+    pub loop_tracks_removed: usize,
+}
+
+/// Breaks loops in the router's copper. Two connections that leave one pad a fraction of
+/// a millimetre apart and rejoin make a sliver loop whose corners are acid traps
+/// (`drc::acute_angles`) and whose copper carries nothing. Per net, `Unfixed` tracks
+/// join a spanning forest (longest first) over the net's copper, with pads, vias,
+/// locked tracks and T-joins as connections; a track whose ends are already joined is
+/// removed, then the stubs that leaves dangling. Not for nets whose length or delay is
+/// measured (pairs, match groups, length windows): their copper is accounted for.
+fn remove_loops(board: &mut Board, nets: &[NetId]) -> usize {
+    let measured: std::collections::HashSet<NetId> = board
+        .match_groups
+        .iter()
+        .flat_map(|g| g.nets.iter().copied().chain(g.reference))
+        .chain(board.length_windows.iter().flat_map(|w| w.nets.iter().copied()))
+        .collect();
+    let mut removed = 0;
+    for &net in nets {
+        if measured.contains(&net) || board.diff_pair_of(net).is_some() {
+            continue;
+        }
+        let doomed = net_loops(board, net);
+        if doomed.is_empty() {
+            continue;
+        }
+        // Kept only if the net stays as connected as it was (ends can also touch by
+        // overlap, which the graph does not see).
+        let count = |b: &Board| {
+            let items: Vec<ItemRef> = b
+                .net(net)
+                .pads
+                .iter()
+                .map(|&p| ItemRef::Pad(p))
+                .chain(b.tracks().filter(|(_, t)| t.net == net).map(|(id, _)| ItemRef::Track(id)))
+                .chain(b.vias().filter(|(_, v)| v.net == net).map(|(id, _)| ItemRef::Via(id)))
+                .collect();
+            router_core::connectivity::islands(b, &items).len()
+        };
+        let before = count(board);
+        let saved: Vec<router_core::board::Track> = doomed.iter().filter_map(|&t| board.remove_track(t)).collect();
+        if count(board) > before {
+            for t in saved {
+                let _ = board.add_track(t.net, t.layer, t.seg.a, t.seg.b, t.width, t.fixed);
+            }
+        } else {
+            removed += saved.len();
+        }
+    }
+    removed
+}
+
+/// The tracks [`remove_loops`] would remove from `net`.
+fn net_loops(board: &Board, net: NetId) -> Vec<TrackId> {
+    let tracks: Vec<(TrackId, router_core::board::Track)> =
+        board.tracks().filter(|(_, t)| t.net == net).map(|(id, t)| (id, t.clone())).collect();
+    if !tracks.iter().any(|(_, t)| t.fixed == FixedState::Unfixed) {
+        return Vec::new();
+    }
+    // Nodes: (layer, point) ends; pads and vias are nodes of their own.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    enum Node {
+        End(LayerId, Point),
+        Pad(router_core::ids::PadId),
+        Via(ViaId),
+    }
+    let mut ids: HashMap<Node, usize> = HashMap::new();
+    let mut parent: Vec<usize> = Vec::new();
+    let mut id = |n: Node, parent: &mut Vec<usize>| {
+        *ids.entry(n).or_insert_with(|| {
+            parent.push(parent.len());
+            parent.len() - 1
+        })
+    };
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    let pads: Vec<router_core::ids::PadId> = board.net(net).pads.clone();
+    let vias: Vec<(ViaId, Point, router_core::LayerSet)> =
+        board.vias().filter(|(_, v)| v.net == net).map(|(id, v)| (id, v.position, v.layers)).collect();
+    // What an end point touches besides tracks.
+    let anchors = |l: LayerId, p: Point| -> Vec<Node> {
+        let mut out = Vec::new();
+        for &pd in &pads {
+            let pad = board.pad(pd);
+            if pad.layers.contains(l) && pad.shape_on(l).is_some_and(|s| s.contains_point(p)) {
+                out.push(Node::Pad(pd));
+            }
+        }
+        for &(v, at, layers) in &vias {
+            if at == p && layers.contains(l) {
+                out.push(Node::Via(v));
+            }
+        }
+        out
+    };
+    let mut ends: Vec<[usize; 2]> = Vec::new();
+    let mut anchored: HashMap<(LayerId, Point), bool> = HashMap::new();
+    for (_, t) in &tracks {
+        let mut e = [0; 2];
+        for (k, p) in [t.seg.a, t.seg.b].into_iter().enumerate() {
+            e[k] = id(Node::End(t.layer, p), &mut parent);
+            let an = anchors(t.layer, p);
+            anchored.insert((t.layer, p), !an.is_empty());
+            for n in an {
+                let (x, y) = (find(&mut parent, e[k]), id(n, &mut parent));
+                let y = find(&mut parent, y);
+                parent[x] = y;
+            }
+        }
+        ends.push(e);
+    }
+    // Kept for certain: locked tracks, and tracks another track ends on (a T-join).
+    let mut keep: Vec<bool> = tracks.iter().map(|(_, t)| t.fixed != FixedState::Unfixed).collect();
+    for (i, (_, t)) in tracks.iter().enumerate() {
+        for (j, (_, o)) in tracks.iter().enumerate() {
+            if i != j && o.layer == t.layer {
+                for p in [o.seg.a, o.seg.b] {
+                    if p != t.seg.a && p != t.seg.b && t.seg.contains_point(p) {
+                        keep[i] = true;
+                        let (x, y) = (
+                            find(&mut parent, ends[j][if p == o.seg.a { 0 } else { 1 }]),
+                            find(&mut parent, ends[i][0]),
+                        );
+                        parent[x] = y;
+                    }
+                }
+            }
+        }
+    }
+    let union = |parent: &mut Vec<usize>, a: usize, b: usize| -> bool {
+        let (x, y) = (find(parent, a), find(parent, b));
+        if x == y {
+            return false;
+        }
+        parent[x] = y;
+        true
+    };
+    for (i, e) in ends.iter().enumerate() {
+        if keep[i] {
+            union(&mut parent, e[0], e[1]);
+        }
+    }
+    let mut order: Vec<usize> = (0..tracks.len()).filter(|&i| !keep[i]).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(tracks[i].1.seg.a.dist2(tracks[i].1.seg.b)));
+    let mut gone = vec![false; tracks.len()];
+    for i in order {
+        if !union(&mut parent, ends[i][0], ends[i][1]) {
+            gone[i] = true;
+        }
+    }
+    if !gone.iter().any(|&g| g) {
+        return Vec::new();
+    }
+    // Stubs left dangling: an unanchored end no other remaining track touches.
+    loop {
+        let mut degree: HashMap<(LayerId, Point), usize> = HashMap::new();
+        for (i, (_, t)) in tracks.iter().enumerate() {
+            if !gone[i] {
+                *degree.entry((t.layer, t.seg.a)).or_default() += 1;
+                *degree.entry((t.layer, t.seg.b)).or_default() += 1;
+            }
+        }
+        let tee = |l: LayerId, p: Point| {
+            tracks
+                .iter()
+                .enumerate()
+                .any(|(j, (_, o))| !gone[j] && o.layer == l && o.seg.contains_point(p) && o.seg.a != p && o.seg.b != p)
+        };
+        // Only ends a removed track left bare (a track ending in a pour is deliberate).
+        let bared: std::collections::HashSet<(LayerId, Point)> = tracks
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| gone[i])
+            .flat_map(|(_, (_, t))| [(t.layer, t.seg.a), (t.layer, t.seg.b)])
+            .collect();
+        let loose: Vec<usize> = tracks
+            .iter()
+            .enumerate()
+            .filter(|&(i, (_, t))| {
+                !gone[i]
+                    && !keep[i]
+                    && [t.seg.a, t.seg.b].into_iter().any(|p| {
+                        bared.contains(&(t.layer, p))
+                            && degree[&(t.layer, p)] == 1
+                            && !anchored[&(t.layer, p)]
+                            && !tee(t.layer, p)
+                    })
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let changed = !loose.is_empty();
+        for i in loose {
+            gone[i] = true;
+        }
+        if !changed {
+            break;
+        }
+    }
+    tracks.iter().enumerate().filter(|&(i, _)| gone[i]).map(|(_, (tid, _))| *tid).collect()
 }
 
 /// Removes vias of `nets` that connect copper on at most one layer (never ground or plane
@@ -227,7 +433,10 @@ pub fn optimize(board: &mut Board, nets: Option<&[NetId]>, snap: Coord) -> Optim
         None => board.nets().map(|(id, _)| id).collect(),
     };
     let vias_removed = remove_redundant_vias(board, &all);
+    // After the via pass: a loop's removal can leave a via with track ends on one layer
+    // that still joins copper by overlap, which that pass would take for redundant.
+    let loop_tracks_removed = remove_loops(board, &all);
     let (corners_mitred, corners_kept) = mitre(board, &all, snap.max(1));
     let acute_fixed = fix_acute(board, &all, snap.max(1));
-    OptimizeReport { corners_mitred, corners_kept, vias_removed, acute_fixed }
+    OptimizeReport { corners_mitred, corners_kept, vias_removed, acute_fixed, loop_tracks_removed }
 }

@@ -947,3 +947,24 @@ fn decoupling_drops_land_beside_the_pads() {
     let w = drc::decoupling_via_ends(&b);
     assert!(w.is_empty(), "{w:#?}");
 }
+
+#[test]
+fn the_optimiser_breaks_sliver_loops_in_a_net() {
+    let mut b = board(2, false);
+    let a = b.add_net("A", None).unwrap();
+    tp(&mut b, "T1", mm(2.0, 5.0), 300 * UM, a);
+    tp(&mut b, "T2", mm(8.0, 5.0), 300 * UM, a);
+    let w = 200 * UM;
+    // Two routes of one connection, 0.1 mm apart, rejoining at (6, 5): a sliver loop
+    // whose junction is an acid trap.
+    b.add_track(a, LayerId(0), mm(2.0, 5.0), mm(6.0, 5.0), w, FixedState::Unfixed).unwrap();
+    b.add_track(a, LayerId(0), mm(6.0, 5.0), mm(8.0, 5.0), w, FixedState::Unfixed).unwrap();
+    b.add_track(a, LayerId(0), mm(2.0, 5.1), mm(5.9, 5.1), w, FixedState::Unfixed).unwrap();
+    b.add_track(a, LayerId(0), mm(5.9, 5.1), mm(6.0, 5.0), w, FixedState::Unfixed).unwrap();
+    assert!(!drc::acute_angles(&b).is_empty());
+    let rep = router_engine::optimize(&mut b, None, 1000);
+    assert_eq!(rep.loop_tracks_removed, 2, "{rep:?}");
+    assert_eq!(b.tracks().count(), 2);
+    assert!(drc::acute_angles(&b).is_empty());
+    assert_eq!(ratsnest(&b).incomplete_nets, 0);
+}
