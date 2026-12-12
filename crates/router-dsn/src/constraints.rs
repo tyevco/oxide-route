@@ -174,6 +174,9 @@ pub struct StackupSection {
     /// Frequency the layers' `dielectric_er` are quoted at (GHz, default 1). Classes with
     /// a `rise_time_ps` are sized for impedance at their knee frequency (0.35 / t_r).
     pub dk_frequency_ghz: Option<f64>,
+    /// RMS roughness of the copper foil (µm) for conductor loss (about 2 for standard
+    /// foil, under 1 for very-low-profile); unset is smooth.
+    pub copper_roughness_um: Option<f64>,
     /// Solder-mask thickness over both outer layers (nm), for impedance.
     pub solder_mask_thickness_nm: Option<Coord>,
     /// Solder-mask εr (default 3.5 when only the thickness is given).
@@ -286,6 +289,10 @@ pub struct NetClassSection {
     pub loss_budget_db: Option<f64>,
     /// Frequency (GHz, usually the Nyquist frequency) the loss budget is measured at.
     pub loss_frequency_ghz: Option<f64>,
+    /// Loss (dB) of the channel besides board copper (connectors, packages), counted in.
+    pub loss_fixed_db: Option<f64>,
+    /// Loss (dB) per via, counted in.
+    pub loss_per_via_db: Option<f64>,
     /// Driver rise time (ps): stubs off a net's path over 20 % of it are DRC warnings.
     pub rise_time_ps: Option<f64>,
     /// Edge-to-edge gap under which runs count for `max_parallel_length_nm` (nm; default:
@@ -516,6 +523,9 @@ impl Constraints {
             return bad("board.edge_clearance_nm must not be negative".into());
         }
         positive("stackup.board_thickness_nm", self.stackup.board_thickness_nm)?;
+        if self.stackup.copper_roughness_um.is_some_and(|r| !(0.0..=20.0).contains(&r)) {
+            return bad("stackup.copper_roughness_um must be 0 to 20".into());
+        }
         if self.stackup.dk_frequency_ghz.is_some_and(|f| !(f > 0.0 && f <= 1000.0)) {
             return bad("stackup.dk_frequency_ghz must be above 0 and at most 1000".into());
         }
@@ -578,6 +588,9 @@ impl Constraints {
             positive(&format!("net_classes.{name}.parallel_gap_nm"), c.parallel_gap_nm)?;
             positive(&format!("net_classes.{name}.edge_margin_nm"), c.edge_margin_nm)?;
             positive(&format!("net_classes.{name}.reference_margin_nm"), c.reference_margin_nm)?;
+            if [c.loss_fixed_db, c.loss_per_via_db].iter().flatten().any(|d| !(d.is_finite() && *d >= 0.0)) {
+                return bad(format!("net_classes.{name}: loss_fixed_db and loss_per_via_db must be at least 0"));
+            }
             if c.loss_budget_db.is_some_and(|d| d.is_nan() || d <= 0.0) {
                 return bad(format!("net_classes.{name}.loss_budget_db must be positive"));
             }
@@ -745,6 +758,9 @@ impl Constraints {
         if self.stackup.via_dk.is_some() {
             board.stackup_mut().set_via_dk(self.stackup.via_dk);
         }
+        if self.stackup.copper_roughness_um.is_some() {
+            board.stackup_mut().set_copper_roughness_um(self.stackup.copper_roughness_um);
+        }
         if self.stackup.dk_frequency_ghz.is_some() {
             board.stackup_mut().set_dk_frequency_ghz(self.stackup.dk_frequency_ghz);
         }
@@ -869,6 +885,8 @@ impl Constraints {
                 class.reference_margin = spec.reference_margin_nm.or(class.reference_margin);
                 class.loss_budget_db = spec.loss_budget_db.or(class.loss_budget_db);
                 class.loss_frequency_ghz = spec.loss_frequency_ghz.or(class.loss_frequency_ghz);
+                class.loss_fixed_db = spec.loss_fixed_db.or(class.loss_fixed_db);
+                class.loss_per_via_db = spec.loss_per_via_db.or(class.loss_per_via_db);
                 class.rise_time_ps = spec.rise_time_ps.or(class.rise_time_ps);
                 if class.max_parallel_length.is_some() && class.parallel_gap.is_none() {
                     class.parallel_gap = Some(2 * class.max_clearance());

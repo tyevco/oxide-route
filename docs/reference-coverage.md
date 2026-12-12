@@ -195,8 +195,13 @@ centre-to-centre).** — **Done.**
   thickness-weighted over plies) or the sidecar (`dielectric_df`), default 0.02. A class's
   `loss_budget_db` at `loss_frequency_ghz` is checked by DRC (`drc::loss_budgets`, a warning
   with the length that would fit).
-- Missing: the router does not use the budget as a length ceiling; vias, connectors and
-  surface roughness are not counted.
+- Copper roughness (sidecar `[stackup] copper_roughness_um`, RMS) scales the conductor
+  loss (`loss::roughness_factor`). Foil is rough on one side, and that side's resistance
+  rises to double once the roughness passes the skin depth (66 µm / √f in MHz). The rise
+  follows the Hammerstad curve and adds up to about 35 % to the whole (Bogatin pp 220,
+  428). A class's `loss_fixed_db` (connectors, packages) and `loss_per_via_db` are
+  counted into the budget, and the warning's length that fits is what they leave.
+- Missing: the router does not use the budget as a length ceiling.
 
 **Stubs (topology) shorter than about t_r in ns × 1 inch; prefer daisy chains.** — **Partial.**
 - Sources: Bogatin SI/PI pp 384–386; Montrose pp 138–139.
