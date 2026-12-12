@@ -430,7 +430,7 @@ capacitors.** — **Partial.**
   pairs, hence advice. The KVM boards' own edge GND vias (0.325 mm on In1) warn.
 - V-scores are a panel feature: board files carry only routed edges.
 
-**Solder-mask web ≥ 2–4 mil; no exposed foreign copper; via-in-pad filled and capped.** — **Partial.**
+**Solder-mask web ≥ 2–4 mil; no exposed foreign copper; via-in-pad filled and capped.** — **Done.**
 - Sources: SC 04 pp 61–68; SC 20 pp 15–18.
 - Have: pads keep their mask openings and margins (`Pad::mask`, KiCad pad layers and
   `solder_mask_margin`); `limits.mask_expansion` (KiCad `pad_to_mask_clearance`, sidecar
@@ -446,7 +446,14 @@ capacitors.** — **Partial.**
   that is neither. A pad counts as soldered when it has paste on that side, its own or a
   same-numbered paste-only pad's (`PadMask::paste_top` / `paste_bottom`). The real boards
   are clean: their vias in copper sit in unpasted rings and sensing electrodes.
-- Missing: via tenting.
+- Via tenting: vias carry their tenting per side (`ViaFinish::tented_top` /
+  `tented_bottom`, KiCad 9 per-via `tenting`, board defaults from `setup` in KiCad 8 or 9
+  syntax, sidecar `[board] vias_tented`). Vias are tented unless the design says
+  otherwise (`Board::via_mask_open`). A bare via opens like a pad at the board's
+  expansion. `drc::solder_mask` then wants the web from it to every other net's opening,
+  and to soldered pads of its own net, since solder runs into an open hole and a
+  dog-bone needs a mask dam. The real boards tent their vias. Untented through the
+  sidecar, the dial-me-spinner main board shows 64 thin dams at GND vias.
 
 **Flex bend areas: no vias, traces perpendicular and staggered, hatched planes.** — **Open.**
 - Sources: SC 07 pp 11–20; Würth pp 15–18.

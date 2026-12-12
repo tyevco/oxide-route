@@ -377,7 +377,11 @@ pub fn thermal_reliefs(board: &Board) -> Vec<Violation> {
 /// open wherever they have outer copper. Two openings of pads of different nets must leave
 /// `limits.min_mask_web` of mask between them (Sierra Circuits, *DFM Handbook* pp 61–68:
 /// about 4 mil for green, 5 mil for other colours), else solder can bridge them; and no
-/// other net's track may lie bare inside an opening. One warning per pair.
+/// other net's track may lie bare inside an opening. Vias left bare through the mask
+/// (`Board::via_mask_open`; tented by default, as tenting keeps solder off them, Sierra
+/// Circuits, *PCB Via Design Guide* p 56) open like pads at the board's expansion and need
+/// the same web to other nets' openings and to soldered pads of their own net. One warning
+/// per pair.
 pub fn solder_mask(board: &Board) -> Vec<Violation> {
     let st = board.stackup();
     let lim = &board.rules.limits;
@@ -459,6 +463,59 @@ pub fn solder_mask(board: &Board) -> Vec<Violation> {
                     }
                     _ => {}
                 }
+            }
+        }
+        // Bare (untented) vias: their opening needs the web to every pad opening of
+        // another net (bridging) and to soldered pads of their own net (solder runs down
+        // the hole: a dog-bone needs a mask dam).
+        for (vid, v) in board.vias() {
+            if !board.via_mask_open(v, top) {
+                continue;
+            }
+            let Some(sv) = v.shape_on(layer) else { continue };
+            let mv = lim.mask_expansion;
+            let sealed = board.via_filled_and_capped(v);
+            let reach = sv.bbox().inflate(mv.max(0) + web + lim.mask_expansion.max(0) + 500_000);
+            for item in board.query_rect(layer, reach) {
+                let ItemRef::Pad(b) = item else { continue };
+                let pb = board.pad(b);
+                let Some((sb, mb)) = opening(b) else { continue };
+                if pb.net == Some(v.net) {
+                    let soldered = pb.mask.is_none_or(|m| if top { m.paste_top } else { m.paste_bottom });
+                    // A via drilled into the pad is `OpenViaInPad`'s.
+                    let inside =
+                        v.drill.is_some_and(|d| sb.dist_cmp(&Shape::circle(v.position, d / 2), 0) == Ordering::Less);
+                    if sealed || !soldered || inside || pb.drill.is_some() {
+                        continue;
+                    }
+                }
+                let left = sv.gap(sb) - (mv + mb) as f64;
+                if left >= web as f64 {
+                    continue;
+                }
+                let cb = board.component(pb.component);
+                let what = if left <= 0.0 {
+                    "merges with".to_string()
+                } else {
+                    format!("leaves a {:.3} mm web (minimum {:.3} mm) to", left / 1e6, to_mm(web))
+                };
+                out.push(Violation {
+                    kind: ViolationKind::SolderMask,
+                    layer: Some(layer),
+                    a: ItemRef::Via(vid),
+                    b: Some(item),
+                    location: v.position,
+                    required: web,
+                    actual: left,
+                    message: format!(
+                        "solder mask: the bare {} via at ({:.3}, {:.3}) mm {what} the opening of {}-{} on {side}",
+                        board.net(v.net).name,
+                        to_mm(v.position.x),
+                        to_mm(v.position.y),
+                        cb.refdes,
+                        pb.pin
+                    ),
+                });
             }
         }
     }
@@ -2591,7 +2648,7 @@ mod tests {
         let v = b.add_via(gnd, at + Point::new(300 * UM, 0), ps, None, FixedState::Unfixed).unwrap();
         assert_eq!(open_vias_in_pads(&b).len(), 1);
         // Filled and capped (the via's own finish, or the board's): fine.
-        b.set_via_finish(v, ViaFinish { filled: Some(true), capped: Some(true) });
+        b.set_via_finish(v, ViaFinish { filled: Some(true), capped: Some(true), ..ViaFinish::default() });
         assert!(open_vias_in_pads(&b).is_empty());
         b.set_via_finish(v, ViaFinish::default());
         b.rules.limits.vias_filled = true;
@@ -2602,6 +2659,45 @@ mod tests {
         // A pad with no paste (a sensing electrode, a covered ring) loses no solder.
         b.set_pad_mask(pad, Some(PadMask { paste_top: false, ..pasted }));
         assert!(open_vias_in_pads(&b).is_empty());
+    }
+
+    #[test]
+    fn bare_vias_need_a_mask_web_to_soldered_pads() {
+        use crate::board::{PadMask, ViaFinish};
+        let mut b = board();
+        let gnd = b.add_net("GND", None).unwrap();
+        let smd = b.add_padstack(Padstack::smd("P", LayerId(0), Shape::rect(Rect::from_center(Point::ORIGIN, MM, MM))));
+        let fp = b.add_footprint(Footprint {
+            name: "P".into(),
+            pins: vec![FootprintPin { name: "1".into(), padstack: smd, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+            courtyard: None,
+        });
+        let at = Point::new(10 * MM, 10 * MM);
+        b.place_component("U1", fp, Placement::front(at, 0)).unwrap();
+        let pad = b.pad_by_pin("U1", "1").unwrap();
+        b.connect_pad(pad, gnd).unwrap();
+        let pasted = PadMask { top: true, bottom: false, margin: None, paste_top: true, paste_bottom: false };
+        b.set_pad_mask(pad, Some(pasted));
+        let all = b.stackup().all();
+        let ps = b.add_padstack(Padstack::through("V", all, Shape::circle(Point::ORIGIN, 200 * UM), 200 * UM));
+        // A dog-bone via 50 µm from its own pad's edge.
+        let v = b.add_via(gnd, at + Point::new(1250 * UM, 0), ps, None, FixedState::Unfixed).unwrap();
+        let mask = |b: &Board| solder_mask(b).iter().filter(|w| matches!(w.a, ItemRef::Via(_))).count();
+        assert_eq!(mask(&b), 0, "tented by default");
+        b.rules.limits.vias_open_top = true;
+        assert_eq!(mask(&b), 1);
+        // Tented on its own, or sealed (filled and capped), or the pad not soldered: fine.
+        b.set_via_finish(v, ViaFinish { tented_top: Some(true), ..ViaFinish::default() });
+        assert_eq!(mask(&b), 0);
+        b.set_via_finish(v, ViaFinish { filled: Some(true), capped: Some(true), ..ViaFinish::default() });
+        assert_eq!(mask(&b), 0);
+        b.set_via_finish(v, ViaFinish::default());
+        b.set_pad_mask(pad, Some(PadMask { paste_top: false, ..pasted }));
+        assert_eq!(mask(&b), 0);
+        // Another net's via always needs the web.
+        let sig = b.add_net("SIG", None).unwrap();
+        b.add_via(sig, at - Point::new(1250 * UM, 0), ps, None, FixedState::Unfixed).unwrap();
+        assert_eq!(mask(&b), 1);
     }
 
     #[test]

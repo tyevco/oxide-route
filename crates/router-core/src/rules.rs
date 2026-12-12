@@ -326,6 +326,13 @@ pub struct ManufacturingLimits {
     /// Vias are plated over (capped) by default (KiCad `setup` `capping`).
     #[serde(default)]
     pub vias_capped: bool,
+    /// Vias are left bare through the top solder mask (not tented) by default (KiCad
+    /// `setup` `tenting`, sidecar `[board] vias_tented`).
+    #[serde(default)]
+    pub vias_open_top: bool,
+    /// Vias are left bare through the bottom solder mask by default.
+    #[serde(default)]
+    pub vias_open_bottom: bool,
 }
 
 /// Copper to board edge fabs recommend on inner layers, where delamination starts: 15 mil
@@ -378,6 +385,8 @@ impl Default for ManufacturingLimits {
             min_outer_edge_clearance: 0,
             vias_filled: false,
             vias_capped: false,
+            vias_open_top: false,
+            vias_open_bottom: false,
         }
     }
 }
