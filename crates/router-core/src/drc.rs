@@ -1089,11 +1089,19 @@ pub fn sequential_laminations(board: &Board) -> Vec<Violation> {
     }]
 }
 
+/// How near a reference change a capacitor between the two plane nets must sit to carry
+/// the return: half an inch. Return currents of vias within about 0.6 inch of each other
+/// share one return impedance between the planes (Bogatin, *SI/PI Simplified* p 287);
+/// Ott asks for the capacitor adjacent to the via (*EMC Engineering* pp 654–655).
+pub const STITCH_CAP_REACH: Coord = 12_700_000;
+
 /// Vias of return-sensitive nets (`Board::return_sensitive`) whose layers' nearest return
 /// planes carry no common net at the via: the return current has to cross from one plane
 /// net to another, which only a capacitor between them can carry at speed (Ott, *EMC
 /// Engineering* pp 654–655; Bogatin, *SI/PI Simplified* p 321). Plane nets are read where
-/// the via is: a plane layer's net, or the nets of the copper areas covering the point.
+/// the via is: a plane layer's net, or the nets of the copper areas covering the point. A
+/// two-terminal part across two of those nets within [`STITCH_CAP_REACH`] is that
+/// capacitor, and the via is fine.
 pub fn stitching_capacitors(board: &Board) -> Vec<Violation> {
     let st = board.stackup();
     let areas = board.copper_areas();
@@ -1103,6 +1111,22 @@ pub fn stitching_capacitors(board: &Board) -> Vec<Violation> {
         v.dedup();
         v
     };
+    // Two-terminal parts across two different nets (capacitors, in practice): their
+    // centre and nets.
+    let mut parts: std::collections::BTreeMap<crate::ids::ComponentId, Vec<(Point, Option<crate::ids::NetId>)>> =
+        Default::default();
+    for (_, p) in board.pads() {
+        parts.entry(p.component).or_default().push((p.position, p.net));
+    }
+    let caps: Vec<(Point, crate::ids::NetId, crate::ids::NetId)> = parts
+        .values()
+        .filter_map(|pads| match pads.as_slice() {
+            [(pa, Some(a)), (pb, Some(b))] if a != b => {
+                Some((Point::new((pa.x + pb.x) / 2, (pa.y + pb.y) / 2), *a, *b))
+            }
+            _ => None,
+        })
+        .collect();
     let mut out = Vec::new();
     for (id, v) in board.vias() {
         if !board.return_sensitive(v.net) {
@@ -1134,6 +1158,18 @@ pub fn stitching_capacitors(board: &Board) -> Vec<Violation> {
         if common {
             continue;
         }
+        // A capacitor across two of the reference nets, close enough to share the via's
+        // return impedance, carries the return.
+        let reach = STITCH_CAP_REACH as i128;
+        let bridged = caps.iter().any(|&(c, a, b)| {
+            (c - v.position).norm2() <= reach * reach
+                && refs.iter().any(|(_, x)| x.contains(&a))
+                && refs.iter().any(|(_, y)| y.contains(&b))
+                && !refs.iter().any(|(_, ns)| ns.contains(&a) && ns.contains(&b))
+        });
+        if bridged {
+            continue;
+        }
         let mut names: Vec<&str> =
             refs.iter().flat_map(|(_, ns)| ns.iter().map(|&n| board.net(n).name.as_str())).collect();
         names.sort();
@@ -1147,12 +1183,13 @@ pub fn stitching_capacitors(board: &Board) -> Vec<Violation> {
             required: 0,
             actual: 0.0,
             message: format!(
-                "stitching capacitor: {} changes reference at ({:.3}, {:.3}) mm between {}; place a capacitor \
-                 between them nearby",
+                "stitching capacitor: {} changes reference at ({:.3}, {:.3}) mm between {} with no capacitor \
+                 between them within {:.1} mm",
                 board.net(v.net).name,
                 to_mm(v.position.x),
                 to_mm(v.position.y),
-                names.join(" and ")
+                names.join(" and "),
+                to_mm(STITCH_CAP_REACH)
             ),
         });
     }
@@ -2977,6 +3014,36 @@ mod tests {
         assert_eq!(w.len(), 1, "{w:#?}");
         assert_eq!(w[0].location, Point::new(5 * MM, 12 * MM));
         assert!(w[0].message.contains("GND and VCC"), "{}", w[0].message);
+        // A capacitor from GND to VCC: too far (16 mm) does nothing, 3 mm away carries it.
+        let smd = b.add_padstack(Padstack::smd(
+            "C",
+            LayerId(0),
+            Shape::rect(Rect::from_center(Point::ORIGIN, 300 * UM, 300 * UM)),
+        ));
+        let fp = b.add_footprint(Footprint {
+            name: "C0402".into(),
+            pins: ["1", "2"]
+                .iter()
+                .enumerate()
+                .map(|(i, n)| FootprintPin {
+                    name: (*n).into(),
+                    padstack: smd,
+                    offset: Point::new((i as i64 * 2 - 1) * 500 * UM, 0),
+                    rotation_mdeg: 0,
+                })
+                .collect(),
+            courtyard: None,
+        });
+        let (gnd, vcc) = (b.net_by_name("GND").unwrap(), b.net_by_name("VCC").unwrap());
+        let cap = |b: &mut Board, refdes: &str, at: Point| {
+            b.place_component(refdes, fp, Placement::front(at, 0)).unwrap();
+            b.connect_pad(b.pad_by_pin(refdes, "1").unwrap(), gnd).unwrap();
+            b.connect_pad(b.pad_by_pin(refdes, "2").unwrap(), vcc).unwrap();
+        };
+        cap(&mut b, "C1", Point::new(17 * MM, MM));
+        assert_eq!(caps(&b).len(), 1);
+        cap(&mut b, "C2", Point::new(5 * MM, 15 * MM));
+        assert!(caps(&b).is_empty());
     }
 
     #[test]
