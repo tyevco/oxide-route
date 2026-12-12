@@ -201,8 +201,10 @@ clearance_nm = 1
 #[test]
 fn clearance_widths_sets_spacing_from_each_layers_width() {
     let mut lb = read_dsn_file(fixture("bga_ddr_fixture.dsn"), &LoadOptions::default()).unwrap();
+    // Line endings normalised: a Windows checkout may have CRLF.
     let text = std::fs::read_to_string(fixture("constraints.toml"))
         .unwrap()
+        .replace("\r\n", "\n")
         .replace("[net_classes.DDR_SE_50OHM]\n", "[net_classes.DDR_SE_50OHM]\nclearance_widths = 3.0\n");
     let c = Constraints::from_toml(&text).unwrap();
     c.apply(&mut lb.board);
