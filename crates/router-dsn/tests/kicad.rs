@@ -453,6 +453,22 @@ fn sidecar_loss_budgets_and_loss_tangents() {
     assert!(router_dsn::Constraints::from_toml("[[stackup.layers]]\nname = \"F.Cu\"\ndielectric_df = 1.5\n").is_err());
 }
 
+#[test]
+fn sidecar_component_power() {
+    let mut kb = read_kicad_file(fixture("mini.kicad_pcb"), &KicadOptions::default()).unwrap();
+    let refs: Vec<String> = kb.board.components().map(|(_, c)| c.refdes.clone()).collect();
+    let first = refs[0].clone();
+    let toml = format!("[components.{first}]\npower_w = 1.5\n[components.NOPE9]\npower_w = 2\n");
+    let applied = router_dsn::Constraints::from_toml(&toml).unwrap().apply(&mut kb.board);
+    let b = &kb.board;
+    let power = |r: &str| b.components().find(|(_, c)| c.refdes == r).unwrap().1.power_w;
+    assert_eq!(power(&first), Some(1.5));
+    assert!(refs[1..].iter().all(|r| power(r).is_none()));
+    assert!(applied.warnings.iter().any(|w| w.to_string().contains("NOPE9")), "{:?}", applied.warnings);
+    assert!(router_dsn::Constraints::from_toml("[components.U1]\npower_w = -1\n").is_err());
+    assert!(router_dsn::Constraints::from_toml("[components.U1]\nwatts = 1\n").is_err());
+}
+
 /// Text on a copper layer is copper: its box becomes an obstacle, placed by the text's
 /// justification and rotation, so nothing is routed through it.
 #[test]

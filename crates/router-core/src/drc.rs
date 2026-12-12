@@ -74,6 +74,9 @@ pub enum ViolationKind {
     /// A guard trace (return-net copper alongside a net whose class gives a rise time) runs
     /// too far from a short to its plane, or has none (floating). A warning.
     GuardTrace,
+    /// A component's exposed (thermal) pad has no vias under it, or too few for the power
+    /// the part dissipates (`Component::power_w`). A warning.
+    ThermalVias,
     /// Another net's copper between the coupled legs of a differential pair. A warning.
     BetweenPairLegs,
 }
@@ -162,7 +165,117 @@ pub fn check(board: &Board) -> DrcReport {
     warnings.extend(between_pair_legs(board));
     warnings.extend(antipad_webs(board));
     warnings.extend(guard_traces(board));
+    warnings.extend(thermal_vias(board));
     DrcReport { violations, items_checked: occurrences.len(), pairs_checked, warnings }
+}
+
+/// Heat one thermal via carries at a 10–20 °C rise: 150 mW for a 10 mil drill plated with
+/// 1 oz copper (Sierra Circuits, *PCB Via Design Guide* p 25: 100–200 mW), scaled by the
+/// barrel's copper cross-section for other drills and platings.
+const THERMAL_VIA_W: f64 = 0.15;
+const THERMAL_REF_DRILL: f64 = 254_000.0;
+const THERMAL_REF_PLATING: f64 = 35_000.0;
+/// Smallest pad taken for an exposed thermal pad (1 mm²).
+const EXPOSED_PAD_MIN_AREA: f64 = 1e12;
+
+/// Heat (W) a plated via of drill `drill` carries (see [`THERMAL_VIA_W`]).
+pub fn thermal_via_watts(drill: Coord, plating: Coord) -> f64 {
+    let ring = |d: f64, t: f64| (d / 2.0 + t).powi(2) - (d / 2.0).powi(2);
+    THERMAL_VIA_W * ring(drill as f64, plating as f64) / ring(THERMAL_REF_DRILL, THERMAL_REF_PLATING)
+}
+
+/// Exposed pads without enough thermal vias. A component's exposed pad is its largest
+/// surface pad (at least 1 mm² and twice any other pad of the part) covering the centre
+/// of its other pads (a QFN or power package's slug; the part needs four other pads).
+/// Its thermal vias are the vias of its net inside it and drilled pads of the same part
+/// and net inside it (footprints that carry their own). A part with a `power_w` needs
+/// their capacity to reach it (per via [`thermal_via_watts`]; Sierra Circuits, *PCB Via
+/// Design Guide* pp 24–26, with 3×3 to 4×4 arrays at 1–2 W); without one, an exposed pad
+/// with no via at all is reported (Bogatin, *PCB Design Guide* p 48).
+pub fn thermal_vias(board: &Board) -> Vec<Violation> {
+    let area = |s: &Shape| {
+        let b = s.bbox();
+        b.width() as f64 * b.height() as f64
+    };
+    let plating = board.rules.limits.via_plating;
+    let mut out = Vec::new();
+    for (_, comp) in board.components() {
+        if comp.pads.len() < 5 {
+            continue;
+        }
+        let smd: Vec<(crate::ids::PadId, &Shape, f64)> = comp
+            .pads
+            .iter()
+            .filter_map(|&id| {
+                let p = board.pad(id);
+                if p.drill.is_some() {
+                    return None;
+                }
+                let s = p.shape_on(p.layers.first()?)?;
+                Some((id, s, area(s)))
+            })
+            .collect();
+        let Some(&(eid, eshape, earea)) = smd.iter().max_by(|a, b| a.2.total_cmp(&b.2)) else { continue };
+        let e = board.pad(eid);
+        let Some(net) = e.net else { continue };
+        if earea < EXPOSED_PAD_MIN_AREA || smd.iter().any(|&(id, _, a)| id != eid && 2.0 * a > earea) {
+            continue;
+        }
+        let others: Vec<Point> = comp.pads.iter().filter(|&&id| id != eid).map(|&id| board.pad(id).position).collect();
+        let n = others.len() as i64;
+        let centre =
+            Point::new(others.iter().map(|p| p.x).sum::<i64>() / n, others.iter().map(|p| p.y).sum::<i64>() / n);
+        if !eshape.contains_point(centre) {
+            continue;
+        }
+        let drills: Vec<Coord> = board
+            .vias()
+            .filter(|(_, v)| v.net == net && eshape.contains_point(v.position))
+            .map(|(_, v)| v.drill.unwrap_or(0))
+            .chain(comp.pads.iter().filter_map(|&id| {
+                let p = board.pad(id);
+                (p.net == Some(net) && eshape.contains_point(p.position)).then_some(p.drill).flatten()
+            }))
+            .filter(|&d| d > 0)
+            .collect();
+        let watts: f64 = drills.iter().map(|&d| thermal_via_watts(d, plating)).sum();
+        let message = match comp.power_w {
+            Some(power) if watts < power => {
+                let per = drills.iter().map(|&d| thermal_via_watts(d, plating)).fold(0.0, f64::max);
+                let per = if per > 0.0 {
+                    per
+                } else {
+                    thermal_via_watts(board.rules.limits.min_via_drill.max(200_000), plating)
+                };
+                format!(
+                    "thermal vias: {} ({:.1} W) has {} via(s) under its exposed pad {} carrying {:.2} W; about {} \
+                     needed",
+                    comp.refdes,
+                    power,
+                    drills.len(),
+                    e.pin,
+                    watts,
+                    ((power - watts) / per).ceil() as usize + drills.len()
+                )
+            }
+            None if drills.is_empty() => format!(
+                "thermal vias: {} has no via under its exposed pad {}; heat leaves only through the surface",
+                comp.refdes, e.pin
+            ),
+            _ => continue,
+        };
+        out.push(Violation {
+            kind: ViolationKind::ThermalVias,
+            layer: e.layers.first(),
+            a: ItemRef::Pad(eid),
+            b: None,
+            location: e.position,
+            required: 0,
+            actual: watts,
+            message,
+        });
+    }
+    out
 }
 
 /// Step along guard copper at which it is checked.
@@ -1724,6 +1837,58 @@ mod tests {
         assert_eq!(r.count(ViolationKind::Keepout), 1);
         assert_eq!(r.count(ViolationKind::ViaSize), 1);
         assert!(r.violations.iter().any(|v| v.message.contains("outside the board")));
+    }
+
+    #[test]
+    fn exposed_pads_need_thermal_vias_for_their_power() {
+        let mut b = board();
+        let slug = b.add_padstack(Padstack::smd(
+            "slug",
+            LayerId(0),
+            Shape::rect(Rect::from_center(Point::ORIGIN, 2 * MM, 2 * MM)),
+        ));
+        let lead = b.add_padstack(Padstack::smd(
+            "lead",
+            LayerId(0),
+            Shape::rect(Rect::from_center(Point::ORIGIN, 250 * UM, 600 * UM)),
+        ));
+        let mut pins =
+            vec![FootprintPin { name: "EP".into(), padstack: slug, offset: Point::ORIGIN, rotation_mdeg: 0 }];
+        for (k, x) in [-1, 0, 1].into_iter().enumerate() {
+            for (side, y) in [("N", 1_700 * UM), ("S", -1_700 * UM)] {
+                pins.push(FootprintPin {
+                    name: format!("{side}{k}"),
+                    padstack: lead,
+                    offset: Point::new(x * 650 * UM, y),
+                    rotation_mdeg: 0,
+                });
+            }
+        }
+        let fp = b.add_footprint(Footprint { name: "QFN".into(), pins, courtyard: None });
+        let at = Point::new(10 * MM, 10 * MM);
+        let u = b.place_component("U1", fp, Placement::front(at, 0)).unwrap();
+        let gnd = b.add_net("GND", None).unwrap();
+        b.connect_pad(b.pad_by_pin("U1", "EP").unwrap(), gnd).unwrap();
+        let thermal = |b: &Board| thermal_vias(b);
+        let w = thermal(&b);
+        assert_eq!(w.len(), 1, "{w:#?}");
+        assert!(w[0].message.contains("no via under its exposed pad EP"), "{}", w[0].message);
+        // One 0.3 mm via (0.12 W with 25 µm plating) is enough when no power is given, not
+        // for 1 W: that takes a 3×3 array.
+        let all = b.stackup().all();
+        let ps = b.add_padstack(Padstack::through("V", all, Shape::circle(Point::ORIGIN, 250 * UM), 300 * UM));
+        b.add_via(gnd, at, ps, None, FixedState::Unfixed).unwrap();
+        assert!(thermal(&b).is_empty());
+        b.set_component_power(u, Some(1.0));
+        let w = thermal(&b);
+        assert_eq!(w.len(), 1, "{w:#?}");
+        assert!(w[0].message.contains("about 9 needed"), "{}", w[0].message);
+        for (x, y) in [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)] {
+            b.add_via(gnd, Point::new(at.x + x * 600 * UM, at.y + y * 600 * UM), ps, None, FixedState::Unfixed)
+                .unwrap();
+        }
+        assert!(thermal(&b).is_empty(), "{:#?}", thermal(&b));
+        assert!((thermal_via_watts(254_000, 35_000) - 0.15).abs() < 1e-9);
     }
 
     #[test]

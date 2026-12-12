@@ -250,6 +250,10 @@ pub struct Component {
     pub courtyard: Option<Polygon>,
     /// Neck-down rules apply inside this component's courtyard.
     pub neckdown: bool,
+    /// Power the part dissipates (W), when given (sidecar `[components.<REFDES>]`):
+    /// sizes the thermal via array under its exposed pad (`drc::thermal_vias`).
+    #[serde(default)]
+    pub power_w: Option<f64>,
     /// Optional part number.
     pub part_number: Option<String>,
 }
@@ -923,6 +927,7 @@ impl Board {
             pads: Vec::new(),
             courtyard,
             neckdown: false,
+            power_w: None,
             part_number: None,
         });
         let mut ids = Vec::with_capacity(new_pads.len());
@@ -958,6 +963,11 @@ impl Board {
     /// Enables / disables neck-down rules inside a component's courtyard.
     pub fn set_component_neckdown(&mut self, id: ComponentId, enabled: bool) {
         self.components[id].neckdown = enabled;
+    }
+
+    /// Sets the power a component dissipates (W).
+    pub fn set_component_power(&mut self, id: ComponentId, watts: Option<f64>) {
+        self.components[id].power_w = watts;
     }
 
     /// Sets a component's part number.
