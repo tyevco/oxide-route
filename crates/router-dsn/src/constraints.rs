@@ -134,6 +134,10 @@ pub struct BoardSection {
     pub min_inner_edge_clearance_nm: Option<Coord>,
     /// The same on outer layers (nm).
     pub min_outer_edge_clearance_nm: Option<Coord>,
+    /// Vias are filled (IPC-4761); KiCad 9 boards say so per via.
+    pub vias_filled: Option<bool>,
+    /// Vias are plated over (capped).
+    pub vias_capped: Option<bool>,
     /// Copper plated on via barrels (nm, default 25 µm), for via current capacity.
     pub via_plating_nm: Option<Coord>,
     /// How much narrower than drawn a trace may etch (fraction, e.g. 0.2): current widths
@@ -639,6 +643,8 @@ impl Constraints {
         lim.max_sequential_laminations = b.max_sequential_laminations.unwrap_or(lim.max_sequential_laminations);
         lim.min_inner_edge_clearance = b.min_inner_edge_clearance_nm.unwrap_or(lim.min_inner_edge_clearance);
         lim.min_outer_edge_clearance = b.min_outer_edge_clearance_nm.unwrap_or(lim.min_outer_edge_clearance);
+        lim.vias_filled = b.vias_filled.unwrap_or(lim.vias_filled);
+        lim.vias_capped = b.vias_capped.unwrap_or(lim.vias_capped);
         lim.via_plating = b.via_plating_nm.unwrap_or(lim.via_plating);
         lim.mask_expansion = b.mask_expansion_nm.unwrap_or(lim.mask_expansion);
         lim.min_mask_web = b.min_mask_web_nm.unwrap_or(lim.min_mask_web);

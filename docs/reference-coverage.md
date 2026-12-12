@@ -439,7 +439,14 @@ capacitors.** — **Partial.**
   (`drc::solder_mask`): openings of different nets closer than the web (or merged), and
   other nets' tracks bare inside an opening. The real boards are clean at their own
   settings; a 2 mil expansion gives 52 thin webs on the dial-me-spinner main board.
-- Missing: via-in-pad fill and capping (no padstack fill data), via tenting.
+- Via-in-pad: vias carry their IPC-4761 fill and capping (`Via::finish`, KiCad 9 per-via
+  `filling` / `capping`, board defaults from `setup` or sidecar `[board] vias_filled` /
+  `vias_capped`). A via-in-pad padstack counts as filled and capped. DRC warns
+  (`drc::open_vias_in_pads`, `OpenViaInPad`) at a via drilled into a soldered SMD pad
+  that is neither. A pad counts as soldered when it has paste on that side, its own or a
+  same-numbered paste-only pad's (`PadMask::paste_top` / `paste_bottom`). The real boards
+  are clean: their vias in copper sit in unpasted rings and sensing electrodes.
+- Missing: via tenting.
 
 **Flex bend areas: no vias, traces perpendicular and staggered, hatched planes.** — **Open.**
 - Sources: SC 07 pp 11–20; Würth pp 15–18.

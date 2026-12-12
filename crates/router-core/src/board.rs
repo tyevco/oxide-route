@@ -338,6 +338,19 @@ pub struct Via {
     pub drill: Option<Coord>,
     /// Lock state.
     pub fixed: FixedState,
+    /// Hole fill and capping (IPC-4761) where the via says (KiCad 9 `filling` /
+    /// `capping`); unset, the board's (`limits.vias_filled` / `vias_capped`).
+    #[serde(default)]
+    pub finish: ViaFinish,
+}
+
+/// How a via's hole is finished, where the design says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViaFinish {
+    /// Filled (conductive or not).
+    pub filled: Option<bool>,
+    /// Plated over (capped).
+    pub capped: Option<bool>,
 }
 
 impl Via {
@@ -420,6 +433,13 @@ pub struct PadMask {
     pub bottom: bool,
     /// The pad's own expansion (nm, may be negative), over `limits.mask_expansion`.
     pub margin: Option<Coord>,
+    /// Solder paste on the top side (the pad is soldered there): its own paste layer or
+    /// a paste-only pad of the same number in its footprint.
+    #[serde(default)]
+    pub paste_top: bool,
+    /// Solder paste on the bottom side.
+    #[serde(default)]
+    pub paste_bottom: bool,
 }
 
 /// A pad's own thermal settings, over its pours'.
@@ -1048,6 +1068,19 @@ impl Board {
         self.pads[id].mask = mask;
     }
 
+    /// Sets how a via's hole is finished (fill, capping).
+    pub fn set_via_finish(&mut self, id: ViaId, finish: ViaFinish) {
+        self.vias[id].finish = finish;
+    }
+
+    /// Whether a via is filled and capped: its own finish, else the board's, and a via of
+    /// a via-in-pad padstack (VIPPO) is unless it says otherwise.
+    pub fn via_filled_and_capped(&self, v: &Via) -> bool {
+        let vippo = self.padstack(v.padstack).allow_via_in_pad;
+        let lim = &self.rules.limits;
+        v.finish.filled.unwrap_or(vippo || lim.vias_filled) && v.finish.capped.unwrap_or(vippo || lim.vias_capped)
+    }
+
     /// Sets a pad's own thermal-relief settings.
     pub fn set_pad_thermal(&mut self, id: PadId, thermal: PadThermal) {
         self.pads[id].thermal = thermal;
@@ -1194,6 +1227,7 @@ impl Board {
             drill: ps.drill,
             shapes,
             fixed,
+            finish: ViaFinish::default(),
         };
         let entries: Vec<(LayerId, Rect)> = via.shapes.iter().map(|(l, s)| (*l, s.bbox())).collect();
         let id = self.vias.insert(via);
