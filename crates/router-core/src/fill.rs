@@ -263,6 +263,7 @@ mod tests {
                 priority: 0,
                 holes: vec![Polygon::from_rect(&Rect::new(mm(20.0, 8.0), mm(24.0, 12.0)))],
                 thermal: None,
+                hatched: false,
             })
             .unwrap();
         let area = b.copper_areas().into_iter().find(|a| a.zone == Some(zone)).unwrap();

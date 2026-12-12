@@ -630,3 +630,32 @@ fn vias_drop_unused_inner_pads_when_asked() {
     let out = router_dsn::kicad::write_kicad(b, &kb.context, &text).unwrap();
     assert!(out.text.contains("(remove_unused_layers yes)"), "written back");
 }
+
+#[test]
+fn sidecar_bend_areas_keep_vias_out() {
+    let mut kb = read_kicad_file(fixture("mini.kicad_pcb"), &KicadOptions::default()).unwrap();
+    let toml = "[[bend_areas]]\nname = \"hinge\"\npoints_mm = [[102, -110], [128, -110], [128, -106], [102, -106]]\naxis_deg = 0\n";
+    let applied = router_dsn::Constraints::from_toml(toml).unwrap().apply(&mut kb.board);
+    assert!(applied.warnings.is_empty(), "{:?}", applied.warnings);
+    let b = &kb.board;
+    assert_eq!(b.bend_areas.len(), 1);
+    let k = b.keepouts().find(|(_, k)| k.name.as_deref() == Some("hinge")).unwrap().1;
+    assert_eq!(k.kind, router_core::board::KeepoutKind::Via);
+    assert_eq!(k.shape.inflate, router_core::drc::BEND_HOLE_MARGIN);
+    let bad = "[[bend_areas]]\npoints_mm = [[0, 0], [1, 1]]\n";
+    let mut kb2 = read_kicad_file(fixture("mini.kicad_pcb"), &KicadOptions::default()).unwrap();
+    assert_eq!(router_dsn::Constraints::from_toml(bad).unwrap().apply(&mut kb2.board).warnings.len(), 1);
+}
+
+#[test]
+fn hatched_zones_are_read() {
+    let text = std::fs::read_to_string(fixture("mini.kicad_pcb")).unwrap().replace("\r\n", "\n");
+    let text = text.replace(
+        "(name \"GND_PLANE\")",
+        "(name \"GND_PLANE\") (fill yes (mode hatch) (hatch_thickness 0.3) (hatch_gap 0.6))",
+    );
+    let kb = router_dsn::kicad::read_kicad(&text, None, &KicadOptions::default()).unwrap();
+    let hatched = |name: &str| kb.board.zones().find(|(_, z)| z.name.as_deref() == Some(name)).unwrap().1.hatched;
+    assert!(hatched("GND_PLANE"));
+    assert!(!hatched("GND_POUR"));
+}

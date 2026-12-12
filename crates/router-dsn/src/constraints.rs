@@ -19,7 +19,7 @@ use router_core::impedance::{self, LayerGeometry, Targets};
 use router_core::layer::{LayerKind, SolderMask};
 use router_core::rules::{ClassClearance, LayerRule, NeckDown, NetClass};
 use router_core::units::{Coord, to_um};
-use router_core::{Board, LayerId};
+use router_core::{Board, LayerId, Point, Polygon, Shape};
 use serde::Deserialize;
 
 use crate::error::{Diagnostic, DsnError};
@@ -56,6 +56,24 @@ pub struct Constraints {
     /// `[components.<REFDES>]` (globs: `U*`): per-part settings.
     #[serde(default)]
     pub components: BTreeMap<String, ComponentSection>,
+    /// `[[bend_areas]]`: where a flex circuit bends.
+    #[serde(default)]
+    pub bend_areas: Vec<BendAreaSection>,
+}
+
+/// `[[bend_areas]]`: `points_mm = [[x, y], …]` in board coordinates (y up, as the reports
+/// print them; KiCad's y negated) and `axis_deg`, the direction of the fold line. Vias
+/// keep 0.5 mm from it; DRC checks holes, track angles and solid pours across it.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BendAreaSection {
+    /// Name, for reports.
+    pub name: Option<String>,
+    /// Outline vertices (mm).
+    pub points_mm: Vec<[f64; 2]>,
+    /// Direction of the bend axis (degrees from +x).
+    #[serde(default)]
+    pub axis_deg: f64,
 }
 
 /// `[components.<REFDES>]`.
@@ -1260,6 +1278,40 @@ impl Constraints {
                     });
                 }
             }
+        }
+        // [[bend_areas]]: flex bends, with a via keepout 0.5 mm beyond them.
+        for (k, ba) in self.bend_areas.iter().enumerate() {
+            let pts: Vec<Point> = ba
+                .points_mm
+                .iter()
+                .map(|&[x, y]| Point::new((x * 1e6).round() as Coord, (y * 1e6).round() as Coord))
+                .collect();
+            let Some(outline) = Polygon::try_new(pts) else {
+                warn(format!("bend_areas[{k}]: needs three or more points enclosing an area; ignored"));
+                continue;
+            };
+            let name = ba.name.clone().unwrap_or_else(|| format!("bend {}", k + 1));
+            let all = board.stackup().all();
+            let keepout = router_core::board::Keepout {
+                name: Some(name.clone()),
+                shape: Shape {
+                    core: router_core::geom::Core::Polygon(outline.clone()),
+                    inflate: router_core::drc::BEND_HOLE_MARGIN,
+                },
+                layers: all,
+                kind: router_core::board::KeepoutKind::Via,
+                holes: Vec::new(),
+                net: None,
+            };
+            if let Err(e) = board.add_keepout(keepout) {
+                warn(format!("bend_areas[{k}]: {e}"));
+                continue;
+            }
+            board.bend_areas.push(router_core::board::BendArea {
+                name,
+                outline,
+                axis_mdeg: (ba.axis_deg * 1000.0).round() as i64,
+            });
         }
         // [neckdown]: after [bga.*], which may set the neck-down rule.
         if let Some(nd) = &self.neckdown {
