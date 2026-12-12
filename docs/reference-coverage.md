@@ -63,13 +63,16 @@ approximations are 10–25 % off. — **Done.**
 - Implementation: `[board] etch_tolerance` (fraction, default 0); `NetClass::current_width`
   divides the IPC-2221 width by (1 − tolerance).
 
-**Via current capacity: several vias for high current.** — **Partial.**
+**Via current capacity: several vias for high current.** — **Done.**
 - Source: SC 20 p 40.
 - Have: `current::via_current` rates a barrel by IPC-2221 (inner constant, plating from
   `[board] via_plating_nm`, default 25 µm). DRC warns (`drc::via_currents`) where the vias of
   a `current_a` net without copper areas, grouped within 1 mm, carry less than the class
   current, and says how many are needed.
-- Missing: the router places one via per layer change; it does not build via arrays.
+- The router builds via arrays (`via_array::reinforce`, after commit): each of its vias on
+  such a net whose group falls short gets neighbours of the same padstack and span, one or
+  two via pitches away on the 45° headings, joined to it on every layer the net leaves it
+  on, where they fit clear (route report `current_vias`, `current_vias_short`).
 
 **Every signal layer next to a plane; tightly coupled planes; symmetric stackup.** — **Done.**
 - Sources: Ott pp 677–678; SC 18 pp 20–26.
