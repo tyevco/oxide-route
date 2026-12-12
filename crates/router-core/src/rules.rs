@@ -386,6 +386,10 @@ pub struct Rules {
     /// Clearances between classes over their own (`Rules::clearance` takes the largest).
     #[serde(default)]
     pub class_clearances: Vec<ClassClearance>,
+    /// Highest frequency of EMC concern (GHz): the perimeter via fence is spaced for it
+    /// (`drc::via_fence`). Without it, the knee of the fastest class rise time.
+    #[serde(default)]
+    pub emc_frequency_ghz: Option<f64>,
 }
 
 impl Rules {
@@ -405,6 +409,7 @@ impl Rules {
             class_width_is_minimum: true,
             voltage_env: Default::default(),
             class_clearances: Vec::new(),
+            emc_frequency_ghz: None,
         }
     }
 
