@@ -207,9 +207,16 @@ centre-to-centre).** — **Done.**
 - Missing: backdrill output.
 
 **Antipads on planes: drill + 16 mil, or ≥ 1.2 × pad; no merged antipads (swiss
-cheese).** — **Open.**
-- Sources: TI p 12; SC 20 p 43, 57; Bogatin SI/PI pp 247–248.
-- Would fit: a plane-layer rule per padstack and a DRC on the web between antipads.
+cheese).** — **Partial.**
+- Sources: TI p 12; SC 20 p 43, 57; Bogatin SI/PI pp 247–248 and checklist item 54;
+  Montrose pp 152–154.
+- Have: DRC warning `AntipadWeb` (`drc::antipad_webs`). On every `Plane`/`Mixed` copper
+  area, two drilled items of other nets whose clearance voids (their copper on the layer,
+  or their drill, grown by the pour's clearance, as `fill` cuts it) merge or leave less
+  than the fab's minimum line between them. Real boards show it at power via arrays and
+  at signal vias 0.5 mm apart.
+- Missing: the antipad size is the pour clearance, not a padstack's own antipad (no
+  drill + 16 mil rule); the router does not price merging voids when it places vias.
 
 **Remove non-functional pads.** — **Open.**
 - Sources: SC 08 p 46; Bogatin PG p 44.

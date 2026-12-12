@@ -67,6 +67,10 @@ pub enum ViolationKind {
     /// A branch off a net's path (a T to a pin, or a dangling track) whose delay exceeds
     /// 20 % of the class's rise time. A warning.
     TopologyStub,
+    /// The clearance voids a plane leaves around two drilled items of other nets merge, or
+    /// leave a web narrower than the fab's minimum line between them (a "Swiss cheese"
+    /// plane: the return current detours round the merged slot). A warning.
+    AntipadWeb,
     /// Another net's copper between the coupled legs of a differential pair. A warning.
     BetweenPairLegs,
 }
@@ -153,7 +157,92 @@ pub fn check(board: &Board) -> DrcReport {
     warnings.extend(loss_budgets(board));
     warnings.extend(topology_stubs(board));
     warnings.extend(between_pair_legs(board));
+    warnings.extend(antipad_webs(board));
     DrcReport { violations, items_checked: occurrences.len(), pairs_checked, warnings }
+}
+
+/// Drilled items (vias, plated pins) of other nets whose clearance voids in a plane merge
+/// or leave less than `limits.min_trace_width` of copper between them. A plane is a
+/// copper area on a `Plane` or `Mixed` layer; an item's void is its copper on that layer
+/// (its drill where it has none) grown by the clearance the pour keeps from it, as
+/// `router_core::fill` cuts it. Antipads in via fields must not overlap and must leave a
+/// defined web (Bogatin, *SI/PI Simplified* pp 247–248 and checklist item 54; Montrose,
+/// *PCB Design Techniques for EMC* pp 152–154). One warning per pair of items and plane.
+pub fn antipad_webs(board: &Board) -> Vec<Violation> {
+    let st = board.stackup();
+    let web = board.rules.limits.min_trace_width;
+    let max_reach = board.rules.max_clearance();
+    let mut out = Vec::new();
+    for area in board.copper_areas() {
+        if st.layer(area.layer).kind == crate::layer::LayerKind::Signal {
+            continue;
+        }
+        let void = |item: ItemRef| -> Option<(Shape, Coord)> {
+            let net = board.item_net(item);
+            if net == Some(area.net) {
+                return None;
+            }
+            let (shape, drill, at) = match item {
+                ItemRef::Via(v) => {
+                    let v = board.via(v);
+                    (v.shape_on(area.layer).cloned(), v.drill, v.position)
+                }
+                ItemRef::Pad(p) => {
+                    let p = board.pad(p);
+                    (p.shape_on(area.layer).cloned(), p.drill, p.position)
+                }
+                _ => return None,
+            };
+            let drill = drill.filter(|&d| d > 0)?;
+            if !area.contains(at) {
+                return None;
+            }
+            let shape = shape.unwrap_or_else(|| Shape::circle(at, drill / 2));
+            Some((shape, board.required_clearance(area.layer, Some(area.net), net)))
+        };
+        let mut seen: std::collections::BTreeSet<(ItemRef, ItemRef)> = Default::default();
+        for a in board.query_rect(area.layer, area.outline.bbox()) {
+            let Some((sa, ca)) = void(a) else { continue };
+            let reach = sa.bbox().inflate(ca + web + max_reach + sa.bbox().width().max(sa.bbox().height()));
+            for b in board.query_rect(area.layer, reach) {
+                if b <= a || seen.contains(&(a, b)) {
+                    continue;
+                }
+                let Some((sb, cb)) = void(b) else { continue };
+                let left = sa.gap(&sb) - (ca + cb) as f64;
+                if left >= web as f64 {
+                    continue;
+                }
+                seen.insert((a, b));
+                let at = Point::new(
+                    (sa.core.anchor().x + sb.core.anchor().x) / 2,
+                    (sa.core.anchor().y + sb.core.anchor().y) / 2,
+                );
+                let what = if left <= 0.0 {
+                    "merge".to_string()
+                } else {
+                    format!("leave a {:.3} mm web (minimum {:.3} mm)", left / 1e6, to_mm(web))
+                };
+                out.push(Violation {
+                    kind: ViolationKind::AntipadWeb,
+                    layer: Some(area.layer),
+                    a,
+                    b: Some(b),
+                    location: at,
+                    required: web,
+                    actual: left,
+                    message: format!(
+                        "antipad web: the clearance holes in {} on {} at ({:.3}, {:.3}) mm {what}",
+                        board.net(area.net).name,
+                        st.layer(area.layer).name,
+                        to_mm(at.x),
+                        to_mm(at.y),
+                    ),
+                });
+            }
+        }
+    }
+    out
 }
 
 /// Vias of return-sensitive nets (`Board::return_sensitive`) whose layers' nearest return
@@ -1694,6 +1783,44 @@ mod tests {
         assert_eq!(w.len(), 1, "{w:#?}");
         assert_eq!(w[0].location, Point::new(5 * MM, 12 * MM));
         assert!(w[0].message.contains("GND and VCC"), "{}", w[0].message);
+    }
+
+    #[test]
+    fn antipads_that_merge_in_a_plane_are_warnings() {
+        use crate::layer::Layer;
+        let st = Stackup::new(vec![
+            Layer::signal("F.Cu").with_thickness_below(200 * UM),
+            Layer::plane("In1.Cu", Some("GND")).with_thickness_below(200 * UM),
+            Layer::signal("B.Cu"),
+        ]);
+        let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 200 * UM)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
+        let mut b = Board::new("cheese", st, rules, outline);
+        let gnd = b.add_net("GND", None).unwrap();
+        let a = b.add_net("A", None).unwrap();
+        let c = b.add_net("C", None).unwrap();
+        let all = b.stackup().all();
+        let ps =
+            b.add_padstack(crate::board::Padstack::through("V", all, Shape::circle(Point::ORIGIN, 250 * UM), 300 * UM));
+        // Voids of 0.25 + 0.2 = 0.45 mm radius: 0.8 mm apart they merge, 1.2 mm apart a
+        // 0.3 mm web is left, and ground vias get no void at all.
+        b.add_via(a, Point::new(5 * MM, 5 * MM), ps, None, FixedState::Unfixed).unwrap();
+        b.add_via(c, Point::new(5 * MM + 800 * UM, 5 * MM), ps, None, FixedState::Unfixed).unwrap();
+        b.add_via(a, Point::new(5 * MM, 12 * MM), ps, None, FixedState::Unfixed).unwrap();
+        b.add_via(c, Point::new(5 * MM + 1200 * UM, 12 * MM), ps, None, FixedState::Unfixed).unwrap();
+        b.add_via(gnd, Point::new(12 * MM, 5 * MM), ps, None, FixedState::Unfixed).unwrap();
+        b.add_via(gnd, Point::new(12 * MM + 800 * UM, 5 * MM), ps, None, FixedState::Unfixed).unwrap();
+        let webs = |b: &Board| antipad_webs(b);
+        let w = webs(&b);
+        assert_eq!(w.len(), 1, "{w:#?}");
+        assert_eq!(w[0].layer, Some(LayerId(1)));
+        assert!(w[0].message.contains("merge"), "{}", w[0].message);
+        assert!(check(&b).warnings.iter().any(|x| x.kind == ViolationKind::AntipadWeb));
+        // A fab that etches no line under 0.35 mm finds the 0.3 mm web too thin as well.
+        b.rules.limits.min_trace_width = 350 * UM;
+        let w = webs(&b);
+        assert_eq!(w.len(), 2, "{w:#?}");
+        assert!(w.iter().any(|x| x.message.contains("0.300 mm web")), "{w:#?}");
     }
 
     #[test]
