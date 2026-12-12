@@ -161,7 +161,9 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   (`max_stacked_microvias`). Fanout stacks drill dielectrics too deep for a laser as one
   buried mechanical via (`fanout::add_stack`).
 - The two nets of a differential pair only need the pair's `diff_pair_gap` between them
-  (`Board::required_clearance`); every other pair of nets needs the class clearance.
+  (`Board::required_clearance`); every other pair of nets needs the class clearance. A
+  pair whose class declares no gap is routed coupled at the class clearance
+  (`NetClass::pair_gap`).
 - Pair breakouts keep `Board::required_clearance` of their layer from the partner's copper
   (a hard rule); a ribbon end counts only once its breakouts are routed, and is priced on
   geometry (length, vias, pin-to-pin skew, `max_uncoupled_length`), not congestion. Pair
