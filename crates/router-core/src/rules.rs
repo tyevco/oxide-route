@@ -68,6 +68,12 @@ pub struct NetClass {
     /// nets that start at edge connectors stay routable. `None`: no preference.
     #[serde(default)]
     pub edge_margin: Option<Coord>,
+    /// Distance (nm) the class's copper keeps from the edge of its reference plane (a void,
+    /// split or plane edge) where it can, beyond the 3 dielectric heights and 1.5 widths
+    /// every return-sensitive net keeps (`reference::ReferenceMap`): for the EMC figures
+    /// (90 mil, TI; 10H, Russ). Priced, not enforced. `None`: no more.
+    #[serde(default)]
+    pub reference_margin: Option<Coord>,
     /// Most insertion loss (dB) a net of the class may have at `loss_frequency_ghz` (the
     /// signal's Nyquist frequency), from its routed copper (`crate::loss`). A DRC warning.
     #[serde(default)]
@@ -129,6 +135,7 @@ impl NetClass {
             max_via_stub: None,
             max_parallel_length: None,
             edge_margin: None,
+            reference_margin: None,
             loss_budget_db: None,
             loss_frequency_ghz: None,
             rise_time_ps: None,

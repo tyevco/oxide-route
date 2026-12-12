@@ -6,7 +6,8 @@
 //! impedance jumps and the trace radiates (Ott, *EMC Engineering* pp 650–652; TI SPRAAR7J
 //! pp 6–9). Near the plane's edge the fields fringe past it and the impedance rises too, so
 //! a trace keeps a margin of three dielectric heights from the edge (Bogatin, *SI/PI
-//! Simplified* p 337).
+//! Simplified* p 337), and at least 1.5 trace widths from a void (TI p 9); a class may ask
+//! for more (`NetClass::reference_margin`: 90 mil, TI p 9; 10H, Russ pp 162–166).
 //!
 //! [`ReferenceMap`] rasterises, per routable layer, the cells whose nearest return plane
 //! ([`crate::layer::Stackup::return_planes`]) has no copper under them, widened by that
@@ -24,6 +25,28 @@ const MIN_CELL: Coord = 100 * UM;
 const MAX_CELLS: i128 = 4_000_000;
 /// Edge margin in dielectric heights to the reference.
 const EDGE_HEIGHTS: Coord = 3;
+
+/// Margin from a void in units of the trace's width (TI, *High-Speed Interface Layout
+/// Guidelines* p 9: at least 1.5 W).
+const VOID_WIDTHS: f64 = 1.5;
+
+/// The largest margin the return-sensitive classes ask for on `l`: 1.5 times the
+/// widest of their traces there, or a class's own `reference_margin`.
+fn sensitive_margin(board: &Board, l: LayerId) -> Coord {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut m = 0;
+    for (id, _) in board.nets() {
+        let class = board.net(id).class;
+        if seen.contains(&class) || !board.return_sensitive(id) {
+            continue;
+        }
+        seen.insert(class);
+        let c = board.rules.class(class);
+        let w = c.rule(l).trace_width.max(board.rules.limits.min_trace_width);
+        m = m.max((VOID_WIDTHS * w as f64).round() as Coord).max(c.reference_margin.unwrap_or(0));
+    }
+    m
+}
 
 /// Per routable layer, the cells without reference copper under them.
 #[derive(Clone, Debug, Default)]
@@ -80,7 +103,7 @@ impl ReferenceMap {
             if !seeds.iter().any(|&s| s) {
                 continue;
             }
-            let margin = EDGE_HEIGHTS * height;
+            let margin = (EDGE_HEIGHTS * height).max(sensitive_margin(board, l));
             let gaps = map.widen(&seeds, &inside, margin);
             map.gaps[l.idx()] = Some(gaps);
         }
@@ -275,6 +298,39 @@ mod tests {
         assert!((1.2..2.0).contains(&g), "{g}");
         // B.Cu's nearest plane is In1 too, much further away: a wider margin.
         assert!(m.gap_at(LayerId(3), Point::new(18_500 * UM, 10 * MM)));
+    }
+
+    #[test]
+    fn return_sensitive_classes_widen_the_margin() {
+        let f = LayerId(0);
+        let near = Point::new(18_900 * UM, 10 * MM); // 0.6 mm from the split's edge
+        let mut b = split_board();
+        assert!(!ReferenceMap::new(&b).gap_at(f, near));
+        // A 0.5 mm wide 50 Ω class keeps 1.5 W = 0.75 mm.
+        let mut wide = NetClass::new("WIDE", LayerRule::new(500 * UM, 100 * UM));
+        wide.impedance = Some(50.0);
+        let wide = b.rules.add_class(wide);
+        let clk = b.add_net("CLK", None).unwrap();
+        b.set_net_class(clk, wide);
+        assert!(ReferenceMap::new(&b).gap_at(f, near));
+        assert!(!ReferenceMap::new(&b).gap_at(f, Point::new(18_600 * UM, 10 * MM)));
+        // A class's own margin (an EMC figure) reaches further still.
+        let mut b = split_board();
+        let mut emc = NetClass::new("EMC", LayerRule::new(100 * UM, 100 * UM));
+        emc.impedance = Some(50.0);
+        emc.reference_margin = Some(2 * MM);
+        let emc = b.rules.add_class(emc);
+        let clk = b.add_net("CLK", None).unwrap();
+        b.set_net_class(clk, emc);
+        assert!(ReferenceMap::new(&b).gap_at(f, Point::new(18 * MM, 10 * MM)));
+        // A net that is not return-sensitive asks for nothing.
+        let mut b = split_board();
+        let mut plain = NetClass::new("PLAIN", LayerRule::new(500 * UM, 100 * UM));
+        plain.reference_margin = Some(2 * MM);
+        let plain = b.rules.add_class(plain);
+        let n = b.add_net("LED", None).unwrap();
+        b.set_net_class(n, plain);
+        assert!(!ReferenceMap::new(&b).gap_at(f, near));
     }
 
     #[test]

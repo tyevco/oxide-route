@@ -299,14 +299,18 @@ reference the same plane.** — **Done.**
   disagree: Ritchey v2 p 147 doubts the EMI claim.
 
 **Stay away from the edge of the reference plane: 3h (Bogatin, for impedance), 90 mil (TI)
-or 10H (Russ).** — **Partial.**
+or 10H (Russ).** — **Done.**
 - Sources: Bogatin SI/PI p 337; TI p 9; Russ pp 162–166.
-- Have: the gap map is widened by three dielectric heights to the reference (Bogatin).
-- Missing: a per-class margin for the larger EMC figures.
+- Implementation: the gap map (`reference::ReferenceMap`) is widened by three dielectric
+  heights to the reference (Bogatin), or more where a return-sensitive class asks: its
+  `reference_margin` (sidecar `[net_classes.X] reference_margin_nm`), for the EMC
+  figures. Return-sensitive jobs price moves over it.
 
-**Stay ≥ 1.5W from voids in the reference plane.** — **Partial.**
+**Stay ≥ 1.5W from voids in the reference plane.** — **Done.**
 - Source: TI p 9.
-- Have: the 3h margin around every void, which is about 1.5W for a 50 Ω trace.
+- Implementation: the margin around every void on a layer is at least 1.5 times the
+  widest trace a return-sensitive class runs there (`reference::sensitive_margin`), where
+  that exceeds 3h. On the benchmark boards 3h already covers it, so no route changed.
 
 **20H plane pull-back.** — **Out.**
 - Sources: Montrose pp 227–229; Ritchey v2 pp 147–148.
