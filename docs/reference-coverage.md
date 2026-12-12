@@ -379,8 +379,16 @@ capacitors.** — **Partial.**
 - Source: SC 25 pp 8–9.
 - Have: one edge clearance.
 
-**Solder-mask web ≥ 2–4 mil; no exposed foreign copper; via-in-pad filled and capped.** — **Open.**
+**Solder-mask web ≥ 2–4 mil; no exposed foreign copper; via-in-pad filled and capped.** — **Partial.**
 - Sources: SC 04 pp 61–68; SC 20 pp 15–18.
+- Have: pads keep their mask openings and margins (`Pad::mask`, KiCad pad layers and
+  `solder_mask_margin`); `limits.mask_expansion` (KiCad `pad_to_mask_clearance`, sidecar
+  `[board] mask_expansion_nm`) and `limits.min_mask_web` (default 4 mil, green; KiCad
+  `solder_mask_min_width`, sidecar `min_mask_web_nm`). DRC warning `SolderMask`
+  (`drc::solder_mask`): openings of different nets closer than the web (or merged), and
+  other nets' tracks bare inside an opening. The real boards are clean at their own
+  settings; a 2 mil expansion gives 52 thin webs on the dial-me-spinner main board.
+- Missing: via-in-pad fill and capping (no padstack fill data), via tenting.
 
 **Flex bend areas: no vias, traces perpendicular and staggered, hatched planes.** — **Open.**
 - Sources: SC 07 pp 11–20; Würth pp 15–18.

@@ -80,6 +80,9 @@ pub enum ViolationKind {
     /// A pad joins its pour through thermal spokes narrower in all than the width its
     /// class's current needs. A warning.
     ThermalRelief,
+    /// Solder-mask openings of pads of different nets leave a web narrower than the fab's
+    /// minimum (or merge), or another net's track lies bare inside an opening. A warning.
+    SolderMask,
     /// Another net's copper between the coupled legs of a differential pair. A warning.
     BetweenPairLegs,
 }
@@ -170,6 +173,7 @@ pub fn check(board: &Board) -> DrcReport {
     warnings.extend(guard_traces(board));
     warnings.extend(thermal_vias(board));
     warnings.extend(thermal_reliefs(board));
+    warnings.extend(solder_mask(board));
     DrcReport { violations, items_checked: occurrences.len(), pairs_checked, warnings }
 }
 
@@ -341,6 +345,99 @@ pub fn thermal_reliefs(board: &Board) -> Vec<Violation> {
                     to_mm(need)
                 ),
             });
+        }
+    }
+    out
+}
+
+/// Solder-mask openings on the outer layers. A pad's opening is its copper grown by its
+/// margin (`PadMask::margin`, else `limits.mask_expansion`); pads without mask data are
+/// open wherever they have outer copper. Two openings of pads of different nets must leave
+/// `limits.min_mask_web` of mask between them (Sierra Circuits, *DFM Handbook* pp 61–68:
+/// about 4 mil for green, 5 mil for other colours), else solder can bridge them; and no
+/// other net's track may lie bare inside an opening. One warning per pair.
+pub fn solder_mask(board: &Board) -> Vec<Violation> {
+    let st = board.stackup();
+    let lim = &board.rules.limits;
+    let web = lim.min_mask_web;
+    let mut out = Vec::new();
+    let sides = [(st.top(), true), (st.bottom(), false)];
+    for (layer, top) in sides {
+        if top && layer == st.bottom() && st.len() > 1 {
+            continue;
+        }
+        let opening = |id: crate::ids::PadId| -> Option<(&Shape, Coord)> {
+            let p = board.pad(id);
+            let shape = p.shape_on(layer)?;
+            let open = p.mask.map_or(true, |m| if top { m.top } else { m.bottom });
+            open.then(|| (shape, p.mask.and_then(|m| m.margin).unwrap_or(lim.mask_expansion)))
+        };
+        let side = st.layer(layer).name.clone();
+        for (a, pa) in board.pads() {
+            let Some((sa, ma)) = opening(a) else { continue };
+            let reach = sa.bbox().inflate(ma.max(0) + web + lim.mask_expansion.max(0) + 500_000);
+            for item in board.query_rect(layer, reach) {
+                match item {
+                    ItemRef::Pad(b) if b > a => {
+                        let pb = board.pad(b);
+                        if pa.net.is_some() && pa.net == pb.net {
+                            continue;
+                        }
+                        let Some((sb, mb)) = opening(b) else { continue };
+                        let left = sa.gap(sb) - (ma + mb) as f64;
+                        if left >= web as f64 {
+                            continue;
+                        }
+                        let (ca, cb) = (board.component(pa.component), board.component(pb.component));
+                        let what = if left <= 0.0 {
+                            "merge".to_string()
+                        } else {
+                            format!("leave a {:.3} mm web (minimum {:.3} mm)", left / 1e6, to_mm(web))
+                        };
+                        out.push(Violation {
+                            kind: ViolationKind::SolderMask,
+                            layer: Some(layer),
+                            a: ItemRef::Pad(a),
+                            b: Some(ItemRef::Pad(b)),
+                            location: Point::new(
+                                (pa.position.x + pb.position.x) / 2,
+                                (pa.position.y + pb.position.y) / 2,
+                            ),
+                            required: web,
+                            actual: left,
+                            message: format!(
+                                "solder mask: the openings of {}-{} and {}-{} on {side} {what}",
+                                ca.refdes, pa.pin, cb.refdes, pb.pin
+                            ),
+                        });
+                    }
+                    ItemRef::Track(t) if ma > 0 => {
+                        let tr = board.track(t);
+                        if Some(tr.net) == pa.net {
+                            continue;
+                        }
+                        if tr.shape().gap(sa) < ma as f64 {
+                            let c = board.component(pa.component);
+                            out.push(Violation {
+                                kind: ViolationKind::SolderMask,
+                                layer: Some(layer),
+                                a: ItemRef::Pad(a),
+                                b: Some(item),
+                                location: pa.position,
+                                required: ma,
+                                actual: tr.shape().gap(sa),
+                                message: format!(
+                                    "solder mask: {} copper lies bare in the opening of {}-{} on {side}",
+                                    board.net(tr.net).name,
+                                    c.refdes,
+                                    pa.pin
+                                ),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
     }
     out
@@ -1910,15 +2007,12 @@ mod tests {
     #[test]
     fn exposed_pads_need_thermal_vias_for_their_power() {
         let mut b = board();
-        let slug = b.add_padstack(Padstack::smd(
-            "slug",
-            LayerId(0),
-            Shape::rect(Rect::from_center(Point::ORIGIN, 2 * MM, 2 * MM)),
-        ));
+        let slug =
+            b.add_padstack(Padstack::smd("slug", LayerId(0), Shape::rect(Rect::from_center(Point::ORIGIN, MM, MM))));
         let lead = b.add_padstack(Padstack::smd(
             "lead",
             LayerId(0),
-            Shape::rect(Rect::from_center(Point::ORIGIN, 250 * UM, 600 * UM)),
+            Shape::rect(Rect::from_center(Point::ORIGIN, 125 * UM, 300 * UM)),
         ));
         let mut pins =
             vec![FootprintPin { name: "EP".into(), padstack: slug, offset: Point::ORIGIN, rotation_mdeg: 0 }];
@@ -2000,6 +2094,62 @@ mod tests {
         assert!(reliefs(&b).is_empty());
         b.set_pad_thermal(pad, PadThermal { connection: Some(ZoneConnection::Solid), spoke_width: None });
         assert!(reliefs(&b).is_empty());
+    }
+
+    #[test]
+    fn solder_mask_webs_and_bare_copper_are_warnings() {
+        use crate::board::PadMask;
+        let mut b = board();
+        let ps = b.add_padstack(Padstack::smd(
+            "p",
+            LayerId(0),
+            Shape::rect(Rect::from_center(Point::ORIGIN, 125 * UM, 400 * UM)),
+        ));
+        // Three pads at 0.4 mm pitch: 150 µm of copper gap between neighbours.
+        let pins = (0..3)
+            .map(|k| FootprintPin {
+                name: format!("{}", k + 1),
+                padstack: ps,
+                offset: Point::new(k * 400 * UM, 0),
+                rotation_mdeg: 0,
+            })
+            .collect();
+        let fp = b.add_footprint(Footprint { name: "ROW".into(), pins, courtyard: None });
+        b.place_component("U1", fp, Placement::front(Point::new(10 * MM, 10 * MM), 0)).unwrap();
+        let nets: Vec<_> = (0..3).map(|k| b.add_net(format!("N{k}"), None).unwrap()).collect();
+        for k in 0..3 {
+            let pad = b.pad_by_pin("U1", &format!("{}", k + 1)).unwrap();
+            b.connect_pad(pad, nets[k]).unwrap();
+        }
+        let mask = |b: &Board| solder_mask(b);
+        // No expansion: 150 µm of mask between openings, over the 4 mil minimum.
+        assert!(mask(&b).is_empty(), "{:#?}", mask(&b));
+        // 30 µm of expansion each side leaves 90 µm: two thin webs.
+        b.rules.limits.mask_expansion = 30 * UM;
+        let w = mask(&b);
+        assert_eq!(w.len(), 2, "{w:#?}");
+        assert!(w[0].message.contains("0.090 mm web"), "{}", w[0].message);
+        // A pad that sets its own (negative) margin, or has no opening, frees its webs.
+        let mid = b.pad_by_pin("U1", "2").unwrap();
+        b.set_pad_mask(mid, Some(PadMask { top: true, bottom: false, margin: Some(-10 * UM) }));
+        assert!(mask(&b).is_empty(), "{:#?}", mask(&b));
+        b.set_pad_mask(mid, Some(PadMask { top: false, bottom: false, margin: None }));
+        assert!(mask(&b).is_empty());
+        // A track of another net passing inside an opening is bare copper.
+        b.rules.limits.mask_expansion = 60 * UM;
+        b.set_pad_mask(mid, None);
+        let x = 10 * MM - 125 * UM - 40 * UM - 25 * UM;
+        let other = b.add_net("OTHER", None).unwrap();
+        b.add_track(other, LayerId(0), Point::new(x, 12 * MM), Point::new(x, 11 * MM), 50 * UM, FixedState::Unfixed)
+            .unwrap();
+        assert!(!mask(&b).iter().any(|v| v.message.contains("bare")));
+        b.add_track(other, LayerId(0), Point::new(x, 11 * MM), Point::new(x, 10 * MM), 50 * UM, FixedState::Unfixed)
+            .unwrap();
+        assert!(
+            mask(&b).iter().any(|v| v.message.contains("OTHER copper lies bare in the opening of U1-1")),
+            "{:#?}",
+            mask(&b)
+        );
     }
 
     #[test]

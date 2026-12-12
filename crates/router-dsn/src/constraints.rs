@@ -133,6 +133,10 @@ pub struct BoardSection {
     /// How much narrower than drawn a trace may etch (fraction, e.g. 0.2): current widths
     /// are sized for the least-material width. Default 0.
     pub etch_tolerance: Option<f64>,
+    /// Solder-mask expansion past pads (nm, may be negative).
+    pub mask_expansion_nm: Option<Coord>,
+    /// Narrowest solder-mask web the fab holds (nm; 4 mil green, 5 mil other colours).
+    pub min_mask_web_nm: Option<Coord>,
     /// Outer-layer coating for voltage spacing: `none` (default), `polymer`, `conformal`.
     pub coating: Option<router_core::voltage::Coating>,
     /// Operated above 3050 m: bare outer conductors need more voltage spacing.
@@ -463,6 +467,12 @@ impl Constraints {
         if b.etch_tolerance.is_some_and(|t| t.is_nan() || !(0.0..=0.5).contains(&t)) {
             return bad("board.etch_tolerance must be between 0 and 0.5".into());
         }
+        if b.min_mask_web_nm.is_some_and(|t| t <= 0 || t > 1_000_000) {
+            return bad("board.min_mask_web_nm must be above 0 and at most 1 mm".into());
+        }
+        if b.mask_expansion_nm.is_some_and(|t| t.abs() > 1_000_000) {
+            return bad("board.mask_expansion_nm must be within ±1 mm".into());
+        }
         if b.via_plating_nm.is_some_and(|t| t <= 0 || t > 200_000) {
             return bad("board.via_plating_nm must be above 0 and at most 200 µm".into());
         }
@@ -598,6 +608,8 @@ impl Constraints {
         lim.max_microvia_aspect_ratio = b.max_microvia_aspect_ratio.unwrap_or(lim.max_microvia_aspect_ratio);
         lim.max_stacked_microvias = b.max_stacked_microvias.unwrap_or(lim.max_stacked_microvias);
         lim.via_plating = b.via_plating_nm.unwrap_or(lim.via_plating);
+        lim.mask_expansion = b.mask_expansion_nm.unwrap_or(lim.mask_expansion);
+        lim.min_mask_web = b.min_mask_web_nm.unwrap_or(lim.min_mask_web);
         lim.etch_tolerance = b.etch_tolerance.unwrap_or(lim.etch_tolerance);
         let env = &mut board.rules.voltage_env;
         env.coating = b.coating.unwrap_or(env.coating);

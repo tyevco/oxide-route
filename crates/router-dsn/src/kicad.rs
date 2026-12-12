@@ -22,8 +22,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use router_core::board::{
-    Footprint, FootprintPin, Keepout, KeepoutKind, NetKind, PadThermal, Padstack, Placement, ThermalRelief, Zone,
-    ZoneConnection,
+    Footprint, FootprintPin, Keepout, KeepoutKind, NetKind, PadMask, PadThermal, Padstack, Placement, ThermalRelief,
+    Zone, ZoneConnection,
 };
 use router_core::layer::{Layer, LayerKind, SolderMask};
 use router_core::rules::{LayerRule, NetClass, Rules};
@@ -176,6 +176,17 @@ pub fn read_kicad_with_rules(
         rules,
         outline,
     );
+    // Solder mask: the board's expansion and minimum web (a web of 0 means none set).
+    if let Some(setup) = root.child("setup") {
+        if let Some(v) = setup.child("pad_to_mask_clearance").and_then(|c| c.atom(0)).and_then(|a| r.mm(a).ok()) {
+            board.rules.limits.mask_expansion = v;
+        }
+        if let Some(v) = setup.child("solder_mask_min_width").and_then(|c| c.atom(0)).and_then(|a| r.mm(a).ok()) {
+            if v > 0 {
+                board.rules.limits.min_mask_web = v;
+            }
+        }
+    }
     let mut ctx = KicadContext { version, layer_names: layer_names.clone(), net_codes: HashMap::new() };
     let all_copper: LayerSet = board.stackup().ids().collect();
     let layer_of = |name: &str| layer_names.iter().position(|n| n == name).map(|i| LayerId(i as u8));
@@ -288,6 +299,8 @@ pub fn read_kicad_with_rules(
         let mut pins = Vec::new();
         let mut pad_nets: Vec<Option<String>> = Vec::new();
         let mut pad_thermals: Vec<PadThermal> = Vec::new();
+        let mut pad_masks: Vec<PadMask> = Vec::new();
+        let fp_margin = r.len_child(fp, "solder_mask_margin");
         for pad in fp.children("pad") {
             let (Some(pname), Some(ptype), Some(pshape)) = (pad.atom(0), pad.atom(1), pad.atom(2)) else { continue };
             let Some((px, py, prot)) = r.at(pad) else { continue };
@@ -341,6 +354,14 @@ pub fn read_kicad_with_rules(
             pins.push(FootprintPin { name: pname.text.to_owned(), padstack: ps, offset, rotation_mdeg: prot - frot });
             pad_nets.push(net_name(pad));
             pad_thermals.push(r.pad_thermal(pad, fp));
+            let mask_layers: Vec<&str> =
+                pad.child("layers").map(|l| l.atoms().map(|a| a.text).collect()).unwrap_or_default();
+            let open = |side: &str| mask_layers.iter().any(|l| *l == format!("{side}.Mask") || *l == "*.Mask");
+            pad_masks.push(PadMask {
+                top: open("F"),
+                bottom: open("B"),
+                margin: r.len_child(pad, "solder_mask_margin").or(fp_margin).filter(|&m| m != 0),
+            });
         }
         // Courtyard (local bounding box of the courtyard graphics).
         let mut cy: Option<Rect> = None;
@@ -400,6 +421,9 @@ pub fn read_kicad_with_rules(
             for w in members.windows(2) {
                 board.link_pads(w[0], w[1]);
             }
+        }
+        for (&pad, &m) in pads.iter().zip(&pad_masks) {
+            board.set_pad_mask(pad, Some(m));
         }
         for (&pad, &t) in pads.iter().zip(&pad_thermals) {
             if t != PadThermal::default() {

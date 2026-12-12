@@ -279,6 +279,18 @@ pub struct ManufacturingLimits {
     /// ±20 %): current-carrying widths are sized for the least-material width. Default 0.
     #[serde(default)]
     pub etch_tolerance: f64,
+    /// How far a solder-mask opening extends past its pad (nm; KiCad
+    /// `pad_to_mask_clearance`). Default 0: the fab adds its own.
+    #[serde(default)]
+    pub mask_expansion: Coord,
+    /// Narrowest solder-mask web (dam) between openings the fab holds (nm; KiCad
+    /// `solder_mask_min_width`). Default 4 mil, green mask (other colours need 5 mil).
+    #[serde(default = "default_mask_web")]
+    pub min_mask_web: Coord,
+}
+
+fn default_mask_web() -> Coord {
+    101_600
 }
 
 fn default_plating() -> Coord {
@@ -312,6 +324,8 @@ impl Default for ManufacturingLimits {
             max_stacked_microvias: 0,
             via_plating: default_plating(),
             etch_tolerance: 0.0,
+            mask_expansion: 0,
+            min_mask_web: default_mask_web(),
         }
     }
 }
