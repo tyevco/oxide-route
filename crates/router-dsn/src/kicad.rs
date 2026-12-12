@@ -544,6 +544,7 @@ pub fn read_kicad_with_rules(
             }
         }
     }
+    let mut strip_vias = Vec::new();
     for v in root.children("via") {
         original_vias += 1;
         if opts.strip_routing && (fixed(v) == FixedState::Unfixed || opts.strip_locked) {
@@ -577,6 +578,9 @@ pub fn read_kicad_with_rules(
         });
         match board.add_via(net, at, ps, None, fixed(v)) {
             Ok(id) => {
+                if yes_no(v.child("remove_unused_layers")) == Some(true) {
+                    strip_vias.push(id);
+                }
                 let (tented_top, tented_bottom) = tenting(v.child("tenting")).unwrap_or_default();
                 let finish = ViaFinish {
                     filled: yes_no(v.child("filling")),
@@ -595,6 +599,13 @@ pub fn read_kicad_with_rules(
     // Zones and rule areas.
     for z in root.children("zone") {
         r.zone(z, &mut board, &layer_set, &mut net_id, &net_name, None);
+    }
+    // Vias that drop their unused inner pads (`remove_unused_layers`), now that the tracks
+    // and zones that use them are in.
+    for id in strip_vias {
+        for l in router_core::nfp::unused_via_layers(&board, id).iter() {
+            board.remove_via_pad(id, l);
+        }
     }
 
     // Reference planes drawn as zones on `signal` layers (KiCad's default layer type): an
@@ -659,6 +670,9 @@ pub fn read_kicad_with_rules(
 
     Ok(KicadBoard { board, context: ctx, warnings: r.warnings, original_tracks, original_vias })
 }
+
+/// File version of KiCad 9, the first with per-via fill, capping and `(key yes)` flags.
+const KICAD9: u32 = 20241229;
 
 /// `(key yes)` / `(key no)`.
 fn yes_no(node: Option<&List<'_>>) -> Option<bool> {
@@ -1569,13 +1583,21 @@ pub fn write_kicad(board: &Board, ctx: &KicadContext, src: &str) -> Result<Kicad
         let size = v.shapes.iter().map(|(_, s)| s.bbox().width()).max().unwrap_or(0);
         let drill = v.drill.or(board.padstack(v.padstack).drill).unwrap_or(size / 2);
         out.push_str(&format!(
-            "\n\t(via{kind}\n\t\t(at {})\n\t\t(size {})\n\t\t(drill {})\n\t\t(layers \"{}\" \"{}\"){}\n\t\t{}\n\t\t(uuid \"{}\")\n\t)",
+            "\n\t(via{kind}\n\t\t(at {})\n\t\t(size {})\n\t\t(drill {})\n\t\t(layers \"{}\" \"{}\"){}{}\n\t\t{}\n\t\t(uuid \"{}\")\n\t)",
             pt(v.position),
             mm(size),
             mm(drill),
             layer_name(lo),
             layer_name(hi),
             locked(v.fixed),
+            // KiCad 9 (file version 20241229) spells these as `(key yes)`; older files
+            // keep the pads, which the routes were made around anyway.
+            if ctx.version < KICAD9 { String::new() } else { format!(
+                "{}{}{}",
+                if v.pads_removed.is_empty() { "" } else { "\n\t\t(remove_unused_layers yes)\n\t\t(keep_end_layers yes)" },
+                v.finish.capped.map_or(String::new(), |c| format!("\n\t\t(capping {})", if c { "yes" } else { "no" })),
+                v.finish.filled.map_or(String::new(), |f| format!("\n\t\t(filling {})", if f { "yes" } else { "no" })),
+            ) },
             net(v.net),
             uuid()
         ));

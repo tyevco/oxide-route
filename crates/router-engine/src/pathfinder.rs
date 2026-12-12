@@ -783,6 +783,15 @@ fn shed_conflicts(board: &Board, soft: &mut SoftIndex, jobs: &[Job]) -> Vec<usiz
 /// Routes the board: negotiated congestion over all connections (or `opts.nets`), coupled
 /// differential pairs, then stitching vias and phase matching.
 pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
+    let before: std::collections::HashSet<_> = board.vias().map(|(id, _)| id).collect();
+    let report = route_board_unsealed(board, opts);
+    // Vias the router drilled into soldered pads (plane drops at decoupling capacitors)
+    // are specified filled and capped.
+    router_core::drc::seal_vias_in_pads(board, |id, _| !before.contains(&id));
+    report
+}
+
+fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     let mut report = RouteReport::default();
     let nets: Vec<NetId> = match &opts.nets {
         Some(n) => n.clone(),

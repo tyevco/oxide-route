@@ -342,6 +342,10 @@ pub struct Via {
     /// `capping`); unset, the board's (`limits.vias_filled` / `vias_capped`).
     #[serde(default)]
     pub finish: ViaFinish,
+    /// Layers whose non-functional pad was removed: there the copper is the plated hole
+    /// wall only (`crate::nfp`).
+    #[serde(default)]
+    pub pads_removed: LayerSet,
 }
 
 /// How a via's hole is finished, where the design says.
@@ -363,6 +367,11 @@ impl Via {
     /// Shape on a layer.
     pub fn shape_on(&self, layer: LayerId) -> Option<&Shape> {
         self.shapes.iter().find(|(l, _)| *l == layer).map(|(_, s)| s)
+    }
+
+    /// Shapes on the layers that keep a pad (not removed as non-functional).
+    pub fn pad_shapes(&self) -> impl Iterator<Item = &(LayerId, Shape)> {
+        self.shapes.iter().filter(|(l, _)| !self.pads_removed.contains(*l))
     }
 }
 
@@ -1242,6 +1251,7 @@ impl Board {
             shapes,
             fixed,
             finish: ViaFinish::default(),
+            pads_removed: LayerSet::default(),
         };
         let entries: Vec<(LayerId, Rect)> = via.shapes.iter().map(|(l, s)| (*l, s.bbox())).collect();
         let id = self.vias.insert(via);
@@ -1249,6 +1259,23 @@ impl Board {
             self.index.insert(l, bbox, ItemRef::Via(id));
         }
         Ok(id)
+    }
+
+    /// Removes a via's pad on `layer` (a non-functional pad): its copper there becomes the
+    /// plated hole wall, a circle of the drill. Ignored for a layer the via does not span,
+    /// or a via without a drill.
+    pub fn remove_via_pad(&mut self, id: ViaId, layer: LayerId) {
+        let v = &self.vias[id];
+        let Some(drill) = v.drill.filter(|&d| d > 0) else { return };
+        let Some(k) = v.shapes.iter().position(|(l, _)| *l == layer) else { return };
+        let old = v.shapes[k].1.bbox();
+        let wall = Shape::circle(v.position, drill / 2);
+        let removed = self.index.remove(layer, old, ItemRef::Via(id));
+        debug_assert!(removed, "spatial index out of sync");
+        self.index.insert(layer, wall.bbox(), ItemRef::Via(id));
+        let v = &mut self.vias[id];
+        v.shapes[k].1 = wall;
+        v.pads_removed.insert(layer);
     }
 
     /// Removes a via.
