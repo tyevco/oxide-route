@@ -328,7 +328,20 @@ pub(crate) fn lengthen(board: &mut Board, net: NetId, need_ps: f64, snap: Coord)
         fine: true,
         _board: std::marker::PhantomData,
     };
-    tune_single(board, &cx, net, need_ps, &[])
+    tune_single(board, &cx, net, need_ps, &[], None)
+}
+
+/// [`lengthen`] with serpentines on `layer` only (per-layer skew of a pair).
+pub(crate) fn lengthen_on(board: &mut Board, net: NetId, layer: LayerId, need_ps: f64, snap: Coord) -> (f64, usize) {
+    let cx = Ctx {
+        snap: snap.max(1),
+        max_amp: TuneOptions::default().max_amplitude,
+        gap_mult: 3.0,
+        shove: true,
+        fine: true,
+        _board: std::marker::PhantomData,
+    };
+    tune_single(board, &cx, net, need_ps, &[], Some(layer))
 }
 
 /// Full (not necked-down) track width of `net` on `layer`.
@@ -549,7 +562,14 @@ fn skyline<T>(
 }
 
 /// Lengthens a single-ended net by about `need_ps`. Returns (ps added, cycles).
-fn tune_single(board: &mut Board, cx: &Ctx<'_>, net: NetId, mut need_ps: f64, guard: &[(NetId, f64)]) -> (f64, usize) {
+fn tune_single(
+    board: &mut Board,
+    cx: &Ctx<'_>,
+    net: NetId,
+    mut need_ps: f64,
+    guard: &[(NetId, f64)],
+    only: Option<LayerId>,
+) -> (f64, usize) {
     let (mut added, mut cycles) = (0.0, 0);
     let mut tried: Vec<(Point, Point)> = Vec::new();
     loop {
@@ -563,6 +583,7 @@ fn tune_single(board: &mut Board, cx: &Ctx<'_>, net: NetId, mut need_ps: f64, gu
         let cand = board
             .tracks()
             .filter(|(_, t)| t.net == net && t.fixed == FixedState::Unfixed && !tried.contains(&(t.seg.a, t.seg.b)))
+            .filter(|(_, t)| only.is_none_or(|l| t.layer == l))
             .filter(|(_, t)| t.width >= full_width(board, t.net, t.layer))
             .filter_map(|(id, t)| {
                 let (u, _) = frame(t.seg.a, t.seg.b, true)?;
@@ -963,7 +984,7 @@ pub fn tune_match_groups(board: &mut Board, opts: &TuneOptions) -> TuneReport {
                     .map(|n| (n, (target + 0.5 * g.tolerance_ps.max(0.0)).max(d[&n].total_ps() + 0.01)))
                     .collect();
                 let c = match u {
-                    Unit::Single(n) => tune_single(board, &cx, n, need, &guard).1,
+                    Unit::Single(n) => tune_single(board, &cx, n, need, &guard, None).1,
                     Unit::Pair(p, n) => tune_pair(board, &cx, p, n, need, g.tolerance_ps.max(0.0)).1,
                 };
                 cycles[k] += c;
@@ -1099,7 +1120,7 @@ pub fn tune_length_windows(board: &mut Board, opts: &TuneOptions) -> Vec<WindowT
                     })
                     .collect();
                 let c = match u {
-                    Unit::Single(n) => tune_single(&mut trial, &cx, n, need_mm * ps_mm, &guard).1,
+                    Unit::Single(n) => tune_single(&mut trial, &cx, n, need_mm * ps_mm, &guard, None).1,
                     Unit::Pair(p, n) => {
                         let class = trial
                             .diff_pair_of(p)
@@ -1158,6 +1179,28 @@ mod tests {
                 assert!(cseg.dist_to_segment(&lseg) >= 150_000.0 - 1e-6, "{cw:?} {lw:?}");
             }
         }
+    }
+
+    #[test]
+    fn lengthen_on_meanders_only_its_layer() {
+        use router_core::rules::{LayerRule, NetClass, Rules};
+        use router_core::{Polygon, Rect, Stackup};
+        let rules = Rules::new(NetClass::new("default", LayerRule::new(100_000, 100_000)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(40 * MM, 40 * MM)));
+        let mut b = Board::new("t", Stackup::kicad_signal(2), rules, outline);
+        let net = b.add_net("A", None).unwrap();
+        for l in [LayerId(0), LayerId(1)] {
+            let y = 10 * MM + l.0 as i64 * 20 * MM;
+            b.add_track(net, l, Point::new(5 * MM, y), Point::new(35 * MM, y), 100_000, FixedState::Unfixed).unwrap();
+        }
+        let len = |b: &Board, l: LayerId| -> f64 {
+            b.tracks().filter(|(_, t)| t.layer == l).map(|(_, t)| (t.seg.b - t.seg.a).length()).sum()
+        };
+        let before = len(&b, LayerId(0));
+        let (added, cycles) = lengthen_on(&mut b, net, LayerId(1), 5.0, 1000);
+        assert!(added >= 5.0 - 0.5 && cycles > 0, "{added} ps in {cycles}");
+        assert_eq!(len(&b, LayerId(0)), before, "the other layer is untouched");
+        assert!(len(&b, LayerId(1)) > 30.0 * MM as f64);
     }
 
     #[test]

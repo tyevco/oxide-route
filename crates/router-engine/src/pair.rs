@@ -1578,6 +1578,25 @@ fn phase_match(
     (bumps, added_ps)
 }
 
+/// Per layer, how much longer (ps) the P leg's tracks are than the N leg's.
+fn layer_skews(board: &Board, p: NetId, n: NetId) -> Vec<(LayerId, f64)> {
+    let st = board.stackup();
+    st.all()
+        .iter()
+        .filter_map(|l| {
+            let len = |net: NetId| -> f64 {
+                board
+                    .tracks()
+                    .filter(|(_, t)| t.net == net && t.layer == l)
+                    .map(|(_, t)| (t.seg.b - t.seg.a).length())
+                    .sum()
+            };
+            let d = (len(p) - len(n)) / MM as f64 * st.layer(l).ps_per_mm();
+            (d != 0.0).then_some((l, d))
+        })
+        .collect()
+}
+
 /// Report for a pair, after phase matching on the committed board.
 pub(crate) fn finish_pair(
     board: &mut Board,
@@ -1612,6 +1631,49 @@ pub(crate) fn finish_pair(
     let before = d[&r.p_net].total_ps() - d[&r.n_net].total_ps();
     let mut skew = before;
     let mut bumps = 0;
+    // Skew is corrected where it arises: a layer whose legs differ by more than the
+    // tolerance gets serpentines on its shorter leg on that layer (SC 10 pp 36–37, 93; TI
+    // p 6), on a clone, kept only if the worst layer's skew shrinks and the pin-to-pin
+    // skew gets no worse; only where two or more layers carry skew. Bumps on one layer for
+    // the total then do the rest.
+    if opts.phase_match {
+        let worst = layer_skews(board, r.p_net, r.n_net);
+        // Skew on one layer only is the total: phase bumps there keep the legs coupled.
+        if worst.iter().filter(|&&(_, s)| s.abs() > tol).count() >= 2 {
+            let mut trial = board.clone();
+            let mut cycles = 0;
+            for &(l, s) in &worst {
+                if s.abs() > tol {
+                    let net = if s < 0.0 { r.p_net } else { r.n_net };
+                    cycles += crate::tune::lengthen_on(&mut trial, net, l, s.abs(), opts.snap.max(1)).1;
+                }
+            }
+            let peak = |w: &[(LayerId, f64)]| w.iter().map(|x| x.1.abs()).fold(0.0, f64::max);
+            let d = crate::delay::net_delays(&trial, &[r.p_net, r.n_net]);
+            let total = d[&r.p_net].total_ps() - d[&r.n_net].total_ps();
+            // No leg may cross a length ceiling (window maximum, loss budget) it was under.
+            let ceiling = |net: NetId| {
+                board
+                    .length_windows
+                    .iter()
+                    .filter(|w| w.nets.contains(&net))
+                    .filter_map(|w| w.max)
+                    .chain(router_core::drc::loss_length_ceiling(board, net))
+                    .min()
+                    .map(|c| c as f64 / MM as f64)
+            };
+            let was = crate::delay::net_delays(board, &[r.p_net, r.n_net]);
+            let fits = [r.p_net, r.n_net]
+                .iter()
+                .all(|&net| ceiling(net).is_none_or(|c| d[&net].routed_mm() <= c.max(was[&net].routed_mm())));
+            if fits && peak(&layer_skews(&trial, r.p_net, r.n_net)) < peak(&worst) && total.abs() <= skew.abs().max(tol)
+            {
+                *board = trial;
+                bumps += cycles;
+                skew = total;
+            }
+        }
+    }
     if opts.phase_match && skew.abs() > tol {
         let added = match &r.legs {
             // Coupled: bumps on the shorter leg right where the ribbon meets its breakouts.

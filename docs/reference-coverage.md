@@ -173,7 +173,14 @@ centre-to-centre).** — **Done.**
   1 ps), whatever the total (point-to-point pairs only, as for via counts). The routed
   synthetic board has three (DQS0, DQS1, CLK0: crossed ends, skew made up on another
   layer).
-- Missing: the tuner corrects the pin-to-pin total, not each layer segment.
+- Before matching the pin-to-pin total, a pair whose legs differ by more than the
+  tolerance on two or more layers gets serpentines on its shorter leg on that layer
+  (`tune::lengthen_on`), on a clone kept only if the worst layer's skew shrinks, the
+  total gets no worse and no leg crosses a length ceiling it was under. On the KVM board
+  with planes the worst pair skew falls from 0.78 to 0.31 ps.
+- Missing: skew in locked escape copper cannot be corrected on its own layer. On the
+  synthetic board DQS0 and CLK0 carry it in the fanout, so correcting the other layers
+  alone would worsen the total, and their per-layer trials are rejected.
 
 **Phase-bump height ≤ 2 × gap.** — **Done.**
 - Source: SC 03 p 19.
