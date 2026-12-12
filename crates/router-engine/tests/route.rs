@@ -787,3 +787,18 @@ fn tracks_cross_flex_bends_square() {
     let w = drc::flex_bends(&b);
     assert!(w.is_empty(), "{w:#?}");
 }
+
+#[test]
+fn fast_multi_pin_nets_are_daisy_chained() {
+    let mut b = board(2, true);
+    let d = b.rules.default_class();
+    b.rules.class_mut(d).rise_time_ps = Some(100.0);
+    let net = b.add_net("CLK", None).unwrap();
+    for (k, at) in [mm(2.0, 10.0), mm(10.0, 10.0), mm(18.0, 10.0), mm(10.0, 17.0)].into_iter().enumerate() {
+        tp(&mut b, &format!("TP{k}"), at, 300 * UM, net);
+    }
+    route_board(&mut b, &RouteOptions::default());
+    assert_clean_and_connected(&b);
+    let w = drc::topology_stubs(&b);
+    assert!(w.is_empty(), "{w:#?}");
+}

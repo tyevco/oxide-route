@@ -342,12 +342,35 @@ pub(crate) fn net_connections(board: &Board, net: NetId, items: &[ItemRef], trus
     for j in 1..n {
         best[j] = (island_distance(&access[0], &access[j]), 0);
     }
+    // Fast edges see every branch as a stub: a net of a class with a rise time and no
+    // copper areas is joined as a daisy chain, each island attached to one end of the
+    // chain so far, never to its middle (Bogatin SI/PI pp 384–386; Montrose pp 138–139).
+    let chain = n > 2
+        && board.rules.class(board.net(net).class).rise_time_ps.is_some()
+        && access.iter().all(|a| a.iter().all(|x| x.area.is_none()));
+    let mut ends = (0usize, 0usize);
     let mut out = Vec::new();
     for _ in 1..n {
+        if chain {
+            for (j, b) in best.iter_mut().enumerate() {
+                if !in_tree[j] {
+                    let (dh, dt) =
+                        (island_distance(&access[ends.0], &access[j]), island_distance(&access[ends.1], &access[j]));
+                    *b = if dh <= dt { (dh, ends.0) } else { (dt, ends.1) };
+                }
+            }
+        }
         let Some(j) = (0..n).filter(|&j| !in_tree[j]).min_by(|&a, &b| best[a].0.total_cmp(&best[b].0).then(a.cmp(&b)))
         else {
             break;
         };
+        if chain {
+            if best[j].1 == ends.0 && ends.0 != ends.1 {
+                ends.0 = j;
+            } else {
+                ends.1 = j;
+            }
+        }
         in_tree[j] = true;
         let (est, from) = best[j];
         // Sources must be points and areas can only be reached as destinations: route

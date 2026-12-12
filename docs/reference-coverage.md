@@ -223,14 +223,15 @@ centre-to-centre).** — **Done.**
   over it is re-routed by the length repair, like a length window.
 - Missing: single-ended nets over it are only reported (as over a length window).
 
-**Stubs (topology) shorter than about t_r in ns × 1 inch; prefer daisy chains.** — **Partial.**
+**Stubs (topology) shorter than about t_r in ns × 1 inch; prefer daisy chains.** — **Done.**
 - Sources: Bogatin SI/PI pp 384–386; Montrose pp 138–139.
 - Have: a class's `rise_time_ps` (sidecar). DRC (`drc::topology_stubs`, `TopologyStub`)
   walks each net's copper graph (track ends, vias, pads, T-joins on track interiors) and
   warns where a branch leaving the path at a junction exceeds 20 % of the rise time in
   delay.
-- Missing: the router connects multi-pin nets as it finds them; it does not plan daisy
-  chains.
+- The router plans a net of a class with a rise time (and no copper areas) as a daisy
+  chain (`access::net_connections`): each island joins an end of the chain so far, the
+  nearest, instead of the spanning tree's nearest point.
 
 ## 5. Vias
 
