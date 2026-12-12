@@ -305,7 +305,22 @@ pub struct ManufacturingLimits {
     /// (`drc::lamination_cycles`); `0` (default) means 3.
     #[serde(default)]
     pub max_sequential_laminations: u32,
+    /// Copper to board edge the fab requires on inner layers (nm), raising the design's
+    /// edge clearance there for the router and DRC (`Board::edge_clearance`); `0`
+    /// (default): only the design's, and DRC warns under [`FAB_INNER_EDGE_CLEARANCE`].
+    #[serde(default)]
+    pub min_inner_edge_clearance: Coord,
+    /// The same on outer layers ([`FAB_OUTER_EDGE_CLEARANCE`]).
+    #[serde(default)]
+    pub min_outer_edge_clearance: Coord,
 }
+
+/// Copper to board edge fabs recommend on inner layers, where delamination starts: 15 mil
+/// (Sierra Circuits, *PCB Trace and Space Handbook* pp 8–9).
+pub const FAB_INNER_EDGE_CLEARANCE: Coord = 381_000;
+
+/// The same on outer layers: 10 mil (same source).
+pub const FAB_OUTER_EDGE_CLEARANCE: Coord = 254_000;
 
 fn default_mask_web() -> Coord {
     101_600
@@ -346,6 +361,8 @@ impl Default for ManufacturingLimits {
             min_mask_web: default_mask_web(),
             min_drill_to_copper: 0,
             max_sequential_laminations: 0,
+            min_inner_edge_clearance: 0,
+            min_outer_edge_clearance: 0,
         }
     }
 }

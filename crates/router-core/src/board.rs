@@ -686,6 +686,25 @@ impl Board {
         &self.outline
     }
 
+    /// Copper-to-edge clearance on `layer`: the design's `edge_clearance`, raised to the
+    /// fab's required minimum for an outer or inner layer where one is given
+    /// (`limits.min_outer_edge_clearance` / `min_inner_edge_clearance`).
+    pub fn edge_clearance(&self, layer: LayerId) -> Coord {
+        let st = &self.stackup;
+        let lim = &self.rules.limits;
+        let fab = if layer == st.top() || layer == st.bottom() {
+            lim.min_outer_edge_clearance
+        } else {
+            lim.min_inner_edge_clearance
+        };
+        self.rules.edge_clearance.max(fab)
+    }
+
+    /// The largest [`Board::edge_clearance`] over `layers` (a via's span).
+    pub fn edge_clearance_over(&self, layers: LayerSet) -> Coord {
+        layers.iter().map(|l| self.edge_clearance(l)).max().unwrap_or(self.rules.edge_clearance)
+    }
+
     /// `true` if `p` is inside the outline and at least `clear` from every outline edge
     /// (exact; indexed, so cheap enough for every lattice node of a search).
     pub fn edge_ok(&self, p: Point, clear: Coord) -> bool {

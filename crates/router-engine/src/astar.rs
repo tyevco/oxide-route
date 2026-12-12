@@ -414,8 +414,8 @@ impl<'a> Env<'a> {
         }
     }
 
-    fn edge_ok(&self, p: Point, half: Coord) -> bool {
-        let clear = self.board.rules.edge_clearance + half;
+    fn edge_ok(&self, p: Point, half: Coord, edge: Coord) -> bool {
+        let clear = edge + half;
         edge_ok(self.board, p, clear)
     }
 
@@ -423,7 +423,8 @@ impl<'a> Env<'a> {
     pub fn seg_eval(&self, net: NetId, layer: LayerId, a: Point, b: Point, extra: Coord) -> Option<(Coord, usize)> {
         let w = self.width(net, layer, a, b);
         let probe = w + extra;
-        if !self.edge_ok(a, probe / 2) || !self.edge_ok(b, probe / 2) {
+        let edge = self.board.edge_clearance(layer);
+        if !self.edge_ok(a, probe / 2, edge) || !self.edge_ok(b, probe / 2, edge) {
             return None;
         }
         let shape = Shape::track(a, b, probe);
@@ -443,7 +444,7 @@ impl<'a> Env<'a> {
     pub fn via_eval(&self, net: NetId, ps: PadstackId, p: Point) -> Option<usize> {
         let pad = self.board.padstack(ps);
         let r = pad.shapes.iter().map(|(_, s)| s.bbox().width() / 2).max().unwrap_or(0);
-        if !self.edge_ok(p, r) {
+        if !self.edge_ok(p, r, self.board.edge_clearance_over(pad.layers())) {
             return None;
         }
         // Holes of any net (own-net vias included) keep their distance: a via on top of
@@ -628,7 +629,7 @@ pub(crate) fn chamfer(env: &Env<'_>, net: NetId, path: Path) -> Path {
                     let clear = !board.has_conflict(&shape, a.layer, Some(net), ProbeKind::Track)
                         && env.avoid_ok(&shape, a.layer)
                         && env.overlaps(&shape, a.layer, net) == 0
-                        && crate::grid::edge_ok(board, pa, board.rules.edge_clearance + a.width / 2);
+                        && crate::grid::edge_ok(board, pa, board.edge_clearance(a.layer) + a.width / 2);
                     if clear {
                         segs[i].b = pa;
                         segs[i + 1].a = pb;

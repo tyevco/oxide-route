@@ -397,7 +397,7 @@ fn ribbon_on(
     // Legs must not start on other copper, nor (when a via is needed) within a via's reach
     // of the terminal pads. Ordered by an estimate; each end is then verified by routing its
     // breakouts for real, which also prices it (length, vias, congestion).
-    let edge = board.rules.edge_clearance;
+    let edge = board.edge_clearance(layer);
     let ends = |pt: Point, nt: Point, arriving: bool, reach: Coord, pads: &[(NetId, Shape)], need: Coord| {
         let radius = (reach / grid.pitch).clamp(2, 20);
         let mid = Point::new((pt.x + nt.x) / 2, (pt.y + nt.y) / 2);
@@ -1535,7 +1535,7 @@ fn phase_match(
                     .clearance_conflicts(&shape, t.layer, Some(net), ProbeKind::Track)
                     .into_iter()
                     .all(|it| it == router_core::ItemRef::Track(tid))
-                    && crate::grid::edge_ok(board, s[1], board.rules.edge_clearance + t.width / 2)
+                    && crate::grid::edge_ok(board, s[1], board.edge_clearance(t.layer) + t.width / 2)
             });
             if clear {
                 placed = Some(pts);

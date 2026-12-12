@@ -130,6 +130,10 @@ pub struct BoardSection {
     pub max_stacked_microvias: Option<u32>,
     /// Most sequential laminations the build may need (default 3).
     pub max_sequential_laminations: Option<u32>,
+    /// Copper to edge the fab requires on inner layers (nm): the router and DRC keep it.
+    pub min_inner_edge_clearance_nm: Option<Coord>,
+    /// The same on outer layers (nm).
+    pub min_outer_edge_clearance_nm: Option<Coord>,
     /// Copper plated on via barrels (nm, default 25 µm), for via current capacity.
     pub via_plating_nm: Option<Coord>,
     /// How much narrower than drawn a trace may etch (fraction, e.g. 0.2): current widths
@@ -477,6 +481,14 @@ impl Constraints {
         if b.emc_frequency_ghz.is_some_and(|f| !(f > 0.0 && f <= 1000.0)) {
             return bad("board.emc_frequency_ghz must be above 0 and at most 1000".into());
         }
+        for (k, v) in [
+            ("min_inner_edge_clearance_nm", b.min_inner_edge_clearance_nm),
+            ("min_outer_edge_clearance_nm", b.min_outer_edge_clearance_nm),
+        ] {
+            if v.is_some_and(|t| !(0..=10_000_000).contains(&t)) {
+                return bad(format!("board.{k} must be between 0 and 10 mm"));
+            }
+        }
         if b.min_drill_to_copper_nm.is_some_and(|t| t <= 0 || t > 1_000_000) {
             return bad("board.min_drill_to_copper_nm must be above 0 and at most 1 mm".into());
         }
@@ -622,6 +634,8 @@ impl Constraints {
         lim.max_microvia_aspect_ratio = b.max_microvia_aspect_ratio.unwrap_or(lim.max_microvia_aspect_ratio);
         lim.max_stacked_microvias = b.max_stacked_microvias.unwrap_or(lim.max_stacked_microvias);
         lim.max_sequential_laminations = b.max_sequential_laminations.unwrap_or(lim.max_sequential_laminations);
+        lim.min_inner_edge_clearance = b.min_inner_edge_clearance_nm.unwrap_or(lim.min_inner_edge_clearance);
+        lim.min_outer_edge_clearance = b.min_outer_edge_clearance_nm.unwrap_or(lim.min_outer_edge_clearance);
         lim.via_plating = b.via_plating_nm.unwrap_or(lim.via_plating);
         lim.mask_expansion = b.mask_expansion_nm.unwrap_or(lim.mask_expansion);
         lim.min_mask_web = b.min_mask_web_nm.unwrap_or(lim.min_mask_web);

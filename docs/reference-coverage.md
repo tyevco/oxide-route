@@ -406,9 +406,18 @@ capacitors.** — **Partial.**
   boards or references here shows, so the writer cannot request them safely. KiCad
   teardrop zones are dropped on reading (they are regenerated on refill).
 
-**Copper to edge by layer and edge type (routed, V-score).** — **Partial.**
+**Copper to edge by layer and edge type (routed, V-score).** — **Done.**
 - Source: SC 25 pp 8–9.
-- Have: one edge clearance.
+- Implementation: `Board::edge_clearance(layer)` is the design's edge clearance, raised
+  on outer or inner layers to a fab requirement where the sidecar gives one (`[board]
+  min_outer_edge_clearance_nm` / `min_inner_edge_clearance_nm`). Every router edge test
+  and the hard DRC use it; vias take the strictest layer they cross.
+- Without a requirement, the handbook's 10 mil outer and 15 mil inner are advice. DRC
+  warns (`drc::fab_edge_clearances`, `FabEdgeClearance`) on tracks and vias inside them;
+  pads are left out, since edge fingers sit at the edge by design.
+- Enforcing 15 mil inner by default cost the narrow card tabs connections and coupled
+  pairs, hence advice. The KVM boards' own edge GND vias (0.325 mm on In1) warn.
+- V-scores are a panel feature: board files carry only routed edges.
 
 **Solder-mask web ≥ 2–4 mil; no exposed foreign copper; via-in-pad filled and capped.** — **Partial.**
 - Sources: SC 04 pp 61–68; SC 20 pp 15–18.

@@ -76,7 +76,7 @@ pub(crate) struct Mask {
 
 impl Mask {
     fn build(board: &Board, cells: Cells, layer: LayerId, radius: Coord) -> Mask {
-        let edge = board.rules.edge_clearance + radius;
+        let edge = board.edge_clearance(layer) + radius;
         let mut free = Vec::with_capacity(cells.len());
         for j in 0..cells.ny {
             for i in 0..cells.nx {
