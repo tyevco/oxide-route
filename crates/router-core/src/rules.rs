@@ -62,6 +62,11 @@ pub struct NetClass {
     /// past it (`drc::parallel_runs`). `None`: unchecked.
     #[serde(default)]
     pub max_parallel_length: Option<Coord>,
+    /// Longest straight run (nm) a differential pair of the class may make along a glass
+    /// weave axis (0° or 90°): there one leg can lie over glass and the other over resin,
+    /// and their velocities differ (fibre-weave skew; `drc::weave_runs`). `None`: unchecked.
+    #[serde(default)]
+    pub max_weave_run: Option<Coord>,
     /// Distance (nm) from the board edge the class's copper keeps where it can: clocks and
     /// fast nets near the edge radiate (fields fringe past the planes). A preference, not a
     /// clearance: the router prices runs inside it and DRC warns (`drc::edge_margins`), so
@@ -141,6 +146,7 @@ impl NetClass {
             max_uncoupled_length: None,
             max_via_stub: None,
             max_parallel_length: None,
+            max_weave_run: None,
             edge_margin: None,
             reference_margin: None,
             loss_budget_db: None,
@@ -346,6 +352,10 @@ pub struct ManufacturingLimits {
     /// `[board] remove_unused_pads`).
     #[serde(default)]
     pub remove_unused_pads: bool,
+    /// The fabricator rotates the artwork 10–35° on the panel (fibre-weave mitigation), so
+    /// no trace runs along the weave (sidecar `[board] weave_rotated`).
+    #[serde(default)]
+    pub weave_rotated: bool,
 }
 
 /// Copper to board edge fabs recommend on inner layers, where delamination starts: 15 mil
@@ -401,6 +411,7 @@ impl Default for ManufacturingLimits {
             vias_open_top: false,
             vias_open_bottom: false,
             remove_unused_pads: false,
+            weave_rotated: false,
         }
     }
 }

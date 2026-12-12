@@ -142,6 +142,8 @@ pub struct BoardSection {
     pub vias_tented: Option<bool>,
     /// Remove vias' non-functional inner pads after routing.
     pub remove_unused_pads: Option<bool>,
+    /// The fabricator rotates the artwork 10–35° on the panel: no fibre-weave checks.
+    pub weave_rotated: Option<bool>,
     /// Copper plated on via barrels (nm, default 25 µm), for via current capacity.
     pub via_plating_nm: Option<Coord>,
     /// How much narrower than drawn a trace may etch (fraction, e.g. 0.2): current widths
@@ -281,6 +283,9 @@ pub struct NetClassSection {
     /// Longest total run beside any one other net within `parallel_gap_nm` (nm): crosstalk,
     /// warned by DRC.
     pub max_parallel_length_nm: Option<Coord>,
+    /// Longest straight run of a differential pair along a glass-weave axis (0°/90°, nm):
+    /// longer runs are DRC warnings (fibre-weave skew).
+    pub max_weave_run_nm: Option<Coord>,
     /// Distance from the board edge the class keeps where it can (nm): priced by the
     /// router, warned by DRC; nets starting at edge connectors stay routable.
     pub edge_margin_nm: Option<Coord>,
@@ -587,6 +592,7 @@ impl Constraints {
             positive(&format!("net_classes.{name}.max_uncoupled_length_nm"), c.max_uncoupled_length_nm)?;
             positive(&format!("net_classes.{name}.max_via_stub_nm"), c.max_via_stub_nm)?;
             positive(&format!("net_classes.{name}.max_parallel_length_nm"), c.max_parallel_length_nm)?;
+            positive(&format!("net_classes.{name}.max_weave_run_nm"), c.max_weave_run_nm)?;
             positive(&format!("net_classes.{name}.parallel_gap_nm"), c.parallel_gap_nm)?;
             positive(&format!("net_classes.{name}.edge_margin_nm"), c.edge_margin_nm)?;
             positive(&format!("net_classes.{name}.reference_margin_nm"), c.reference_margin_nm)?;
@@ -663,6 +669,7 @@ impl Constraints {
         lim.vias_filled = b.vias_filled.unwrap_or(lim.vias_filled);
         lim.vias_capped = b.vias_capped.unwrap_or(lim.vias_capped);
         lim.remove_unused_pads = b.remove_unused_pads.unwrap_or(lim.remove_unused_pads);
+        lim.weave_rotated = b.weave_rotated.unwrap_or(lim.weave_rotated);
         if let Some(t) = b.vias_tented {
             lim.vias_open_top = !t;
             lim.vias_open_bottom = !t;
@@ -883,6 +890,7 @@ impl Constraints {
                 class.max_uncoupled_length = spec.max_uncoupled_length_nm.or(class.max_uncoupled_length);
                 class.max_via_stub = spec.max_via_stub_nm.or(class.max_via_stub);
                 class.max_parallel_length = spec.max_parallel_length_nm.or(class.max_parallel_length);
+                class.max_weave_run = spec.max_weave_run_nm.or(class.max_weave_run);
                 class.parallel_gap = spec.parallel_gap_nm.or(class.parallel_gap);
                 class.edge_margin = spec.edge_margin_nm.or(class.edge_margin);
                 class.reference_margin = spec.reference_margin_nm.or(class.reference_margin);
