@@ -108,7 +108,10 @@ centre-to-centre).** — **Done.**
   It applies on microstrip only, where far-end crosstalk grows with length: runs within
   2W edge to edge may total t_r·v/2, where near-end crosstalk saturates. Stripline has
   none, since far-end crosstalk nearly cancels there.
-- Missing: the router does not price parallel runs.
+- The router prices moves that run beside another net's tentative track within the rule's
+  gap (`SoftIndex::runs_beside`, ×5 like the edge margin; a pair's partner excluded), so
+  neighbours spread apart where there is room. Runs beside fixed copper (escapes) and
+  broadside runs on adjacent layers are not priced.
 
 **Adjacent signal layers routed orthogonally (broadside coupling).** — **Partial.**
 - Sources: Ritchey v1 pp 254, 414; TI p 14; SC 18 p 25.
