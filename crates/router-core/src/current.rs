@@ -94,4 +94,22 @@ mod tests {
         assert!(width_for_current(1.0, 30.0, 35_000, true) < ext);
         assert_eq!(width_for_current(0.0, 10.0, 35_000, true), 0);
     }
+
+    /// IPC-2152 reference points (Bogatin, *Practical Guide to Prototype Breadboard and PCB
+    /// Design* pp 129–133: a calculator implementing IPC-2152, 1 oz outer copper, 40 °C
+    /// rise, and his bench tests, which found IPC-2152 conservative): a 6 mil trace carries
+    /// about 1 A, a 20 mil trace about 3 A, a 13 mil through-hole via about 3 A. IPC-2221
+    /// lands within a fifth of the traces' widths. Its via rating, with the inner-layer
+    /// constant for a barrel buried in the board, is lower: about 0.6 of IPC-2152's.
+    #[test]
+    fn ipc2221_against_ipc2152_reference_points() {
+        let mil = |m: f64| (m * NM_PER_MIL) as Coord;
+        for (amps, mils) in [(1.0, 6.0), (3.0, 20.0)] {
+            let w = width_for_current(amps, 40.0, 35_000, true) as f64;
+            let r = w / mil(mils) as f64;
+            assert!((0.8..1.2).contains(&r), "{amps} A: {w} nm against {mils} mil ({r:.2})");
+        }
+        let via = via_current(mil(13.0), 25_000, 40.0);
+        assert!((0.5..0.7).contains(&(via / 3.2)), "13 mil via: {via:.2} A against 3.2 A");
+    }
 }
