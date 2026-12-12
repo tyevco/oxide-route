@@ -276,6 +276,13 @@ pub(crate) struct Env<'a> {
     pub refmap: Option<&'a router_core::reference::ReferenceMap>,
     /// The class's `edge_margin` (0: none): moves ending closer to the board edge cost more.
     pub edge_margin: Coord,
+    /// Per routable layer: the distance from the edge (to a track's centre) inside which
+    /// a track keeps the design's edge clearance but not the fab's recommended one
+    /// (`drc::fab_edge_clearances`); 0 where the design's already holds it. Priced like
+    /// the edge margin, a preference. Vias are not priced: on a crowded board that cost
+    /// connections. All 0 on boards with match groups or length windows, like `planes`
+    /// (a USB board lost a connection and a coupled pair).
+    pub fab_edge: Vec<Coord>,
     /// Mixed-signal sections (`Board::partitions`): moves ending outside every `home`
     /// section (when there are any) or inside an `away` one cost more.
     pub sections: Sections<'a>,
@@ -354,9 +361,25 @@ impl<'a> Env<'a> {
         // Off on boards with match groups or length windows: moving vias off crowded
         // antipads reshuffles the routes the delay stage, tuner and length repair balance
         // (a DDR address group lost its window, a USB board two connections).
+        // Preferences that reshuffle routes stay off where the delay stage, tuner and
+        // length repair balance them.
+        let quiet = board.match_groups.is_empty() && board.length_windows.is_empty();
+        let fab_edge = layers
+            .iter()
+            .map(|&l| {
+                let design = board.edge_clearance(l);
+                let fab = if l == st.top() || l == st.bottom() {
+                    router_core::rules::FAB_OUTER_EDGE_CLEARANCE
+                } else {
+                    router_core::rules::FAB_INNER_EDGE_CLEARANCE
+                };
+                let half = board.rules.class(board.rules.default_class()).rule(l).trace_width / 2;
+                if fab > design && quiet { fab + half } else { 0 }
+            })
+            .collect();
         let planes = st
             .ids()
-            .filter(|_| board.match_groups.is_empty() && board.length_windows.is_empty())
+            .filter(|_| quiet)
             .filter(|&l| st.layer(l).kind != router_core::layer::LayerKind::Signal)
             .map(|l| (l, st.layer(l).plane_net.as_deref().and_then(|n| board.net_by_name(n))))
             .collect();
@@ -390,6 +413,7 @@ impl<'a> Env<'a> {
             guide_span: GUIDE_MIN_SPAN,
             refmap: None,
             edge_margin: 0,
+            fab_edge,
             sections: Sections::default(),
             bends: board
                 .bend_areas
@@ -440,6 +464,7 @@ impl<'a> Env<'a> {
             guide_span: self.guide_span,
             refmap: self.refmap,
             edge_margin: self.edge_margin,
+            fab_edge: self.fab_edge.clone(),
             sections: self.sections.clone(),
             bends: self.bends.clone(),
             parallel: self.parallel.clone(),
@@ -672,8 +697,14 @@ impl<'a> Env<'a> {
         let gap = self.refmap.map_or(0.0, |m| m.gap_length(self.layers[li], a, b));
         let reference = if len > 0.0 { 1.0 + REF_GAP_COST * gap / len } else { 1.0 };
         // Inside the class's edge margin: kept off where there is another way.
-        let edge =
-            if self.edge_margin > 0 && !edge_ok(self.board, b, self.edge_margin) { 1.0 + EDGE_COST } else { 1.0 };
+        let fab = self.fab_edge[li];
+        let edge = if self.edge_margin > 0 && !edge_ok(self.board, b, self.edge_margin)
+            || fab > 0 && !edge_ok(self.board, b, fab)
+        {
+            1.0 + EDGE_COST
+        } else {
+            1.0
+        };
         // Outside its mixed-signal section: priced like the edge margin, a preference.
         let edge = if self.sections.stray(b) { edge * (1.0 + EDGE_COST) } else { edge };
         // Stacked over another net's track on another layer inside a flex bend.

@@ -512,7 +512,10 @@ capacitors.** — **Partial.**
   and the hard DRC use it; vias take the strictest layer they cross.
 - Without a requirement, the handbook's 10 mil outer and 15 mil inner are advice. DRC
   warns (`drc::fab_edge_clearances`, `FabEdgeClearance`) on tracks and vias inside them;
-  pads are left out, since edge fingers sit at the edge by design.
+  pads are left out, since edge fingers sit at the edge by design. The router prices
+  tracks inside them like an edge margin (`Env::fab_edge`), on boards without match
+  groups or length windows: the routed caliper slider goes from 3 warnings to 1 (a via;
+  pricing via sites too cost it a connection).
 - Enforcing 15 mil inner by default cost the narrow card tabs connections and coupled
   pairs, hence advice. The KVM boards' own edge GND vias (0.325 mm on In1) warn.
 - V-scores are a panel feature: board files carry only routed edges.
