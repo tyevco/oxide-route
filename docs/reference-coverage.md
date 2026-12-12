@@ -110,15 +110,18 @@ centre-to-centre).** — **Done.**
   none, since far-end crosstalk nearly cancels there.
 - The router prices moves that run beside another net's tentative track within the rule's
   gap (`SoftIndex::runs_beside`, ×5 like the edge margin; a pair's partner excluded), so
-  neighbours spread apart where there is room. Runs beside fixed copper (escapes) and
-  broadside runs on adjacent layers are not priced.
+  neighbours spread apart where there is room. Runs beside fixed copper (escapes) are not
+  priced.
 
 **Adjacent signal layers routed orthogonally (broadside coupling).** — **Partial.**
 - Sources: Ritchey v1 pp 254, 414; TI p 14; SC 18 p 25.
 - Have: inner layers alternate H/V bias (`astar::Bias`). `drc::parallel_runs` counts runs
   on the adjacent routable layers too, with the layers' separation added to the lateral gap
   (so only thin dielectrics count), and says when the run is broadside.
-- Missing: the router does not price broadside overlap.
+- The router prices broadside runs for classes with a parallel-run rule: a move couples to
+  tentative tracks on an adjacent routable layer (no plane between) within what the layers'
+  separation leaves of the gap, as DRC measures it (`pathfinder::parallel`).
+- Missing: classes without a parallel-run rule rely on the H/V bias alone.
 
 **Guard traces: grounded at both ends, vias at most t_r·v/3 apart, never floating.** — **Done.**
 - Sources: Bogatin SI/PI pp 545–550; Montrose pp 152–154.

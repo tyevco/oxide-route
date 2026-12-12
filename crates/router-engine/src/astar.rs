@@ -278,11 +278,17 @@ pub(crate) struct Env<'a> {
     /// angle of the crossing direction in radians, modulo π). Moves inside one in any
     /// other direction cost more (Sierra Circuits, *Flex Design Guide* pp 14–15).
     pub bends: Vec<(&'a router_core::Polygon, f64)>,
-    /// Crosstalk: the job's nets and, per routable layer, the gap (nm, edge to edge)
-    /// within which another net's track beside a move makes it cost more
+    /// Crosstalk: the job's nets and, per routable layer, the layers a move there couples
+    /// to with the lateral gap (nm, edge to edge) within which another net's parallel
+    /// track makes it cost more: its own layer at the rule's gap, and adjacent routable
+    /// layers with no plane between (broadside) at what the separation leaves of it
     /// (`drc::parallel_rule`; Bogatin, *SI/PI Simplified* pp 516–518).
-    pub parallel: Option<([NetId; 2], Vec<Option<Coord>>)>,
+    pub parallel: Option<Coupling>,
 }
+
+/// A job's nets and, per routable layer, the layers a move there couples to with their
+/// lateral crosstalk gaps (`Env::parallel`).
+pub(crate) type Coupling = ([NetId; 2], Vec<Vec<(LayerId, Coord)>>);
 
 /// The job's mixed-signal sections: where its signals belong, and where they do not.
 #[derive(Clone, Default)]
@@ -555,10 +561,10 @@ impl<'a> Env<'a> {
         };
         // Beside another net's track within the class's crosstalk gap: priced, a preference.
         let edge = match &self.parallel {
-            Some((own, gaps))
-                if gaps[li].is_some_and(|g| {
+            Some((own, near))
+                if near[li].iter().any(|&(l, g)| {
                     let half = self.board.rules.limits.min_trace_width / 2;
-                    self.soft.runs_beside(self.layers[li], a, b, half, g, *own)
+                    self.soft.runs_beside(l, a, b, half, g, *own)
                 }) =>
             {
                 edge * (1.0 + PARALLEL_COST)
