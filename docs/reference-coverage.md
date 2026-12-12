@@ -101,8 +101,11 @@ centre-to-centre).** — **Done.**
 - Have: sidecar `max_parallel_length_nm` / `parallel_gap_nm` per class. DRC warns
   (`drc::parallel_runs`) when a net shares more than that length side by side with one
   other net; a diff pair's partner is not counted.
-- Missing: the router does not price parallel runs, and the limit is not derived from a
-  rise time.
+- A class with a rise time and no explicit rule gets one derived (`drc::parallel_rule`).
+  It applies on microstrip only, where far-end crosstalk grows with length: runs within
+  2W edge to edge may total t_r·v/2, where near-end crosstalk saturates. Stripline has
+  none, since far-end crosstalk nearly cancels there.
+- Missing: the router does not price parallel runs.
 
 **Adjacent signal layers routed orthogonally (broadside coupling).** — **Partial.**
 - Sources: Ritchey v1 pp 254, 414; TI p 14; SC 18 p 25.

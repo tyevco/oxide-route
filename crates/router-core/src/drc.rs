@@ -1586,9 +1586,32 @@ pub fn via_currents(board: &Board) -> Vec<Violation> {
 /// Vias of one net closer than this share its current (nm).
 pub const VIA_GROUP: Coord = 1_000_000;
 
-/// Nets of classes with a `max_parallel_length` that share more than that length side by
-/// side with another net: the sum, over the net's tracks, of the stretches where a parallel
-/// track of the other net on the same layer lies within `parallel_gap` edge to edge.
+/// The parallel-run rule for `net`'s tracks on `layer`: (longest total run, widest
+/// edge-to-edge gap that counts), both nm. A class's `max_parallel_length` and
+/// `parallel_gap` when it sets them. Otherwise, for a class with a rise time, on an
+/// outer (microstrip) layer only: runs within 2 widths edge to edge (Bogatin, *SI/PI
+/// Simplified* pp 527–528) may total the length at which near-end crosstalk saturates,
+/// t_r·v/2 (pp 516–518), past which only far-end crosstalk grows, and it grows on
+/// microstrip alone (pp 534–535; Russ p 139). `None`: no rule.
+pub fn parallel_rule(board: &Board, net: crate::ids::NetId, layer: LayerId) -> Option<(Coord, Coord)> {
+    let class = board.rules.class(board.net(net).class);
+    let st = board.stackup();
+    if let (Some(len), Some(gap)) = (class.max_parallel_length, class.parallel_gap) {
+        return Some((len, gap));
+    }
+    let rise = class.rise_time_ps?;
+    if layer != st.top() && layer != st.bottom() {
+        return None;
+    }
+    let w = class.rule(layer).trace_width.max(board.rules.limits.min_trace_width);
+    let saturation_mm = rise / st.layer(layer).ps_per_mm() / 2.0;
+    let len = class.max_parallel_length.unwrap_or((saturation_mm * 1e6).round() as Coord);
+    Some((len, class.parallel_gap.unwrap_or(2 * w)))
+}
+
+/// Nets that share more than their [`parallel_rule`] length side by side with another
+/// net: the sum, over the net's tracks, of the stretches where a parallel
+/// track of the other net on the same layer lies within the rule's gap edge to edge.
 /// Crosstalk between two traces grows with their coupled length (far-end on microstrip;
 /// near-end until half a rise time of travel: Bogatin, *SI/PI Simplified* pp 516–518,
 /// 534–535). A diff pair's partner is meant to couple and is not counted.
@@ -1614,8 +1637,7 @@ pub fn parallel_runs(board: &Board) -> Vec<Violation> {
     };
     let mut runs: HashMap<(crate::ids::NetId, crate::ids::NetId), Run> = HashMap::new();
     for (id, t) in board.tracks() {
-        let class = board.rules.class(board.net(t.net).class);
-        let (Some(_), Some(gap)) = (class.max_parallel_length, class.parallel_gap) else { continue };
+        let Some((_, gap)) = parallel_rule(board, t.net, t.layer) else { continue };
         let d = t.seg.b - t.seg.a;
         let len = (d.dot(d) as f64).sqrt();
         if len == 0.0 {
@@ -1667,10 +1689,10 @@ pub fn parallel_runs(board: &Board) -> Vec<Violation> {
     let mut out = Vec::new();
     for (n, m) in keys {
         let (total, _, a, b, at, layer, broadside) = runs[&(n, m)];
-        let limit = board.rules.class(board.net(n).class).max_parallel_length.unwrap_or(Coord::MAX);
+        let limit = parallel_rule(board, n, layer).map_or(Coord::MAX, |r| r.0);
         // Both nets limited: one warning for the pair, from the stricter side.
-        if let Some(&(back, ..)) = runs.get(&(m, n)) {
-            let other = board.rules.class(board.net(m).class).max_parallel_length.unwrap_or(Coord::MAX);
+        if let Some(&(back, _, _, _, _, back_layer, _)) = runs.get(&(m, n)) {
+            let other = parallel_rule(board, m, back_layer).map_or(Coord::MAX, |r| r.0);
             if (other, m) < (limit, n) && back > other as f64 {
                 continue;
             }
@@ -2449,6 +2471,46 @@ mod tests {
         b.add_via(gnd, m, micro, Some((LayerId(0), LayerId(1))), FixedState::Unfixed).unwrap();
         b.add_via(gnd, m, micro, Some((LayerId(1), LayerId(2))), FixedState::Unfixed).unwrap();
         assert_eq!(check(&b).count(ViolationKind::HoleToHole), 3);
+    }
+
+    #[test]
+    fn a_rise_time_limits_microstrip_runs_to_the_near_end_saturation_length() {
+        let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(40 * MM, 20 * MM)));
+        let mut b = Board::new("xt", Stackup::kicad_signal(4), rules, outline);
+        let (a, c) = (b.add_net("A", None).unwrap(), b.add_net("C", None).unwrap());
+        let run = |b: &mut Board, l: LayerId, y: Coord, gap: Coord| {
+            b.add_track(a, l, Point::new(5 * MM, y), Point::new(35 * MM, y), 100 * UM, FixedState::Unfixed).unwrap();
+            b.add_track(
+                c,
+                l,
+                Point::new(5 * MM, y + gap + 100 * UM),
+                Point::new(35 * MM, y + gap + 100 * UM),
+                100 * UM,
+                FixedState::Unfixed,
+            )
+            .unwrap();
+        };
+        // 30 mm side by side at one width, on F.Cu and on In1.Cu.
+        run(&mut b, LayerId(0), 5 * MM, 100 * UM);
+        run(&mut b, LayerId(1), 10 * MM, 100 * UM);
+        let count = |b: &Board| parallel_runs(b).len();
+        // No rise time, no sidecar rule: nothing.
+        assert_eq!(count(&b), 0);
+        let d = b.rules.default_class();
+        b.rules.class_mut(d).rise_time_ps = Some(100.0);
+        let (len, gap) = parallel_rule(&b, a, LayerId(0)).unwrap();
+        let v = b.stackup().layer(LayerId(0)).ps_per_mm();
+        assert!((len as f64 / 1e6 - 100.0 / v / 2.0).abs() < 1e-3, "{len}");
+        assert_eq!(gap, 200 * UM);
+        assert!(parallel_rule(&b, a, LayerId(1)).is_none(), "stripline: no derived limit");
+        // The microstrip pair runs 30 mm, past t_r·v/2 (under 10 mm): one warning.
+        let w = parallel_runs(&b);
+        assert_eq!(w.len(), 1, "{w:#?}");
+        assert_eq!(w[0].layer, Some(LayerId(0)));
+        // A slow 2 ns edge saturates past the 30 mm run: nothing.
+        b.rules.class_mut(d).rise_time_ps = Some(2_000.0);
+        assert_eq!(count(&b), 0);
     }
 
     #[test]
