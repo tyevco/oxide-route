@@ -139,6 +139,9 @@ pub struct BoardSection {
     pub mask_expansion_nm: Option<Coord>,
     /// Narrowest solder-mask web the fab holds (nm; 4 mil green, 5 mil other colours).
     pub min_mask_web_nm: Option<Coord>,
+    /// Smallest drilled-hole-wall to copper distance on inner layers (nm; default from the
+    /// core count).
+    pub min_drill_to_copper_nm: Option<Coord>,
     /// Outer-layer coating for voltage spacing: `none` (default), `polymer`, `conformal`.
     pub coating: Option<router_core::voltage::Coating>,
     /// Operated above 3050 m: bare outer conductors need more voltage spacing.
@@ -472,6 +475,9 @@ impl Constraints {
         if b.emc_frequency_ghz.is_some_and(|f| !(f > 0.0 && f <= 1000.0)) {
             return bad("board.emc_frequency_ghz must be above 0 and at most 1000".into());
         }
+        if b.min_drill_to_copper_nm.is_some_and(|t| t <= 0 || t > 1_000_000) {
+            return bad("board.min_drill_to_copper_nm must be above 0 and at most 1 mm".into());
+        }
         if b.min_mask_web_nm.is_some_and(|t| t <= 0 || t > 1_000_000) {
             return bad("board.min_mask_web_nm must be above 0 and at most 1 mm".into());
         }
@@ -616,6 +622,7 @@ impl Constraints {
         lim.via_plating = b.via_plating_nm.unwrap_or(lim.via_plating);
         lim.mask_expansion = b.mask_expansion_nm.unwrap_or(lim.mask_expansion);
         lim.min_mask_web = b.min_mask_web_nm.unwrap_or(lim.min_mask_web);
+        lim.min_drill_to_copper = b.min_drill_to_copper_nm.unwrap_or(lim.min_drill_to_copper);
         lim.etch_tolerance = b.etch_tolerance.unwrap_or(lim.etch_tolerance);
         let env = &mut board.rules.voltage_env;
         env.coating = b.coating.unwrap_or(env.coating);

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::board::{Board, KeepoutKind, Via};
 use crate::geom::{Point, Rect, Shape};
 use crate::ids::{ItemRef, ViaId};
-use crate::layer::LayerId;
+use crate::layer::{LayerId, LayerSet};
 use crate::units::{Coord, to_mm};
 
 /// Category of a rule violation.
@@ -88,6 +88,9 @@ pub enum ViolationKind {
     ViaFence,
     /// Another net's copper between the coupled legs of a differential pair. A warning.
     BetweenPairLegs,
+    /// Copper of another net on an inner layer closer to a drilled hole's wall than the fab
+    /// can register it (`drill_to_copper`).
+    DrillToCopper,
 }
 
 /// One rule violation.
@@ -178,6 +181,7 @@ pub fn check(board: &Board) -> DrcReport {
     warnings.extend(thermal_reliefs(board));
     warnings.extend(solder_mask(board));
     warnings.extend(via_fence(board));
+    warnings.extend(drill_to_copper_checks(board));
     DrcReport { violations, items_checked: occurrences.len(), pairs_checked, warnings }
 }
 
@@ -744,6 +748,100 @@ pub fn antipad_webs(board: &Board) -> Vec<Violation> {
                         st.layer(area.layer).name,
                         to_mm(at.x),
                         to_mm(at.y),
+                    ),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Inner-layer drill-to-copper a fab holds (nm): from the drilled hole's wall to the
+/// nearest copper of another net. It grows with the cores pressed together, whose
+/// registration errors add up, and with sequential laminations (blind or buried holes are
+/// drilled before the final press and registered again). Sierra Circuits, *DFM Handbook*
+/// pp 20–21, 12 × 18 in panel: single lamination 5 / 5.5 / 5.5 / 7 mil for 1 / 2 / 3 / ≥ 4
+/// cores; sequential 6 / 6.5 / 7 / 8 mil.
+pub fn drill_to_copper(cores: usize, sequential: bool) -> Coord {
+    const MIL: Coord = 25_400;
+    let tenths = match (sequential, cores) {
+        (false, 0..=1) => 50,
+        (false, 2..=3) => 55,
+        (false, _) => 70,
+        (true, 0..=1) => 60,
+        (true, 2) => 65,
+        (true, 3) => 70,
+        (true, _) => 80,
+    };
+    tenths * MIL / 10
+}
+
+/// Cores in a foil-built stackup of `copper` layers: one per pair of inner layers, at
+/// least one.
+pub fn core_count(copper: usize) -> usize {
+    (copper.saturating_sub(2) / 2).max(1)
+}
+
+/// Copper of other nets on inner layers within the fab's drill-to-copper of a drilled
+/// hole's wall (`limits.min_drill_to_copper`, else [`drill_to_copper`] for the stackup's
+/// cores, sequential when the board has blind, buried or micro vias). Pours are not checked
+/// (they keep their clearance from the hole's pad, see `antipad_webs`). One warning per
+/// hole and item.
+pub fn drill_to_copper_checks(board: &Board) -> Vec<Violation> {
+    let st = board.stackup();
+    let n = st.len();
+    let mut out = Vec::new();
+    if n < 3 {
+        return out;
+    }
+    let all = st.all();
+    let holes: Vec<(ItemRef, Point, Coord, LayerSet, Option<crate::ids::NetId>)> = board
+        .vias()
+        .filter_map(|(id, v)| {
+            v.drill.filter(|&d| d > 0).map(|d| (ItemRef::Via(id), v.position, d, v.layers, Some(v.net)))
+        })
+        .chain(board.pads().filter_map(|(id, p)| {
+            p.drill.filter(|&d| d > 0).map(|d| (ItemRef::Pad(id), p.position, d, p.layers, p.net))
+        }))
+        .collect();
+    let limit = match board.rules.limits.min_drill_to_copper {
+        0 => drill_to_copper(core_count(n), holes.iter().any(|h| h.3 != all)),
+        v => v,
+    };
+    let (top, bottom) = (st.top(), st.bottom());
+    for &(hole, at, drill, span, net) in &holes {
+        let r = drill / 2;
+        let mut seen: Vec<ItemRef> = Vec::new();
+        for l in span.iter().filter(|&l| l != top && l != bottom) {
+            for it in board.query_rect(l, Rect::from_center(at, r + limit, r + limit)) {
+                if it == hole || seen.contains(&it) || matches!(it, ItemRef::Keepout(_)) {
+                    continue;
+                }
+                let other = board.item_net(it);
+                if other.is_some() && other == net {
+                    continue;
+                }
+                let Some(shape) = board.item_shape(it, l) else { continue };
+                let wall = shape.gap(&Shape::circle(at, 0)) - r as f64;
+                if wall >= limit as f64 {
+                    continue;
+                }
+                seen.push(it);
+                out.push(Violation {
+                    kind: ViolationKind::DrillToCopper,
+                    layer: Some(l),
+                    a: hole,
+                    b: Some(it),
+                    location: at,
+                    required: limit,
+                    actual: wall,
+                    message: format!(
+                        "drill to copper: copper of another net {:.3} mm from the hole wall at ({:.3}, {:.3}) mm on {} (the fab holds {:.3} mm)",
+                        wall.max(0.0) / 1e6,
+                        to_mm(at.x),
+                        to_mm(at.y),
+                        st.layer(l).name,
+                        to_mm(limit),
                     ),
                 });
             }
@@ -2075,6 +2173,47 @@ mod tests {
         b.add_via(gnd, m, micro, Some((LayerId(0), LayerId(1))), FixedState::Unfixed).unwrap();
         b.add_via(gnd, m, micro, Some((LayerId(1), LayerId(2))), FixedState::Unfixed).unwrap();
         assert_eq!(check(&b).count(ViolationKind::HoleToHole), 3);
+    }
+
+    #[test]
+    fn drill_to_copper_by_cores_and_laminations() {
+        assert_eq!(core_count(2), 1);
+        assert_eq!(core_count(4), 1);
+        assert_eq!(core_count(6), 2);
+        assert_eq!(core_count(10), 4);
+        assert_eq!(drill_to_copper(1, false), 127_000);
+        assert_eq!(drill_to_copper(3, false), 139_700);
+        assert_eq!(drill_to_copper(4, false), 177_800);
+        assert_eq!(drill_to_copper(4, true), 203_200);
+        let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
+        let mut b = Board::new("d2c", Stackup::kicad_signal(4), rules, outline);
+        let (gnd, sig) = (b.add_net("GND", None).unwrap(), b.add_net("SIG", None).unwrap());
+        // A 0.3 mm hole with a 50 µm ring: another net's track at the 100 µm clearance
+        // on In1 sits 150 µm from the wall, past the 127 µm a 4-layer (1 core) board needs.
+        let ps = b.add_padstack(Padstack::through(
+            "Via[0-3]_400:300_um",
+            LayerSet::all(4),
+            Shape::circle(Point::ORIGIN, 200 * UM),
+            300 * UM,
+        ));
+        let at = Point::new(5 * MM, 5 * MM);
+        b.add_via(gnd, at, ps, None, FixedState::Unfixed).unwrap();
+        let y = 5 * MM + 350 * UM;
+        b.add_track(sig, LayerId(1), Point::new(3 * MM, y), Point::new(7 * MM, y), 100 * UM, FixedState::Unfixed)
+            .unwrap();
+        let count = |b: &Board| check(b).warnings.iter().filter(|w| w.kind == ViolationKind::DrillToCopper).count();
+        assert!(check(&b).is_clean());
+        assert_eq!(count(&b), 0);
+        // The same track on F.Cu is not checked (outer layers are drilled after imaging).
+        b.add_track(sig, LayerId(0), Point::new(3 * MM, y), Point::new(7 * MM, y), 100 * UM, FixedState::Unfixed)
+            .unwrap();
+        // A fab that holds only 8 mil flags the inner one.
+        b.rules.limits.min_drill_to_copper = 203_200;
+        assert_eq!(count(&b), 1);
+        let w = check(&b).warnings.into_iter().find(|w| w.kind == ViolationKind::DrillToCopper).unwrap();
+        assert_eq!(w.layer, Some(LayerId(1)));
+        assert!((w.actual - 150_000.0).abs() < 1_000.0, "{}", w.actual);
     }
 
     #[test]
