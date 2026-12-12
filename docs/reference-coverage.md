@@ -389,7 +389,10 @@ or 10H (Russ).** — **Done.**
 - DRC `PartitionPlacement` (`drc::partition_placements`, Ott pp 686–688) counts each
   part's signal pins outside their nets' section, so a converter joining an analog and a
   digital class must straddle the boundary.
-- Missing: split ground nets are not flagged as such.
+- DRC `SplitGround` (`drc::split_grounds`) warns where a mixed-signal design (sections
+  declared, or a ground named `AGND` / `DGND` / `GNDA` / `GNDD`) has more than one ground
+  net with pads.
+- Missing: the router does not plan the single crossing point a split ground needs.
 
 ## 7. Power delivery and thermal
 

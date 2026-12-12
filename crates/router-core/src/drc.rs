@@ -113,6 +113,8 @@ pub enum ViolationKind {
     Partition,
     /// The two legs of a differential pair pass through different numbers of vias.
     PairViaCount,
+    /// A mixed-signal design splits its ground into separate nets.
+    SplitGround,
     /// A part's signal pins sit in another mixed-signal section than their nets' classes
     /// (a converter not straddling the boundary).
     PartitionPlacement,
@@ -220,6 +222,7 @@ pub fn check(board: &Board) -> DrcReport {
     warnings.extend(flex_bends(board));
     warnings.extend(partitions(board));
     warnings.extend(partition_placements(board));
+    warnings.extend(split_grounds(board));
     warnings.extend(pair_via_counts(board));
     warnings.extend(layer_skews(board));
     DrcReport { violations, items_checked: occurrences.len(), pairs_checked, warnings }
@@ -918,6 +921,45 @@ pub fn partitions(board: &Board) -> Vec<Violation> {
         });
     }
     out
+}
+
+/// Split grounds: a mixed-signal board does better with one ground and sections than with
+/// analog and digital grounds as separate nets, whose returns are forced through the one
+/// point that joins them (Ott, *EMC Engineering* pp 684–688). Judged where the design is
+/// mixed-signal: sections declared (`Board::partitions`), or a ground net named for one
+/// side (`AGND`, `DGND`, `GNDA`, `GNDD`). One warning naming the ground nets with pads.
+pub fn split_grounds(board: &Board) -> Vec<Violation> {
+    let mut grounds: Vec<(crate::ids::NetId, crate::ids::PadId)> = Vec::new();
+    for (id, pad) in board.pads() {
+        let Some(n) = pad.net else { continue };
+        if board.net(n).kind == crate::board::NetKind::Ground && !grounds.iter().any(|g| g.0 == n) {
+            grounds.push((n, id));
+        }
+    }
+    let sided = |name: &str| {
+        let base = name.rsplit('/').next().unwrap_or(name).to_ascii_uppercase();
+        ["AGND", "DGND", "GNDA", "GNDD"].iter().any(|k| base.starts_with(k))
+    };
+    if grounds.len() < 2 || (board.partitions.is_empty() && !grounds.iter().any(|g| sided(&board.net(g.0).name))) {
+        return Vec::new();
+    }
+    grounds.sort_by(|a, b| board.net(a.0).name.cmp(&board.net(b.0).name));
+    let names: Vec<&str> = grounds.iter().map(|g| board.net(g.0).name.as_str()).collect();
+    let at = board.pad(grounds[1].1).position;
+    vec![Violation {
+        kind: ViolationKind::SplitGround,
+        layer: None,
+        a: ItemRef::Pad(grounds[1].1),
+        b: None,
+        location: at,
+        required: 0,
+        actual: grounds.len() as f64,
+        message: format!(
+            "split ground: {} ground nets ({}); one ground with sections keeps returns local",
+            names.len(),
+            names.join(", ")
+        ),
+    }]
 }
 
 /// Parts in mixed-signal sections (`Board::partitions`): a part's signal pins sit where
