@@ -113,6 +113,8 @@ pub enum ViolationKind {
     Partition,
     /// The two legs of a differential pair pass through different numbers of vias.
     PairViaCount,
+    /// A decoupling capacitor's plane via sits off the end of its pad instead of beside it.
+    DecouplingViaAtEnd,
     /// A mixed-signal design splits its ground into separate nets.
     SplitGround,
     /// A part's signal pins sit in another mixed-signal section than their nets' classes
@@ -223,6 +225,7 @@ pub fn check(board: &Board) -> DrcReport {
     warnings.extend(partitions(board));
     warnings.extend(partition_placements(board));
     warnings.extend(split_grounds(board));
+    warnings.extend(decoupling_via_ends(board));
     warnings.extend(pair_via_counts(board));
     warnings.extend(layer_skews(board));
     DrcReport { violations, items_checked: occurrences.len(), pairs_checked, warnings }
@@ -1622,6 +1625,59 @@ pub fn pad_drop_vias(board: &Board, pad: crate::ids::PadId) -> Vec<(crate::ids::
                 }
                 _ => {}
             }
+        }
+    }
+    out
+}
+
+/// Decoupling capacitors whose plane drop sits off the end of a pad: vias beside the pads
+/// (on the long sides of the part) enclose a smaller current loop than vias beyond its
+/// ends (Ott, *EMC Engineering* pp 480–481). A pad's drop is its nearest via
+/// ([`pad_drop_vias`]); it is off the end when it lies within 45° of the capacitor's axis,
+/// outward from the pad. One warning per capacitor.
+pub fn decoupling_via_ends(board: &Board) -> Vec<Violation> {
+    let with_area: std::collections::HashSet<_> = board.copper_areas().iter().map(|a| a.net).collect();
+    let mut out = Vec::new();
+    for (c, comp) in board.components() {
+        if !is_capacitor(board, c) {
+            continue;
+        }
+        let (pa, pb) = (board.pad(comp.pads[0]).position, board.pad(comp.pads[1]).position);
+        let mut ends = Vec::new();
+        for (&pad, other) in comp.pads.iter().zip([pb, pa]) {
+            if !board.pad(pad).net.is_some_and(|n| with_area.contains(&n)) {
+                continue;
+            }
+            let at = board.pad(pad).position;
+            let out_dir = at - other;
+            let vias = pad_drop_vias(board, pad);
+            // The pad's drop: its nearest via. Off the end when it lies within 45° of the
+            // capacitor's axis, outward from the pad.
+            let Some(&(v, _)) = vias.iter().min_by(|a, b| a.1.total_cmp(&b.1)) else { continue };
+            let d = board.via(v).position - at;
+            let (dot, cross) = (out_dir.dot(d) as f64, out_dir.cross(d) as f64);
+            if dot > 0.0 && cross.abs() < dot {
+                ends.push((pad, v));
+            }
+        }
+        if let Some(&(pad, v)) = ends.first() {
+            let at = board.via(v).position;
+            out.push(Violation {
+                kind: ViolationKind::DecouplingViaAtEnd,
+                layer: None,
+                a: ItemRef::Pad(pad),
+                b: Some(ItemRef::Via(v)),
+                location: at,
+                required: 0,
+                actual: ends.len() as f64,
+                message: format!(
+                    "decoupling via: {} drops {} pad(s) off the end; vias beside the pads make a smaller loop, at ({:.3}, {:.3}) mm",
+                    comp.refdes,
+                    ends.len(),
+                    to_mm(at.x),
+                    to_mm(at.y)
+                ),
+            });
         }
     }
     out
