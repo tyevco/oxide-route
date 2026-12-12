@@ -426,6 +426,10 @@ fn needs_reference(board: &Board, job: &Job) -> bool {
 }
 
 const MAX_BOOST: usize = 16;
+/// Most the retry ladder multiplies a pair's ribbon search budget by.
+const RIBBON_RETRY_MAX: usize = 4;
+/// Negotiation passes of the second chance given to jobs lost before the board settled.
+const SECOND_CHANCE_PASSES: usize = 20;
 /// Rounds of the length repair (each bounds the pairs still over their window) and the
 /// negotiation passes one round may take.
 /// Present factor bounded pairs pay, per round. On the KVM boards with planes kept: 16
@@ -554,6 +558,10 @@ impl Negotiation<'_> {
                             env.guide_span = 0;
                         }
                         env.ribbon_memory = self.ribbon_memory[k];
+                        // The ribbon search grows with the retry ladder too (its budget is
+                        // capped below the single-ended one): a pair that keeps failing gets
+                        // the room to go the long way round.
+                        env.ribbon_boost = self.boost[k].min(RIBBON_RETRY_MAX);
                         env.breakouts = Some(&self.breakouts[k]);
                         env.pair_jobs = Some(&self.pair_jobs);
                         env.length_cap = self.bounded[k];
@@ -860,6 +868,34 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         ref_jobs: jobs.iter().map(|j| needs_reference(board, j)).collect(),
     };
     report.converged = neg.run((0..jobs.len()).collect(), opts.max_iterations.max(1), opts, &mut report);
+    // Second chance. A job given up while the board was still in flux (out of retries) may
+    // fit now that the rest has settled: its retry ladder restarts and the board negotiates
+    // again, transactionally, kept only if it converges with more connections and no fewer
+    // coupled pairs.
+    if report.converged {
+        let lost: Vec<usize> = (0..jobs.len()).filter(|&k| neg.routes[k].is_none()).collect();
+        if !lost.is_empty() {
+            let score = |neg: &Negotiation<'_>| {
+                (neg.routes.iter().filter(|r| r.is_some()).count(), neg.uncoupled.iter().filter(|u| !**u).count())
+            };
+            let before = score(&neg);
+            let settled = (neg.routes.clone(), neg.errors.clone(), neg.uncoupled.clone(), neg.cong.clone());
+            let retries = (neg.boost.clone(), neg.reverse.clone(), neg.ribbon_memory.clone());
+            let passes = report.iterations.len();
+            for &k in &lost {
+                neg.boost[k] = 1;
+                neg.reverse[k] = false;
+            }
+            let ok = neg.run(lost, SECOND_CHANCE_PASSES, opts, &mut report);
+            let after = score(&neg);
+            if !ok || after.0 <= before.0 || after.1 < before.1 {
+                (neg.routes, neg.errors, neg.uncoupled, neg.cong) = settled;
+                (neg.boost, neg.reverse, neg.ribbon_memory) = retries;
+                neg.reregister();
+                report.iterations.truncate(passes);
+            }
+        }
+    }
     // Length repair. A pair that came out over its length window's maximum cannot be
     // fixed afterwards (the tuner only adds length). Bounding every pair's search from the
     // start packs them onto the same short corridors and someone loses (on the KVM bridge:

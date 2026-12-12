@@ -175,6 +175,9 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
 - A job whose searches ran out of budget from both ends is routed at once at a capped
   present factor (`FALLBACK_PF`), so it holds a route and its blockers see a conflict; it
   still steps the retry ladder (other end, more budget), which bounds the fallback.
+  A pair's ribbon budget grows with the ladder too (`RIBBON_RETRY_MAX`). Jobs given up
+  before convergence get one transactional second chance on the settled board, kept only
+  if it converges with more connections and no fewer coupled pairs.
 - A long pad no lattice node reaches directly (a fine-pitch row off the lattice) is left
   through its exits (`Access::exits`, `Env::exit_landings`): straight along the pad's long
   axis to just past its end, then onto the lattice. Exits are a fallback only, so pads the
