@@ -218,7 +218,10 @@ centre-to-centre).** — **Done.**
   follows the Hammerstad curve and adds up to about 35 % to the whole (Bogatin pp 220,
   428). A class's `loss_fixed_db` (connectors, packages) and `loss_per_via_db` are
   counted into the budget, and the warning's length that fits is what they leave.
-- Missing: the router does not use the budget as a length ceiling.
+- The router uses it as a length ceiling for pairs (`drc::loss_length_ceiling`: what the
+  budget leaves after fixed and via losses, on the least lossy routable layer): a pair
+  over it is re-routed by the length repair, like a length window.
+- Missing: single-ended nets over it are only reported (as over a length window).
 
 **Stubs (topology) shorter than about t_r in ns × 1 inch; prefer daisy chains.** — **Partial.**
 - Sources: Bogatin SI/PI pp 384–386; Montrose pp 138–139.
