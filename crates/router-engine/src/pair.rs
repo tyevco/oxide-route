@@ -911,6 +911,20 @@ pub(crate) fn length_room(board: &Board, pj: &PairJob) -> Option<f64> {
     Some(max as f64 - d[&pj.p.net].routed_mm().max(d[&pj.n.net].routed_mm()) * MM as f64)
 }
 
+/// Room (nm) a single-ended net has under its length ceilings (length windows' maxima and
+/// its loss budget) after the copper it already has.
+pub(crate) fn single_room(board: &Board, net: NetId) -> Option<f64> {
+    let max = board
+        .length_windows
+        .iter()
+        .filter(|w| w.nets.contains(&net))
+        .filter_map(|w| w.max)
+        .chain(router_core::drc::loss_length_ceiling(board, net))
+        .min()?;
+    let d = crate::delay::net_delays(board, &[net]);
+    Some(max as f64 - d[&net].routed_mm() * MM as f64)
+}
+
 /// How far a pair's route runs over its length window's maximum (nm; 0 when inside or
 /// without a window).
 pub(crate) fn over_window(board: &Board, pj: &PairJob, r: &PairRoute) -> f64 {
@@ -919,7 +933,7 @@ pub(crate) fn over_window(board: &Board, pj: &PairJob, r: &PairRoute) -> f64 {
 
 /// Length of a path (nm): its segments plus the via barrels between the layers it uses at
 /// each via (what a length rule measures).
-fn path_nm(board: &Board, p: &Path) -> f64 {
+pub(crate) fn path_nm(board: &Board, p: &Path) -> f64 {
     let st = board.stackup();
     let mut len: f64 = p.segs.iter().map(|s| (s.b - s.a).length()).sum();
     for v in &p.vias {

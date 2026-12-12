@@ -217,7 +217,7 @@ centre-to-centre).** — **Done.**
 - Source: Ritchey v1 pp 501–502.
 - Implementation: `elongate` detours, skyline bumps.
 
-**Maximum length from a loss budget (dB per inch per GHz).** — **Partial.**
+**Maximum length from a loss budget (dB per inch per GHz).** — **Done.**
 - Sources: Bogatin SI/PI pp 460–463, 486; EMA PCIe p 14.
 - Have: `router_core::loss` (Bogatin's estimates: conductor 36/(w·Z0)·√f, dielectric
   2.3·f·Df·√Dk, per inch). Loss tangents come from KiCad's stackup (`loss_tangent`,
@@ -230,10 +230,11 @@ centre-to-centre).** — **Done.**
   follows the Hammerstad curve and adds up to about 35 % to the whole (Bogatin pp 220,
   428). A class's `loss_fixed_db` (connectors, packages) and `loss_per_via_db` are
   counted into the budget, and the warning's length that fits is what they leave.
-- The router uses it as a length ceiling for pairs (`drc::loss_length_ceiling`: what the
-  budget leaves after fixed and via losses, on the least lossy routable layer): a pair
-  over it is re-routed by the length repair, like a length window.
-- Missing: single-ended nets over it are only reported (as over a length window).
+- The router uses it as a length ceiling (`drc::loss_length_ceiling`: what the budget
+  leaves after fixed and via losses, on the least lossy routable layer): a pair or a
+  single-ended net over it is re-routed by the length repair, like a length window. A
+  single-ended net's connections are summed against the net's room, and while repaired
+  its vias cost a tenth (`BOUNDED_VIA_SCALE`), so it trades layer changes for length.
 
 **Stubs (topology) shorter than about t_r in ns × 1 inch; prefer daisy chains.** — **Done.**
 - Sources: Bogatin SI/PI pp 384–386; Montrose pp 138–139.
