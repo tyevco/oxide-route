@@ -289,6 +289,10 @@ pub(crate) struct Env<'a> {
     /// cost more, so long runs zig-zag at 45° across warp and fill alike (TI, *High-Speed
     /// Interface Layout Guidelines* pp 3–5).
     pub weave: bool,
+    /// The job's nets when the board has flex bends: inside one, a move over another
+    /// net's tentative track on any other layer costs more, so conductors are staggered
+    /// rather than stacked (Sierra Circuits, *Flex Design Guide* pp 15, 22).
+    pub stagger: Option<[NetId; 2]>,
 }
 
 /// A job's nets and, per routable layer, the layers a move there couples to with their
@@ -376,6 +380,7 @@ impl<'a> Env<'a> {
                 .collect(),
             parallel: None,
             weave: false,
+            stagger: None,
         }
     }
 
@@ -415,6 +420,7 @@ impl<'a> Env<'a> {
             bends: self.bends.clone(),
             parallel: self.parallel.clone(),
             weave: self.weave,
+            stagger: self.stagger,
         }
     }
 
@@ -553,6 +559,19 @@ impl<'a> Env<'a> {
             if self.edge_margin > 0 && !edge_ok(self.board, b, self.edge_margin) { 1.0 + EDGE_COST } else { 1.0 };
         // Outside its mixed-signal section: priced like the edge margin, a preference.
         let edge = if self.sections.stray(b) { edge * (1.0 + EDGE_COST) } else { edge };
+        // Stacked over another net's track on another layer inside a flex bend.
+        let edge = match self.stagger {
+            Some(own) if self.bends.iter().any(|&(o, _)| o.contains(a) || o.contains(b)) => {
+                let half = self.board.rules.limits.min_trace_width / 2;
+                let stacked = self
+                    .layers
+                    .iter()
+                    .enumerate()
+                    .any(|(k, &l)| k != li && self.soft.runs_beside(l, a, b, half, 0, own));
+                if stacked { edge * (1.0 + EDGE_COST) } else { edge }
+            }
+            _ => edge,
+        };
         // Across a flex bend: square to the fold line, else priced like the edge margin.
         let edge = if self.bends.iter().any(|&(o, perp)| {
             (o.contains(a) || o.contains(b)) && {

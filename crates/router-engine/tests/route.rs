@@ -859,3 +859,19 @@ fn weave_bounded_pairs_zig_zag() {
     let w = drc::weave_runs(&b);
     assert!(w.is_empty(), "{w:#?}");
 }
+
+#[test]
+fn conductors_are_staggered_through_flex_bends() {
+    let mut b = board(2, false);
+    let (x, y) = (b.add_net("X", None).unwrap(), b.add_net("Y", None).unwrap());
+    smd_on(&mut b, "X1", mm(2.0, 10.0), 300 * UM, LayerId(0), x);
+    smd_on(&mut b, "X2", mm(18.0, 10.0), 300 * UM, LayerId(0), x);
+    smd_on(&mut b, "Y1", mm(2.0, 10.0), 300 * UM, LayerId(1), y);
+    smd_on(&mut b, "Y2", mm(18.0, 10.0), 300 * UM, LayerId(1), y);
+    let outline = Polygon::from_rect(&Rect::new(mm(8.0, 0.5), mm(12.0, 19.5)));
+    b.bend_areas.push(router_core::board::BendArea { name: "FOLD".into(), outline, axis_mdeg: 90_000 });
+    route_board(&mut b, &RouteOptions::default());
+    assert_clean_and_connected(&b);
+    let w = drc::flex_bends(&b);
+    assert!(w.is_empty(), "{w:#?}");
+}
