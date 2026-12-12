@@ -439,6 +439,7 @@ fn slotted_plane(impedance: Option<f64>) -> (Board, router_engine::RouteReport) 
         outline,
         priority: 0,
         holes: vec![Polygon::from_rect(&Rect::new(mm(9.5, 0.0), mm(10.5, 8.0)))],
+        thermal: None,
     })
     .unwrap();
     let a = b.add_net("A", None).unwrap();

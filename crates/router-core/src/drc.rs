@@ -77,6 +77,9 @@ pub enum ViolationKind {
     /// A component's exposed (thermal) pad has no vias under it, or too few for the power
     /// the part dissipates (`Component::power_w`). A warning.
     ThermalVias,
+    /// A pad joins its pour through thermal spokes narrower in all than the width its
+    /// class's current needs. A warning.
+    ThermalRelief,
     /// Another net's copper between the coupled legs of a differential pair. A warning.
     BetweenPairLegs,
 }
@@ -166,6 +169,7 @@ pub fn check(board: &Board) -> DrcReport {
     warnings.extend(antipad_webs(board));
     warnings.extend(guard_traces(board));
     warnings.extend(thermal_vias(board));
+    warnings.extend(thermal_reliefs(board));
     DrcReport { violations, items_checked: occurrences.len(), pairs_checked, warnings }
 }
 
@@ -274,6 +278,70 @@ pub fn thermal_vias(board: &Board) -> Vec<Violation> {
             actual: watts,
             message,
         });
+    }
+    out
+}
+
+/// Thermal reliefs too thin for the current. A pad of a net whose class carries
+/// `current_a`, inside a pour of its net that joins it through spokes (the pour's
+/// connection, or the pad's own), needs the spokes together as wide as the class's
+/// current width on that layer (`NetClass::current_width`): Sierra Circuits, *DFA
+/// Handbook* p 35 (a 40 mil requirement is four 10 mil spokes). Spokes are counted as
+/// [`THERMAL_SPOKES`](crate::board::THERMAL_SPOKES). Vias always join a pour solid, so
+/// they never have reliefs.
+pub fn thermal_reliefs(board: &Board) -> Vec<Violation> {
+    use crate::board::{THERMAL_SPOKES, ZoneConnection};
+    let st = board.stackup();
+    let mut out = Vec::new();
+    let areas = board.copper_areas();
+    for (pid, pad) in board.pads() {
+        let Some(net) = pad.net else { continue };
+        let class = board.rules.class(board.net(net).class);
+        if class.current_a.is_none() {
+            continue;
+        }
+        for area in areas.iter().filter(|a| a.net == net && pad.layers.contains(a.layer)) {
+            let Some(t) = area.zone.and_then(|z| board.zone(z).thermal) else { continue };
+            if !area.contains(pad.position) {
+                continue;
+            }
+            let spokes = match pad.thermal.connection.unwrap_or(t.connection) {
+                ZoneConnection::Thermal => true,
+                ZoneConnection::ThroughHoleThermal => pad.drill.is_some(),
+                ZoneConnection::Solid | ZoneConnection::None => false,
+            };
+            if !spokes {
+                continue;
+            }
+            let spoke = pad.thermal.spoke_width.unwrap_or(t.spoke_width);
+            let need = class.current_width(st, area.layer, &board.rules.limits);
+            if THERMAL_SPOKES * spoke >= need {
+                continue;
+            }
+            let comp = board.component(pad.component);
+            out.push(Violation {
+                kind: ViolationKind::ThermalRelief,
+                layer: Some(area.layer),
+                a: ItemRef::Pad(pid),
+                b: None,
+                location: pad.position,
+                required: need,
+                actual: (THERMAL_SPOKES * spoke) as f64,
+                message: format!(
+                    "thermal relief: {}-{} ({}) joins its pour on {} through {} spokes of {:.3} mm ({:.3} mm in \
+                     all); its {:.1} A needs {:.3} mm: widen the spokes or connect it solid",
+                    comp.refdes,
+                    pad.pin,
+                    board.net(net).name,
+                    st.layer(area.layer).name,
+                    THERMAL_SPOKES,
+                    to_mm(spoke),
+                    to_mm(THERMAL_SPOKES * spoke),
+                    class.current_a.unwrap_or(0.0),
+                    to_mm(need)
+                ),
+            });
+        }
     }
     out
 }
@@ -1889,6 +1957,49 @@ mod tests {
         }
         assert!(thermal(&b).is_empty(), "{:#?}", thermal(&b));
         assert!((thermal_via_watts(254_000, 35_000) - 0.15).abs() < 1e-9);
+    }
+
+    #[test]
+    fn thermal_spokes_must_carry_the_class_current() {
+        use crate::board::{PadThermal, ThermalRelief, Zone, ZoneConnection};
+        let mut b = board();
+        let all = b.stackup().all();
+        let pin = b.add_padstack(Padstack::through("TH", all, Shape::circle(Point::ORIGIN, 800 * UM), 1_000 * UM));
+        let fp = b.add_footprint(Footprint {
+            name: "TERM".into(),
+            pins: vec![FootprintPin { name: "1".into(), padstack: pin, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+            courtyard: None,
+        });
+        b.place_component("J1", fp, Placement::front(Point::new(10 * MM, 10 * MM), 0)).unwrap();
+        let pwr = b.add_net("VIN", None).unwrap();
+        let pad = b.pad_by_pin("J1", "1").unwrap();
+        b.connect_pad(pad, pwr).unwrap();
+        let relief = ThermalRelief { connection: ZoneConnection::Thermal, spoke_width: 250 * UM, gap: 500 * UM };
+        b.add_zone(Zone {
+            name: None,
+            net: pwr,
+            layer: LayerId(0),
+            outline: Polygon::from_rect(&Rect::new(Point::new(5 * MM, 5 * MM), Point::new(15 * MM, 15 * MM))),
+            priority: 0,
+            holes: Vec::new(),
+            thermal: Some(relief),
+        })
+        .unwrap();
+        let reliefs = |b: &Board| thermal_reliefs(b);
+        // No current: no requirement.
+        assert!(reliefs(&b).is_empty());
+        let d = b.rules.default_class();
+        b.rules.class_mut(d).current_a = Some(5.0);
+        let need = b.rules.class(d).current_width(b.stackup(), LayerId(0), &b.rules.limits);
+        assert!(need > 4 * 250 * UM, "{need}");
+        let w = reliefs(&b);
+        assert_eq!(w.len(), 1, "{w:#?}");
+        assert!(w[0].message.contains("J1-1 (VIN)"), "{}", w[0].message);
+        // The pad's own wider spokes, or a solid connection, carry it.
+        b.set_pad_thermal(pad, PadThermal { connection: None, spoke_width: Some(need / 4 + 1_000) });
+        assert!(reliefs(&b).is_empty());
+        b.set_pad_thermal(pad, PadThermal { connection: Some(ZoneConnection::Solid), spoke_width: None });
+        assert!(reliefs(&b).is_empty());
     }
 
     #[test]

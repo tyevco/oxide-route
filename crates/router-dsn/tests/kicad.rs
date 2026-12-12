@@ -468,6 +468,34 @@ fn sidecar_loss_budgets_and_loss_tangents() {
     assert!(router_dsn::Constraints::from_toml("[[stackup.layers]]\nname = \"F.Cu\"\ndielectric_df = 1.5\n").is_err());
 }
 
+/// Zones keep their thermal-relief settings (KiCad defaults when absent), and pads their
+/// own `zone_connect` / spoke width.
+#[test]
+fn zone_and_pad_thermal_settings_are_read() {
+    use router_core::board::ZoneConnection;
+    let text = std::fs::read_to_string(fixture("mini.kicad_pcb")).unwrap().replace("\r\n", "\n");
+    let text = text
+        .replace(
+            "(name \"GND_POUR\") (priority 1)",
+            "(name \"GND_POUR\") (priority 1) (connect_pads thru_hole_only (clearance 0.3)) \
+             (fill yes (thermal_gap 0.4) (thermal_bridge_width 0.3))",
+        )
+        .replace(
+            "(drill 1.0) (layers \"*.Cu\" \"*.Mask\") (net \"GND\"))",
+            "(drill 1.0) (layers \"*.Cu\" \"*.Mask\") (net \"GND\") (zone_connect 2) (thermal_bridge_width 0.6))",
+        );
+    let kb = router_dsn::kicad::read_kicad(&text, None, &KicadOptions::default()).unwrap();
+    let b = &kb.board;
+    let thermal = |name: &str| b.zones().find(|(_, z)| z.name.as_deref() == Some(name)).unwrap().1.thermal.unwrap();
+    let pour = thermal("GND_POUR");
+    assert_eq!((pour.connection, pour.spoke_width, pour.gap), (ZoneConnection::ThroughHoleThermal, 300 * UM, 400 * UM));
+    let plane = thermal("GND_PLANE");
+    assert_eq!((plane.connection, plane.spoke_width, plane.gap), (ZoneConnection::Thermal, 500 * UM, 500 * UM));
+    let pad = b.pads().find(|(_, p)| p.drill.is_some() && p.net.is_some_and(|n| b.net(n).name == "GND")).unwrap().1;
+    assert_eq!(pad.thermal.connection, Some(ZoneConnection::Solid));
+    assert_eq!(pad.thermal.spoke_width, Some(600 * UM));
+}
+
 #[test]
 fn sidecar_component_power() {
     let mut kb = read_kicad_file(fixture("mini.kicad_pcb"), &KicadOptions::default()).unwrap();

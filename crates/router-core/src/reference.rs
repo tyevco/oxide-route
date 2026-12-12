@@ -239,6 +239,7 @@ mod tests {
             outline: rect(0, 0, 19_500 * UM, 20 * MM),
             priority: 0,
             holes: Vec::new(),
+            thermal: None,
         })
         .unwrap();
         b.add_zone(Zone {
@@ -248,6 +249,7 @@ mod tests {
             outline: rect(20_500 * UM, 0, 40 * MM, 20 * MM),
             priority: 0,
             holes: vec![rect(28 * MM, 8 * MM, 32 * MM, 12 * MM)],
+            thermal: None,
         })
         .unwrap();
         b

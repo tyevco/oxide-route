@@ -340,9 +340,14 @@ capacitors.** — **Partial.**
   takes a 3×3 array of 0.3 mm vias. Without a power, a pad with no via at all is reported
   (two WSON-8 parts on the dial-me-spinner main board). The fanout does not place arrays.
 
-**Thermal reliefs (spokes sized for the current); none on vias.** — **Open.**
+**Thermal reliefs (spokes sized for the current); none on vias.** — **Done.**
 - Sources: SC 02 pp 34–35; Bogatin PG pp 433–435.
-- Pours are rastered for connectivity only.
+- Implementation: zones keep their relief settings (`Zone::thermal`: KiCad `connect_pads`,
+  `thermal_bridge_width`, `thermal_gap`) and pads their own (`Pad::thermal`: `zone_connect`,
+  `thermal_bridge_width`). DRC warning `ThermalRelief` (`drc::thermal_reliefs`): a pad of a
+  class with `current_a` that joins its pour through spokes needs four spokes as wide in
+  all as the class's current width on that layer. Vias always join solid. Pours are still
+  rastered without spokes for connectivity.
 
 ## 8. Manufacturing
 
