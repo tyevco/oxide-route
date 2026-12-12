@@ -11,6 +11,9 @@ use router_core::connectivity::Ratsnest;
 use router_core::drc::DrcReport;
 use router_core::fixtures::{BallRole, BgaFixture};
 
+/// Warning messages kept per kind in a summary.
+const WARNING_SAMPLES_PER_KIND: usize = 3;
+
 /// DRC section of a summary.
 #[derive(Clone, Debug, Serialize)]
 pub struct DrcSummary {
@@ -27,7 +30,7 @@ pub struct DrcSummary {
     /// Warnings per kind.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub warnings_by_kind: BTreeMap<String, usize>,
-    /// First few warning messages.
+    /// The first few warning messages of each kind.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warning_samples: Vec<String>,
     /// (item, layer) occurrences visited.
@@ -55,7 +58,18 @@ impl DrcSummary {
                 *m.entry(format!("{:?}", w.kind)).or_insert(0) += 1;
                 m
             }),
-            warning_samples: r.warnings.iter().take(10).map(|v| v.message.clone()).collect(),
+            warning_samples: {
+                let mut per: BTreeMap<String, usize> = BTreeMap::new();
+                r.warnings
+                    .iter()
+                    .filter(|w| {
+                        let n = per.entry(format!("{:?}", w.kind)).or_insert(0);
+                        *n += 1;
+                        *n <= WARNING_SAMPLES_PER_KIND
+                    })
+                    .map(|v| v.message.clone())
+                    .collect()
+            },
             items_checked: r.items_checked,
             pairs_checked: r.pairs_checked,
             elapsed_ms,
