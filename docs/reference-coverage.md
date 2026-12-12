@@ -232,8 +232,13 @@ cheese).** — **Partial.**
   or their drill, grown by the pour's clearance, as `fill` cuts it) merge or leave less
   than the fab's minimum line between them. Real boards show it at power via arrays and
   at signal vias 0.5 mm apart.
-- Missing: the antipad size is the pour clearance, not a padstack's own antipad (no
-  drill + 16 mil rule); the router does not price merging voids when it places vias.
+- DRC warning `AntipadSize` (`drc::antipad_sizes`, one per plane, counted). A clearance
+  hole that leaves less than 0.2 mm between the drill wall and the plane is reported:
+  drill + 16 mil (SC 20 p 43, SC 04 p 38, Ritchey v1 p 592) taken at its metric round
+  figure. The real boards pass (0.2 mm drills in 0.6 mm holes). The synthetic board's
+  0.15 mm drills in 0.54 mm holes fall 5 µm short on both planes.
+- Missing: the antipad is still the pour clearance around the item's copper, not a
+  padstack's own antipad; the router does not price merging voids when it places vias.
 
 **Remove non-functional pads.** — **Done.**
 - Sources: SC 08 p 46; Bogatin PG p 44; Bogatin SI/PI p 403; Ritchey vol. 1 pp 513, 587.
@@ -246,8 +251,9 @@ cheese).** — **Partial.**
   sizes on the kept pads only.
 - KiCad: a via's `remove_unused_layers` is read the same way, and written back for KiCad
   9 files.
-- On the routed synthetic board, 1211 pads go and the plane antipad-web warnings fall
-  from 171 to 76.
+- On another net's plane a pad stays when the pour clearance alone would leave less
+  than the 0.2 mm antipad ring (`drc::ANTIPAD_RING`). On the routed synthetic board, 577
+  pads go and the plane antipad-web warnings fall from 171 to 161.
 - Missing: through-hole pins' pads are kept.
 
 **Annular ring per layer (IPC-6012 class 2/3).** — **Done.**

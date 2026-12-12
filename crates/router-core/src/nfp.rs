@@ -6,7 +6,9 @@
 //! pads to be removed from inner layers (Ritchey, *Right the First Time* vol. 1, pp 513,
 //! 587; Sierra Circuits, *HDI Design Guide* p 46). [`remove_unused_pads`] removes them,
 //! keeping the end layers of each via's span (the capture pads), as KiCad's
-//! `remove_unused_layers` with `keep_end_layers` does.
+//! `remove_unused_layers` with `keep_end_layers` does. On another net's plane a pad stays
+//! when the plane's clearance alone would leave less than [`crate::drc::ANTIPAD_RING`]
+//! around the drill: there the pad is what keeps the antipad large enough.
 
 use std::cmp::Ordering;
 
@@ -24,7 +26,8 @@ pub fn unused_via_layers(board: &Board, id: ViaId) -> LayerSet {
     if span.len() < 3 || v.drill.is_none_or(|d| d <= 0) {
         return out;
     }
-    let areas = board.areas_of(v.net);
+    let all_areas = board.copper_areas();
+    let areas: Vec<_> = all_areas.iter().filter(|a| a.net == v.net).collect();
     for &(layer, ref shape) in &v.shapes {
         if layer == span[0] || layer == span[span.len() - 1] || v.pads_removed.contains(layer) {
             continue;
@@ -41,7 +44,16 @@ pub fn unused_via_layers(board: &Board, id: ViaId) -> LayerSet {
             }
             _ => false,
         }) || areas.iter().any(|a| a.layer == layer && a.touches(shape));
-        if !used {
+        // On a plane of another net the pad sets the antipad: without it the plane comes
+        // to the clearance from the drill wall, which must still leave the antipad ring.
+        let plane_too_close = board.stackup().layer(layer).kind != crate::layer::LayerKind::Signal
+            && all_areas.iter().any(|a| {
+                a.layer == layer
+                    && a.net != v.net
+                    && a.contains(v.position)
+                    && board.required_clearance(layer, Some(a.net), Some(v.net)) < crate::drc::ANTIPAD_RING
+            });
+        if !used && !plane_too_close {
             out.insert(layer);
         }
     }
