@@ -150,6 +150,9 @@ pub struct StackupSection {
     pub board_thickness_nm: Option<Coord>,
     /// Dielectric constant around via barrels (for via delay).
     pub via_dk: Option<f64>,
+    /// Frequency the layers' `dielectric_er` are quoted at (GHz, default 1). Classes with
+    /// a `rise_time_ps` are sized for impedance at their knee frequency (0.35 / t_r).
+    pub dk_frequency_ghz: Option<f64>,
     /// Solder-mask thickness over both outer layers (nm), for impedance.
     pub solder_mask_thickness_nm: Option<Coord>,
     /// Solder-mask εr (default 3.5 when only the thickness is given).
@@ -470,6 +473,9 @@ impl Constraints {
             return bad("board.edge_clearance_nm must not be negative".into());
         }
         positive("stackup.board_thickness_nm", self.stackup.board_thickness_nm)?;
+        if self.stackup.dk_frequency_ghz.is_some_and(|f| !(f > 0.0 && f <= 1000.0)) {
+            return bad("stackup.dk_frequency_ghz must be above 0 and at most 1000".into());
+        }
         if self.stackup.via_dk.is_some_and(|dk| !(1.0..=100.0).contains(&dk)) {
             return bad("stackup.via_dk must be between 1 and 100".into());
         }
@@ -682,6 +688,9 @@ impl Constraints {
         if self.stackup.via_dk.is_some() {
             board.stackup_mut().set_via_dk(self.stackup.via_dk);
         }
+        if self.stackup.dk_frequency_ghz.is_some() {
+            board.stackup_mut().set_dk_frequency_ghz(self.stackup.dk_frequency_ghz);
+        }
         if !self.stackup.layers.is_empty() {
             let missing: Vec<String> = board
                 .stackup()
@@ -759,7 +768,14 @@ impl Constraints {
                 .collect();
             let targets = Targets { z0: spec.impedance_ohm, z_diff: spec.diff_impedance_ohm };
             let geoms: Vec<(LayerId, Option<LayerGeometry>)> = if targets.z0.is_some() || targets.z_diff.is_some() {
-                let st = board.stackup();
+                // A class with a rise time is sized where its edges live: the dielectrics'
+                // εr at its knee frequency rather than where they were quoted.
+                let rise = spec.rise_time_ps.or(board.rules.class(id).rise_time_ps);
+                let st = match rise {
+                    Some(t) => std::borrow::Cow::Owned(board.stackup().at_frequency(router_core::loss::knee_ghz(t))),
+                    None => std::borrow::Cow::Borrowed(board.stackup()),
+                };
+                let st = st.as_ref();
                 st.routable().iter().map(|l| (l, LayerGeometry::of(st, l))).collect()
             } else {
                 Vec::new()

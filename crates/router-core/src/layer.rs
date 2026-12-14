@@ -265,6 +265,9 @@ pub struct Stackup {
     /// Dielectric constant seen by a via barrel (defaults to the largest layer Dk_eff).
     #[serde(default)]
     via_dk: Option<f64>,
+    /// Frequency the dielectrics' εr are quoted at (GHz; default 1 GHz).
+    #[serde(default)]
+    dk_frequency_ghz: Option<f64>,
     /// Solder mask over the top layer.
     #[serde(default)]
     pub solder_mask_top: Option<SolderMask>,
@@ -283,7 +286,14 @@ impl Stackup {
         for (i, l) in layers.iter().enumerate() {
             assert!(layers[..i].iter().all(|o| o.name != l.name), "duplicate layer name {}", l.name);
         }
-        Stackup { layers, board_thickness: None, via_dk: None, solder_mask_top: None, solder_mask_bottom: None }
+        Stackup {
+            layers,
+            board_thickness: None,
+            via_dk: None,
+            dk_frequency_ghz: None,
+            solder_mask_top: None,
+            solder_mask_bottom: None,
+        }
     }
 
     /// A plain all-signal stackup with the KiCad naming convention (`F.Cu`, `In1.Cu`, …, `B.Cu`).
@@ -415,6 +425,32 @@ impl Stackup {
     /// Sets the via barrel Dk.
     pub fn set_via_dk(&mut self, dk: Option<f64>) {
         self.via_dk = dk;
+    }
+
+    /// Sets the frequency the dielectrics' εr are quoted at (GHz).
+    pub fn set_dk_frequency_ghz(&mut self, f: Option<f64>) {
+        self.dk_frequency_ghz = f;
+    }
+
+    /// Frequency the dielectrics' εr are quoted at (GHz).
+    pub fn dk_frequency_ghz(&self) -> f64 {
+        self.dk_frequency_ghz.unwrap_or(crate::loss::DEFAULT_DK_FREQUENCY_GHZ)
+    }
+
+    /// This stackup with every dielectric's εr moved to `f_ghz` (`loss::dk_at`, with the
+    /// dielectric's own loss tangent, else `loss::DEFAULT_DF`). Effective Dk given
+    /// outright (`dk_eff`) and solder mask are left as they are.
+    pub fn at_frequency(&self, f_ghz: f64) -> Stackup {
+        let f0 = self.dk_frequency_ghz();
+        let mut out = self.clone();
+        for l in &mut out.layers {
+            if let Some(er) = l.dielectric_er {
+                l.dielectric_er =
+                    Some(crate::loss::dk_at(er, l.dielectric_df.unwrap_or(crate::loss::DEFAULT_DF), f0, f_ghz));
+            }
+        }
+        out.dk_frequency_ghz = Some(f_ghz);
+        out
     }
 
     /// The planes carrying the return current of a trace on `l`: its own `reference_plane`

@@ -42,9 +42,13 @@ approximations are 10–25 % off. — **Done.**
 - Source: Bogatin SI/PI pp 200–205.
 - Implementation: `derive_dk_eff`.
 
-**Dk depends on frequency; quote it at the knee frequency (0.35 / t_r).** — **Open.**
-- Sources: Bogatin SI/PI p 188; SC 12 pp 8, 19.
-- Would fit: `Dk(f)` per dielectric, evaluated at a class rise time.
+**Dk depends on frequency; quote it at the knee frequency (0.35 / t_r).** — **Done.**
+- Sources: Bogatin SI/PI pp 188–189; SC 12 pp 8, 19.
+- Implementation: `loss::dk_at` (a causal dielectric: Dk falls with ln f at 2/π · Df, so
+  one Dk / Df pair fixes it everywhere) and `Stackup::at_frequency`. The stackup's εr are
+  quoted at sidecar `[stackup] dk_frequency_ghz` (default 1 GHz); a class with
+  `rise_time_ps` is sized for its impedance targets, and reported by `--impedance`, at its
+  knee frequency `loss::knee_ghz` (0.35 / t_r). Delays (`ps/mm`) stay at the quoted Dk.
 
 **Trace width for a current (IPC-2221: k·ΔT^0.44·A^0.725).** — **Done.**
 - Source: SC 21.
