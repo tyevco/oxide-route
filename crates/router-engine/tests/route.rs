@@ -746,3 +746,15 @@ fn pins_sit_in_their_section() {
     assert_eq!(w.len(), 2, "{w:#?}");
     assert!(w[0].message.starts_with("partition placement: TP3 has 1 signal pin(s)"), "{}", w[0].message);
 }
+
+#[test]
+fn split_grounds_are_flagged() {
+    let mut b = board(2, true);
+    let (gnd, agnd) = (b.add_net("GND", None).unwrap(), b.add_net("AGND", None).unwrap());
+    tp(&mut b, "TP1", mm(5.0, 10.0), 300 * UM, gnd);
+    assert!(drc::split_grounds(&b).is_empty());
+    tp(&mut b, "TP2", mm(15.0, 10.0), 300 * UM, agnd);
+    let w = drc::split_grounds(&b);
+    assert_eq!(w.len(), 1);
+    assert!(w[0].message.starts_with("split ground: 2 ground nets (AGND, GND)"), "{}", w[0].message);
+}
