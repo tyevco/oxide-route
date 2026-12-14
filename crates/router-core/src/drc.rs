@@ -369,7 +369,7 @@ pub fn solder_mask(board: &Board) -> Vec<Violation> {
         let opening = |id: crate::ids::PadId| -> Option<(&Shape, Coord)> {
             let p = board.pad(id);
             let shape = p.shape_on(layer)?;
-            let open = p.mask.map_or(true, |m| if top { m.top } else { m.bottom });
+            let open = p.mask.is_none_or(|m| if top { m.top } else { m.bottom });
             open.then(|| (shape, p.mask.and_then(|m| m.margin).unwrap_or(lim.mask_expansion)))
         };
         let side = st.layer(layer).name.clone();
@@ -2117,9 +2117,9 @@ mod tests {
         let fp = b.add_footprint(Footprint { name: "ROW".into(), pins, courtyard: None });
         b.place_component("U1", fp, Placement::front(Point::new(10 * MM, 10 * MM), 0)).unwrap();
         let nets: Vec<_> = (0..3).map(|k| b.add_net(format!("N{k}"), None).unwrap()).collect();
-        for k in 0..3 {
+        for (k, &net) in nets.iter().enumerate() {
             let pad = b.pad_by_pin("U1", &format!("{}", k + 1)).unwrap();
-            b.connect_pad(pad, nets[k]).unwrap();
+            b.connect_pad(pad, net).unwrap();
         }
         let mask = |b: &Board| solder_mask(b);
         // No expansion: 150 µm of mask between openings, over the 4 mil minimum.
