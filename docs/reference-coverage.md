@@ -449,8 +449,12 @@ capacitors.** — **Partial.**
 - Missing: the router does not keep capacitor drops apart. On boards whose GND areas are
   pours on routing layers (two-layer boards), routing plans without them (routing cuts
   pours), so GND is joined as a track tree and neighbouring capacitors share its tracks
-  and vias (dial-me-spinner bench_display: 3 shared vias, routed from scratch). No rule
-  widens the stub.
+  and vias (dial-me-spinner bench_display: 3 shared vias, routed from scratch).
+- No rule widens the pad-to-via stub. Ott (p 429, citing Holloway and Kuester) finds a
+  trace's inductance over a plane nearly independent of its width (an order of
+  magnitude wider, under 5 % less), while length and loop area set it, which the drop
+  steering above already handles. Montrose's width argument (p 88) is about two
+  capacitors' leads in parallel.
 
 **Target impedance V·ripple / I_transient.** — **Out.**
 - Sources: Bogatin SI/PI pp 722–731; Smith & Bogatin.
