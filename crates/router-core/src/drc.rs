@@ -61,6 +61,9 @@ pub enum ViolationKind {
     /// GND and a supply plane): a stitching via cannot carry the return across; it needs a
     /// stitching capacitor between the two planes nearby. A warning.
     StitchingCapacitor,
+    /// A return-sensitive track crosses a split in its reference plane (two nets' copper)
+    /// with no capacitor bridging the split near the crossing.
+    SplitCrossing,
     /// A net loses more than its class's `loss_budget_db` at the budget frequency. A
     /// warning.
     LossBudget,
@@ -204,6 +207,7 @@ pub fn check(board: &Board) -> DrcReport {
     warnings.extend(via_currents(board));
     warnings.extend(edge_margins(board));
     warnings.extend(stitching_capacitors(board));
+    warnings.extend(split_crossings(board));
     warnings.extend(loss_budgets(board));
     warnings.extend(topology_stubs(board));
     warnings.extend(between_pair_legs(board));
@@ -1921,6 +1925,104 @@ pub fn sequential_laminations(board: &Board) -> Vec<Violation> {
 /// Ott asks for the capacitor adjacent to the via (*EMC Engineering* pp 654–655).
 pub const STITCH_CAP_REACH: Coord = 12_700_000;
 
+/// Two-terminal parts across two different nets (capacitors, in practice): their centre
+/// and nets.
+fn bridging_parts(board: &Board) -> Vec<(Point, crate::ids::NetId, crate::ids::NetId)> {
+    let mut parts: std::collections::BTreeMap<crate::ids::ComponentId, Vec<(Point, Option<crate::ids::NetId>)>> =
+        Default::default();
+    for (_, p) in board.pads() {
+        parts.entry(p.component).or_default().push((p.position, p.net));
+    }
+    parts
+        .values()
+        .filter_map(|pads| match pads.as_slice() {
+            [(pa, Some(a)), (pb, Some(b))] if a != b => {
+                Some((Point::new((pa.x + pb.x) / 2, (pa.y + pb.y) / 2), *a, *b))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Step along a track when looking for the plane nets under it.
+const SPLIT_STEP: Coord = 100_000;
+
+/// Tracks of return-sensitive nets that cross a split in their reference plane: along the
+/// track, the copper of the nearest return plane changes from one net to another (a split
+/// power plane, with or without a gap between the pieces). Such a crossing needs small
+/// stitching capacitors across the split close to it, so the return current has a way
+/// over (Ott, *EMC Engineering* pp 652, 663). Quiet when a two-terminal part joins the two
+/// nets within [`STITCH_CAP_REACH`] of the crossing. One warning per crossing.
+pub fn split_crossings(board: &Board) -> Vec<Violation> {
+    let st = board.stackup();
+    let areas = board.copper_areas();
+    let caps = bridging_parts(board);
+    let nets_at = |layer: LayerId, p: Point| -> Vec<crate::ids::NetId> {
+        let mut v: Vec<_> = areas.iter().filter(|a| a.layer == layer && a.contains(p)).map(|a| a.net).collect();
+        v.sort();
+        v.dedup();
+        v
+    };
+    let mut out = Vec::new();
+    for (id, t) in board.tracks() {
+        if !board.return_sensitive(t.net) {
+            continue;
+        }
+        let z = st.layer_z(t.layer);
+        let planes = st.return_planes(t.layer);
+        let Some(h) = planes.iter().map(|&r| (st.layer_z(r) - z).abs()).min() else { continue };
+        let near: Vec<LayerId> = planes.into_iter().filter(|&r| (st.layer_z(r) - z).abs() == h).collect();
+        let len = (t.seg.b - t.seg.a).length();
+        let n = ((len / SPLIT_STEP as f64).ceil() as i64).max(1);
+        // The last plane nets seen under the track, and where.
+        let mut last: Option<(Vec<crate::ids::NetId>, Point)> = None;
+        for k in 0..=n {
+            let d = t.seg.b - t.seg.a;
+            let p = t.seg.a + Point::new(d.x * k / n, d.y * k / n);
+            let here: Vec<_> = near.iter().flat_map(|&r| nets_at(r, p)).collect();
+            if here.is_empty() {
+                continue; // in the gap of the split, or off the plane
+            }
+            if let Some((was, at)) = &last {
+                if !here.iter().any(|x| was.contains(x)) {
+                    let mid = Point::new((at.x + p.x) / 2, (at.y + p.y) / 2);
+                    let reach = STITCH_CAP_REACH as i128;
+                    let bridged = caps.iter().any(|&(c, a, b)| {
+                        (c - mid).norm2() <= reach * reach
+                            && (was.contains(&a) && here.contains(&b) || was.contains(&b) && here.contains(&a))
+                    });
+                    if !bridged {
+                        let names = |ns: &[crate::ids::NetId]| {
+                            ns.iter().map(|&x| board.net(x).name.as_str()).collect::<Vec<_>>().join("/")
+                        };
+                        out.push(Violation {
+                            kind: ViolationKind::SplitCrossing,
+                            layer: Some(t.layer),
+                            a: ItemRef::Track(id),
+                            b: None,
+                            location: mid,
+                            required: 0,
+                            actual: 0.0,
+                            message: format!(
+                                "split crossing: {} crosses from {} to {} in its reference plane at ({:.3}, {:.3}) mm \
+                                 with no capacitor between them within {:.1} mm",
+                                board.net(t.net).name,
+                                names(was),
+                                names(&here),
+                                to_mm(mid.x),
+                                to_mm(mid.y),
+                                to_mm(STITCH_CAP_REACH)
+                            ),
+                        });
+                    }
+                }
+            }
+            last = Some((here, p));
+        }
+    }
+    out
+}
+
 /// Vias of return-sensitive nets (`Board::return_sensitive`) whose layers' nearest return
 /// planes carry no common net at the via: the return current has to cross from one plane
 /// net to another, which only a capacitor between them can carry at speed (Ott, *EMC
@@ -1931,28 +2033,13 @@ pub const STITCH_CAP_REACH: Coord = 12_700_000;
 pub fn stitching_capacitors(board: &Board) -> Vec<Violation> {
     let st = board.stackup();
     let areas = board.copper_areas();
+    let caps = bridging_parts(board);
     let nets_at = |layer: LayerId, p: Point| -> Vec<crate::ids::NetId> {
         let mut v: Vec<_> = areas.iter().filter(|a| a.layer == layer && a.contains(p)).map(|a| a.net).collect();
         v.sort();
         v.dedup();
         v
     };
-    // Two-terminal parts across two different nets (capacitors, in practice): their
-    // centre and nets.
-    let mut parts: std::collections::BTreeMap<crate::ids::ComponentId, Vec<(Point, Option<crate::ids::NetId>)>> =
-        Default::default();
-    for (_, p) in board.pads() {
-        parts.entry(p.component).or_default().push((p.position, p.net));
-    }
-    let caps: Vec<(Point, crate::ids::NetId, crate::ids::NetId)> = parts
-        .values()
-        .filter_map(|pads| match pads.as_slice() {
-            [(pa, Some(a)), (pb, Some(b))] if a != b => {
-                Some((Point::new((pa.x + pb.x) / 2, (pa.y + pb.y) / 2), *a, *b))
-            }
-            _ => None,
-        })
-        .collect();
     let mut out = Vec::new();
     for (id, v) in board.vias() {
         if !board.return_sensitive(v.net) {
@@ -4307,6 +4394,90 @@ mod tests {
         assert_eq!(caps(&b).len(), 1);
         cap(&mut b, "C2", Point::new(5 * MM, 15 * MM));
         assert!(caps(&b).is_empty());
+    }
+
+    #[test]
+    fn a_trace_over_a_split_plane_asks_for_a_bridging_capacitor() {
+        use crate::board::Zone;
+        use crate::layer::Layer;
+        let st = Stackup::new(vec![
+            Layer::signal("F.Cu").with_thickness_below(200 * UM),
+            Layer::plane("In1.Cu", None).with_thickness_below(200 * UM),
+            Layer::signal("B.Cu"),
+        ]);
+        let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
+        let mut b = Board::new("split", st, rules, outline);
+        // A power plane split down the middle: 1.8 V on the left, 3.3 V on the right.
+        let (v18, v33) = (b.add_net("V1V8", None).unwrap(), b.add_net("V3V3", None).unwrap());
+        for (net, x0, x1) in [(v18, 0, 9_500), (v33, 10_500, 20_000)] {
+            b.add_zone(Zone {
+                name: None,
+                net,
+                layer: LayerId(1),
+                outline: Polygon::from_rect(&Rect::new(Point::new(x0 * UM, 0), Point::new(x1 * UM, 20 * MM))),
+                priority: 0,
+                holes: vec![],
+                thermal: None,
+                hatched: false,
+            })
+            .unwrap();
+        }
+        let a = b.add_net("A", None).unwrap();
+        b.add_track(
+            a,
+            LayerId(0),
+            Point::new(2 * MM, 10 * MM),
+            Point::new(18 * MM, 10 * MM),
+            100 * UM,
+            FixedState::Unfixed,
+        )
+        .unwrap();
+        // A track staying over one side does not cross.
+        b.add_track(
+            a,
+            LayerId(0),
+            Point::new(2 * MM, 4 * MM),
+            Point::new(8 * MM, 4 * MM),
+            100 * UM,
+            FixedState::Unfixed,
+        )
+        .unwrap();
+        let crossings = |b: &Board| {
+            check(b).warnings.into_iter().filter(|w| w.kind == ViolationKind::SplitCrossing).collect::<Vec<_>>()
+        };
+        // A plain net is not return-sensitive.
+        assert!(crossings(&b).is_empty());
+        let d = b.rules.default_class();
+        b.rules.class_mut(d).impedance = Some(50.0);
+        let w = crossings(&b);
+        assert_eq!(w.len(), 1, "{w:#?}");
+        assert!((w[0].location.x - 10 * MM).abs() <= 100 * UM, "{:?}", w[0].location);
+        assert!(w[0].message.contains("from V1V8 to V3V3"), "{}", w[0].message);
+        // A capacitor across the split beside the crossing bridges it.
+        let smd = b.add_padstack(Padstack::smd(
+            "C",
+            LayerId(0),
+            Shape::rect(Rect::from_center(Point::ORIGIN, 300 * UM, 300 * UM)),
+        ));
+        let fp = b.add_footprint(Footprint {
+            name: "C0402".into(),
+            pins: ["1", "2"]
+                .iter()
+                .enumerate()
+                .map(|(i, n)| FootprintPin {
+                    name: (*n).into(),
+                    padstack: smd,
+                    offset: Point::new((i as i64 * 2 - 1) * 500 * UM, 0),
+                    rotation_mdeg: 0,
+                })
+                .collect(),
+            courtyard: None,
+        });
+        b.place_component("C1", fp, Placement::front(Point::new(10 * MM, 12 * MM), 0)).unwrap();
+        b.connect_pad(b.pad_by_pin("C1", "1").unwrap(), v18).unwrap();
+        b.connect_pad(b.pad_by_pin("C1", "2").unwrap(), v33).unwrap();
+        assert!(crossings(&b).is_empty());
     }
 
     #[test]

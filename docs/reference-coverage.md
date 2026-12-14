@@ -55,8 +55,15 @@ approximations are 10–25 % off. — **Done.**
 - Implementation: `router_core::current`; sidecar `current_a`.
 
 **IPC-2152 corrections (nearby planes, board thickness).** — **Open.**
-- Sources: SC 21 pp 43–44; SC 25 pp 22–23.
+- Sources: SC 21 pp 43–44; SC 25 pp 22–23; Bogatin, *Prototype Breadboard and PCB
+  Design* pp 129–133.
 - Blocked: the library gives the method but not the correction tables.
+- Bogatin gives IPC-2152 reference points (1 oz outer copper, 40 °C rise: a 6 mil trace
+  about 1 A, a 20 mil trace about 3 A, a 13 mil through-hole via about 3 A), and bench
+  tests that found IPC-2152 conservative. Our IPC-2221 trace widths land within a fifth
+  of them; our via rating (inner-layer constant) is about 0.6 of IPC-2152's, so via
+  arrays may add more vias than IPC-2152 would ask (`current` test
+  `ipc2221_against_ipc2152_reference_points`).
 
 **Size current widths at the least-material width (etch tolerance ±20 %).** — **Done.**
 - Sources: SC 04 p 77; EMA Hitchhiker p 89.
@@ -370,6 +377,12 @@ reference the same plane.** — **Done.**
   where the nearest return plane has no copper. The router prices moves over it for pairs,
   match-group members and impedance classes (`REF_GAP_COST`). The route report lists those
   nets' length over gaps (`reference_gaps`).
+- Where a crossing cannot be avoided, Ott (pp 652, 663) bridges the split with small
+  stitching capacitors close to it. DRC `SplitCrossing` (`drc::split_crossings`) walks
+  each return-sensitive track over its nearest return plane and warns where the plane's
+  copper changes from one net to another, unless a two-terminal part joins the two nets
+  within `STITCH_CAP_REACH` of the crossing. No bench or reference board has a
+  return-sensitive trace over a split plane.
 - Missing: antipads (merged clearance holes around vias) are not counted as voids. The books
   disagree: Ritchey v2 p 147 doubts the EMI claim.
 
