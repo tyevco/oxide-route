@@ -457,6 +457,8 @@ pub struct PairSummary {
     pub skew_ps: f64,
     /// Phase-matching bumps.
     pub bumps: usize,
+    /// Router vias on the P and N legs.
+    pub leg_vias: [usize; 2],
     /// Notes (uncoupled reason, breakout over limit).
     pub note: Option<String>,
 }
@@ -481,6 +483,7 @@ impl RouteSummary {
                     skew_ps_before: p.skew_ps_before,
                     skew_ps: p.skew_ps,
                     bumps: p.bumps,
+                    leg_vias: p.leg_vias,
                     note: p.note.clone(),
                 })
                 .collect(),

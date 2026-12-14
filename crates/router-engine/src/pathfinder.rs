@@ -155,6 +155,8 @@ pub struct PairReport {
     pub skew_ps: f64,
     /// Phase-matching bumps inserted (serpentine cycles for a pair routed uncoupled).
     pub bumps: usize,
+    /// Router vias on the P and N legs (unequal counts convert modes).
+    pub leg_vias: [usize; 2],
     /// Why the pair was not coupled, if it was not.
     pub note: Option<String>,
 }
