@@ -211,7 +211,8 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   (`A.intersectsCourtyard('REF')`) makes those components neck-down courtyards; neck-down
   only relaxes (DRC requires `min(neck width, class requirement)`), never tightens.
 - `--strip-routing` removes unlocked tracks and vias only; locked KiCad copper stays
-  `UserFixed`.
+  `UserFixed`. `--strip-locked` (`KicadOptions::strip_locked`) removes it too; `bench`
+  strips it on external boards so they are routed whole, as their baselines were.
 - Holes of any nets keep `limits.min_hole_to_hole` between walls and never overlap
   (`Board::hole_conflicts`, DRC `HoleToHole`); stacked microvias drill different
   dielectrics and do not clash. Router via probes, stitching and commit check it, and

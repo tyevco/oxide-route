@@ -35,8 +35,12 @@ use crate::units::parse_scaled;
 /// Options for [`read_kicad`].
 #[derive(Clone, Debug, Default)]
 pub struct KicadOptions {
-    /// Do not import existing tracks and vias (route from a clean board).
+    /// Do not import existing unlocked tracks and vias (route from a clean board); locked
+    /// copper is the design's and stays, `UserFixed`.
     pub strip_routing: bool,
+    /// With `strip_routing`, drop locked tracks and vias too (benchmarks route the whole
+    /// board from scratch).
+    pub strip_locked: bool,
     /// Take an inner `signal` layer that a single zone covers and that carries no track in
     /// the file (while other layers do) for what the design uses it as: a reference plane
     /// of the zone's net, not to be cut up by routing. Off by default: every `signal`
@@ -439,7 +443,7 @@ pub fn read_kicad_with_rules(
         }
         // Stripping removes the unlocked routing only: locked copper is the design's.
         let f = fixed(t);
-        if opts.strip_routing && f == FixedState::Unfixed {
+        if opts.strip_routing && (f == FixedState::Unfixed || opts.strip_locked) {
             continue;
         }
         let (Some(layer), Some(net)) = (
@@ -468,7 +472,7 @@ pub fn read_kicad_with_rules(
     }
     for v in root.children("via") {
         original_vias += 1;
-        if opts.strip_routing && fixed(v) == FixedState::Unfixed {
+        if opts.strip_routing && (fixed(v) == FixedState::Unfixed || opts.strip_locked) {
             continue;
         }
         let (Some(at), Some(net)) = (r.point(v.child("at")), net_name(v).and_then(|n| net_id(&mut board, &n))) else {
