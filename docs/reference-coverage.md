@@ -157,7 +157,11 @@ centre-to-centre).** — **Done.**
 
 **Correct skew near where it arises (within ~15 mm); match each layer segment separately.** — **Partial.**
 - Sources: SC 10 pp 36–37, 93; TI p 6.
-- Have: phase bumps at the escape.
+- Have: phase bumps at the escape. DRC (`drc::layer_skews`, `LayerSkew`) warns at a pair
+  whose legs differ in delay on one layer by more than its skew tolerance (at least
+  1 ps), whatever the total. The routed synthetic board has three (DQS0, DQS1, CLK0:
+  crossed ends, skew made up on another layer).
+- Missing: the tuner corrects the pin-to-pin total, not each layer segment.
 
 **Phase-bump height ≤ 2 × gap.** — **Done.**
 - Source: SC 03 p 19.

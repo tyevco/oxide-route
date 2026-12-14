@@ -113,6 +113,9 @@ pub enum ViolationKind {
     Partition,
     /// The two legs of a differential pair pass through different numbers of vias.
     PairViaCount,
+    /// A pair's legs differ in delay on one layer by more than its skew allowance (the
+    /// difference is made up, if at all, somewhere else).
+    LayerSkew,
 }
 
 /// One rule violation.
@@ -214,6 +217,7 @@ pub fn check(board: &Board) -> DrcReport {
     warnings.extend(flex_bends(board));
     warnings.extend(partitions(board));
     warnings.extend(pair_via_counts(board));
+    warnings.extend(layer_skews(board));
     DrcReport { violations, items_checked: occurrences.len(), pairs_checked, warnings }
 }
 
@@ -795,6 +799,62 @@ pub fn pair_via_counts(board: &Board) -> Vec<Violation> {
                 board.net(pair.p).name,
                 n.0,
                 board.net(pair.n).name
+            ),
+        });
+    }
+    out
+}
+
+/// Floor of the per-layer skew allowance (ps) when a pair's class gives a tighter one or
+/// none: what a phase bump next to the mismatch corrects without trouble.
+pub const LAYER_SKEW_FLOOR_PS: f64 = 1.0;
+
+/// Pairs whose legs differ in delay on one layer: skew should be corrected near where it
+/// arises and each layer segment matched separately, since a mismatch made up on another
+/// layer leaves the signal unbalanced in between (Sierra Circuits, *High-Speed PCB Design
+/// Guide* pp 36–37, 93; TI, *High-Speed Interface Layout Guidelines* p 6). The allowance
+/// is the class's `intra_pair_skew_tolerance_ps`, at least `LAYER_SKEW_FLOOR_PS`. One
+/// warning per pair, at its worst layer.
+pub fn layer_skews(board: &Board) -> Vec<Violation> {
+    use std::collections::HashMap;
+    let st = board.stackup();
+    let mut len: HashMap<(crate::ids::NetId, LayerId), (f64, Option<crate::ids::TrackId>)> = HashMap::new();
+    for (id, t) in board.tracks() {
+        let e = len.entry((t.net, t.layer)).or_default();
+        e.0 += (t.seg.b - t.seg.a).length();
+        e.1.get_or_insert(id);
+    }
+    let mut out = Vec::new();
+    for (_, pair) in board.diff_pairs() {
+        let class = board.rules.class(pair.class.unwrap_or(board.net(pair.p).class));
+        let limit = class.intra_pair_skew_tolerance_ps.unwrap_or(0.0).max(LAYER_SKEW_FLOOR_PS);
+        let mut worst: Option<(f64, LayerId, crate::ids::TrackId)> = None;
+        for l in st.all().iter() {
+            let (p, n) = (
+                len.get(&(pair.p, l)).copied().unwrap_or_default(),
+                len.get(&(pair.n, l)).copied().unwrap_or_default(),
+            );
+            let Some(t) = (if p.0 >= n.0 { p.1 } else { n.1 }) else { continue };
+            let skew = (p.0 - n.0) / crate::units::MM as f64 * st.layer(l).ps_per_mm();
+            if skew.abs() > limit && worst.is_none_or(|w| skew.abs() > w.0.abs()) {
+                worst = Some((skew, l, t));
+            }
+        }
+        let Some((skew, l, t)) = worst else { continue };
+        out.push(Violation {
+            kind: ViolationKind::LayerSkew,
+            layer: Some(l),
+            a: ItemRef::Track(t),
+            b: None,
+            location: board.track(t).seg.a,
+            required: 0,
+            actual: skew.abs(),
+            message: format!(
+                "layer skew: {} legs differ by {:.1} ps on {} (allowed {:.1} ps per layer)",
+                pair.name,
+                skew.abs(),
+                st.layer(l).name,
+                limit
             ),
         });
     }
@@ -3374,6 +3434,24 @@ mod tests {
         assert_eq!(w.len(), 2, "{msgs:#?}");
         assert!(msgs.iter().any(|m| m.starts_with("partition: AIN (ANALOG) runs 6.3 mm outside ANALOG")), "{msgs:#?}");
         assert!(msgs.iter().any(|m| m.starts_with("partition: CLK (DEFAULT) runs 6.0 mm inside ANALOG")), "{msgs:#?}");
+    }
+
+    #[test]
+    fn skew_is_matched_on_each_layer() {
+        let mut b = board();
+        let (p, n) = (b.add_net("D_P", None).unwrap(), b.add_net("D_N", None).unwrap());
+        b.add_diff_pair("D", p, n, None).unwrap();
+        let (top, bot) = (b.stackup().all().iter().next().unwrap(), b.stackup().all().iter().last().unwrap());
+        let seg = |y, len| (Point::new(2 * MM, y), Point::new(2 * MM + len, y));
+        b.add_track(p, top, seg(5 * MM, 10 * MM).0, seg(5 * MM, 10 * MM).1, 100 * UM, FixedState::Unfixed).unwrap();
+        b.add_track(n, top, seg(6 * MM, 10 * MM).0, seg(6 * MM, 10 * MM).1, 100 * UM, FixedState::Unfixed).unwrap();
+        assert!(layer_skews(&b).is_empty());
+        // 2 mm longer on top, made up on the bottom: equal in total, unbalanced per layer.
+        b.add_track(p, top, seg(8 * MM, 2 * MM).0, seg(8 * MM, 2 * MM).1, 100 * UM, FixedState::Unfixed).unwrap();
+        b.add_track(n, bot, seg(10 * MM, 2 * MM).0, seg(10 * MM, 2 * MM).1, 100 * UM, FixedState::Unfixed).unwrap();
+        let w = layer_skews(&b);
+        assert_eq!(w.len(), 1);
+        assert!(w[0].message.starts_with("layer skew: D legs differ by"), "{}", w[0].message);
     }
 
     #[test]
