@@ -320,6 +320,12 @@ pub struct ManufacturingLimits {
     /// The same on outer layers ([`FAB_OUTER_EDGE_CLEARANCE`]).
     #[serde(default)]
     pub min_outer_edge_clearance: Coord,
+    /// Vias are filled by default (KiCad `setup` `filling`, sidecar `[board] vias_filled`).
+    #[serde(default)]
+    pub vias_filled: bool,
+    /// Vias are plated over (capped) by default (KiCad `setup` `capping`).
+    #[serde(default)]
+    pub vias_capped: bool,
 }
 
 /// Copper to board edge fabs recommend on inner layers, where delamination starts: 15 mil
@@ -370,6 +376,8 @@ impl Default for ManufacturingLimits {
             max_sequential_laminations: 0,
             min_inner_edge_clearance: 0,
             min_outer_edge_clearance: 0,
+            vias_filled: false,
+            vias_capped: false,
         }
     }
 }

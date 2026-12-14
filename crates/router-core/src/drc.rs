@@ -99,6 +99,8 @@ pub enum ViolationKind {
     /// A track or via keeps the design's edge clearance but not the fab's minimum for its
     /// layer (`Board::edge_clearance`).
     FabEdgeClearance,
+    /// A via drilled into an SMD pad that is not filled and capped.
+    OpenViaInPad,
 }
 
 /// One rule violation.
@@ -193,6 +195,7 @@ pub fn check(board: &Board) -> DrcReport {
     warnings.extend(sequential_laminations(board));
     warnings.extend(copper_weights(board));
     warnings.extend(fab_edge_clearances(board));
+    warnings.extend(open_vias_in_pads(board));
     DrcReport { violations, items_checked: occurrences.len(), pairs_checked, warnings }
 }
 
@@ -914,6 +917,58 @@ pub fn fab_edge_clearances(board: &Board) -> Vec<Violation> {
             });
             break;
         }
+    }
+    out
+}
+
+/// Vias whose hole opens into a soldered surface-mount pad (paste on that side; the drill
+/// overlaps the pad's copper on an outer layer) and that are not filled and plated over (`Board::via_filled_and_capped`):
+/// the open hole wicks solder away from the joint and traps flux. Via-in-pad must be filled
+/// and capped (Sierra Circuits, *DFM Handbook* pp 61–68; *PCB Via Design Guide* pp 15–18).
+/// One warning per via.
+pub fn open_vias_in_pads(board: &Board) -> Vec<Violation> {
+    let st = board.stackup();
+    let mut out = Vec::new();
+    for (id, v) in board.vias() {
+        let Some(drill) = v.drill.filter(|&d| d > 0) else { continue };
+        if board.via_filled_and_capped(v) {
+            continue;
+        }
+        let hole = Shape::circle(v.position, drill / 2);
+        let hit = [st.top(), st.bottom()].into_iter().filter(|&l| v.layers.contains(l)).find_map(|l| {
+            board.query_rect(l, hole.bbox()).find_map(|it| match it {
+                ItemRef::Pad(p) => {
+                    let pad = board.pad(p);
+                    // Only a soldered pad loses solder down the hole: one with paste on
+                    // that side (not one under mask, nor a bare sensing electrode). Pads
+                    // without mask data are taken as soldered.
+                    let soldered = pad.mask.is_none_or(|m| if l == st.top() { m.paste_top } else { m.paste_bottom });
+                    let overlaps = pad.drill.is_none()
+                        && soldered
+                        && pad.shape_on(l).is_some_and(|s| s.dist_cmp(&hole, 0) == Ordering::Less);
+                    overlaps.then_some((p, l))
+                }
+                _ => None,
+            })
+        });
+        let Some((pad, layer)) = hit else { continue };
+        out.push(Violation {
+            kind: ViolationKind::OpenViaInPad,
+            layer: Some(layer),
+            a: ItemRef::Via(id),
+            b: Some(ItemRef::Pad(pad)),
+            location: v.position,
+            required: 0,
+            actual: 0.0,
+            message: format!(
+                "open via in pad: {} via at ({:.3}, {:.3}) mm is drilled into pad {} on {} and is not filled and capped",
+                board.net(v.net).name,
+                to_mm(v.position.x),
+                to_mm(v.position.y),
+                describe(board, ItemRef::Pad(pad)),
+                st.layer(layer).name,
+            ),
+        });
     }
     out
 }
@@ -2514,6 +2569,42 @@ mod tests {
     }
 
     #[test]
+    fn vias_in_soldered_pads_must_be_filled_and_capped() {
+        use crate::board::{PadMask, ViaFinish};
+        let mut b = board();
+        let gnd = b.add_net("GND", None).unwrap();
+        let smd =
+            b.add_padstack(Padstack::smd("EP", LayerId(0), Shape::rect(Rect::from_center(Point::ORIGIN, MM, MM))));
+        let fp = b.add_footprint(Footprint {
+            name: "EP".into(),
+            pins: vec![FootprintPin { name: "1".into(), padstack: smd, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+            courtyard: None,
+        });
+        let at = Point::new(10 * MM, 10 * MM);
+        b.place_component("U1", fp, Placement::front(at, 0)).unwrap();
+        let pad = b.pad_by_pin("U1", "1").unwrap();
+        b.connect_pad(pad, gnd).unwrap();
+        let pasted = PadMask { top: true, bottom: false, margin: None, paste_top: true, paste_bottom: false };
+        b.set_pad_mask(pad, Some(pasted));
+        let all = b.stackup().all();
+        let ps = b.add_padstack(Padstack::through("V", all, Shape::circle(Point::ORIGIN, 150 * UM), 150 * UM));
+        let v = b.add_via(gnd, at + Point::new(300 * UM, 0), ps, None, FixedState::Unfixed).unwrap();
+        assert_eq!(open_vias_in_pads(&b).len(), 1);
+        // Filled and capped (the via's own finish, or the board's): fine.
+        b.set_via_finish(v, ViaFinish { filled: Some(true), capped: Some(true) });
+        assert!(open_vias_in_pads(&b).is_empty());
+        b.set_via_finish(v, ViaFinish::default());
+        b.rules.limits.vias_filled = true;
+        b.rules.limits.vias_capped = true;
+        assert!(open_vias_in_pads(&b).is_empty());
+        b.rules.limits.vias_capped = false;
+        assert_eq!(open_vias_in_pads(&b).len(), 1, "filled but not capped");
+        // A pad with no paste (a sensing electrode, a covered ring) loses no solder.
+        b.set_pad_mask(pad, Some(PadMask { paste_top: false, ..pasted }));
+        assert!(open_vias_in_pads(&b).is_empty());
+    }
+
+    #[test]
     fn fab_edge_clearance_warns_and_binds_only_when_required() {
         let mut rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
         rules.edge_clearance = 250 * UM;
@@ -2841,9 +2932,15 @@ mod tests {
         assert!(w[0].message.contains("0.090 mm web"), "{}", w[0].message);
         // A pad that sets its own (negative) margin, or has no opening, frees its webs.
         let mid = b.pad_by_pin("U1", "2").unwrap();
-        b.set_pad_mask(mid, Some(PadMask { top: true, bottom: false, margin: Some(-10 * UM) }));
+        b.set_pad_mask(
+            mid,
+            Some(PadMask { top: true, bottom: false, margin: Some(-10 * UM), paste_top: false, paste_bottom: false }),
+        );
         assert!(mask(&b).is_empty(), "{:#?}", mask(&b));
-        b.set_pad_mask(mid, Some(PadMask { top: false, bottom: false, margin: None }));
+        b.set_pad_mask(
+            mid,
+            Some(PadMask { top: false, bottom: false, margin: None, paste_top: false, paste_bottom: false }),
+        );
         assert!(mask(&b).is_empty());
         // A track of another net passing inside an opening is bare copper.
         b.rules.limits.mask_expansion = 60 * UM;

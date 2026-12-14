@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 
 use router_core::board::{
     Footprint, FootprintPin, Keepout, KeepoutKind, NetKind, PadMask, PadThermal, Padstack, Placement, ThermalRelief,
-    Zone, ZoneConnection,
+    ViaFinish, Zone, ZoneConnection,
 };
 use router_core::layer::{Layer, LayerKind, SolderMask};
 use router_core::rules::{LayerRule, NetClass, Rules};
@@ -178,6 +178,13 @@ pub fn read_kicad_with_rules(
     );
     // Solder mask: the board's expansion and minimum web (a web of 0 means none set).
     if let Some(setup) = root.child("setup") {
+        // IPC-4761 via protection defaults (KiCad 9): fill and capping.
+        if let Some(f) = yes_no(setup.child("filling")) {
+            board.rules.limits.vias_filled = f;
+        }
+        if let Some(c) = yes_no(setup.child("capping")) {
+            board.rules.limits.vias_capped = c;
+        }
         if let Some(v) = setup.child("pad_to_mask_clearance").and_then(|c| c.atom(0)).and_then(|a| r.mm(a).ok()) {
             board.rules.limits.mask_expansion = v;
         }
@@ -301,6 +308,18 @@ pub fn read_kicad_with_rules(
         let mut pad_thermals: Vec<PadThermal> = Vec::new();
         let mut pad_masks: Vec<PadMask> = Vec::new();
         let fp_margin = r.len_child(fp, "solder_mask_margin");
+        // Pad numbers with paste per side, paste-only aperture pads included.
+        let mut pasted: std::collections::HashSet<(String, char)> = Default::default();
+        for pad in fp.children("pad") {
+            let Some(n) = pad.atom(0) else { continue };
+            for l in pad.child("layers").map(|l| l.atoms().map(|a| a.text).collect::<Vec<_>>()).unwrap_or_default() {
+                for side in ['F', 'B'] {
+                    if l == format!("{side}.Paste") || l == "*.Paste" {
+                        pasted.insert((n.text.to_owned(), side));
+                    }
+                }
+            }
+        }
         for pad in fp.children("pad") {
             let (Some(pname), Some(ptype), Some(pshape)) = (pad.atom(0), pad.atom(1), pad.atom(2)) else { continue };
             let Some((px, py, prot)) = r.at(pad) else { continue };
@@ -361,6 +380,8 @@ pub fn read_kicad_with_rules(
                 top: open("F"),
                 bottom: open("B"),
                 margin: r.len_child(pad, "solder_mask_margin").or(fp_margin).filter(|&m| m != 0),
+                paste_top: pasted.contains(&(pname.text.to_owned(), 'F')),
+                paste_bottom: pasted.contains(&(pname.text.to_owned(), 'B')),
             });
         }
         // Courtyard (local bounding box of the courtyard graphics).
@@ -550,8 +571,14 @@ pub fn read_kicad_with_rules(
             p.laser = laser;
             board.add_padstack(p)
         });
-        if let Err(e) = board.add_via(net, at, ps, None, fixed(v)) {
-            r.warn(Some(v), e.to_string());
+        match board.add_via(net, at, ps, None, fixed(v)) {
+            Ok(id) => {
+                let finish = ViaFinish { filled: yes_no(v.child("filling")), capped: yes_no(v.child("capping")) };
+                if finish != ViaFinish::default() {
+                    board.set_via_finish(id, finish);
+                }
+            }
+            Err(e) => r.warn(Some(v), e.to_string()),
         }
     }
 
@@ -621,6 +648,15 @@ pub fn read_kicad_with_rules(
     }
 
     Ok(KicadBoard { board, context: ctx, warnings: r.warnings, original_tracks, original_vias })
+}
+
+/// `(key yes)` / `(key no)`.
+fn yes_no(node: Option<&List<'_>>) -> Option<bool> {
+    match node?.atom(0)?.text {
+        "yes" => Some(true),
+        "no" => Some(false),
+        _ => None,
+    }
 }
 
 /// KiCad-style via padstack name (`Via[0-3]_400:200_um`), so a `.ses` round-trips.
