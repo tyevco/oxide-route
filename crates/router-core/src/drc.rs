@@ -707,6 +707,38 @@ fn check_holes(board: &Board) -> Vec<Violation> {
             });
         }
     }
+    // Through-hole pins: the barrel beyond the layers the net leaves on, counted from the
+    // component's side (a connector pin entered from the near layer is all stub).
+    for (id, pad) in board.pads() {
+        let Some(net) = pad.net else { continue };
+        let Some(max) = board.rules.class(board.net(net).class).max_via_stub else { continue };
+        let used = board.pad_layers_used(id);
+        if used.is_empty() {
+            continue;
+        }
+        let stub = board.pin_stub(id, used);
+        if stub > max {
+            let c = board.component(pad.component);
+            out.push(Violation {
+                kind: ViolationKind::ViaStub,
+                layer: None,
+                a: ItemRef::Pad(id),
+                b: None,
+                location: pad.position,
+                required: max,
+                actual: stub as f64,
+                message: format!(
+                    "pin stub {:.3} mm > {:.3} mm ({}-{}: {} leaves on {})",
+                    to_mm(stub),
+                    to_mm(max),
+                    c.refdes,
+                    pad.pin,
+                    board.net(net).name,
+                    layer_names(board, used)
+                ),
+            });
+        }
+    }
     if lim.max_stacked_microvias > 0 {
         // Microvias of one net whose drills overlap in plan, chained through consecutive
         // dielectrics, form a stack.

@@ -650,8 +650,51 @@ impl Board {
         self.padstacks.insert(ps)
     }
 
-    /// Padstack by id.
-    #[inline]
+    /// Layers on which copper of a pad's net meets the pad: track ends on its copper and
+    /// copper areas of the net at its centre.
+    pub fn pad_layers_used(&self, id: PadId) -> LayerSet {
+        let pad = self.pad(id);
+        let Some(net) = pad.net else { return LayerSet::EMPTY };
+        let mut used = LayerSet::EMPTY;
+        for (l, s) in &pad.shapes {
+            let hit = self.query_rect(*l, s.bbox()).any(|it| match it {
+                ItemRef::Track(t) => {
+                    let t = self.track(t);
+                    t.net == net && (s.contains_point(t.seg.a) || s.contains_point(t.seg.b))
+                }
+                _ => false,
+            });
+            if hit {
+                used.insert(*l);
+            }
+        }
+        for a in self.areas_of(net) {
+            if pad.layers.contains(a.layer) && a.contains(pad.position) {
+                used.insert(a.layer);
+            }
+        }
+        used
+    }
+
+    /// Unused barrel (nm) of a through-hole pad's pin when its net uses `used` layers
+    /// there: the signal enters the pin on the component's side, so that layer counts as
+    /// used too, and a trace leaving on the far side uses the whole barrel. 0 for
+    /// surface-mount pads.
+    pub fn pin_stub(&self, id: PadId, used: LayerSet) -> Coord {
+        let pad = self.pad(id);
+        if pad.drill.is_none() || pad.layers.count() < 2 {
+            return 0;
+        }
+        let st = self.stackup();
+        let mount = match self.component(pad.component).placement.side {
+            Side::Front => st.top(),
+            Side::Back => st.bottom(),
+        };
+        let mut used = used;
+        used.insert(mount);
+        st.via_stub(pad.layers, used)
+    }
+
     /// Layers on which copper of the via's own net meets the via: track ends at its centre,
     /// pads under it, and copper areas (zones, plane layers) of the net at its centre.
     pub fn via_layers_used(&self, via: &Via) -> LayerSet {
@@ -691,6 +734,8 @@ impl Board {
         !through && self.padstack(via.padstack).laser.unwrap_or(one)
     }
 
+    /// Padstack by id.
+    #[inline]
     pub fn padstack(&self, id: PadstackId) -> &Padstack {
         &self.padstacks[id]
     }

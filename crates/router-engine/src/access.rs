@@ -141,8 +141,9 @@ pub(crate) fn island_access(board: &Board, items: &[ItemRef]) -> Vec<Access> {
             ItemRef::Pad(id) => {
                 let p = board.pad(id);
                 let pad_width = p.shapes.iter().map(|(_, s)| s.bbox().width().min(s.bbox().height())).min();
+                let layers = pin_layers(board, id);
                 for q in pad_points(board, id) {
-                    let mut a = Access::at(q, p.layers, false);
+                    let mut a = Access::at(q, layers, false);
                     a.pad_width = pad_width;
                     out.push(a);
                 }
@@ -156,6 +157,19 @@ pub(crate) fn island_access(board: &Board, items: &[ItemRef]) -> Vec<Access> {
     }
     out.extend(free);
     out
+}
+
+/// Layers a route may attach to a pad on: all of its own, except that a through-hole pin
+/// of a class with a `max_via_stub` is entered only where the barrel left over (from the
+/// component's side) stays within it, so a fast connector pin is left from the far layer.
+/// When no layer qualifies, all stay (DRC reports the stub).
+fn pin_layers(board: &Board, id: router_core::ids::PadId) -> LayerSet {
+    let pad = board.pad(id);
+    let Some(max) = pad.net.and_then(|n| board.rules.class(board.net(n).class).max_via_stub) else {
+        return pad.layers;
+    };
+    let ok: LayerSet = pad.layers.iter().filter(|&l| board.pin_stub(id, LayerSet::single(l)) <= max).collect();
+    if ok.is_empty() { pad.layers } else { ok }
 }
 
 /// Where a route may attach to a pad: its centre, or, when a track end cannot sit there

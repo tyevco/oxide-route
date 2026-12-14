@@ -494,3 +494,52 @@ fn the_optimiser_reshapes_acute_junctions() {
     assert!(rep.warnings.is_empty(), "{:#?}", rep.warnings);
     assert_clean_and_connected(&b);
 }
+
+/// A through-hole pin at (4, 10) and an SMD test point at (16, 10), one net, through vias.
+fn pin_board(max_stub: Option<i64>) -> (Board, router_engine::RouteReport) {
+    let mut b = board(4, true);
+    let d = b.rules.default_class();
+    b.rules.class_mut(d).max_via_stub = max_stub;
+    let a = b.add_net("A", None).unwrap();
+    let all = b.stackup().all();
+    let ps = b.add_padstack(Padstack::through("pin", all, Shape::circle(Point::ORIGIN, 400 * UM), 500 * UM));
+    let fp = b.add_footprint(Footprint {
+        name: "J".into(),
+        pins: vec![FootprintPin { name: "1".into(), padstack: ps, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+        courtyard: None,
+    });
+    let c = b.place_component("J1", fp, Placement::front(mm(4.0, 10.0), 0)).unwrap();
+    let pad = b.component(c).pads[0];
+    b.connect_pad(pad, a).unwrap();
+    tp(&mut b, "T1", mm(16.0, 10.0), 300 * UM, a);
+    let rep = route_board(&mut b, &RouteOptions::default());
+    assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
+    assert_clean_and_connected(&b);
+    (b, rep)
+}
+
+#[test]
+fn a_stub_limited_through_hole_pin_is_left_from_the_far_layer() {
+    let at_pin = |b: &Board| -> Vec<LayerId> {
+        b.tracks()
+            .filter(|(_, t)| {
+                (t.seg.a - mm(4.0, 10.0)).norm2() < (400 * UM as i128).pow(2)
+                    || (t.seg.b - mm(4.0, 10.0)).norm2() < (400 * UM as i128).pow(2)
+            })
+            .map(|(_, t)| t.layer)
+            .collect()
+    };
+    // Unlimited: straight across F.Cu, no via.
+    let (mut b, _) = pin_board(None);
+    assert_eq!(at_pin(&b), [LayerId(0)]);
+    // DRC flags that pin once the class limits stubs: all of the barrel below F.Cu is stub.
+    let d = b.rules.default_class();
+    b.rules.class_mut(d).max_via_stub = Some(UM);
+    let r = drc::check(&b);
+    assert_eq!(r.violations.len(), 1, "{:#?}", r.violations);
+    assert!(r.violations[0].message.starts_with("pin stub"), "{}", r.violations[0].message);
+    // Limited: the pin is left on B.Cu, the far side from the component; DRC (which checks
+    // pin stubs too) stays clean.
+    let (b, _) = pin_board(Some(UM));
+    assert_eq!(at_pin(&b), [LayerId(3)], "{:?}", b.tracks().map(|(_, t)| (t.layer, t.seg)).collect::<Vec<_>>());
+}
