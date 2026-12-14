@@ -107,8 +107,13 @@ centre-to-centre).** — **Done.**
   (so only thin dielectrics count), and says when the run is broadside.
 - Missing: the router does not price broadside overlap.
 
-**Guard traces: grounded at both ends, vias at most t_r·v/3 apart, never floating.** — **Open.**
+**Guard traces: grounded at both ends, vias at most t_r·v/3 apart, never floating.** — **Done.**
 - Sources: Bogatin SI/PI pp 545–550; Montrose pp 152–154.
+- Implementation: DRC warning `GuardTrace` (`drc::guard_traces`). Return-net copper (a net
+  with an area on a plane layer) within twice the clearance of a net whose class gives
+  `rise_time_ps` is a guard; each guarding point must lie within a sixth of the rise
+  length on its layer (three shorts per rise length) of a via, drilled pin or pour of
+  its net, and a guard with none is reported floating. The router does not lay guards.
 - The books disagree on their value: Ritchey v1 p 264 and Russ pp 139–140 credit the extra
   spacing, not the guard.
 

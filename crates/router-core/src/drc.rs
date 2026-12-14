@@ -71,6 +71,9 @@ pub enum ViolationKind {
     /// leave a web narrower than the fab's minimum line between them (a "Swiss cheese"
     /// plane: the return current detours round the merged slot). A warning.
     AntipadWeb,
+    /// A guard trace (return-net copper alongside a net whose class gives a rise time) runs
+    /// too far from a short to its plane, or has none (floating). A warning.
+    GuardTrace,
     /// Another net's copper between the coupled legs of a differential pair. A warning.
     BetweenPairLegs,
 }
@@ -158,7 +161,113 @@ pub fn check(board: &Board) -> DrcReport {
     warnings.extend(topology_stubs(board));
     warnings.extend(between_pair_legs(board));
     warnings.extend(antipad_webs(board));
+    warnings.extend(guard_traces(board));
     DrcReport { violations, items_checked: occurrences.len(), pairs_checked, warnings }
+}
+
+/// Step along guard copper at which it is checked.
+const GUARD_STEP: Coord = 250_000;
+
+/// Guard traces that are not shorted often enough. A guard is a track of a return net (a
+/// net with a copper area on a `Plane` or `Mixed` layer) with copper of a net whose class
+/// gives `rise_time_ps` on the same layer within twice their clearance (room for nothing
+/// else between them). Left open, a guard picks up noise and passes it on: it makes
+/// crosstalk worse. Shorted at its ends and along its length, with at least three shorts
+/// within the rise time's spatial extent, it suppresses it (Bogatin, *SI/PI Simplified*
+/// pp 545–550; Montrose, *PCB Design Techniques for EMC* pp 152–154). So every guarding
+/// point must lie within a sixth of that extent (rise time over the layer's ps/mm) of a
+/// short: a via or drilled pin of its net, or its own pour on the layer. One warning per
+/// guard net, layer and guarded net, at its worst point.
+pub fn guard_traces(board: &Board) -> Vec<Violation> {
+    use std::collections::BTreeMap;
+    let st = board.stackup();
+    let areas = board.copper_areas();
+    let returns: std::collections::BTreeSet<crate::ids::NetId> =
+        areas.iter().filter(|a| st.layer(a.layer).kind != crate::layer::LayerKind::Signal).map(|a| a.net).collect();
+    let sensitive = |n: crate::ids::NetId| board.rules.class(board.net(n).class).rise_time_ps;
+    if !board.tracks().any(|(_, t)| sensitive(t.net).is_some()) {
+        return Vec::new();
+    }
+    // Worst point per (guard net, layer, guarded net): (distance to a short, its limit, point).
+    let mut worst: BTreeMap<(crate::ids::NetId, LayerId, crate::ids::NetId), (f64, f64, Point)> = BTreeMap::new();
+    for (_, t) in board.tracks() {
+        if !returns.contains(&t.net) {
+            continue;
+        }
+        let shorts: Vec<Point> = board
+            .vias()
+            .filter(|(_, v)| v.net == t.net && v.layers.contains(t.layer))
+            .map(|(_, v)| v.position)
+            .chain(
+                board
+                    .pads()
+                    .filter(|(_, p)| p.net == Some(t.net) && p.drill.is_some() && p.layers.contains(t.layer))
+                    .map(|(_, p)| p.position),
+            )
+            .collect();
+        let poured = |q: Point| areas.iter().any(|a| a.net == t.net && a.layer == t.layer && a.contains(q));
+        let len = t.seg.a.dist(t.seg.b);
+        let n = ((len / GUARD_STEP as f64).ceil() as i64).max(1);
+        for k in 0..=n {
+            let q =
+                Point::new(t.seg.a.x + (t.seg.b.x - t.seg.a.x) * k / n, t.seg.a.y + (t.seg.b.y - t.seg.a.y) * k / n);
+            let reach = t.width + 4 * board.rules.max_clearance();
+            for item in board.query_rect(t.layer, Rect::from_center(q, reach, reach)) {
+                let ItemRef::Track(v) = item else { continue };
+                let v = board.track(v);
+                let Some(rise) = sensitive(v.net) else { continue };
+                if v.net == t.net {
+                    continue;
+                }
+                let gap = 2 * board.required_clearance(t.layer, Some(t.net), Some(v.net)) + (t.width + v.width) / 2;
+                if !v.shape().clearance_ok(&Shape::circle(q, 0), gap - v.width / 2) {
+                    let limit = rise / st.layer(t.layer).ps_per_mm() * 1e6 / 6.0;
+                    let d =
+                        if poured(q) { 0.0 } else { shorts.iter().map(|&s| s.dist(q)).fold(f64::INFINITY, f64::min) };
+                    let e = worst.entry((t.net, t.layer, v.net)).or_insert((-1.0, limit, q));
+                    if d / limit > e.0 / e.1 {
+                        *e = (d, limit, q);
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for ((g, l, v), (d, limit, q)) in worst {
+        if d <= limit {
+            continue;
+        }
+        let what = if d.is_infinite() {
+            "is floating (no via, pin or pour shorts it)".to_string()
+        } else {
+            format!("runs {:.2} mm from its nearest short (at most {:.2} mm)", d / 1e6, limit / 1e6)
+        };
+        out.push(Violation {
+            kind: ViolationKind::GuardTrace,
+            layer: Some(l),
+            a: ItemRef::Track(
+                board
+                    .tracks()
+                    .find(|(_, t)| t.net == g && t.layer == l && t.seg.dist_to_point(q) < 1.0)
+                    .map(|x| x.0)
+                    .unwrap(),
+            ),
+            b: None,
+            location: q,
+            required: limit.round() as Coord,
+            actual: if d.is_finite() { d } else { -1.0 },
+            message: format!(
+                "guard trace: {} next to {} on {} at ({:.3}, {:.3}) mm {what}; short it to its plane at both \
+                 ends and at least three times per rise-time length",
+                board.net(g).name,
+                board.net(v).name,
+                st.layer(l).name,
+                to_mm(q.x),
+                to_mm(q.y),
+            ),
+        });
+    }
+    out
 }
 
 /// Drilled items (vias, plated pins) of other nets whose clearance voids in a plane merge
@@ -1783,6 +1892,50 @@ mod tests {
         assert_eq!(w.len(), 1, "{w:#?}");
         assert_eq!(w[0].location, Point::new(5 * MM, 12 * MM));
         assert!(w[0].message.contains("GND and VCC"), "{}", w[0].message);
+    }
+
+    #[test]
+    fn guard_traces_must_be_shorted_along_the_rise_length() {
+        use crate::layer::Layer;
+        let st = Stackup::new(vec![
+            Layer::signal("F.Cu").with_thickness_below(200 * UM),
+            Layer::plane("In1.Cu", Some("GND")).with_thickness_below(200 * UM),
+            Layer::signal("B.Cu"),
+        ]);
+        let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(60 * MM, 20 * MM)));
+        let mut b = Board::new("guard", st, rules, outline);
+        let gnd = b.add_net("GND", None).unwrap();
+        let sig = b.add_net("SIG", None).unwrap();
+        let all = b.stackup().all();
+        let ps =
+            b.add_padstack(crate::board::Padstack::through("V", all, Shape::circle(Point::ORIGIN, 250 * UM), 300 * UM));
+        let f = LayerId(0);
+        // A 50 mm signal with a ground guard 0.2 mm beside it (centre to centre).
+        let (y, g) = (5 * MM, 5 * MM + 200 * UM);
+        b.add_track(sig, f, Point::new(5 * MM, y), Point::new(55 * MM, y), 100 * UM, FixedState::Unfixed).unwrap();
+        b.add_track(gnd, f, Point::new(5 * MM, g), Point::new(55 * MM, g), 100 * UM, FixedState::Unfixed).unwrap();
+        let guards = |b: &Board| guard_traces(b);
+        // No rise time: nothing to guard against.
+        assert!(guards(&b).is_empty());
+        let d = b.rules.default_class();
+        b.rules.class_mut(d).rise_time_ps = Some(200.0);
+        let w = guards(&b);
+        assert_eq!(w.len(), 1, "{w:#?}");
+        assert!(w[0].message.contains("floating"), "{}", w[0].message);
+        // Shorted at the ends only: the middle is 25 mm from a short. The rise length on
+        // the layer is about 30 mm (200 ps over ~6.7 ps/mm), so shorts every 5 mm.
+        b.add_via(gnd, Point::new(5 * MM, g + 400 * UM), ps, None, FixedState::Unfixed).unwrap();
+        b.add_via(gnd, Point::new(55 * MM, g + 400 * UM), ps, None, FixedState::Unfixed).unwrap();
+        let w = guards(&b);
+        assert_eq!(w.len(), 1, "{w:#?}");
+        assert!(w[0].message.contains("from its nearest short"), "{}", w[0].message);
+        assert!((w[0].location.x - 30 * MM).abs() <= MM, "{:?}", w[0].location);
+        for x in (10..55).step_by(5) {
+            b.add_via(gnd, Point::new(x * MM, g + 400 * UM), ps, None, FixedState::Unfixed).unwrap();
+        }
+        assert!(guards(&b).is_empty(), "{:#?}", guards(&b));
+        assert!(check(&b).warnings.iter().all(|x| x.kind != ViolationKind::GuardTrace));
     }
 
     #[test]
