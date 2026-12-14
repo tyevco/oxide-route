@@ -105,8 +105,8 @@ uncoupled limit and a 0.05 mm skew limit, and a length window per HDMI lane grou
 (13.2 mm wide). They are applied (gap 7 lists what is read): pairs are phase-matched to
 the rule's skew (0.05 mm is 0.30 ps on the fastest layer), and the 16 lane nets are
 measured against their windows after the length repair and the tuner. On six layers
-every net is inside its window on both boards. With the planes kept, 4 nets (bridge)
-and 12 (bridge-hop) end outside (gap 1).
+bridge-hop has every net inside its window and the bridge 2. With the planes kept, 4
+nets (bridge) and 12 (bridge-hop) end outside (gap 1).
 
 **Pours.** A zone is poured before connectivity is judged (`router_core::fill`): rastered
 at 0.1 mm around every other net's copper, with its cut-outs, and split into the pieces
@@ -191,8 +191,9 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
      axis-aligned headings only, and a ribbon still starts and ends on one chosen layer.
    * Length windows (KiCad `length` rules) are met from below by the tuner and from above
      by the length repair (`docs/algorithms.md` §B): a pair that comes out over its
-     maximum is re-routed with a bounded search once the board has settled. Both KVM
-     boards meet every window on six layers. With the planes kept the bridge has 4 of 16
+     maximum is re-routed with a bounded search once the board has settled. On six
+     layers bridge-hop meets every window and the bridge has 2 of 16 lane nets outside;
+     the bound counts pair-via barrels as the window does. With the planes kept the bridge has 4 of 16
      lane nets outside and bridge-hop 12 (three layers force long climbs, the ground vias
      every finger now needs take room, and the repair rounds that would shorten the
      routes lose a connection and are rolled back). Single-ended nets over their maximum
@@ -202,7 +203,12 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
      and two coupled pairs); bounding every pair's search from the start (pairs pack onto
      the same short corridors: more nets outside on the bridge and two pairs uncoupled
      with planes kept, though bridge-hop with planes kept met every window); restarting
-     the present factor for the repair (both planes-kept boards got worse). *Plan:* give
+     the present factor for the repair (both planes-kept boards got worse); cheaper
+     repair rounds (present factor 2 and 1 after 16, 8, 4) on bridge-hop with planes kept:
+     at 1 the four H1 pairs fit to within 1.4 mm, but two connections are lost, and
+     settling the round with more passes (lost jobs included) loses seven and uncouples
+     five pairs. The short corridors the H1 lanes need are the room the other nets use.
+     *Plan:* give
      a bus its corridors up front (the coarse global pass of gap 2), so that length is
      decided before the detailed search.
    * Inner layers a design keeps as solid reference planes are often declared `signal`
