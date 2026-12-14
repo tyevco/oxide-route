@@ -285,6 +285,9 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
 - A pair leg whose breakout via and ribbon via clash hole-to-hole (a drop, then a hop) is
   merged into one via when both are the same padstack (`Path::merge_clashing_vias`: the
   link moves to the layer the second via led to); otherwise the candidate is rejected.
+- The optimiser leaves no acute junction (`drc::acute_angles`, DRC warnings) it can
+  reshape: corners of two movable tracks with nothing else at the point, and T-joins or
+  locked-leg corners whose stub is movable; diff-pair nets are never reshaped.
 - Return planes come from `Stackup::return_planes` (a layer's `reference_plane`, else the
   nearest planes on each side); a via joining layers that share one keeps its return path
   and gets no stitching via (`stitch`).

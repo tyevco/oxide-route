@@ -149,6 +149,7 @@ pub fn acute_angles(board: &Board) -> Vec<Violation> {
             }
             // Directions away from `p` along each track of the net touching it.
             let mut rays: Vec<(ItemRef, Point)> = Vec::new();
+            let mut tee = false;
             for it in board.query_rect(t.layer, Rect::from_center(p, 1, 1)) {
                 let ItemRef::Track(o) = it else { continue };
                 let ot = board.track(o);
@@ -164,6 +165,7 @@ pub fn acute_angles(board: &Board) -> Vec<Violation> {
                 } else if p == s.b {
                     rays.push((it, s.a - s.b));
                 } else if s.contains_point(p) {
+                    tee = true;
                     rays.push((it, s.b - s.a));
                     rays.push((it, s.a - s.b));
                 }
@@ -187,9 +189,9 @@ pub fn acute_angles(board: &Board) -> Vec<Violation> {
                         required: 90,
                         actual: deg,
                         message: format!(
-                            "{}: tracks of {} meet at {deg:.0}° on {} at ({:.3}, {:.3}) mm (acid trap)",
-                            "acute angle",
+                            "acute angle: tracks of {} meet at {deg:.0}° ({}) on {} at ({:.3}, {:.3}) mm (acid trap)",
                             board.net(t.net).name,
+                            if tee { "T-join" } else { "corner" },
                             board.stackup().layer(t.layer).name,
                             to_mm(p.x),
                             to_mm(p.y)

@@ -291,6 +291,9 @@ capacitors.** — **Open.**
 - Implementation: `drc::acute_angles` flags tracks of one net meeting under 90° (shared
   ends and T-joins), except under a pad or via of that net. They are DRC warnings
   (`DrcReport::warnings`), not violations.
+- The optimiser reshapes the router's own: a corner is cut square to its axis-aligned leg,
+  and a 45° T-join is bent to arrive square. Pair legs are left alone (phase-matched), as
+  are joins whose stub is locked (on the synthetic board 24 → 5).
 - The books disagree on whether acid traps still matter with modern etching, hence a
   warning only.
 
