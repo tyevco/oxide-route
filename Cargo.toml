@@ -7,7 +7,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 publish = false
-repository = "https://github.com/tyevco/rustrouting"
+repository = "https://github.com/tyevco/oxide-route"
 
 [workspace.dependencies]
 router-core = { path = "crates/router-core" }
