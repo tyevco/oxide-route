@@ -11,6 +11,7 @@
 //! | `A.NetName == 'GLOB'` | nets whose name matches |
 //! | `A.NetClass == 'NAME'`, `A.hasNetclass('NAME')` | nets of that class |
 //! | `A.memberOfFootprint('REF')`, `A.Type == 'Pad'`, `A.Pad_Number == 'N'` | pads |
+//! | `A.intersectsCourtyard('REF')`, `A.insideCourtyard('REF')` (also `…Front…` / `…Back…`) | copper in that component's courtyard |
 //!
 //! Of the constraints, these are applied:
 //!
@@ -23,6 +24,11 @@
 //! | `length (min/max)` | a [`LengthWindow`] |
 //! | `track_width (min/opt/max)` | the nets' trace width, moved into the range |
 //! | `clearance (min)` | the nets' clearance; on pads, a clearance ring ([`Keepout::net`]) |
+//!
+//! A `track_width` / `clearance` rule over courtyards (alone or with `A.Type == 'Track'`)
+//! makes those components neck-down courtyards: inside them tracks take the rule's width
+//! (`opt`, else `min`) and, if it gives one, its clearance (one neck-down rule per board,
+//! the narrowest wins).
 //!
 //! `(layer outer)`, `(layer inner)` and `(layer "X.Cu")` limit a rule to those layers.
 //! Pair constraints land in a class derived from the pair's own (`DiffPair::class`), so
@@ -71,6 +77,9 @@ pub enum Selector {
     /// `AB.isCoupledDiffPair()`: the two legs of one pair. Selects pair nets, but a
     /// clearance under it is between the legs (the pair gap), never to other copper.
     CoupledPair,
+    /// Copper in the courtyard of the component whose reference matches the glob
+    /// (`A.intersectsCourtyard('REF')`, `A.insideCourtyard('REF')`).
+    Courtyard(String),
     /// No condition: everything.
     Any,
     /// Every one of these (`&&`).
@@ -83,6 +92,28 @@ impl Selector {
         match self {
             Selector::Footprint(_) | Selector::Pad | Selector::PadNumber(_) | Selector::ExceptFootprint(_) => true,
             Selector::All(v) => v.iter().any(Selector::is_pad_term),
+            _ => false,
+        }
+    }
+
+    /// `true` if the term is about courtyards: courtyard selectors, with `A.Type == 'Track'`
+    /// at most.
+    fn is_courtyard_term(&self) -> bool {
+        match self {
+            Selector::Courtyard(_) => true,
+            Selector::All(v) => {
+                v.iter().any(|s| matches!(s, Selector::Courtyard(_)))
+                    && v.iter().all(|s| matches!(s, Selector::Courtyard(_) | Selector::Track))
+            }
+            _ => false,
+        }
+    }
+
+    /// `true` if a courtyard selector is part of the term.
+    fn has_courtyard(&self) -> bool {
+        match self {
+            Selector::Courtyard(_) => true,
+            Selector::All(v) => v.iter().any(Selector::has_courtyard),
             _ => false,
         }
     }
@@ -249,6 +280,19 @@ fn term(t: &str) -> Option<Selector> {
         .or_else(|| call_arg(t, "A.memberOfFootprint").map(|g| Selector::Footprint(own(g))))
         .or_else(|| eq_arg(t, "A.Type").filter(|ty| ty.eq_ignore_ascii_case("pad")).map(|_| Selector::Pad))
         .or_else(|| eq_arg(t, "A.Pad_Number").map(|g| Selector::PadNumber(own(g))))
+        .or_else(|| {
+            [
+                "A.intersectsCourtyard",
+                "A.insideCourtyard",
+                "A.intersectsFrontCourtyard",
+                "A.insideFrontCourtyard",
+                "A.intersectsBackCourtyard",
+                "A.insideBackCourtyard",
+            ]
+            .iter()
+            .find_map(|f| call_arg(t, f))
+            .map(|g| Selector::Courtyard(own(g)))
+        })
 }
 
 /// A condition, in disjunctive normal form: any of (all of terms).
@@ -539,6 +583,7 @@ pub fn apply_custom_rules(board: &mut Board, rules: &CustomRules) -> Vec<Diagnos
                 Selector::CoupledPair => board.diff_pair_of(id).is_some(),
                 Selector::Track | Selector::Any => true,
                 Selector::All(v) => v.iter().all(|s| go(board, s, id, name, class)),
+                Selector::Courtyard(_) => false,
                 Selector::Footprint(_) | Selector::Pad | Selector::PadNumber(_) | Selector::ExceptFootprint(_) => false,
             }
         }
@@ -553,7 +598,7 @@ pub fn apply_custom_rules(board: &mut Board, rules: &CustomRules) -> Vec<Diagnos
                 Selector::Pad => true,
                 Selector::PadNumber(g) => glob_match(g, &p.pin),
                 Selector::ExceptFootprint(_) | Selector::Any => true,
-                Selector::Track => false,
+                Selector::Track | Selector::Courtyard(_) => false,
                 Selector::All(v) => v.iter().all(|s| go(board, s, pad, net)),
                 other => net(other),
             }
@@ -600,6 +645,69 @@ pub fn apply_custom_rules(board: &mut Board, rules: &CustomRules) -> Vec<Diagnos
             None => vec![None],
             Some(s) => s.iter().filter(|l| l.idx() < n_layers).map(|l| Some(l.0)).collect(),
         };
+        // Courtyard rules: neck-down regions.
+        if rule.selectors.iter().any(Selector::has_courtyard) {
+            if !rule.selectors.iter().all(Selector::is_courtyard_term) {
+                warn(
+                    &mut warnings,
+                    format!("custom rule `{}`: courtyards mixed with other conditions, rule not applied", rule.name),
+                );
+                continue;
+            }
+            fn globs<'a>(s: &'a Selector, out: &mut Vec<&'a str>) {
+                match s {
+                    Selector::Courtyard(g) => out.push(g),
+                    Selector::All(v) => v.iter().for_each(|s| globs(s, out)),
+                    _ => {}
+                }
+            }
+            let mut pats = Vec::new();
+            rule.selectors.iter().for_each(|s| globs(s, &mut pats));
+            let comps: Vec<_> = board
+                .components()
+                .filter(|(_, c)| c.courtyard.is_some() && pats.iter().any(|g| glob_match(g, &c.refdes)))
+                .map(|(id, _)| id)
+                .collect();
+            if comps.is_empty() {
+                warn(&mut warnings, format!("custom rule `{}` selects no component with a courtyard", rule.name));
+                continue;
+            }
+            let base = board.rules.neckdown;
+            let mut width = base.map(|n| n.trace_width);
+            let mut clearance = base.map(|n| n.clearance);
+            let mut applied = false;
+            for c in &rule.constraints {
+                match *c {
+                    Constraint::TrackWidth(r) => {
+                        if let Some(w) = r.opt.or(r.min) {
+                            width = Some(width.map_or(w, |e| e.min(w)));
+                            applied = true;
+                        }
+                    }
+                    Constraint::Clearance(cl) => {
+                        clearance = Some(clearance.map_or(cl, |e| e.min(cl)));
+                        applied = true;
+                    }
+                    _ => warn(
+                        &mut warnings,
+                        format!("custom rule `{}`: only track_width and clearance apply in courtyards", rule.name),
+                    ),
+                }
+            }
+            if !applied {
+                continue;
+            }
+            // A rule that gives no clearance relaxes none (neck-down clearance only lowers).
+            let max_clear = board.rules.max_clearance();
+            board.rules.neckdown = Some(router_core::rules::NeckDown {
+                trace_width: width.unwrap_or(board.rules.limits.min_trace_width),
+                clearance: clearance.unwrap_or(max_clear),
+            });
+            for id in comps {
+                board.set_component_neckdown(id, true);
+            }
+            continue;
+        }
         let pad_terms = rule.selectors.iter().filter(|s| s.is_pad_term()).count();
         if pad_terms > 0 {
             if pad_terms < rule.selectors.len() {
@@ -968,7 +1076,8 @@ mod tests {
         );
         // Anything about B, or not understood, rejects the whole condition.
         assert_eq!(sel("A.NetClass == 'HV' && B.NetClass != 'HV'"), None);
-        assert_eq!(sel("A.intersectsCourtyard('J4')"), None);
+        assert_eq!(sel("A.intersectsCourtyard('J4')"), Some(vec![Selector::Courtyard("J4".into())]));
+        assert_eq!(sel("A.intersectsCourtyardOf('J4')"), None);
         assert_eq!(sel("(A.NetName == 'X'"), None);
         assert_eq!(sel("A.NetName == 'X' ||"), None);
     }
@@ -985,6 +1094,34 @@ mod tests {
         let d0 = b.add_net("D0", Some(hs)).unwrap();
         let x = b.add_net("X", None).unwrap();
         (b, hs, [p, n, d0, x])
+    }
+
+    #[test]
+    fn courtyard_width_rules_become_neck_down_regions() {
+        use router_core::board::{Footprint, FootprintPin, Padstack, Placement};
+        use router_core::{Point, Polygon, Rect, Shape};
+        let (mut b, _, _) = hs_board();
+        let ps = b.add_padstack(Padstack::smd("p", LayerId(0), Shape::circle(Point::ORIGIN, 200 * UM)));
+        let fp = b.add_footprint(Footprint {
+            name: "SOT".into(),
+            pins: vec![FootprintPin { name: "1".into(), padstack: ps, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+            courtyard: Some(Polygon::from_rect(&Rect::from_center(Point::ORIGIN, MM, MM))),
+        });
+        for (r, x) in [("U21", 5), ("R211", 10), ("U9", 15)] {
+            b.place_component(r, fp, Placement::front(Point::new(x * MM, 5 * MM), 0)).unwrap();
+        }
+        let src = r#"(version 1)
+(rule "sense" (layer outer) (condition "A.Type == 'Track' && (A.intersectsCourtyard('U21') || A.intersectsCourtyard('R211'))")
+  (constraint track_width (min 0.15mm) (opt 0.2mm)))
+(rule "mixed" (condition "A.NetName == 'X' && A.intersectsCourtyard('U9')") (constraint track_width (opt 0.1mm)))
+"#;
+        let w = apply_custom_rules(&mut b, &parse_custom_rules(src));
+        assert!(w.iter().any(|w| w.message.contains("`mixed`")), "{w:?}");
+        let nd = b.rules.neckdown.expect("neck-down rule");
+        assert_eq!(nd.trace_width, 200 * UM);
+        assert_eq!(nd.clearance, b.rules.max_clearance(), "no clearance given: none relaxed");
+        assert!(b.in_neckdown_region(Point::new(5 * MM, 5 * MM)) && b.in_neckdown_region(Point::new(10 * MM, 5 * MM)));
+        assert!(!b.in_neckdown_region(Point::new(15 * MM, 5 * MM)), "U9's rule was not applied");
     }
 
     #[test]

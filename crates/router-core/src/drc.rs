@@ -278,9 +278,11 @@ fn check_items(board: &Board) -> Vec<Violation> {
     for (id, t) in board.tracks() {
         let class = board.rules.class(board.net(t.net).class);
         let in_neck = board.in_neckdown_region(t.seg.a) && board.in_neckdown_region(t.seg.b);
+        // Neck-down relaxes the class's width inside its courtyards; it never asks more.
+        let class_req = class.required_width(t.layer, board.rules.class_width_is_minimum, &limits);
         let required = match (in_neck, board.rules.neckdown) {
-            (true, Some(nd)) => nd.trace_width.max(limits.min_trace_width),
-            _ => class.required_width(t.layer, board.rules.class_width_is_minimum, &limits),
+            (true, Some(nd)) => nd.trace_width.max(limits.min_trace_width).min(class_req),
+            _ => class_req,
         };
         if t.width < required {
             out.push(Violation {
@@ -574,5 +576,10 @@ mod tests {
         b.set_component_neckdown(u1, true);
         let r = check(&b);
         assert!(r.is_clean(), "{:#?}", r.violations);
+        // A neck-down wider than a class's own width asks nothing more of it.
+        b.rules.neckdown = Some(NeckDown { trace_width: 200 * UM, clearance: 65 * UM });
+        b.rules.class_width_is_minimum = false;
+        let r = check(&b);
+        assert_eq!(r.count(ViolationKind::TrackWidth), 0, "{:#?}", r.violations);
     }
 }
