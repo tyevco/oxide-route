@@ -93,6 +93,9 @@ pub enum ViolationKind {
     DrillToCopper,
     /// The holes need more sequential laminations than `max_sequential_laminations`.
     SequentialLaminations,
+    /// A track narrower, or nearer another net's copper, than its layer's copper weight
+    /// etches reliably (`copper_weight_limits`).
+    CopperWeight,
 }
 
 /// One rule violation.
@@ -185,6 +188,7 @@ pub fn check(board: &Board) -> DrcReport {
     warnings.extend(via_fence(board));
     warnings.extend(drill_to_copper_checks(board));
     warnings.extend(sequential_laminations(board));
+    warnings.extend(copper_weights(board));
     DrcReport { violations, items_checked: occurrences.len(), pairs_checked, warnings }
 }
 
@@ -848,6 +852,112 @@ pub fn drill_to_copper_checks(board: &Board) -> Vec<Violation> {
                     ),
                 });
             }
+        }
+    }
+    out
+}
+
+/// Thickness of 1 oz/ft² copper (nm).
+pub const OZ_COPPER: Coord = 34_800;
+/// Copper plated onto outer layers with the holes (oz/ft²): finished outer copper is the
+/// starting foil plus about this.
+pub const OUTER_PLATING_OZ: f64 = 0.5;
+
+/// Narrowest track and space (nm) copper of `thickness` etches reliably on an outer
+/// (`outer`) or inner layer: thicker copper etches longer, undercutting the sides
+/// (Sierra Circuits, *PCB Trace and Space Handbook* pp 6–7, by starting copper weight,
+/// ½ to 4 oz; heavier copper takes the 4 oz row). Outer: 4 / 5 / 7 / 11 / 14 mil wide
+/// and 3.5 / 5 / 7 / 11 / 14 mil apart; inner: 3 / 4 / 6 / 7 / 8 mil wide and
+/// 3.25 / 4.25 / 6.25 / 8 / 10 mil apart. `thickness` is the finished copper (what
+/// stackups declare): an outer layer starts about ½ oz thinner, plated up with the holes,
+/// so ½ oz is taken off there (at least ½ oz left). Under ½ oz (thin foils) nothing is
+/// asked.
+pub fn copper_weight_limits(thickness: Coord, outer: bool) -> Option<(Coord, Coord)> {
+    const MIL: f64 = 25_400.0;
+    let finished = thickness as f64 / OZ_COPPER as f64;
+    if finished < 0.45 {
+        return None;
+    }
+    let oz = if outer { (finished - OUTER_PLATING_OZ).max(0.5) } else { finished };
+    // A weight up to 10 % over a row still takes it (foils are quoted nominal).
+    let row = [0.5, 1.0, 2.0, 3.0].iter().position(|&w| oz <= w * 1.1).unwrap_or(4);
+    let (w, s) = if outer {
+        ([4.0, 5.0, 7.0, 11.0, 14.0][row], [3.5, 5.0, 7.0, 11.0, 14.0][row])
+    } else {
+        ([3.0, 4.0, 6.0, 7.0, 8.0][row], [3.25, 4.25, 6.25, 8.0, 10.0][row])
+    };
+    Some(((w * MIL).round() as Coord, (s * MIL).round() as Coord))
+}
+
+/// Tracks narrower than their layer's copper weight etches, and tracks nearer another
+/// net's copper than it can space ([`copper_weight_limits`]), on layers whose copper
+/// thickness the stackup gives. One warning per track for width and per pair of items for
+/// space. Pours are left out (the fill keeps its own clearance).
+pub fn copper_weights(board: &Board) -> Vec<Violation> {
+    let st = board.stackup();
+    let mut out = Vec::new();
+    let mut seen: std::collections::BTreeSet<(ItemRef, ItemRef)> = Default::default();
+    for (id, t) in board.tracks() {
+        let layer = st.layer(t.layer);
+        let Some(th) = layer.copper_thickness else { continue };
+        let outer = t.layer == st.top() || t.layer == st.bottom();
+        let Some((min_w, min_s)) = copper_weight_limits(th, outer) else { continue };
+        let me = ItemRef::Track(id);
+        let mid = Point::new((t.seg.a.x + t.seg.b.x) / 2, (t.seg.a.y + t.seg.b.y) / 2);
+        let oz = th as f64 / OZ_COPPER as f64;
+        if t.width < min_w {
+            out.push(Violation {
+                kind: ViolationKind::CopperWeight,
+                layer: Some(t.layer),
+                a: me,
+                b: None,
+                location: mid,
+                required: min_w,
+                actual: t.width as f64,
+                message: format!(
+                    "copper weight: {} track {:.3} mm wide on {} ({oz:.1} oz) at ({:.3}, {:.3}) mm; that copper etches {:.3} mm at the least",
+                    board.net(t.net).name,
+                    to_mm(t.width),
+                    layer.name,
+                    to_mm(mid.x),
+                    to_mm(mid.y),
+                    to_mm(min_w),
+                ),
+            });
+        }
+        let shape = t.shape();
+        for it in board.query_rect(t.layer, shape.bbox().inflate(min_s)) {
+            if it == me || matches!(it, ItemRef::Keepout(_)) || board.item_net(it) == Some(t.net) {
+                continue;
+            }
+            let key = if me < it { (me, it) } else { (it, me) };
+            if seen.contains(&key) {
+                continue;
+            }
+            let Some(other) = board.item_shape(it, t.layer) else { continue };
+            let gap = shape.gap(&other);
+            if gap >= min_s as f64 {
+                continue;
+            }
+            seen.insert(key);
+            out.push(Violation {
+                kind: ViolationKind::CopperWeight,
+                layer: Some(t.layer),
+                a: me,
+                b: Some(it),
+                location: mid,
+                required: min_s,
+                actual: gap,
+                message: format!(
+                    "copper weight: {} track {:.3} mm from other copper on {} ({oz:.1} oz) at ({:.3}, {:.3}) mm; that copper etches {:.3} mm gaps at the least",
+                    board.net(t.net).name,
+                    gap.max(0.0) / 1e6,
+                    layer.name,
+                    to_mm(mid.x),
+                    to_mm(mid.y),
+                    to_mm(min_s),
+                ),
+            });
         }
     }
     out
@@ -2241,6 +2351,50 @@ mod tests {
         b.add_via(gnd, m, micro, Some((LayerId(0), LayerId(1))), FixedState::Unfixed).unwrap();
         b.add_via(gnd, m, micro, Some((LayerId(1), LayerId(2))), FixedState::Unfixed).unwrap();
         assert_eq!(check(&b).count(ViolationKind::HoleToHole), 3);
+    }
+
+    #[test]
+    fn copper_weight_sets_track_and_space() {
+        // 1 oz inner: 4 mil wide, 4.25 mil apart. 1 oz finished outer starts at ½ oz.
+        assert_eq!(copper_weight_limits(35 * UM, false), Some((101_600, 107_950)));
+        assert_eq!(copper_weight_limits(35 * UM, true), Some((101_600, 88_900)));
+        assert_eq!(copper_weight_limits(70 * UM, false), Some((152_400, 158_750)));
+        assert_eq!(copper_weight_limits(12 * UM, false), None);
+        let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(90 * UM, 90 * UM)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
+        let mut st = Stackup::kicad_signal(4);
+        st.layer_mut(LayerId(1)).copper_thickness = Some(35 * UM);
+        let mut b = Board::new("cw", st, rules, outline);
+        let (a, c) = (b.add_net("A", None).unwrap(), b.add_net("C", None).unwrap());
+        let l = LayerId(1);
+        // 90 µm wide (under 4 mil) and 90 µm apart (under 4.25 mil): one width warning
+        // per track and one space warning for the pair.
+        b.add_track(a, l, Point::new(2 * MM, 5 * MM), Point::new(8 * MM, 5 * MM), 90 * UM, FixedState::Unfixed)
+            .unwrap();
+        b.add_track(
+            c,
+            l,
+            Point::new(2 * MM, 5 * MM + 180 * UM),
+            Point::new(8 * MM, 5 * MM + 180 * UM),
+            90 * UM,
+            FixedState::Unfixed,
+        )
+        .unwrap();
+        assert!(check(&b).is_clean());
+        let w = copper_weights(&b);
+        assert_eq!(w.iter().filter(|v| v.b.is_none()).count(), 2);
+        assert_eq!(w.iter().filter(|v| v.b.is_some()).count(), 1);
+        // The same copper on F.Cu, whose thickness is not given, is not checked.
+        b.add_track(
+            a,
+            LayerId(0),
+            Point::new(2 * MM, 9 * MM),
+            Point::new(8 * MM, 9 * MM),
+            90 * UM,
+            FixedState::Unfixed,
+        )
+        .unwrap();
+        assert_eq!(copper_weights(&b).len(), 3);
     }
 
     #[test]

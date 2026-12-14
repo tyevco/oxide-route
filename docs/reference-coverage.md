@@ -374,9 +374,17 @@ capacitors.** — **Partial.**
 - Implementation: `router_core::voltage`; sidecar `voltage_v`, `coating`, `above_3050_m`.
 - Missing: the component-lead columns A6/A7 and creepage.
 
-**Minimum trace and space by copper weight; etch compensation.** — **Partial.**
+**Minimum trace and space by copper weight; etch compensation.** — **Done.**
 - Sources: SC 04 p 79; SC 25 pp 6–8, 15.
-- Have: global fab minimums.
+- Implementation: on every layer whose copper thickness the stackup gives, DRC warns
+  (`drc::copper_weights`, `CopperWeight`) about tracks narrower, or nearer other nets'
+  copper, than that copper etches. The table runs from ½ to 4 oz, outer and inner
+  (`drc::copper_weight_limits`). Stackups declare finished copper, so outer layers are
+  read ½ oz lighter (`OUTER_PLATING_OZ`), as the foil before plating. Etch compensation:
+  `[board] etch_tolerance` sizes current-carrying widths for the narrowest etched trace
+  (`NetClass::current_width`).
+- On the real boards only one is flagged as designed: 0.100 mm tracks on ½ oz starting
+  outer foil, where the table asks 4 mil (0.102 mm).
 
 **Acute angles (acid traps) at junctions; right angles are not traps.** — **Done.**
 - Sources: EMA DFM p 5; SC 04 p 87; Ritchey v1 p 224.
