@@ -452,3 +452,79 @@ fn sidecar_loss_budgets_and_loss_tangents() {
     assert!(router_dsn::Constraints::from_toml("[net_classes.X]\nloss_frequency_ghz = 2.0\n").is_err());
     assert!(router_dsn::Constraints::from_toml("[[stackup.layers]]\nname = \"F.Cu\"\ndielectric_df = 1.5\n").is_err());
 }
+
+/// Text on a copper layer is copper: its box becomes an obstacle, placed by the text's
+/// justification and rotation, so nothing is routed through it.
+#[test]
+fn copper_layer_text_is_kept_clear() {
+    let base = std::fs::read_to_string(fixture("mini.kicad_pcb")).unwrap();
+    let with = |text: &str| {
+        let src = base.replacen("(zone ", &format!("{text}\n\t(zone "), 1);
+        router_dsn::read_kicad(&src, None, &KicadOptions::default()).unwrap().board
+    };
+    let before = load("mini.kicad_pcb").board.keepouts().count();
+    // Centred, two lines of up to six characters at 1.5 mm: at least 9 x 4.8 mm around
+    // the anchor, on B.Cu only.
+    let b = with(
+        r#"(gr_text "BOTTOM\nSIDE" (at 115 110) (layer "B.Cu") (effects (font (size 1.5 1.5) (thickness 0.3)) (justify mirror)))"#,
+    );
+    assert_eq!(b.keepouts().count(), before + 1);
+    let (_, ko) = b.keepouts().find(|(_, k)| k.name.as_deref() == Some("text copper")).expect("text obstacle");
+    let bottom = b.stackup().bottom();
+    assert_eq!(ko.layers, router_core::LayerSet::single(bottom));
+    let bb = ko.shape.bbox();
+    assert!(bb.contains(kc(111.0, 108.0)) && bb.contains(kc(119.0, 112.0)), "{bb:?}");
+    assert!(!bb.contains(kc(122.0, 110.0)) && !bb.contains(kc(115.0, 115.0)), "{bb:?}");
+    // Left-justified and turned by 90 degrees: the text runs up the board from its anchor.
+    let b = with(
+        r#"(gr_text "TOP" (at 115 110 90) (layer "F.Cu") (effects (font (size 1 1) (thickness 0.15)) (justify left)))"#,
+    );
+    let (_, ko) = b.keepouts().find(|(_, k)| k.name.as_deref() == Some("text copper")).unwrap();
+    let bb = ko.shape.bbox();
+    assert!(
+        bb.contains(kc(115.0, 108.0)) && !bb.contains(kc(115.0, 112.5)) && !bb.contains(kc(118.0, 109.0)),
+        "{bb:?}"
+    );
+    // Silkscreen text is not copper.
+    let b = with(r#"(gr_text "REV A" (at 115 110) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))"#);
+    assert_eq!(b.keepouts().count(), before);
+}
+
+/// A custom pad drawn as one polygon keeps its shape, concave or not: the two halves of
+/// an open solder jumper interlock (an arrow head in a notch), and their convex hulls
+/// would overlap and read as a short between the jumper's two nets.
+#[test]
+fn a_custom_pad_drawn_as_one_polygon_keeps_its_shape() {
+    let base = std::fs::read_to_string(fixture("mini.kicad_pcb")).unwrap();
+    let pad = |n: u8, x: f64, net: &str, pts: &str| {
+        format!(
+            r#"(pad "{n}" smd custom (at {x} 0) (size 0.3 0.3) (layers "B.Cu" "B.Mask") (net "{net}")
+              (options (clearance outline) (anchor rect))
+              (primitives (gr_poly (pts {pts}) (width 0) (fill yes))))"#
+        )
+    };
+    let jumper = format!(
+        r#"(footprint "Jumper:SolderJumper-2_Open_TrianglePad" (layer "B.Cu") (at 115 110)
+            (property "Reference" "JP9" (at 0 1.8 0) (layer "B.SilkS"))
+            {}
+            {})"#,
+        pad(1, -0.725, "JP_A", "(xy 1 0) (xy 0.5 -0.75) (xy -0.5 -0.75) (xy -0.5 0.75) (xy 0.5 0.75)"),
+        pad(2, 0.725, "JP_B", "(xy 0.5 -0.75) (xy -0.65 -0.75) (xy -0.15 0) (xy -0.65 0.75) (xy 0.5 0.75)"),
+    );
+    let src = base.replacen("(zone ", &format!("{jumper}\n\t(zone "), 1);
+    let kb = router_dsn::read_kicad(&src, None, &KicadOptions::default()).unwrap();
+    let b = &kb.board;
+    let jp = b.components().find(|(_, c)| c.refdes == "JP9").map(|(id, _)| id).expect("the jumper");
+    let shape = |pin: &str| {
+        let (_, p) = b.pads().find(|(_, p)| p.component == jp && p.pin == pin).unwrap();
+        p.shapes[0].1.clone()
+    };
+    let (one, two) = (shape("1"), shape("2"));
+    // The tip of pad 1 sits in pad 2's notch without touching it.
+    assert!(!one.intersects(&two), "the halves of an open jumper do not touch");
+    assert!(one.contains_point(kc(115.2, 110.0)) && !two.contains_point(kc(115.2, 110.0)));
+    assert!(two.contains_point(kc(115.2, 110.6)), "pad 2 reaches around the tip");
+    let report = router_core::drc::check(b);
+    assert_eq!(report.count(router_core::drc::ViolationKind::Short), 0, "{:#?}", report.violations);
+    assert!(!kb.warnings.iter().any(|w| w.message.contains("convex hull")), "{:?}", kb.warnings);
+}

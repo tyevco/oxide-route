@@ -408,7 +408,7 @@ pub fn parse_custom_rules(src: &str) -> CustomRules {
     let body: String =
         src.lines().map(|l| if l.trim_start().starts_with('#') { "" } else { l }).collect::<Vec<_>>().join("\n");
     let wrapped = format!("(kicad_dru\n{body}\n)");
-    let root = match sexpr::parse(&wrapped) {
+    let root = match sexpr::parse_kicad(&wrapped) {
         Ok(r) => r,
         Err(e) => {
             warn(&mut out.warnings, format!("cannot parse .kicad_dru ({e}): custom rules ignored"));

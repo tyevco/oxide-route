@@ -875,6 +875,15 @@ fn check_occurrence(board: &Board, item: ItemRef, layer: LayerId, reach: Coord) 
         if net.is_some() && net == onet {
             continue;
         }
+        // Pads of one part that share a pin name are one pin drawn as several pads (a
+        // mounting hole with its ring of via pads, a split thermal pad): overlapping is
+        // what they are for, with or without a net.
+        if let (ItemRef::Pad(a), ItemRef::Pad(b)) = (item, other) {
+            let (pa, pb) = (board.pad(a), board.pad(b));
+            if pa.component == pb.component && pa.pin == pb.pin {
+                continue;
+            }
+        }
         pairs += 1;
         let required = board.effective_clearance(layer, net, onet, board.item_anchor(item), board.item_anchor(other));
         match shape.dist_cmp(&oshape, required) {

@@ -111,6 +111,8 @@ pub struct KeepoutSpec {
     pub kind: KeepoutKind,
     /// Region.
     pub shape: LayerShape,
+    /// `(window SHAPE)` cut-outs of the region.
+    pub windows: Vec<LayerShape>,
 }
 
 /// `(plane NET SHAPE)`.
@@ -120,6 +122,8 @@ pub struct PlaneSpec {
     pub net: String,
     /// Plane outline.
     pub shape: LayerShape,
+    /// `(window SHAPE)` cut-outs of the outline.
+    pub windows: Vec<LayerShape>,
 }
 
 /// `(rule (width W) (clearance C))`.
