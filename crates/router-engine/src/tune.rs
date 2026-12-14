@@ -273,7 +273,7 @@ fn poly_clear(
     others: &[NetId],
     anchors: &[Point],
 ) -> bool {
-    let edge = board.rules.edge_clearance + w / 2;
+    let edge = board.edge_clearance(layer) + w / 2;
     for s in pts.windows(2) {
         if s[0] == s[1] {
             continue;
@@ -412,7 +412,7 @@ fn skyline<T>(
         return None;
     }
     let n = ((hi - lo) / q + 1) as usize;
-    let edge = board.rules.edge_clearance + w / 2;
+    let edge = board.edge_clearance(layer) + w / 2;
     let own = |it: ItemRef| match it {
         ItemRef::Track(t) if run.skip.contains(&t) => true,
         _ => board.item_net(it).is_some_and(|net| run.nets.contains(&net)),

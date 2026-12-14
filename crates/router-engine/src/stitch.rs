@@ -115,7 +115,7 @@ pub(crate) fn stitch(board: &mut Board, grid: &Grid, nets: &[NetId]) -> (usize, 
         }
         let spot = spots.into_iter().find(|&q| {
             (q - p).norm2() <= r as i128 * r as i128
-                && edge_ok(board, q, board.rules.edge_clearance + radius)
+                && edge_ok(board, q, board.edge_clearance_over(board.padstack(ps).layers()) + radius)
                 && board
                     .padstack(ps)
                     .drill

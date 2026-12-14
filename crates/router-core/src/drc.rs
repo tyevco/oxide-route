@@ -96,6 +96,9 @@ pub enum ViolationKind {
     /// A track narrower, or nearer another net's copper, than its layer's copper weight
     /// etches reliably (`copper_weight_limits`).
     CopperWeight,
+    /// A track or via keeps the design's edge clearance but not the fab's minimum for its
+    /// layer (`Board::edge_clearance`).
+    FabEdgeClearance,
 }
 
 /// One rule violation.
@@ -189,6 +192,7 @@ pub fn check(board: &Board) -> DrcReport {
     warnings.extend(drill_to_copper_checks(board));
     warnings.extend(sequential_laminations(board));
     warnings.extend(copper_weights(board));
+    warnings.extend(fab_edge_clearances(board));
     DrcReport { violations, items_checked: occurrences.len(), pairs_checked, warnings }
 }
 
@@ -852,6 +856,63 @@ pub fn drill_to_copper_checks(board: &Board) -> Vec<Violation> {
                     ),
                 });
             }
+        }
+    }
+    out
+}
+
+/// Tracks and vias that keep the board's edge clearance (`Board::edge_clearance`) but
+/// come nearer the edge than fabs recommend on their layer
+/// ([`crate::rules::FAB_INNER_EDGE_CLEARANCE`], 15 mil, and
+/// [`crate::rules::FAB_OUTER_EDGE_CLEARANCE`], 10 mil). It is advice: a narrow card tab
+/// may need the room, so only a fab requirement given in `limits` binds the router.
+/// Parts' pads are placed by the designer (edge fingers) and are not checked. One
+/// warning per item.
+pub fn fab_edge_clearances(board: &Board) -> Vec<Violation> {
+    let st = board.stackup();
+    let outline = board.outline();
+    let mut out = Vec::new();
+    let items = board
+        .tracks()
+        .map(|(id, t)| (ItemRef::Track(id), LayerSet::single(t.layer)))
+        .chain(board.vias().map(|(id, v)| (ItemRef::Via(id), v.layers)));
+    for (item, layers) in items {
+        for l in layers.iter() {
+            let design = board.edge_clearance(l);
+            let fab = if l == st.top() || l == st.bottom() {
+                crate::rules::FAB_OUTER_EDGE_CLEARANCE
+            } else {
+                crate::rules::FAB_INNER_EDGE_CLEARANCE
+            };
+            let need = design.max(fab);
+            if need <= design {
+                continue;
+            }
+            let Some(shape) = board.item_shape(item, l) else { continue };
+            if !board.edge_ok(shape.core.anchor(), 0) {
+                continue; // outside or on the edge: the hard check reports it
+            }
+            let gap = outline.edges().map(|e| shape.gap(&Shape::track(e.a, e.b, 0))).fold(f64::INFINITY, f64::min);
+            if gap < design as f64 || gap >= need as f64 {
+                continue;
+            }
+            out.push(Violation {
+                kind: ViolationKind::FabEdgeClearance,
+                layer: Some(l),
+                a: item,
+                b: None,
+                location: shape.core.anchor(),
+                required: need,
+                actual: gap,
+                message: format!(
+                    "fab edge clearance: {} is {:.3} mm from the board edge on {} (the fab holds {:.3} mm there)",
+                    describe(board, item),
+                    gap / 1e6,
+                    st.layer(l).name,
+                    to_mm(need),
+                ),
+            });
+            break;
         }
     }
     out
@@ -1795,7 +1856,7 @@ fn check_occurrence(board: &Board, item: ItemRef, layer: LayerId, reach: Coord) 
 
     // Board edge: the shape must lie inside the outline and keep `edge_clearance` from it.
     let outline = board.outline();
-    let edge = board.rules.edge_clearance;
+    let edge = board.edge_clearance(layer);
     let inside = outline.contains(shape.core.anchor());
     let too_close = outline.edges().any(|e| shape.dist_cmp(&Shape::track(e.a, e.b, 0), edge) == Ordering::Less);
     if !inside || too_close {
@@ -2351,6 +2412,34 @@ mod tests {
         b.add_via(gnd, m, micro, Some((LayerId(0), LayerId(1))), FixedState::Unfixed).unwrap();
         b.add_via(gnd, m, micro, Some((LayerId(1), LayerId(2))), FixedState::Unfixed).unwrap();
         assert_eq!(check(&b).count(ViolationKind::HoleToHole), 3);
+    }
+
+    #[test]
+    fn fab_edge_clearance_warns_and_binds_only_when_required() {
+        let mut rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
+        rules.edge_clearance = 250 * UM;
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
+        let mut b = Board::new("edge", Stackup::kicad_signal(4), rules, outline);
+        let a = b.add_net("A", None).unwrap();
+        // Edges 300 µm from the outline: inside the design's 250 µm, short of 15 mil on
+        // In1, past 10 mil on F.Cu.
+        let x = 350 * UM;
+        b.add_track(a, LayerId(1), Point::new(x, 2 * MM), Point::new(x, 8 * MM), 100 * UM, FixedState::Unfixed)
+            .unwrap();
+        b.add_track(a, LayerId(0), Point::new(x, 2 * MM), Point::new(x, 8 * MM), 100 * UM, FixedState::Unfixed)
+            .unwrap();
+        let r = check(&b);
+        assert!(r.is_clean());
+        let w: Vec<_> = r.warnings.iter().filter(|w| w.kind == ViolationKind::FabEdgeClearance).collect();
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].layer, Some(LayerId(1)));
+        // A fab requirement binds: a violation, no warning.
+        b.rules.limits.min_inner_edge_clearance = crate::rules::FAB_INNER_EDGE_CLEARANCE;
+        assert_eq!(b.edge_clearance(LayerId(1)), crate::rules::FAB_INNER_EDGE_CLEARANCE);
+        assert_eq!(b.edge_clearance(LayerId(0)), 250 * UM);
+        let r = check(&b);
+        assert_eq!(r.count(ViolationKind::EdgeClearance), 1);
+        assert_eq!(r.warnings.iter().filter(|w| w.kind == ViolationKind::FabEdgeClearance).count(), 0);
     }
 
     #[test]

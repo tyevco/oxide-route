@@ -218,9 +218,8 @@ pub(crate) fn shove(board: &mut Board, tid: TrackId, side: Point, need: Coord, d
     for id in new_ids {
         let Some(nt) = board.get_track(id).cloned() else { continue };
         let shape = nt.shape();
-        if !crate::grid::edge_ok(board, nt.seg.a, board.rules.edge_clearance + nt.width / 2)
-            || !crate::grid::edge_ok(board, nt.seg.b, board.rules.edge_clearance + nt.width / 2)
-        {
+        let edge = board.edge_clearance(nt.layer) + nt.width / 2;
+        if !crate::grid::edge_ok(board, nt.seg.a, edge) || !crate::grid::edge_ok(board, nt.seg.b, edge) {
             return false;
         }
         for _ in 0..4 {
