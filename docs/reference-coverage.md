@@ -436,8 +436,11 @@ capacitors.** — **Partial.**
   prices moves off the end of a capacitor pad on its way to a plane (`Env::decap`):
   routed from scratch the main board goes from 26 to 5 (and shared vias from 3 to 2),
   the slider from 7 to 4.
-- Missing: the router does not keep capacitor drops apart (they join through the outer
-  GND pours as well as the planes), and no rule widens the stub.
+- Missing: the router does not keep capacitor drops apart. On boards whose GND areas are
+  pours on routing layers (two-layer boards), routing plans without them (routing cuts
+  pours), so GND is joined as a track tree and neighbouring capacitors share its tracks
+  and vias (dial-me-spinner bench_display: 3 shared vias, routed from scratch). No rule
+  widens the stub.
 
 **Target impedance V·ripple / I_transient.** — **Out.**
 - Sources: Bogatin SI/PI pp 722–731; Smith & Bogatin.
