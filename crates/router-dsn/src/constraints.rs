@@ -119,6 +119,9 @@ pub struct BoardSection {
     pub max_stacked_microvias: Option<u32>,
     /// Copper plated on via barrels (nm, default 25 µm), for via current capacity.
     pub via_plating_nm: Option<Coord>,
+    /// How much narrower than drawn a trace may etch (fraction, e.g. 0.2): current widths
+    /// are sized for the least-material width. Default 0.
+    pub etch_tolerance: Option<f64>,
     /// Outer-layer coating for voltage spacing: `none` (default), `polymer`, `conformal`.
     pub coating: Option<router_core::voltage::Coating>,
     /// Operated above 3050 m: bare outer conductors need more voltage spacing.
@@ -431,6 +434,9 @@ impl Constraints {
                 return bad(format!("board.{name} must be in (0, 100]"));
             }
         }
+        if b.etch_tolerance.is_some_and(|t| t.is_nan() || !(0.0..=0.5).contains(&t)) {
+            return bad("board.etch_tolerance must be between 0 and 0.5".into());
+        }
         if b.via_plating_nm.is_some_and(|t| t <= 0 || t > 200_000) {
             return bad("board.via_plating_nm must be above 0 and at most 200 µm".into());
         }
@@ -542,6 +548,7 @@ impl Constraints {
         lim.max_microvia_aspect_ratio = b.max_microvia_aspect_ratio.unwrap_or(lim.max_microvia_aspect_ratio);
         lim.max_stacked_microvias = b.max_stacked_microvias.unwrap_or(lim.max_stacked_microvias);
         lim.via_plating = b.via_plating_nm.unwrap_or(lim.via_plating);
+        lim.etch_tolerance = b.etch_tolerance.unwrap_or(lim.etch_tolerance);
         let env = &mut board.rules.voltage_env;
         env.coating = b.coating.unwrap_or(env.coating);
         env.above_3050_m = b.above_3050_m.unwrap_or(env.above_3050_m);
@@ -809,6 +816,7 @@ impl Constraints {
                     .map(|(cid, _)| cid)
                     .collect::<Vec<_>>(),
             ) {
+                let lims = board.rules.limits;
                 let class = board.rules.class_mut(cid);
                 class.min_trace_width = spec.min_trace_width_nm.or(class.min_trace_width);
                 class.current_a = spec.current_a.or(class.current_a);
@@ -817,7 +825,7 @@ impl Constraints {
                 // Current: no layer narrower than IPC-2221 asks for (it wins over impedance).
                 let current = class.current_a.is_some();
                 for &l in routable.iter().filter(|_| current) {
-                    let need = class.current_width(&stackup, l);
+                    let need = class.current_width(&stackup, l, &lims);
                     let mut r = class.rule(l);
                     if r.trace_width < need {
                         if cid == id {
