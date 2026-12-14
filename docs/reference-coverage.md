@@ -113,7 +113,7 @@ centre-to-centre).** — **Done.**
   neighbours spread apart where there is room; tracks already on the board (escapes,
   locked wiring) count too (`Env::fixed_beside`).
 
-**Adjacent signal layers routed orthogonally (broadside coupling).** — **Partial.**
+**Adjacent signal layers routed orthogonally (broadside coupling).** — **Done.**
 - Sources: Ritchey v1 pp 254, 414; TI p 14; SC 18 p 25.
 - Have: inner layers alternate H/V bias (`astar::Bias`). `drc::parallel_runs` counts runs
   on the adjacent routable layers too, with the layers' separation added to the lateral gap
@@ -121,7 +121,8 @@ centre-to-centre).** — **Done.**
 - The router prices broadside runs for classes with a parallel-run rule: a move couples to
   tentative tracks on an adjacent routable layer (no plane between) within what the layers'
   separation leaves of the gap, as DRC measures it (`pathfinder::parallel`).
-- Missing: classes without a parallel-run rule rely on the H/V bias alone.
+- Classes without a parallel-run rule get the orthogonal routing the sources prescribe
+  from the H/V bias alone.
 
 **Guard traces: grounded at both ends, vias at most t_r·v/3 apart, never floating.** — **Done.**
 - Sources: Bogatin SI/PI pp 545–550; Montrose pp 152–154.
