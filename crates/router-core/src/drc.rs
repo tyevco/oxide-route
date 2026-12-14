@@ -67,6 +67,8 @@ pub enum ViolationKind {
     /// A branch off a net's path (a T to a pin, or a dangling track) whose delay exceeds
     /// 20 % of the class's rise time. A warning.
     TopologyStub,
+    /// Another net's copper between the coupled legs of a differential pair. A warning.
+    BetweenPairLegs,
 }
 
 /// One rule violation.
@@ -150,6 +152,7 @@ pub fn check(board: &Board) -> DrcReport {
     warnings.extend(stitching_capacitors(board));
     warnings.extend(loss_budgets(board));
     warnings.extend(topology_stubs(board));
+    warnings.extend(between_pair_legs(board));
     DrcReport { violations, items_checked: occurrences.len(), pairs_checked, warnings }
 }
 
@@ -219,6 +222,93 @@ pub fn stitching_capacitors(board: &Board) -> Vec<Violation> {
                 names.join(" and ")
             ),
         });
+    }
+    out
+}
+
+/// Copper of other nets inside a differential pair (Sierra Circuits, *High-Speed PCB
+/// Design Guide* pp 34, 90): wherever a P track and an N track run parallel at most two pair
+/// pitches apart on one layer, the strip between their inner edges must hold no other
+/// net's copper. One warning per pair and intruding net.
+pub fn between_pair_legs(board: &Board) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for (_, pair) in board.diff_pairs() {
+        let class = board.rules.class(pair.class.unwrap_or(board.net(pair.p).class));
+        let mut seen: Vec<crate::ids::NetId> = Vec::new();
+        for (pid, pt) in board.tracks().filter(|(_, t)| t.net == pair.p) {
+            let d = pt.seg.b - pt.seg.a;
+            let len = (d.dot(d) as f64).sqrt();
+            if len == 0.0 {
+                continue;
+            }
+            let rule = class.rule(pt.layer);
+            let pitch = (rule.trace_width + rule.diff_pair_gap.unwrap_or(rule.clearance)) as f64;
+            let reach = (2.0 * pitch) as Coord;
+            let bbox = Rect::new(pt.seg.a, pt.seg.b);
+            let area = Rect::new(
+                Point::new(bbox.min.x - reach, bbox.min.y - reach),
+                Point::new(bbox.max.x + reach, bbox.max.y + reach),
+            );
+            for it in board.query_rect(pt.layer, area) {
+                let ItemRef::Track(nid) = it else { continue };
+                let nt = board.track(nid);
+                let e = nt.seg.b - nt.seg.a;
+                if nt.net != pair.n || nt.layer != pt.layer || e.dot(e) == 0 || d.cross(e) != 0 {
+                    continue;
+                }
+                let centre = (d.cross(nt.seg.a - pt.seg.a) as f64) / len; // signed, left of P
+                let inner = centre.abs() - (pt.width + nt.width) as f64 / 2.0;
+                if centre.abs() > 2.0 * pitch || inner <= 0.0 {
+                    continue;
+                }
+                let along = |p: Point| d.dot(p - pt.seg.a) as f64 / len;
+                let (s0, s1) =
+                    (along(nt.seg.a).min(along(nt.seg.b)).max(0.0), along(nt.seg.a).max(along(nt.seg.b)).min(len));
+                // The strip's centre-line, pulled in by its half-width at both ends so its
+                // round caps stay between the legs.
+                let half = inner / 2.0;
+                let (s0, s1) = (s0 + half, s1 - half);
+                if s1 <= s0 {
+                    continue;
+                }
+                // Midway between the legs' inner edges, on N's side of P (left normal of d).
+                let mid_off = (pt.width as f64 / 2.0 + half) * centre.signum();
+                let (ux, uy) = (d.x as f64 / len, d.y as f64 / len);
+                let at = |s: f64| {
+                    Point::new(
+                        (pt.seg.a.x as f64 + ux * s - uy * mid_off).round() as Coord,
+                        (pt.seg.a.y as f64 + uy * s + ux * mid_off).round() as Coord,
+                    )
+                };
+                let strip = Shape::track(at(s0), at(s1), ((2.0 * half) as Coord - 2).max(0));
+                for other in board.query_rect(pt.layer, strip.bbox()) {
+                    let Some(net) = board.item_net(other) else { continue };
+                    if net == pair.p || net == pair.n || seen.contains(&net) {
+                        continue;
+                    }
+                    let Some(shape) = board.item_shape(other, pt.layer) else { continue };
+                    if !strip.intersects(&shape) {
+                        continue;
+                    }
+                    seen.push(net);
+                    out.push(Violation {
+                        kind: ViolationKind::BetweenPairLegs,
+                        layer: Some(pt.layer),
+                        a: ItemRef::Track(pid),
+                        b: Some(other),
+                        location: at((s0 + s1) / 2.0),
+                        required: 0,
+                        actual: 0.0,
+                        message: format!(
+                            "between pair legs: {} copper runs between the legs of {} on {}",
+                            board.net(net).name,
+                            pair.name,
+                            board.stackup().layer(pt.layer).name
+                        ),
+                    });
+                }
+            }
+        }
     }
     out
 }
@@ -1685,5 +1775,62 @@ mod tests {
         assert_eq!(w.len(), 1, "{w:#?}");
         assert!(w[0].message.contains("X runs 10.00 mm over or under (broadside)"), "{}", w[0].message);
         assert!(w[0].message.contains(" Y "), "{}", w[0].message);
+    }
+
+    #[test]
+    fn other_copper_between_the_legs_of_a_pair_is_a_warning() {
+        let mut b = board();
+        // 100 µm legs 600 µm apart (edge to edge): room for a 100 µm track with 100 µm
+        // clearance on either side, so DRC proper is clean.
+        let d = b.rules.default_class();
+        b.rules.class_mut(d).default_rule.diff_pair_gap = Some(600 * UM);
+        let (p, n, x) =
+            (b.add_net("CLK_P", None).unwrap(), b.add_net("CLK_N", None).unwrap(), b.add_net("X", None).unwrap());
+        b.add_diff_pair("CLK", p, n, None).unwrap();
+        let l = LayerId(0);
+        let tr = |b: &mut Board, net, y0: i64, y1: i64| {
+            b.add_track(net, l, Point::new(2 * MM, y0), Point::new(12 * MM, y1), 100 * UM, FixedState::Unfixed)
+                .unwrap();
+        };
+        tr(&mut b, p, 10 * MM, 10 * MM);
+        tr(&mut b, n, 10 * MM - 700 * UM, 10 * MM - 700 * UM);
+        assert!(check(&b).warnings.iter().all(|w| w.kind != ViolationKind::BetweenPairLegs));
+        // X threads between them for a while.
+        b.add_track(
+            x,
+            l,
+            Point::new(5 * MM, 10 * MM - 350 * UM),
+            Point::new(8 * MM, 10 * MM - 350 * UM),
+            100 * UM,
+            FixedState::Unfixed,
+        )
+        .unwrap();
+        let r = check(&b);
+        assert!(r.is_clean(), "{:#?}", r.violations);
+        let w: Vec<&Violation> = r.warnings.iter().filter(|w| w.kind == ViolationKind::BetweenPairLegs).collect();
+        assert_eq!(w.len(), 1, "{w:#?}");
+        assert!(w[0].message.contains("X copper runs between the legs of CLK"), "{}", w[0].message);
+        // The other way up (N above P), with the intruder only beside the pair: nothing.
+        let (q, m, y) =
+            (b.add_net("D_P", None).unwrap(), b.add_net("D_N", None).unwrap(), b.add_net("Y", None).unwrap());
+        b.add_diff_pair("D", q, m, None).unwrap();
+        tr(&mut b, q, 15 * MM, 15 * MM);
+        tr(&mut b, m, 15 * MM + 700 * UM, 15 * MM + 700 * UM);
+        b.add_track(y, l, Point::new(5 * MM, 14 * MM), Point::new(8 * MM, 14 * MM), 100 * UM, FixedState::Unfixed)
+            .unwrap();
+        let between =
+            |b: &Board| check(b).warnings.into_iter().filter(|w| w.kind == ViolationKind::BetweenPairLegs).count();
+        assert_eq!(between(&b), 1);
+        // Inside: one more.
+        b.add_track(
+            y,
+            l,
+            Point::new(5 * MM, 15 * MM + 350 * UM),
+            Point::new(8 * MM, 15 * MM + 350 * UM),
+            100 * UM,
+            FixedState::Unfixed,
+        )
+        .unwrap();
+        assert_eq!(between(&b), 2);
     }
 }
