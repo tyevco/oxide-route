@@ -627,6 +627,33 @@ mod tests {
     }
 
     #[test]
+    fn nets_at_different_voltages_keep_the_ipc_spacing_for_their_layer() {
+        let (mut b, lv) = via_board();
+        let mut hv = NetClass::new("HV", LayerRule::new(100 * UM, 100 * UM));
+        hv.voltage = Some(48.0);
+        let hv = b.rules.add_class(hv);
+        let h = b.add_net("VBUS48", Some(hv)).unwrap();
+        // Tracks 0.3 mm apart, edge to edge.
+        let (y0, y1) = (5 * MM, 5 * MM + 400 * UM);
+        for l in [LayerId(0), LayerId(1)] {
+            b.add_track(lv, l, Point::new(2 * MM, y0), Point::new(10 * MM, y0), 100 * UM, FixedState::Unfixed).unwrap();
+            b.add_track(h, l, Point::new(2 * MM, y1), Point::new(10 * MM, y1), 100 * UM, FixedState::Unfixed).unwrap();
+        }
+        // 48 V: 0.6 mm on a bare outer layer, 0.1 mm inside the board.
+        let r = check(&b);
+        assert_eq!(r.count(ViolationKind::Clearance), 1, "{:#?}", r.violations);
+        assert_eq!(r.violations[0].layer, Some(LayerId(0)));
+        assert_eq!(r.violations[0].required, 600 * UM);
+        // A polymer coating brings the outer requirement to 0.13 mm.
+        b.rules.voltage_env.coating = crate::voltage::Coating::Polymer;
+        assert!(check(&b).is_clean(), "{:#?}", check(&b).violations);
+        b.rules.voltage_env.coating = crate::voltage::Coating::None;
+        assert_eq!(b.voltage_clearance(LayerId(0), Some(lv), Some(h)), 600 * UM);
+        assert_eq!(b.voltage_clearance(LayerId(0), Some(h), Some(h)), 0);
+        assert_eq!(b.rules.max_clearance(), 600 * UM, "probes reach as far as the voltage spacing");
+    }
+
+    #[test]
     fn annular_rings_are_measured_on_every_layer_from_the_drill_wall() {
         let (mut b, a) = via_board();
         b.rules.limits.min_annular_ring = 100 * UM;

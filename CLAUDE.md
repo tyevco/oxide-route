@@ -269,6 +269,10 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   (`Stackup::via_stub` over `Board::via_layers_used`; DRC `ViaStub`). The search never
   takes a layer change that would exceed it, and a pair leg is checked whole
   (`Path::max_stub`).
+- Nets of classes at different `voltage`s (sidecar `voltage_v`) keep the IPC-2221B spacing
+  for the difference (`router_core::voltage`: internal column inside the board, outer
+  column by `[board] coating` / `above_3050_m`), inside `Board::required_clearance`, so
+  router and DRC share it; neck-down never relaxes it, and `max_clearance` covers it.
 - Return planes come from `Stackup::return_planes` (a layer's `reference_plane`, else the
   nearest planes on each side); a via joining layers that share one keeps its return path
   and gets no stitching via (`stitch`).

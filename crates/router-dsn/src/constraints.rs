@@ -99,6 +99,10 @@ pub struct BoardSection {
     pub max_microvia_aspect_ratio: Option<f64>,
     /// Most microvias stacked on one another (default: unlimited).
     pub max_stacked_microvias: Option<u32>,
+    /// Outer-layer coating for voltage spacing: `none` (default), `polymer`, `conformal`.
+    pub coating: Option<router_core::voltage::Coating>,
+    /// Operated above 3050 m: bare outer conductors need more voltage spacing.
+    pub above_3050_m: Option<bool>,
 }
 
 /// `[stackup]`.
@@ -226,6 +230,8 @@ pub struct NetClassSection {
     pub current_a: Option<f64>,
     /// Allowed temperature rise for `current_a` (°C, default 10).
     pub temperature_rise_c: Option<f64>,
+    /// Working voltage (V, DC or AC peak): IPC-2221B spacing to nets at other voltages.
+    pub voltage_v: Option<f64>,
     /// Member nets (exact names).
     #[serde(default)]
     pub nets: Vec<String>,
@@ -436,6 +442,9 @@ impl Constraints {
             if c.current_a.is_some_and(|a| !(a > 0.0 && a <= 100.0)) {
                 return bad(format!("net_classes.{name}.current_a must be above 0 and at most 100 A"));
             }
+            if c.voltage_v.is_some_and(|v| v.is_nan() || v.abs() > 100_000.0) {
+                return bad(format!("net_classes.{name}.voltage_v must be within ±100 kV"));
+            }
             if c.temperature_rise_c.is_some_and(|t| !(t > 0.0 && t <= 200.0)) {
                 return bad(format!("net_classes.{name}.temperature_rise_c must be above 0 and at most 200 °C"));
             }
@@ -494,6 +503,9 @@ impl Constraints {
         lim.max_aspect_ratio = b.max_aspect_ratio.unwrap_or(lim.max_aspect_ratio);
         lim.max_microvia_aspect_ratio = b.max_microvia_aspect_ratio.unwrap_or(lim.max_microvia_aspect_ratio);
         lim.max_stacked_microvias = b.max_stacked_microvias.unwrap_or(lim.max_stacked_microvias);
+        let env = &mut board.rules.voltage_env;
+        env.coating = b.coating.unwrap_or(env.coating);
+        env.above_3050_m = b.above_3050_m.unwrap_or(env.above_3050_m);
         let limits = board.rules.limits;
 
         // [[stackup.layers]]
@@ -757,6 +769,7 @@ impl Constraints {
                 class.min_trace_width = spec.min_trace_width_nm.or(class.min_trace_width);
                 class.current_a = spec.current_a.or(class.current_a);
                 class.temperature_rise_c = spec.temperature_rise_c.or(class.temperature_rise_c);
+                class.voltage = spec.voltage_v.or(class.voltage);
                 // Current: no layer narrower than IPC-2221 asks for (it wins over impedance).
                 if class.current_a.is_none() {
                     continue;

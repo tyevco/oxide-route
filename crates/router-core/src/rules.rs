@@ -83,6 +83,11 @@ pub struct NetClass {
     /// Allowed temperature rise for `current_a` (°C; default `current::DEFAULT_RISE_C`).
     #[serde(default)]
     pub temperature_rise_c: Option<f64>,
+    /// Working voltage of the class's nets (V, DC or AC peak, to ground). Nets of classes
+    /// that differ by ΔV keep at least the IPC-2221B spacing for ΔV ([`crate::voltage`]);
+    /// classes without one count as 0 V when the other has one.
+    #[serde(default)]
+    pub voltage: Option<f64>,
 }
 
 impl NetClass {
@@ -104,6 +109,7 @@ impl NetClass {
             min_trace_width: None,
             current_a: None,
             temperature_rise_c: None,
+            voltage: None,
         }
     }
 
@@ -283,6 +289,9 @@ pub struct Rules {
     /// designs, the default) or only the width new tracks get (KiCad semantics: only the
     /// fabrication minimum is enforced).
     pub class_width_is_minimum: bool,
+    /// Coating and altitude, for voltage spacing on outer layers.
+    #[serde(default)]
+    pub voltage_env: crate::voltage::VoltageEnvironment,
 }
 
 impl Rules {
@@ -300,6 +309,7 @@ impl Rules {
             allow_via_in_pad: false,
             edge_clearance: 250_000,
             class_width_is_minimum: true,
+            voltage_env: Default::default(),
         }
     }
 
@@ -353,7 +363,31 @@ impl Rules {
     /// Largest clearance any class requires on any layer — the safe inflation radius for
     /// spatial candidate queries.
     pub fn max_clearance(&self) -> Coord {
-        self.classes.values().map(NetClass::max_clearance).fold(self.limits.min_clearance, Coord::max)
+        self.classes
+            .values()
+            .map(NetClass::max_clearance)
+            .fold(self.limits.min_clearance, Coord::max)
+            .max(self.max_voltage_spacing())
+    }
+
+    /// Spacing two nets of classes `a` and `b` need for the voltage between them
+    /// (IPC-2221B); `0` unless either class declares a voltage.
+    pub fn voltage_spacing(&self, a: NetClassId, b: NetClassId, external: bool) -> Coord {
+        let (va, vb) = (self.classes[a].voltage, self.classes[b].voltage);
+        if va.is_none() && vb.is_none() {
+            return 0;
+        }
+        crate::voltage::spacing(va.unwrap_or(0.0) - vb.unwrap_or(0.0), external, self.voltage_env)
+    }
+
+    /// Largest voltage spacing any two classes need (outer layers, the larger column).
+    pub fn max_voltage_spacing(&self) -> Coord {
+        let vs: Vec<f64> = self.classes.values().filter_map(|c| c.voltage).collect();
+        if vs.is_empty() {
+            return 0;
+        }
+        let (lo, hi) = vs.iter().fold((0.0f64, 0.0f64), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+        crate::voltage::spacing(hi - lo, true, self.voltage_env)
     }
 }
 

@@ -30,6 +30,7 @@ pub mod layer;
 pub mod rules;
 pub mod spatial;
 pub mod units;
+pub mod voltage;
 
 pub use board::{Board, BoardError, FixedState, NetKind};
 pub use geom::{Point, Polygon, Rect, Segment, Shape};
