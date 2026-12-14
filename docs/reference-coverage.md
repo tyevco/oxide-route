@@ -164,10 +164,12 @@ centre-to-centre).** — **Done.**
 - Source: SC 10 pp 35, 37.
 - Implementation: `router_engine::net_delays`.
 
-**Meander legs ≥ 3–4W apart; segments ≥ 1.5W; 135° bends.** — **Partial.**
+**Meander legs ≥ 3–4W apart; segments ≥ 1.5W; 135° bends.** — **Done.**
 - Source: SC 10 p 88.
-- Have: `meander_gap_multiplier`; the default 3 is a setting because Sierra asks for 4W.
-- Missing: a minimum segment length.
+- Implementation: `meander_gap_multiplier` (the default 3 is a setting because Sierra asks
+  for 4W); every bend segment the tuner draws, chamfers and low bumps' sides included, is at
+  least 1.5 widths (on a pair's inner leg too). Phase bumps are excepted: they are capped
+  by the pair gap instead.
 
 **Prefer lengthening existing segments (trombones) and tune early.** — **Done.**
 - Source: Ritchey v1 pp 501–502.
