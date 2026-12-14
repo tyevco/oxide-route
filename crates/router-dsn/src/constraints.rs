@@ -133,6 +133,8 @@ pub struct BoardSection {
     /// How much narrower than drawn a trace may etch (fraction, e.g. 0.2): current widths
     /// are sized for the least-material width. Default 0.
     pub etch_tolerance: Option<f64>,
+    /// Highest frequency of EMC concern (GHz), for the perimeter via-fence spacing.
+    pub emc_frequency_ghz: Option<f64>,
     /// Solder-mask expansion past pads (nm, may be negative).
     pub mask_expansion_nm: Option<Coord>,
     /// Narrowest solder-mask web the fab holds (nm; 4 mil green, 5 mil other colours).
@@ -467,6 +469,9 @@ impl Constraints {
         if b.etch_tolerance.is_some_and(|t| t.is_nan() || !(0.0..=0.5).contains(&t)) {
             return bad("board.etch_tolerance must be between 0 and 0.5".into());
         }
+        if b.emc_frequency_ghz.is_some_and(|f| !(f > 0.0 && f <= 1000.0)) {
+            return bad("board.emc_frequency_ghz must be above 0 and at most 1000".into());
+        }
         if b.min_mask_web_nm.is_some_and(|t| t <= 0 || t > 1_000_000) {
             return bad("board.min_mask_web_nm must be above 0 and at most 1 mm".into());
         }
@@ -599,6 +604,7 @@ impl Constraints {
         lim.min_microvia_pad = b.min_microvia_pad_nm.unwrap_or(lim.min_microvia_pad);
         lim.enforce_obtuse_pad_exit = b.enforce_obtuse_pad_exit.unwrap_or(lim.enforce_obtuse_pad_exit);
         board.rules.edge_clearance = b.edge_clearance_nm.unwrap_or(board.rules.edge_clearance);
+        board.rules.emc_frequency_ghz = b.emc_frequency_ghz.or(board.rules.emc_frequency_ghz);
         board.rules.allow_via_in_pad = b.allow_via_in_pad.unwrap_or(board.rules.allow_via_in_pad);
         board.rules.limits.min_hole_to_hole = b.min_hole_to_hole_nm.unwrap_or(board.rules.limits.min_hole_to_hole);
         let lim = &mut board.rules.limits;

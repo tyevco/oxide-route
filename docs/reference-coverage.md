@@ -300,9 +300,15 @@ or 10H (Russ).** — **Partial.**
 - Sources: Montrose pp 227–229; Ritchey v2 pp 147–148.
 - Disputed, and plane geometry is the designer's choice.
 
-**Perimeter and via-fence stitching at ≤ λ/20.** — **Open.**
+**Perimeter and via-fence stitching at ≤ λ/20.** — **Done.**
 - Sources: SC 26 pp 52–53; SC 13 pp 27–28; SC 20 pp 20–23.
 - Disputed: Ritchey v2 p 147.
+- Implementation: DRC warning `ViaFence` (`drc::via_fence`). The net poured on the most
+  layers (at least two) must be stitched along the outline by vias or drilled pads at
+  most λ/20 apart, λ in the board's dielectric at sidecar `[board] emc_frequency_ghz`
+  (else the knee of the fastest class rise time; with neither there is no check). Each
+  longer run of the perimeter is reported. At 1 GHz the KVM bridge (planes kept) has 5
+  such runs, the caliper slider 7. The router does not place fences.
 
 **Clocks and fast nets away from the board edge and I/O.** — **Done.**
 - Sources: Ott p 679; Russ p 167; SC 10 p 80.

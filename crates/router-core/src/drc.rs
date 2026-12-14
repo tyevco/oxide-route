@@ -83,6 +83,9 @@ pub enum ViolationKind {
     /// Solder-mask openings of pads of different nets leave a web narrower than the fab's
     /// minimum (or merge), or another net's track lies bare inside an opening. A warning.
     SolderMask,
+    /// The ground planes are not stitched around the board perimeter at λ/20 of the
+    /// highest frequency of concern. A warning.
+    ViaFence,
     /// Another net's copper between the coupled legs of a differential pair. A warning.
     BetweenPairLegs,
 }
@@ -174,6 +177,7 @@ pub fn check(board: &Board) -> DrcReport {
     warnings.extend(thermal_vias(board));
     warnings.extend(thermal_reliefs(board));
     warnings.extend(solder_mask(board));
+    warnings.extend(via_fence(board));
     DrcReport { violations, items_checked: occurrences.len(), pairs_checked, warnings }
 }
 
@@ -438,6 +442,122 @@ pub fn solder_mask(board: &Board) -> Vec<Violation> {
                     _ => {}
                 }
             }
+        }
+    }
+    out
+}
+
+/// Widest band along the edge in which a via counts as part of the perimeter fence.
+const FENCE_BAND: Coord = 5_000_000;
+
+/// Perimeter stitching. The net poured on the most layers (at least two: the ground) must
+/// be tied together along the board edge by vias at most λ/20 apart at the highest
+/// frequency of concern (`Rules::emc_frequency_ghz`, else the knee of the fastest class
+/// rise time), so the planes' edges form a cage (Sierra Circuits, *EMI and EMC Design
+/// Guidelines* pp 52–53 and *RF & Microwave Design Guide*: under 9 mm at 1 GHz in FR4).
+/// λ is taken in the board's dielectric (`Stackup::via_dk`). Fence vias are the net's vias
+/// and drilled pads within λ/20 (at most 5 mm) of the outline, placed along it; each run
+/// of the perimeter longer than λ/20 between them is reported. Without a frequency there
+/// is nothing to space for.
+pub fn via_fence(board: &Board) -> Vec<Violation> {
+    use std::collections::BTreeMap;
+    let rules = &board.rules;
+    let f = rules
+        .emc_frequency_ghz
+        .or_else(|| rules.classes().filter_map(|(_, c)| c.rise_time_ps).map(crate::loss::knee_ghz).reduce(f64::max));
+    let Some(f) = f.filter(|&f| f > 0.0) else { return Vec::new() };
+    let st = board.stackup();
+    let mut layers: BTreeMap<crate::ids::NetId, crate::layer::LayerSet> = BTreeMap::new();
+    for a in board.copper_areas() {
+        let e = layers.entry(a.net).or_default();
+        *e = e.union(crate::layer::LayerSet::single(a.layer));
+    }
+    let Some((&net, _)) =
+        layers.iter().filter(|(_, l)| l.count() >= 2).max_by_key(|(n, l)| (l.count(), std::cmp::Reverse(**n)))
+    else {
+        return Vec::new();
+    };
+    let lambda = crate::layer::C_MM_PER_PS * 1e6 * (1000.0 / f) / st.via_dk().sqrt();
+    let spacing = lambda / 20.0;
+    let band = (spacing as Coord).min(FENCE_BAND);
+    let outline = board.outline();
+    let edges: Vec<crate::geom::Segment> = outline.edges().collect();
+    let mut start = Vec::with_capacity(edges.len());
+    let mut perimeter = 0.0;
+    for e in &edges {
+        start.push(perimeter);
+        perimeter += e.a.dist(e.b);
+    }
+    // Arc length along the outline of each fence via.
+    let holes = board
+        .vias()
+        .filter(|(_, v)| v.net == net && v.drill.is_some())
+        .map(|(_, v)| v.position)
+        .chain(board.pads().filter(|(_, p)| p.net == Some(net) && p.drill.is_some()).map(|(_, p)| p.position));
+    let mut at: Vec<f64> = Vec::new();
+    for p in holes {
+        let Some((i, d)) =
+            edges.iter().enumerate().map(|(i, e)| (i, e.dist_to_point(p))).min_by(|a, b| a.1.total_cmp(&b.1))
+        else {
+            continue;
+        };
+        if d > band as f64 || !outline.contains(p) {
+            continue;
+        }
+        let (cx, cy) = edges[i].closest_point_f64(p);
+        at.push(start[i] + (cx - edges[i].a.x as f64).hypot(cy - edges[i].a.y as f64));
+    }
+    at.sort_by(f64::total_cmp);
+    let point_at = |s: f64| -> Point {
+        let s = s.rem_euclid(perimeter);
+        let i = start.partition_point(|&x| x <= s).saturating_sub(1);
+        let e = &edges[i];
+        let len = e.a.dist(e.b).max(1.0);
+        let t = (s - start[i]) / len;
+        Point::new(
+            e.a.x + ((e.b.x - e.a.x) as f64 * t).round() as Coord,
+            e.a.y + ((e.b.y - e.a.y) as f64 * t).round() as Coord,
+        )
+    };
+    let name = &board.net(net).name;
+    // Warnings hang on an item of the fence net (a net with no copper item has no fence).
+    let Some(anchor) = board
+        .vias()
+        .find(|(_, v)| v.net == net)
+        .map(|(id, _)| ItemRef::Via(id))
+        .or_else(|| board.pads().find(|(_, p)| p.net == Some(net)).map(|(id, _)| ItemRef::Pad(id)))
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut report = |from: f64, len: f64| {
+        let mid = point_at(from + len / 2.0);
+        out.push(Violation {
+            kind: ViolationKind::ViaFence,
+            layer: None,
+            a: anchor,
+            b: None,
+            location: mid,
+            required: spacing.round() as Coord,
+            actual: len,
+            message: format!(
+                "via fence: {name} is not stitched along {:.1} mm of the board edge around ({:.3}, {:.3}) mm; \
+                 at {f:.2} GHz its fence vias should be at most {:.1} mm (λ/20) apart",
+                len / 1e6,
+                to_mm(mid.x),
+                to_mm(mid.y),
+                spacing / 1e6
+            ),
+        });
+    };
+    if at.is_empty() {
+        report(0.0, perimeter);
+        return out;
+    }
+    for k in 0..at.len() {
+        let (a, b) = (at[k], if k + 1 < at.len() { at[k + 1] } else { at[0] + perimeter });
+        if b - a > spacing {
+            report(a, b - a);
         }
     }
     out
@@ -2150,6 +2270,54 @@ mod tests {
             "{:#?}",
             mask(&b)
         );
+    }
+
+    #[test]
+    fn ground_planes_are_fenced_along_the_edge_at_a_twentieth_of_a_wavelength() {
+        use crate::layer::Layer;
+        let st = Stackup::new(vec![
+            Layer::signal("F.Cu").with_thickness_below(200 * UM),
+            Layer::plane("In1.Cu", Some("GND")).with_thickness_below(200 * UM),
+            Layer::plane("In2.Cu", Some("GND")).with_thickness_below(200 * UM),
+            Layer::signal("B.Cu"),
+        ]);
+        let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(40 * MM, 20 * MM)));
+        let mut b = Board::new("fence", st, rules, outline);
+        let gnd = b.add_net("GND", None).unwrap();
+        let all = b.stackup().all();
+        let ps = b.add_padstack(Padstack::through("V", all, Shape::circle(Point::ORIGIN, 250 * UM), 300 * UM));
+        let fence = |b: &Board| via_fence(b);
+        // No frequency of concern: nothing to space for.
+        assert!(fence(&b).is_empty());
+        b.add_via(gnd, Point::new(20 * MM, 10 * MM), ps, None, FixedState::Unfixed).unwrap();
+        // 2 GHz: λ/20 is about 3.6 mm at Dk 4.2 (the board's default Dk is used here).
+        b.rules.emc_frequency_ghz = Some(2.0);
+        let spacing = crate::layer::C_MM_PER_PS * 500.0 / b.stackup().via_dk().sqrt() / 20.0;
+        assert!(spacing > 3.0 && spacing < 4.5, "{spacing}");
+        let w = fence(&b);
+        assert_eq!(w.len(), 1, "{w:#?}");
+        assert!(w[0].message.contains("120.0 mm of the board edge"), "{}", w[0].message);
+        // Vias every 2.5 mm, 1 mm inside the edge, all round except one 10 mm gap on the top.
+        let mut at = Vec::new();
+        for k in 0..=16 {
+            at.push(Point::new(k * 2_500 * UM, MM));
+            if !(6..=9).contains(&k) {
+                at.push(Point::new(k * 2_500 * UM, 19 * MM));
+            }
+        }
+        for k in 1..8 {
+            at.push(Point::new(MM, k * 2_500 * UM));
+            at.push(Point::new(39 * MM, k * 2_500 * UM));
+        }
+        for p in at {
+            let p = Point::new(p.x.clamp(MM, 39 * MM), p.y);
+            b.add_via(gnd, p, ps, None, FixedState::Unfixed).unwrap();
+        }
+        let w = fence(&b);
+        assert_eq!(w.len(), 1, "{w:#?}");
+        assert!(w[0].location.y == 20 * MM && (w[0].location.x - 20 * MM).abs() < 2 * MM, "{:?}", w[0].location);
+        assert!(w[0].message.contains("12.5 mm"), "{}", w[0].message);
     }
 
     #[test]
