@@ -269,7 +269,12 @@ cheese).** — **Partial.**
   figure. The real boards pass (0.2 mm drills in 0.6 mm holes). The synthetic board's
   0.15 mm drills in 0.54 mm holes fall 5 µm short on both planes.
 - Missing: the antipad is still the pour clearance around the item's copper, not a
-  padstack's own antipad; the router does not price merging voids when it places vias.
+  padstack's own antipad. The router prices a via whose plane voids would merge with
+  (or leave less than a trace width beside) another net's (`Env::antipad_crowding`),
+  for nets with no delay or impedance to keep, on boards without match groups or length
+  windows (there the reshuffle cost a DDR group its delay window and a USB board two
+  connections). Routed from scratch: dial-me-spinner main 26 → 2 warnings, caliper
+  slider 56 → 9, base 3 → 2, all still connected.
 
 **Remove non-functional pads.** — **Done.**
 - Sources: SC 08 p 46; Bogatin PG p 44; Bogatin SI/PI p 403; Ritchey vol. 1 pp 513, 587.
