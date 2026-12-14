@@ -445,6 +445,22 @@ fn sections<'a>(board: &'a Board, job: &Job) -> crate::astar::Sections<'a> {
     out
 }
 
+/// A job's crosstalk rule (`drc::parallel_rule`) per routable layer, with its nets; `None`
+/// when no layer has one.
+fn parallel(board: &Board, job: &Job) -> Option<([NetId; 2], Vec<Option<router_core::Coord>>)> {
+    let own = match job {
+        Job::Single(c) => [c.net, c.net],
+        Job::Pair(pj) => [pj.p.net, pj.n.net],
+    };
+    let gaps: Vec<Option<router_core::Coord>> = board
+        .stackup()
+        .routable()
+        .iter()
+        .map(|l| router_core::drc::parallel_rule(board, own[0], l).map(|(_, gap)| gap))
+        .collect();
+    gaps.iter().any(Option::is_some).then_some((own, gaps))
+}
+
 /// `true` if a job's copper should stay over its reference plane: differential pairs,
 /// members of match groups and classes with an impedance target.
 fn needs_reference(board: &Board, job: &Job) -> bool {
@@ -500,6 +516,7 @@ impl Negotiation<'_> {
             env.refmap = self.ref_jobs[k].then_some(&self.refmap);
             env.edge_margin = edge_margin(board, &self.jobs[k]);
             env.sections = sections(board, &self.jobs[k]);
+            env.parallel = parallel(board, &self.jobs[k]);
             env.breakouts = Some(&self.breakouts[k]);
             env.ribbon_boost = 3;
             let fresh = crate::pair::route_pair(&env, pj)
@@ -589,6 +606,7 @@ impl Negotiation<'_> {
                         env.refmap = self.ref_jobs[k].then_some(&self.refmap);
                         env.edge_margin = edge_margin(board, &self.jobs[k]);
                         env.sections = sections(board, &self.jobs[k]);
+                        env.parallel = parallel(board, &self.jobs[k]);
                         // A job that failed twice (from both ends) is guided whatever its length.
                         if self.boost[k] >= 4 {
                             env.guide_span = 0;

@@ -802,3 +802,20 @@ fn fast_multi_pin_nets_are_daisy_chained() {
     let w = drc::topology_stubs(&b);
     assert!(w.is_empty(), "{w:#?}");
 }
+
+#[test]
+fn crosstalk_rule_keeps_neighbours_apart() {
+    let mut b = board(2, true);
+    let d = b.rules.default_class();
+    b.rules.class_mut(d).max_parallel_length = Some(3 * MM);
+    b.rules.class_mut(d).parallel_gap = Some(MM);
+    let (x, y) = (b.add_net("X", None).unwrap(), b.add_net("Y", None).unwrap());
+    tp(&mut b, "TP1", mm(2.0, 10.0), 300 * UM, x);
+    tp(&mut b, "TP2", mm(18.0, 10.0), 300 * UM, x);
+    tp(&mut b, "TP3", mm(2.0, 11.0), 300 * UM, y);
+    tp(&mut b, "TP4", mm(18.0, 11.0), 300 * UM, y);
+    route_board(&mut b, &RouteOptions::default());
+    assert_clean_and_connected(&b);
+    let w = drc::parallel_runs(&b);
+    assert!(w.is_empty(), "{w:#?}");
+}

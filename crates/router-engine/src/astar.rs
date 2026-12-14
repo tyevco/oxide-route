@@ -278,6 +278,10 @@ pub(crate) struct Env<'a> {
     /// angle of the crossing direction in radians, modulo π). Moves inside one in any
     /// other direction cost more (Sierra Circuits, *Flex Design Guide* pp 14–15).
     pub bends: Vec<(&'a router_core::Polygon, f64)>,
+    /// Crosstalk: the job's nets and, per routable layer, the gap (nm, edge to edge)
+    /// within which another net's track beside a move makes it cost more
+    /// (`drc::parallel_rule`; Bogatin, *SI/PI Simplified* pp 516–518).
+    pub parallel: Option<([NetId; 2], Vec<Option<Coord>>)>,
 }
 
 /// The job's mixed-signal sections: where its signals belong, and where they do not.
@@ -359,6 +363,7 @@ impl<'a> Env<'a> {
                     ((perp / step).round() * step - perp).abs().le(&BEND_SQUARE).then_some((&b.outline, perp))
                 })
                 .collect(),
+            parallel: None,
         }
     }
 
@@ -396,6 +401,7 @@ impl<'a> Env<'a> {
             edge_margin: self.edge_margin,
             sections: self.sections.clone(),
             bends: self.bends.clone(),
+            parallel: self.parallel.clone(),
         }
     }
 
@@ -546,6 +552,18 @@ impl<'a> Env<'a> {
             edge * (1.0 + EDGE_COST)
         } else {
             edge
+        };
+        // Beside another net's track within the class's crosstalk gap: priced, a preference.
+        let edge = match &self.parallel {
+            Some((own, gaps))
+                if gaps[li].is_some_and(|g| {
+                    let half = self.board.rules.limits.min_trace_width / 2;
+                    self.soft.runs_beside(self.layers[li], a, b, half, g, *own)
+                }) =>
+            {
+                edge * (1.0 + PARALLEL_COST)
+            }
+            _ => edge,
         };
         len * self.delay[li]
             * bias
@@ -703,6 +721,9 @@ pub(crate) const GUIDE_MIN_SPAN: Coord = Coord::MAX;
 pub(crate) const REF_GAP_COST: f64 = 10.0;
 /// Extra cost per unit length of a move ending inside its class's edge margin.
 pub(crate) const EDGE_COST: f64 = 4.0;
+/// Extra cost per unit length of a move running beside another net's track within the
+/// class's crosstalk gap.
+pub(crate) const PARALLEL_COST: f64 = 4.0;
 /// How far from square to a flex bend's fold line a move may run (1°, as `drc::flex_bends`).
 const BEND_SQUARE: f64 = std::f64::consts::PI / 180.0;
 

@@ -33,6 +33,27 @@ impl SoftItem {
     }
 }
 
+/// `true` if segments `a→b` and `c→d` are parallel, overlap along their length, and lie
+/// within `dist` of each other (centre lines).
+pub(crate) fn beside(a: Point, b: Point, c: Point, d: Point, dist: Coord) -> bool {
+    let (u, v) = (b - a, d - c);
+    let (ux, uy, vx, vy) = (u.x as i128, u.y as i128, v.x as i128, v.y as i128);
+    if ux * vy - uy * vx != 0 || (ux == 0 && uy == 0) {
+        return false;
+    }
+    let len2 = ux * ux + uy * uy;
+    // Projections of c and d on a→b, as fractions of len2.
+    let t = |p: Point| ((p.x - a.x) as i128) * ux + ((p.y - a.y) as i128) * uy;
+    let (tc, td) = (t(c), t(d));
+    if tc.max(td) <= 0 || tc.min(td) >= len2 {
+        return false;
+    }
+    // Distance of c from the line a→b.
+    let cross = ((c.x - a.x) as i128) * uy - ((c.y - a.y) as i128) * ux;
+    let dist = dist as i128;
+    cross * cross < dist * dist * len2
+}
+
 pub(crate) fn shape_anchor(s: &Shape) -> Point {
     match &s.core {
         Core::Point(p) => *p,
@@ -106,6 +127,25 @@ impl SoftIndex {
 
     pub fn items(&self) -> impl Iterator<Item = (usize, &SoftItem)> {
         self.items.iter().enumerate().filter_map(|(i, it)| it.as_ref().map(|it| (i, it)))
+    }
+
+    /// `true` if a tentative track of a net other than `own` runs parallel to `a→b` on
+    /// `layer`, overlapping it along its length, within `gap` edge to edge (`half` is half
+    /// the new track's width).
+    pub fn runs_beside(&self, layer: LayerId, a: Point, b: Point, half: Coord, gap: Coord, own: [NetId; 2]) -> bool {
+        let reach = gap + half + self.reach;
+        let env =
+            router_core::Rect::new(Point::new(a.x.min(b.x), a.y.min(b.y)), Point::new(a.x.max(b.x), a.y.max(b.y)))
+                .inflate(reach)
+                .to_aabb();
+        self.trees[layer.idx()].locate_in_envelope_intersecting(env).any(|e| {
+            let Some(o) = self.items[e.id].as_ref() else { return false };
+            if own.contains(&o.net) || o.drill.is_some() {
+                return false;
+            }
+            let Core::Segment(s) = &o.shape.core else { return false };
+            crate::soft::beside(a, b, s.a, s.b, half + o.shape.inflate + gap)
+        })
     }
 
     /// Items of other nets that `shape` (net `net`, on `layer`) would violate clearance with.
