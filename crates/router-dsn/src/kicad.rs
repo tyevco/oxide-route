@@ -22,8 +22,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use router_core::board::{
-    Footprint, FootprintPin, Keepout, KeepoutKind, NetKind, PadMask, PadThermal, Padstack, Placement, ThermalRelief,
-    ViaFinish, Zone, ZoneConnection,
+    Footprint, FootprintPin, Keepout, KeepoutKind, NetKind, PadMask, PadThermal, Padstack, Placement, RuleArea,
+    ThermalRelief, ViaFinish, Zone, ZoneConnection,
 };
 use router_core::layer::{Layer, LayerKind, SolderMask};
 use router_core::rules::{LayerRule, NetClass, Rules};
@@ -1355,7 +1355,14 @@ impl Reader<'_> {
                 (true, true) => KeepoutKind::All,
                 (true, false) => KeepoutKind::Track,
                 (false, true) => KeepoutKind::Via,
-                (false, false) => return, // pads / pours / footprints only: not a routing rule
+                (false, false) => {
+                    // Pads / pours / footprints only: not a routing rule. A named one is
+                    // kept for custom rules that select copper in it.
+                    if let Some(name) = name {
+                        board.rule_areas.push(RuleArea { name, outline });
+                    }
+                    return;
+                }
             };
             if rings.len() > 1 {
                 // A rule area with holes. The common one is a ring hugging the board edge,

@@ -97,7 +97,8 @@ cargo run -p router-cli --release -- fixture bga --fanout --route --optimize --t
 cargo test --release -p router-engine --test fixture -- --ignored
 # Per-board quality table against the committed baseline (fixtures, plus real KiCad boards
 # when OXIDE_KICAD_BOARDS lists them); run it before and after routing changes, and refresh
-# the baseline (--save bench/baseline.json) when a change is accepted (OXIDE_KICAD_BOARDS is a
+# the baseline (--save bench/baseline.json) when a change is accepted; DRC warnings are
+# counted by kind and any kind that grows is a regression (OXIDE_KICAD_BOARDS is a
 # path list: `:`-separated, `;` on Windows; record baselines on Linux, where CI runs):
 OXIDE_KICAD_BOARDS=/path/to/boards cargo run -p router-cli --release -- bench \
     --baseline bench/baseline.json [--fail-on-regression] [--only kvm] [--jobs 4]
@@ -179,7 +180,10 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   still steps the retry ladder (other end, more budget), which bounds the fallback.
   A pair's ribbon budget grows with the ladder too (`RIBBON_RETRY_MAX`). Jobs given up
   before convergence get one transactional second chance on the settled board, kept only
-  if it converges with more connections and no fewer coupled pairs.
+  if it converges with more connections and no fewer coupled pairs. Pairs still uncoupled
+  at the end search again with a larger ribbon budget (`RECOUPLE_RIBBON_SCALE`) and the
+  board renegotiates around them, kept only if it converges with no connection lost and
+  more pairs coupled.
 - A long pad no lattice node reaches directly (a fine-pitch row off the lattice) is left
   through its exits (`Access::exits`, `Env::exit_landings`): straight along the pad's long
   axis to just past its end, then onto the lattice. Exits are a fallback only, so pads the
@@ -217,8 +221,12 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   rule that is not understood and exceeds every class clearance warns `UNENFORCED
   CLEARANCE`; a pad-scoped clearance becomes a ring keepout (`Keepout::net`: its own net
   may enter). A `track_width` / `clearance` rule over courtyards
-  (`A.intersectsCourtyard('REF')`) makes those components neck-down courtyards; neck-down
-  only relaxes (DRC requires `min(neck width, class requirement)`), never tightens.
+  (`A.intersectsCourtyard('REF')`) makes those components neck-down courtyards, and one
+  over named rule areas that forbid nothing (`A.intersectsArea('NAME')`, `Board::rule_areas`)
+  makes them neck-down areas (`Board::neckdown_areas`); an area clearance above every class
+  clearance stays `UNENFORCED CLEARANCE`. Neck-down only relaxes (DRC requires `min(neck
+  width, class requirement)`), never tightens, and a rule that gives no width narrows no
+  track.
 - `--strip-routing` removes unlocked tracks and vias only; locked KiCad copper stays
   `UserFixed`. `--strip-locked` (`KicadOptions::strip_locked`) removes it too; `bench`
   strips it on external boards so they are routed whole, as their baselines were.

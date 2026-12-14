@@ -399,6 +399,8 @@ pub(crate) struct Negotiation<'b> {
     /// `run` stops (not converged) once more jobs than this have been given up: a
     /// transactional stage that may not lose a connection has then failed.
     max_lost: Option<usize>,
+    /// Multiplies every pair's ribbon search budget (the renegotiated recouple raises it).
+    ribbon_scale: usize,
     /// Search-guide masks (fixed copper only, so valid for the whole run).
     pub masks: crate::guide::Masks,
     /// Pair jobs: last coupled layer, layers whose ribbon failed (see `Env::ribbon_memory`).
@@ -534,6 +536,9 @@ fn needs_reference(board: &Board, job: &Job) -> bool {
 const MAX_BOOST: usize = 16;
 /// Most the retry ladder multiplies a pair's ribbon search budget by.
 const RIBBON_RETRY_MAX: usize = 4;
+/// Ribbon budget multiplier (on top of the retry ladder's) for pairs still uncoupled
+/// after the board settled.
+const RECOUPLE_RIBBON_SCALE: usize = 2;
 /// Negotiation passes of the second chance given to jobs lost before the board settled.
 const SECOND_CHANCE_PASSES: usize = 20;
 /// Rounds of the length repair (each bounds the pairs still over their window) and the
@@ -682,7 +687,7 @@ impl Negotiation<'_> {
                         // The ribbon search grows with the retry ladder too (its budget is
                         // capped below the single-ended one): a pair that keeps failing gets
                         // the room to go the long way round.
-                        env.ribbon_boost = self.boost[k].min(RIBBON_RETRY_MAX);
+                        env.ribbon_boost = self.boost[k].min(RIBBON_RETRY_MAX) * self.ribbon_scale;
                         env.breakouts = Some(&self.breakouts[k]);
                         env.pair_jobs = Some(&self.pair_jobs);
                         env.length_cap = self.bounded[k];
@@ -976,6 +981,7 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         bounded: vec![false; jobs.len()],
         bound_pf: f64::INFINITY,
         max_lost: None,
+        ribbon_scale: 1,
         uncoupled: vec![false; jobs.len()],
         narrow: vec![false; jobs.len()],
         narrowable: jobs
@@ -1107,6 +1113,41 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     }
     if report.converged {
         neg.recouple();
+    }
+    // Pairs still uncoupled: a coupled route that overlaps something was refused above.
+    // Here they search again with a larger ribbon budget and the board negotiates around
+    // them, transactionally: kept only if it converges with no connection lost and more
+    // pairs coupled.
+    if report.converged {
+        let todo: Vec<usize> = (0..jobs.len())
+            .filter(|&k| matches!(jobs[k], Job::Pair(_)) && neg.uncoupled[k] && neg.routes[k].is_some())
+            .collect();
+        if !todo.is_empty() {
+            let score = |neg: &Negotiation<'_>| {
+                (neg.routes.iter().filter(|r| r.is_some()).count(), neg.uncoupled.iter().filter(|u| !**u).count())
+            };
+            let before = score(&neg);
+            let settled = (neg.routes.clone(), neg.errors.clone(), neg.uncoupled.clone(), neg.cong.clone());
+            let retries = (neg.boost.clone(), neg.reverse.clone(), neg.ribbon_memory.clone());
+            let passes = report.iterations.len();
+            for &k in &todo {
+                neg.uncoupled[k] = false;
+                neg.boost[k] = RIBBON_RETRY_MAX;
+                neg.ribbon_memory[k] = (None, LayerSet::EMPTY);
+            }
+            neg.ribbon_scale = RECOUPLE_RIBBON_SCALE;
+            neg.max_lost = Some(jobs.len() - before.0);
+            let ok = neg.run(todo, SECOND_CHANCE_PASSES, opts, &mut report);
+            neg.ribbon_scale = 1;
+            neg.max_lost = None;
+            let after = score(&neg);
+            if !ok || after.0 < before.0 || after.1 <= before.1 {
+                (neg.routes, neg.errors, neg.uncoupled, neg.cong) = settled;
+                (neg.boost, neg.reverse, neg.ribbon_memory) = retries;
+                neg.reregister();
+                report.iterations.truncate(passes);
+            }
+        }
     }
 
     // Short match-group members detour towards their group's target: first negotiated

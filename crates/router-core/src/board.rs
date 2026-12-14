@@ -438,6 +438,16 @@ pub struct BendArea {
     pub axis_mdeg: i64,
 }
 
+/// A named region that forbids nothing (a KiCad rule area with every keepout
+/// allowed): custom rules select copper in it (`A.intersectsArea('NAME')`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RuleArea {
+    /// The area's name.
+    pub name: String,
+    /// Outline.
+    pub outline: Polygon,
+}
+
 /// How a pour joins the pads of its net.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ZoneConnection {
@@ -677,6 +687,10 @@ pub struct Board {
     pub bend_areas: Vec<BendArea>,
     /// Mixed-signal sections.
     pub partitions: Vec<Partition>,
+    /// Named regions custom rules refer to (they constrain nothing by themselves).
+    pub rule_areas: Vec<RuleArea>,
+    /// Regions where the neck-down rules apply, besides neck-down courtyards.
+    pub neckdown_areas: Vec<Polygon>,
     stackup: Stackup,
     outline: Polygon,
     /// Edge index of the outline (shared by clones: the outline never changes).
@@ -713,6 +727,8 @@ impl Board {
             match_groups: Vec::new(),
             length_windows: Vec::new(),
             bend_areas: Vec::new(),
+            rule_areas: Vec::new(),
+            neckdown_areas: Vec::new(),
             partitions: Vec::new(),
             stackup,
             outline_index: std::sync::Arc::new(crate::geom::EdgeIndex::new(&outline)),
@@ -1596,9 +1612,11 @@ impl Board {
         self.index.query(layer, rect)
     }
 
-    /// `true` if `p` is inside the courtyard of a component with neck-down enabled.
+    /// `true` if `p` is inside the courtyard of a component with neck-down enabled, or in
+    /// a neck-down area.
     pub fn in_neckdown_region(&self, p: Point) -> bool {
         self.components.values().any(|c| c.neckdown && c.courtyard.as_ref().is_some_and(|cy| cy.contains(p)))
+            || self.neckdown_areas.iter().any(|a| a.contains(p))
     }
 
     /// Clearance required between copper of nets `a` and `b` on `layer` whose anchors are
