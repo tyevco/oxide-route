@@ -128,6 +128,8 @@ pub struct BoardSection {
     pub max_microvia_aspect_ratio: Option<f64>,
     /// Most microvias stacked on one another (default: unlimited).
     pub max_stacked_microvias: Option<u32>,
+    /// Most sequential laminations the build may need (default 3).
+    pub max_sequential_laminations: Option<u32>,
     /// Copper plated on via barrels (nm, default 25 µm), for via current capacity.
     pub via_plating_nm: Option<Coord>,
     /// How much narrower than drawn a trace may etch (fraction, e.g. 0.2): current widths
@@ -619,6 +621,7 @@ impl Constraints {
         lim.max_aspect_ratio = b.max_aspect_ratio.unwrap_or(lim.max_aspect_ratio);
         lim.max_microvia_aspect_ratio = b.max_microvia_aspect_ratio.unwrap_or(lim.max_microvia_aspect_ratio);
         lim.max_stacked_microvias = b.max_stacked_microvias.unwrap_or(lim.max_stacked_microvias);
+        lim.max_sequential_laminations = b.max_sequential_laminations.unwrap_or(lim.max_sequential_laminations);
         lim.via_plating = b.via_plating_nm.unwrap_or(lim.via_plating);
         lim.mask_expansion = b.mask_expansion_nm.unwrap_or(lim.mask_expansion);
         lim.min_mask_web = b.min_mask_web_nm.unwrap_or(lim.min_mask_web);

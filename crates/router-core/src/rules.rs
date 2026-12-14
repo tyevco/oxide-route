@@ -301,6 +301,10 @@ pub struct ManufacturingLimits {
     /// (`drc::drill_to_copper`).
     #[serde(default)]
     pub min_drill_to_copper: Coord,
+    /// Most sequential laminations (presses after the first) the build may need
+    /// (`drc::lamination_cycles`); `0` (default) means 3.
+    #[serde(default)]
+    pub max_sequential_laminations: u32,
 }
 
 fn default_mask_web() -> Coord {
@@ -341,6 +345,7 @@ impl Default for ManufacturingLimits {
             mask_expansion: 0,
             min_mask_web: default_mask_web(),
             min_drill_to_copper: 0,
+            max_sequential_laminations: 0,
         }
     }
 }
