@@ -113,6 +113,9 @@ pub enum ViolationKind {
     Partition,
     /// The two legs of a differential pair pass through different numbers of vias.
     PairViaCount,
+    /// A part's signal pins sit in another mixed-signal section than their nets' classes
+    /// (a converter not straddling the boundary).
+    PartitionPlacement,
     /// A pair's legs differ in delay on one layer by more than its skew allowance (the
     /// difference is made up, if at all, somewhere else).
     LayerSkew,
@@ -216,6 +219,7 @@ pub fn check(board: &Board) -> DrcReport {
     warnings.extend(weave_runs(board));
     warnings.extend(flex_bends(board));
     warnings.extend(partitions(board));
+    warnings.extend(partition_placements(board));
     warnings.extend(pair_via_counts(board));
     warnings.extend(layer_skews(board));
     DrcReport { violations, items_checked: occurrences.len(), pairs_checked, warnings }
@@ -908,6 +912,62 @@ pub fn partitions(board: &Board) -> Vec<Violation> {
                 board.net(net).name,
                 board.rules.class(board.net(net).class).name,
                 len / 1e6,
+                to_mm(at.x),
+                to_mm(at.y)
+            ),
+        });
+    }
+    out
+}
+
+/// Parts in mixed-signal sections (`Board::partitions`): a part's signal pins sit where
+/// their nets belong, so a converter joining an analog and a digital class straddles the
+/// boundary, its analog pins in the analog section and its digital pins outside (Ott,
+/// *EMC Engineering* pp 686–688). One warning per part, counting the pins on the wrong
+/// side, at the first. Power, ground and area nets are not judged.
+pub fn partition_placements(board: &Board) -> Vec<Violation> {
+    let mut out = Vec::new();
+    if board.partitions.is_empty() {
+        return out;
+    }
+    let with_area: std::collections::HashSet<_> = board.copper_areas().iter().map(|a| a.net).collect();
+    let mut wrong: std::collections::BTreeMap<crate::ids::ComponentId, (usize, crate::ids::PadId, Vec<String>)> =
+        Default::default();
+    for (id, pad) in board.pads() {
+        let Some(n) = pad.net.filter(|n| !with_area.contains(n)) else { continue };
+        let net = board.net(n);
+        if net.kind != crate::board::NetKind::Signal {
+            continue;
+        }
+        let home: Vec<_> = board.partitions.iter().filter(|p| p.classes.contains(&net.class)).collect();
+        let ok = if home.is_empty() {
+            !board.partitions.iter().any(|p| p.outline.contains(pad.position))
+        } else {
+            home.iter().any(|p| p.outline.contains(pad.position))
+        };
+        if !ok {
+            let e = wrong.entry(pad.component).or_insert((0, id, Vec::new()));
+            e.0 += 1;
+            let class = board.rules.class(net.class).name.clone();
+            if !e.2.contains(&class) {
+                e.2.push(class);
+            }
+        }
+    }
+    for (c, (count, pad, classes)) in wrong {
+        let at = board.pad(pad).position;
+        out.push(Violation {
+            kind: ViolationKind::PartitionPlacement,
+            layer: None,
+            a: ItemRef::Pad(pad),
+            b: None,
+            location: at,
+            required: 0,
+            actual: count as f64,
+            message: format!(
+                "partition placement: {} has {count} signal pin(s) ({}) in the wrong section, first at ({:.3}, {:.3}) mm",
+                board.component(c).refdes,
+                classes.join(", "),
                 to_mm(at.x),
                 to_mm(at.y)
             ),

@@ -729,3 +729,20 @@ fn digital_nets_go_around_the_analog_section() {
     let w: Vec<_> = drc::partitions(&b);
     assert!(w.is_empty(), "the clock crosses the analog section: {w:#?}");
 }
+
+#[test]
+fn pins_sit_in_their_section() {
+    let mut b = board(2, true);
+    let analog = b.rules.add_class(NetClass::new("ANALOG", LayerRule::new(150 * UM, 150 * UM)));
+    let section = Polygon::from_rect(&Rect::new(mm(6.0, 6.0), mm(14.0, 14.0)));
+    b.partitions.push(router_core::board::Partition { name: "ANALOG".into(), outline: section, classes: vec![analog] });
+    let (ain, clk) = (b.add_net("AIN", Some(analog)).unwrap(), b.add_net("CLK", None).unwrap());
+    tp(&mut b, "TP1", mm(10.0, 10.0), 300 * UM, ain);
+    tp(&mut b, "TP2", mm(2.0, 10.0), 300 * UM, clk);
+    assert!(drc::partition_placements(&b).is_empty());
+    tp(&mut b, "TP3", mm(12.0, 12.0), 300 * UM, clk);
+    tp(&mut b, "TP4", mm(18.0, 18.0), 300 * UM, ain);
+    let w = drc::partition_placements(&b);
+    assert_eq!(w.len(), 2, "{w:#?}");
+    assert!(w[0].message.starts_with("partition placement: TP3 has 1 signal pin(s)"), "{}", w[0].message);
+}
