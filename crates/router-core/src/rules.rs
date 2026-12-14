@@ -166,6 +166,15 @@ impl NetClass {
         self.layer_rules.get(layer.idx()).copied().flatten().unwrap_or(self.default_rule)
     }
 
+    /// Gap a differential pair of this class keeps on `layer`: its `diff_pair_gap`, else
+    /// the class clearance there (all DRC asks between the legs when no gap is declared,
+    /// see `Board::required_clearance`), so a pair found by name still routes coupled.
+    #[inline]
+    pub fn pair_gap(&self, layer: LayerId) -> Coord {
+        let r = self.rule(layer);
+        r.diff_pair_gap.unwrap_or(r.clearance)
+    }
+
     /// The per-layer override, if one is set.
     #[inline]
     pub fn layer_override(&self, layer: LayerId) -> Option<LayerRule> {

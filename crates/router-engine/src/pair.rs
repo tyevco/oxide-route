@@ -348,7 +348,7 @@ fn ribbon_on(
     let board = env.board;
     let li = env.layer_index(layer).ok_or("layer not routable")?;
     let rule = board.rules.class(pj.class).rule(layer);
-    let gap = rule.diff_pair_gap.ok_or("class has no diff_pair_gap on this layer")?;
+    let gap = board.rules.class(pj.class).pair_gap(layer);
     let w = rule.trace_width.max(board.rules.limits.min_trace_width);
     // One output-grid step of cushion so rounding (diagonal / mitred) vertices to the grid
     // never eats into the gap.
@@ -364,9 +364,10 @@ fn ribbon_on(
         .layers
         .iter()
         .map(|&l| {
-            let r = board.rules.class(pj.class).rule(l);
+            let class = board.rules.class(pj.class);
+            let r = class.rule(l);
             let half =
-                (r.trace_width.max(board.rules.limits.min_trace_width) + r.diff_pair_gap?) as f64 / 2.0 + cushion;
+                (r.trace_width.max(board.rules.limits.min_trace_width) + class.pair_gap(l)) as f64 / 2.0 + cushion;
             Some(Ribbon { env, pj, layer: l, half })
         })
         .collect();
@@ -949,7 +950,7 @@ impl<'e, 'a> BreakoutCtx<'e, 'a> {
     fn new(env: &'e Env<'a>, pj: &PairJob, layer: LayerId) -> Self {
         let board = env.board;
         let nets = [pj.p.net, pj.n.net];
-        let gap = board.rules.class(pj.class).rule(layer).diff_pair_gap.unwrap_or(0);
+        let gap = board.rules.class(pj.class).pair_gap(layer);
         let via_r = env
             .via_padstack(pj.p.net)
             .map_or(0, |ps| board.padstack(ps).shapes.iter().map(|(_, s)| s.bbox().width() / 2).max().unwrap_or(0));
@@ -1569,7 +1570,7 @@ pub(crate) fn finish_pair(
     let class = board.rules.class(pj.class);
     let tol = class.intra_pair_skew_tolerance_ps.unwrap_or(1.0);
     let max_unc = class.max_uncoupled_length.map(|m| m as f64 / 1e6);
-    let gaps: Vec<Option<Coord>> = board.stackup().all().iter().map(|l| class.rule(l).diff_pair_gap).collect();
+    let gaps: Vec<Option<Coord>> = board.stackup().all().iter().map(|l| Some(class.pair_gap(l))).collect();
     let Some(JobRoute::Pair(r)) = route else {
         return PairReport {
             name,

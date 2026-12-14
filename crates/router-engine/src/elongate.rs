@@ -393,7 +393,7 @@ fn initial_height(plan: &Plan, bumps: usize) -> f64 {
 /// does not fit. Returns the best candidate under the window's ceiling.
 fn try_shape(neg: &Negotiation<'_>, plan: &Plan, mut s: BumpShape, strict: bool, attempts: usize) -> Option<Candidate> {
     let full_h = s.h;
-    let mut partial = [0.6, 0.35].into_iter();
+    let mut partial = [0.6, 0.35, 0.2, 0.1].into_iter();
     let mut best: Option<Candidate> = None;
     for _ in 0..attempts + 2 {
         let routed = waypoints(neg, plan, &s).and_then(|wps| {
@@ -607,7 +607,7 @@ fn detour(neg: &Negotiation<'_>, plan: &Plan, wps: &[Point], strict: bool) -> Op
         };
         // Legs are local: a small search budget makes hopeless candidates fail fast.
         let mut tn = neg.tune;
-        tn.budget = (neg.tune.budget / 16).max(1);
+        tn.budget = (neg.tune.budget / 4).max(1);
         tn.pf_scale = plan.pf_scale;
         let mut env = Env::new(board, &neg.grid, &neg.soft, &neg.cong, tn);
         env.vias_spent = legs.iter().map(|l| l.vias.len() as u32).sum();

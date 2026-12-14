@@ -170,13 +170,13 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
      below the single-ended budget, so retries never gave the ribbon more room), and
      jobs given up before the board settled get a transactional second chance once it
      has. What is left: one uncoupled pair on bridge-hop+planes, and its length windows.
-   * A pair whose class declares no `diff_pair_gap` (the synthetic board's USB pair, found
-     by name) is routed uncoupled. Coupling it at the class clearance (all DRC asks
-     between its legs) works, 4/4 pairs coupled, but the changed negotiation leaves the
-     byte lanes outside tolerance (11 → 83 ps): DQ4 then takes the direct F.Cu run
-     between U1 and U2, 61 ps short, and neither the delay detours nor the tuner find
-     room in that channel. Byte-lane matching on this board is fragile to negotiation
-     order; until it is not, the coupling is held back.
+   * Delay matching on the synthetic board is sensitive to negotiation order. Coupling its
+     name-found USB pair (at the class clearance, `NetClass::pair_gap`) first left DQ4 on
+     the direct F.Cu run between U1 and U2, 61 ps short; detour legs searched with a
+     quarter of the budget (was a sixteenth) and lower partial bumps found it room again
+     (11 → 1 ps outside tolerance, 4/4 pairs coupled, route time 20 → 35 s), but the
+     result still moves with that budget. *Plan:* let a short member leave a congested
+     layer for its detour.
    * Pair legs can carry unequal via counts (reported as `leg_vias`): where a pair's ends
      are crossed, one breakout hops a layer (DQS0 on the synthetic board: 3 and 1).
      Rejecting such candidates or pricing them did not help (see

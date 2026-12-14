@@ -680,7 +680,7 @@ fn split_to_partner(board: &mut Board, class: router_core::ids::NetClassId, a: N
     for (tid, t) in tracks {
         let Some(d) = dir_of(t.seg.b - t.seg.a) else { continue };
         let rule = board.rules.class(class).rule(t.layer);
-        let Some(gap) = rule.diff_pair_gap else { continue };
+        let gap = board.rules.class(class).pair_gap(t.layer);
         let pitch = (rule.trace_width.max(board.rules.limits.min_trace_width) + gap) as f64;
         let (ux, uy) = crate::grid::DIRS[d];
         // Position along the track in lattice steps of `u` (exact for octilinear points).
@@ -745,7 +745,7 @@ fn tune_pair(board: &mut Board, cx: &Ctx<'_>, p: NetId, n: NetId, mut need_ps: f
                 continue;
             }
             let rule = board.rules.class(class).rule(pt.layer);
-            let Some(gap) = rule.diff_pair_gap else { continue };
+            let gap = board.rules.class(class).pair_gap(pt.layer);
             let pitch = (rule.trace_width.max(board.rules.limits.min_trace_width) + gap) as f64;
             let len = (pt.seg.b - pt.seg.a).length();
             for (nid, nt) in
