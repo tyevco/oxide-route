@@ -102,8 +102,10 @@ centre-to-centre).** — **Done.**
 
 **Adjacent signal layers routed orthogonally (broadside coupling).** — **Partial.**
 - Sources: Ritchey v1 pp 254, 414; TI p 14; SC 18 p 25.
-- Have: inner layers alternate H/V bias (`astar::Bias`).
-- Missing: a DRC on overlap across one dielectric.
+- Have: inner layers alternate H/V bias (`astar::Bias`). `drc::parallel_runs` counts runs
+  on the adjacent routable layers too, with the layers' separation added to the lateral gap
+  (so only thin dielectrics count), and says when the run is broadside.
+- Missing: the router does not price broadside overlap.
 
 **Guard traces: grounded at both ends, vias at most t_r·v/3 apart, never floating.** — **Open.**
 - Sources: Bogatin SI/PI pp 545–550; Montrose pp 152–154.
