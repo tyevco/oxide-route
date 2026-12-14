@@ -293,6 +293,11 @@ pub(crate) struct Env<'a> {
     /// net's tentative track on any other layer costs more, so conductors are staggered
     /// rather than stacked (Sierra Circuits, *Flex Design Guide* pp 15, 22).
     pub stagger: Option<[NetId; 2]>,
+    /// A decoupling capacitor pad's plane drop: the pad's centre and the capacitor's axis
+    /// outward from it. Moves ending off the pad's end (within 45° of the axis, inside
+    /// `drc::DECAP_REACH`) cost more, so the drop via lands beside the pad (Ott, *EMC
+    /// Engineering* pp 480–481).
+    pub decap: Option<(Point, Point)>,
 }
 
 /// A job's nets and, per routable layer, the layers a move there couples to with their
@@ -381,6 +386,7 @@ impl<'a> Env<'a> {
             parallel: None,
             weave: false,
             stagger: None,
+            decap: None,
         }
     }
 
@@ -421,6 +427,7 @@ impl<'a> Env<'a> {
             parallel: self.parallel.clone(),
             weave: self.weave,
             stagger: self.stagger,
+            decap: self.decap,
         }
     }
 
@@ -588,6 +595,16 @@ impl<'a> Env<'a> {
                 if stacked { edge * (1.0 + EDGE_COST) } else { edge }
             }
             _ => edge,
+        };
+        // Off the end of a decoupling capacitor's pad, on the way to its plane drop.
+        let edge = match self.decap {
+            Some((c, out)) => {
+                let d = b - c;
+                let (dot, cross) = (out.dot(d) as f64, out.cross(d) as f64);
+                let near = d.norm2() <= (router_core::drc::DECAP_REACH as i128).pow(2);
+                if near && dot > 0.0 && cross.abs() < dot { edge * (1.0 + EDGE_COST) } else { edge }
+            }
+            None => edge,
         };
         // Across a flex bend: square to the fold line, else priced like the edge margin.
         let edge = if self.bends.iter().any(|&(o, perp)| {

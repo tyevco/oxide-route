@@ -424,9 +424,14 @@ capacitors.** — **Partial.**
   (`drc::pad_drop_vias`). A via serving pads of two capacitors is reported. As designed,
   the dial-me-spinner main board has 4 and the caliper slider 3. Routed from scratch, the
   main board has 3: back-to-back capacitors on opposite sides land on one via site.
+- DRC `DecouplingViaAtEnd` (`drc::decoupling_via_ends`, Ott pp 480–481) warns at a
+  capacitor whose pad drops by a via off its end (within 45° of the part's axis) rather
+  than beside it. As designed: dial-me-spinner main 29, caliper slider 17. The router
+  prices moves off the end of a capacitor pad on its way to a plane (`Env::decap`):
+  routed from scratch the main board goes from 26 to 5 (and shared vias from 3 to 2),
+  the slider from 7 to 4.
 - Missing: the router does not keep capacitor drops apart (they join through the outer
-  GND pours as well as the planes). No rule keeps vias at the pad sides rather than the
-  ends, and no rule widens the stub.
+  GND pours as well as the planes), and no rule widens the stub.
 
 **Target impedance V·ripple / I_transient.** — **Out.**
 - Sources: Bogatin SI/PI pp 722–731; Smith & Bogatin.

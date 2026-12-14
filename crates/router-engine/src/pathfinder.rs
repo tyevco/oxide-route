@@ -476,6 +476,28 @@ fn parallel(board: &Board, job: &Job) -> Option<crate::astar::Coupling> {
     near.iter().any(|v| !v.is_empty()).then_some((own, near))
 }
 
+/// A single-ended job from a decoupling capacitor's pad to a copper area: the pad's
+/// centre and the capacitor's axis pointing out of it (`Env::decap`).
+fn decap(board: &Board, job: &Job) -> Option<(router_core::Point, router_core::Point)> {
+    let Job::Single(c) = job else { return None };
+    if !c.dst.iter().any(|a| a.area.is_some()) {
+        return None;
+    }
+    let src = c.src.first()?;
+    let layer = src.layers.iter().next()?;
+    let probe = router_core::Rect::from_center(src.point, 1, 1);
+    board.query_rect(layer, probe).find_map(|it| {
+        let router_core::ItemRef::Pad(id) = it else { return None };
+        let pad = board.pad(id);
+        if pad.net != Some(c.net) || !router_core::drc::is_capacitor(board, pad.component) {
+            return None;
+        }
+        let comp = board.component(pad.component);
+        let other = comp.pads.iter().find(|&&q| q != id).map(|&q| board.pad(q).position)?;
+        (other != pad.position).then(|| (pad.position, pad.position - other))
+    })
+}
+
 /// The nets a job routes (a single-ended job's net twice).
 fn job_nets(job: &Job) -> [NetId; 2] {
     match job {
@@ -550,6 +572,7 @@ impl Negotiation<'_> {
             env.sections = sections(board, &self.jobs[k]);
             env.parallel = parallel(board, &self.jobs[k]);
             env.weave = weave(board, &self.jobs[k]);
+            env.decap = decap(board, &self.jobs[k]);
             env.stagger = (!board.bend_areas.is_empty()).then(|| job_nets(&self.jobs[k]));
             env.breakouts = Some(&self.breakouts[k]);
             env.ribbon_boost = 3;
@@ -642,6 +665,7 @@ impl Negotiation<'_> {
                         env.sections = sections(board, &self.jobs[k]);
                         env.parallel = parallel(board, &self.jobs[k]);
                         env.weave = weave(board, &self.jobs[k]);
+                        env.decap = decap(board, &self.jobs[k]);
                         env.stagger = (!board.bend_areas.is_empty()).then(|| job_nets(&self.jobs[k]));
                         // A job that failed twice (from both ends) is guided whatever its length.
                         if self.boost[k] >= 4 {

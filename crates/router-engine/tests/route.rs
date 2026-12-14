@@ -893,3 +893,57 @@ fn crosstalk_rule_keeps_clear_of_fixed_tracks() {
     let w = drc::parallel_runs(&b);
     assert!(w.is_empty(), "{w:#?}");
 }
+
+#[test]
+fn decoupling_drops_land_beside_the_pads() {
+    use router_core::board::Zone;
+    use router_core::layer::Layer;
+    let st = Stackup::new(vec![
+        Layer::signal("F.Cu").with_thickness_below(100 * UM),
+        Layer::plane("In1.Cu", None),
+        Layer::signal("B.Cu"),
+    ]);
+    let rules = Rules::new(NetClass::new("default", LayerRule::new(150 * UM, 150 * UM)));
+    let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, mm(20.0, 20.0)));
+    let mut b = Board::new("decap", st, rules, outline.clone());
+    let all = b.stackup().all();
+    let via = b.add_padstack(Padstack::through("Via", all, Shape::circle(Point::ORIGIN, 250 * UM), 250 * UM));
+    let d = b.rules.default_class();
+    b.rules.class_mut(d).via_padstack = Some(via);
+    let gnd = b.add_net("GND", None).unwrap();
+    let vcc = b.add_net("VCC", None).unwrap();
+    b.add_zone(Zone {
+        name: None,
+        net: gnd,
+        layer: LayerId(1),
+        outline,
+        priority: 0,
+        holes: vec![],
+        thermal: None,
+        hatched: false,
+    })
+    .unwrap();
+    let ps = b.add_padstack(Padstack::smd(
+        "cap",
+        LayerId(0),
+        Shape::rect(Rect::from_center(Point::ORIGIN, 250 * UM, 300 * UM)),
+    ));
+    let fp = b.add_footprint(Footprint {
+        name: "C0402".into(),
+        pins: vec![
+            FootprintPin { name: "1".into(), padstack: ps, offset: Point::new(-500 * UM, 0), rotation_mdeg: 0 },
+            FootprintPin { name: "2".into(), padstack: ps, offset: Point::new(500 * UM, 0), rotation_mdeg: 0 },
+        ],
+        courtyard: None,
+    });
+    let c = b.place_component("C1", fp, Placement::front(mm(10.0, 10.0), 0)).unwrap();
+    let (p1, p2) = (b.component(c).pads[0], b.component(c).pads[1]);
+    b.connect_pad(p1, vcc).unwrap();
+    b.connect_pad(p2, gnd).unwrap();
+    tp(&mut b, "TP1", mm(3.0, 3.0), 300 * UM, gnd);
+    route_board(&mut b, &RouteOptions::default());
+    assert_clean_and_connected(&b);
+    assert!(b.vias().any(|(_, v)| v.net == gnd), "the GND pad drops to the plane");
+    let w = drc::decoupling_via_ends(&b);
+    assert!(w.is_empty(), "{w:#?}");
+}
