@@ -1398,6 +1398,9 @@ impl Reader<'_> {
         let priority = z.child("priority").and_then(|p| p.atom(0)).and_then(|a| a.text.parse().ok()).unwrap_or(0);
         let holes = self.holes(z, &rings[1..], "zone");
         let thermal = Some(self.zone_thermal(z));
+        // `(fill yes (mode hatch) …)`: a cross-hatched pour.
+        let hatched =
+            z.child("fill").and_then(|f| f.child("mode")).and_then(|m| m.atom(0)).is_some_and(|a| a.text == "hatch");
         for layer in layers.iter() {
             let zone = Zone {
                 name: name.clone(),
@@ -1407,6 +1410,7 @@ impl Reader<'_> {
                 priority,
                 holes: holes.clone(),
                 thermal,
+                hatched,
             };
             if let Err(e) = board.add_zone(zone) {
                 self.warn(Some(z), e.to_string());

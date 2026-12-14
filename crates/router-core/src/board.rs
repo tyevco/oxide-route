@@ -409,6 +409,21 @@ pub struct Zone {
     /// Thermal-relief settings, when the source gives them.
     #[serde(default)]
     pub thermal: Option<ThermalRelief>,
+    /// Poured as a cross-hatch rather than solid (KiCad `(fill (mode hatch))`).
+    #[serde(default)]
+    pub hatched: bool,
+}
+
+/// Where a flex circuit bends (sidecar `[[bend_areas]]`): no holes, conductors across it
+/// at right angles to the bend axis, planes cross-hatched (`drc::flex_bends`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BendArea {
+    /// Name, for reports.
+    pub name: String,
+    /// Outline.
+    pub outline: Polygon,
+    /// Direction of the bend axis (the fold line), in millidegrees from +x.
+    pub axis_mdeg: i64,
 }
 
 /// How a pour joins the pads of its net.
@@ -646,6 +661,8 @@ pub struct Board {
     pub match_groups: Vec<MatchGroup>,
     /// Absolute length windows.
     pub length_windows: Vec<LengthWindow>,
+    /// Flex bend areas.
+    pub bend_areas: Vec<BendArea>,
     stackup: Stackup,
     outline: Polygon,
     /// Edge index of the outline (shared by clones: the outline never changes).
@@ -681,6 +698,7 @@ impl Board {
             rules,
             match_groups: Vec::new(),
             length_windows: Vec::new(),
+            bend_areas: Vec::new(),
             stackup,
             outline_index: std::sync::Arc::new(crate::geom::EdgeIndex::new(&outline)),
             outline,

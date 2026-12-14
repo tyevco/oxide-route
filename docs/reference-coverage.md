@@ -489,8 +489,17 @@ capacitors.** — **Partial.**
   dog-bone needs a mask dam. The real boards tent their vias. Untented through the
   sidecar, the dial-me-spinner main board shows 64 thin dams at GND vias.
 
-**Flex bend areas: no vias, traces perpendicular and staggered, hatched planes.** — **Open.**
+**Flex bend areas: no vias, traces perpendicular and staggered, hatched planes.** — **Partial.**
 - Sources: SC 07 pp 11–20; Würth pp 15–18.
+- Have: sidecar `[[bend_areas]]` (outline in board mm, `axis_deg` the fold line) becomes
+  `Board::bend_areas` and a via keepout 0.5 mm beyond the outline, so the router places no
+  vias there (SC 07 p 12). DRC `FlexBend` (`drc::flex_bends`, one per bend and kind,
+  counted) checks three things. Plated holes may not sit within 0.5 mm of the bend.
+  Tracks in it must be perpendicular to the axis (within 1°). Pours across it must be
+  cross-hatched: zones carry `hatched` from KiCad's `(fill (mode hatch))`, since a solid
+  flood does not bend (SC 07 pp 14–15).
+- Missing: the router does not steer tracks square across a bend or stagger conductors
+  between layers; bends come only from the sidecar (KiCad has no bend-area object).
 
 **Test-point access and spacing.** — **Out.**
 - Source: SC 17 pp 15–22.

@@ -263,6 +263,7 @@ mod tests {
             priority: 0,
             holes: Vec::new(),
             thermal: None,
+            hatched: false,
         })
         .unwrap();
         b.add_zone(Zone {
@@ -273,6 +274,7 @@ mod tests {
             priority: 0,
             holes: vec![rect(28 * MM, 8 * MM, 32 * MM, 12 * MM)],
             thermal: None,
+            hatched: false,
         })
         .unwrap();
         b

@@ -107,6 +107,8 @@ pub enum ViolationKind {
     AntipadSize,
     /// A differential pair running straight along a glass-weave axis for too long.
     WeaveRun,
+    /// A hole, an angled conductor or a solid pour in a flex bend area.
+    FlexBend,
 }
 
 /// One rule violation.
@@ -205,6 +207,7 @@ pub fn check(board: &Board) -> DrcReport {
     warnings.extend(shared_decoupling_vias(board));
     warnings.extend(antipad_sizes(board));
     warnings.extend(weave_runs(board));
+    warnings.extend(flex_bends(board));
     DrcReport { violations, items_checked: occurrences.len(), pairs_checked, warnings }
 }
 
@@ -748,6 +751,86 @@ pub fn guard_traces(board: &Board) -> Vec<Violation> {
                 to_mm(q.y),
             ),
         });
+    }
+    out
+}
+
+/// How far plated holes keep from a flex bend (Sierra Circuits, *Flex Design Guide* p 12).
+pub const BEND_HOLE_MARGIN: Coord = 500_000;
+
+/// Flex bend areas (`Board::bend_areas`): no plated hole within [`BEND_HOLE_MARGIN`] of
+/// one, conductors crossing at right angles to the bend axis, and planes across it
+/// cross-hatched, since a solid flood does not bend (Sierra Circuits, *Flex Design Guide*
+/// pp 12, 14–15). One warning per bend and kind, counted, at the first offender.
+pub fn flex_bends(board: &Board) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for bend in &board.bend_areas {
+        let region = Shape::polygon(bend.outline.clone());
+        let near = Shape { core: region.core.clone(), inflate: BEND_HOLE_MARGIN };
+        let (ax, ay) = {
+            let a = (bend.axis_mdeg as f64 / 1000.0).to_radians();
+            (a.cos(), a.sin())
+        };
+        let mut holes: Vec<(ItemRef, Point)> = Vec::new();
+        let mut angled: Vec<(ItemRef, Point)> = Vec::new();
+        // Zones are not indexed items: a solid pour is reported against the bend's own via
+        // keepout (the sidecar adds one), else the first track or hole found.
+        let anchor = board
+            .keepouts()
+            .find(|(_, k)| k.name.as_deref() == Some(bend.name.as_str()))
+            .map(|(id, _)| ItemRef::Keepout(id));
+        let mut solid: Vec<(ItemRef, Point, LayerId)> = Vec::new();
+        for (id, v) in board.vias() {
+            if v.drill.is_some() && near.contains_point(v.position) {
+                holes.push((ItemRef::Via(id), v.position));
+            }
+        }
+        for (id, p) in board.pads() {
+            if p.drill.is_some() && near.contains_point(p.position) {
+                holes.push((ItemRef::Pad(id), p.position));
+            }
+        }
+        for (id, t) in board.tracks() {
+            if t.shape().dist_cmp(&region, 0) == Ordering::Greater {
+                continue;
+            }
+            // Along the fold line the copper bends with it; any slant puts it under
+            // shear. Perpendicular within 1°.
+            let d = t.seg.b - t.seg.a;
+            let len = (d.x as f64).hypot(d.y as f64);
+            if len > 0.0 && ((d.x as f64 * ax + d.y as f64 * ay) / len).abs() > 1f64.to_radians().sin() {
+                angled.push((ItemRef::Track(id), t.seg.a));
+            }
+        }
+        for (_, z) in board.zones() {
+            if !z.hatched && Shape::polygon(z.outline.clone()).dist_cmp(&region, 0) != Ordering::Greater {
+                let Some(a) = anchor.or(holes.first().map(|h| h.0)).or(angled.first().map(|h| h.0)) else { continue };
+                solid.push((a, bend.outline.bbox().center(), z.layer));
+            }
+        }
+        let mut push = |what: &str, items: &[(ItemRef, Point)], layer: Option<LayerId>| {
+            let Some(&(a, at)) = items.first() else { return };
+            out.push(Violation {
+                kind: ViolationKind::FlexBend,
+                layer,
+                a,
+                b: None,
+                location: at,
+                required: 0,
+                actual: items.len() as f64,
+                message: format!(
+                    "flex bend {}: {} {what}, the first at ({:.3}, {:.3}) mm",
+                    bend.name,
+                    items.len(),
+                    to_mm(at.x),
+                    to_mm(at.y)
+                ),
+            });
+        };
+        push("plated hole(s) within 0.5 mm of the bend", &holes, None);
+        push("track(s) cross the bend not at right angles to its axis", &angled, None);
+        let solid_items: Vec<(ItemRef, Point)> = solid.iter().map(|&(i, p, _)| (i, p)).collect();
+        push("solid pour(s) across the bend; cross-hatch them", &solid_items, solid.first().map(|s| s.2));
     }
     out
 }
@@ -3017,6 +3100,7 @@ mod tests {
             priority: 0,
             holes: Vec::new(),
             thermal: None,
+            hatched: false,
         })
         .unwrap();
         let smd = b.add_padstack(Padstack::smd(
@@ -3119,6 +3203,47 @@ mod tests {
         b.rules.class_mut(d).max_weave_run = Some(10 * MM);
         b.rules.limits.weave_rotated = true;
         assert!(weave_runs(&b).is_empty(), "the panel is rotated");
+    }
+
+    #[test]
+    fn flex_bends_take_no_holes_square_crossings_and_hatched_pours() {
+        use crate::board::{BendArea, Zone};
+        let mut b = board();
+        let net = b.add_net("SIG", None).unwrap();
+        // A band across the board at y 8–12 mm, folding along x.
+        let band = Polygon::from_rect(&Rect::new(Point::new(0, 8 * MM), Point::new(20 * MM, 12 * MM)));
+        b.bend_areas.push(BendArea { name: "hinge".into(), outline: band, axis_mdeg: 0 });
+        let w = 100 * UM;
+        // Straight across: fine. Slanted at 45°: reported.
+        b.add_track(net, LayerId(0), Point::new(5 * MM, 2 * MM), Point::new(5 * MM, 18 * MM), w, FixedState::Unfixed)
+            .unwrap();
+        assert!(flex_bends(&b).is_empty(), "{:#?}", flex_bends(&b));
+        b.add_track(net, LayerId(0), Point::new(10 * MM, 7 * MM), Point::new(16 * MM, 13 * MM), w, FixedState::Unfixed)
+            .unwrap();
+        let all = b.stackup().all();
+        let ps = b.add_padstack(Padstack::through("V", all, Shape::circle(Point::ORIGIN, 200 * UM), 200 * UM));
+        // A via 0.3 mm outside the band is still too close; one 2 mm away is not.
+        b.add_via(net, Point::new(2 * MM, 7_700 * UM), ps, None, FixedState::Unfixed).unwrap();
+        b.add_via(net, Point::new(2 * MM, 6 * MM), ps, None, FixedState::Unfixed).unwrap();
+        let gnd = b.add_net("GND", None).unwrap();
+        let pour = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
+        b.add_zone(Zone {
+            name: None,
+            net: gnd,
+            layer: LayerId(1),
+            outline: pour,
+            priority: 0,
+            holes: Vec::new(),
+            thermal: None,
+            hatched: false,
+        })
+        .unwrap();
+        let w = flex_bends(&b);
+        let msgs: Vec<&str> = w.iter().map(|v| v.message.as_str()).collect();
+        assert_eq!(w.len(), 3, "{msgs:#?}");
+        assert!(msgs[0].contains("1 plated hole(s)"), "{}", msgs[0]);
+        assert!(msgs[1].contains("1 track(s)"), "{}", msgs[1]);
+        assert!(msgs[2].contains("solid pour"), "{}", msgs[2]);
     }
 
     #[test]
@@ -3395,6 +3520,7 @@ mod tests {
             priority: 0,
             holes: Vec::new(),
             thermal: Some(relief),
+            hatched: false,
         })
         .unwrap();
         let reliefs = |b: &Board| thermal_reliefs(b);
