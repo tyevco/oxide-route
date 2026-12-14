@@ -774,6 +774,19 @@ pub fn apply_custom_rules(board: &mut Board, rules: &CustomRules) -> Vec<Diagnos
                     set_per_layer(class, &lim.width, n_layers, |r, w: Range| {
                         r.trace_width = w.fit(Some(r.trace_width)).unwrap_or(r.trace_width);
                     });
+                    // With an `opt` above it, a rule's `min` is how narrow the router may go
+                    // where `opt` does not fit (a wide power net through a pin field); DRC
+                    // enforces it (never above a layer's own width). A `min` alone is a
+                    // floor the width is already raised to.
+                    let fallback = lim
+                        .width
+                        .values()
+                        .filter(|w| w.opt.is_some_and(|o| Some(o) > w.min))
+                        .filter_map(|w| w.min)
+                        .min();
+                    if let Some(m) = fallback {
+                        class.min_trace_width = Some(m);
+                    }
                     set_per_layer(class, &lim.clearance, n_layers, |r, c| r.clearance = c);
                 });
                 net_derived.insert((base, lim), id);
@@ -972,6 +985,24 @@ mod tests {
         let d0 = b.add_net("D0", Some(hs)).unwrap();
         let x = b.add_net("X", None).unwrap();
         (b, hs, [p, n, d0, x])
+    }
+
+    #[test]
+    fn a_track_width_min_is_the_width_the_router_may_fall_back_to() {
+        let src = r#"(version 1)
+(rule "X power" (layer outer) (condition "A.NetName == 'X'") (constraint track_width (min 0.25mm) (opt 3.6mm)))
+"#;
+        let (mut b, _, [_, _, _, x]) = hs_board();
+        apply_custom_rules(&mut b, &parse_custom_rules(src));
+        let c = b.rules.class(b.net(x).class);
+        assert_eq!((c.rule(LayerId(0)).trace_width, c.min_trace_width), (3600 * UM, Some(250 * UM)));
+        let lim = b.rules.limits;
+        assert_eq!(c.narrow_width(b.stackup(), LayerId(0), &lim), 250 * UM);
+        assert_eq!(c.required_width(LayerId(0), false, &lim), 250 * UM, "DRC holds the minimum");
+        // Inner layers keep the class width (200 µm): never asked for more than that.
+        assert_eq!(c.rule(LayerId(1)).trace_width, 200 * UM);
+        assert_eq!(c.required_width(LayerId(1), false, &lim), 200 * UM);
+        assert_eq!(c.narrow_width(b.stackup(), LayerId(1), &lim), 200 * UM);
     }
 
     #[test]

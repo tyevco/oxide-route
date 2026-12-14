@@ -656,6 +656,7 @@ fn run_route(board: &mut Board, args: &RouteArgs, snap: router_core::units::Coor
         tracks = s.tracks,
         vias = s.vias,
         stitching_vias = s.stitching_vias,
+        narrowed = s.narrowed.len(),
         elapsed_ms = s.elapsed_ms,
         "routing complete"
     );

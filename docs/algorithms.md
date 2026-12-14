@@ -770,3 +770,30 @@ is the lossless value), glass-weave skew, a reference plane narrower than about 
 dielectric heights beside the trace (Bogatin §7.17: the impedance drifts by more than 1 %
 below that), and coplanar ground (pour beside the trace).
 
+## I. Current-carrying width and the narrow fallback (`router-core/src/current.rs`)
+
+**Width for a current.** IPC-2221 fits a trace's temperature rise to its current and
+cross-section: `I = k · ΔT^0.44 · A^0.725` (A in mil², ΔT in °C, `k` 0.048 for outer
+layers, 0.024 for inner ones, which shed heat about half as well). Solved for `A` and
+divided by the layer's copper thickness, it gives the width; 1 A at a 10 °C rise on
+35 µm copper needs ≈0.30 mm outside and ≈0.78 mm inside. IPC-2152 replaced it with
+measured charts that credit planes and board thickness, but those are charts in the
+standard, not public formulas; IPC-2221 is their conservative side (it asks for wider
+traces), so a width sized here is safe. (Summarised from the IPC-2221 section of Sierra
+Circuits' *IPC Standards Handbook*; see also their *Trace and Space Handbook* on IPC-2152.)
+
+A sidecar class with `current_a` (and `temperature_rise_c`, default 10 °C) is widened on
+every routable layer to what its current needs; this wins over an impedance target (a
+warning says so).
+
+**Narrow fallback.** A class may declare how narrow it can go: `min_trace_width` (KiCad's
+`track_width` `min` when the rule also has a larger `opt`, or the sidecar's
+`min_trace_width_nm`). DRC enforces that minimum instead of only the fab minimum. A
+single-ended connection whose search fails at the class width is searched again at once
+at the class's narrow width, `max(min_trace_width, current need, fab minimum)`, and keeps
+it for the rest of the run (`ConnReport::narrowed`). The whole connection goes narrow, not
+only the tight stretch: per-segment widths would make the search state depend on the
+width chosen, which the lattice search and its caches do not model. Pairs are never
+narrowed (their width is their impedance). Shove may move a narrowed track (its width is
+legal), and pin-entry necks stay at or above a declared minimum.
+

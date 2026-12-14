@@ -278,12 +278,10 @@ fn check_items(board: &Board) -> Vec<Violation> {
     for (id, t) in board.tracks() {
         let class = board.rules.class(board.net(t.net).class);
         let in_neck = board.in_neckdown_region(t.seg.a) && board.in_neckdown_region(t.seg.b);
-        let class_min = match (in_neck, board.rules.neckdown) {
-            (true, Some(nd)) => nd.trace_width,
-            _ if !board.rules.class_width_is_minimum => 0,
-            _ => class.rule(t.layer).trace_width,
+        let required = match (in_neck, board.rules.neckdown) {
+            (true, Some(nd)) => nd.trace_width.max(limits.min_trace_width),
+            _ => class.required_width(t.layer, board.rules.class_width_is_minimum, &limits),
         };
-        let required = class_min.max(limits.min_trace_width);
         if t.width < required {
             out.push(Violation {
                 kind: ViolationKind::TrackWidth,

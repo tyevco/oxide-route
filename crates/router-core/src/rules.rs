@@ -65,6 +65,18 @@ pub struct NetClass {
     /// Differential impedance target (Ω), when the class has one.
     #[serde(default)]
     pub diff_impedance: Option<f64>,
+    /// The narrowest the class may be routed where its width does not fit (KiCad's
+    /// `track_width` `min`); DRC enforces it. `None`: the class width, when class widths
+    /// are minimums, else only the fabrication minimum.
+    #[serde(default)]
+    pub min_trace_width: Option<Coord>,
+    /// Current the class's nets carry (A): no width the router uses is below what it
+    /// needs (IPC-2221, `crate::current`).
+    #[serde(default)]
+    pub current_a: Option<f64>,
+    /// Allowed temperature rise for `current_a` (°C; default `current::DEFAULT_RISE_C`).
+    #[serde(default)]
+    pub temperature_rise_c: Option<f64>,
 }
 
 impl NetClass {
@@ -82,6 +94,9 @@ impl NetClass {
             diff_pair_clearance: None,
             impedance: None,
             diff_impedance: None,
+            min_trace_width: None,
+            current_a: None,
+            temperature_rise_c: None,
         }
     }
 
@@ -110,6 +125,38 @@ impl NetClass {
     #[inline]
     pub fn layer_override(&self, layer: LayerId) -> Option<LayerRule> {
         self.layer_rules.get(layer.idx()).copied().flatten()
+    }
+
+    /// Width the class's current needs on `layer` (0 without a current).
+    pub fn current_width(&self, stackup: &crate::layer::Stackup, layer: LayerId) -> Coord {
+        self.current_a.map_or(0, |a| {
+            let rise = self.temperature_rise_c.unwrap_or(crate::current::DEFAULT_RISE_C);
+            crate::current::layer_width_for_current(stackup, layer, a, rise)
+        })
+    }
+
+    /// The narrowest track DRC accepts for this class on `layer`: the declared minimum (at
+    /// most the layer's width), or the class width when class widths are minimums; never
+    /// below `limits`.
+    pub fn required_width(&self, layer: LayerId, width_is_minimum: bool, limits: &ManufacturingLimits) -> Coord {
+        let own = match self.min_trace_width {
+            // A track at the layer's own width is always legal.
+            Some(m) => m.min(self.rule(layer).trace_width),
+            None if width_is_minimum => self.rule(layer).trace_width,
+            None => 0,
+        };
+        own.max(limits.min_trace_width)
+    }
+
+    /// The width the router falls back to on `layer` where the class width does not fit:
+    /// the declared minimum, never below the current's need or the fab minimum, never
+    /// above the class width. Equal to the class width when there is nothing narrower.
+    pub fn narrow_width(&self, stackup: &crate::layer::Stackup, layer: LayerId, limits: &ManufacturingLimits) -> Coord {
+        let nominal = self.rule(layer).trace_width.max(limits.min_trace_width);
+        match self.min_trace_width {
+            Some(m) => m.max(self.current_width(stackup, layer)).max(limits.min_trace_width).min(nominal),
+            None => nominal,
+        }
     }
 
     /// Largest clearance this class requires on any layer.

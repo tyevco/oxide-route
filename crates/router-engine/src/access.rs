@@ -51,7 +51,7 @@ pub(crate) fn pin_necks(board: &Board, net: NetId, accesses: &[&Access]) -> Vec<
         .filter_map(|a| {
             let pw = a.pad_width?;
             (pw < widest).then(|| {
-                let w = pw.max(rules.limits.min_trace_width);
+                let w = pw.max(rules.limits.min_trace_width).max(class.min_trace_width.unwrap_or(0));
                 (a.point, (2 * pw + 300_000).min(1_500_000), w)
             })
         })

@@ -411,6 +411,8 @@ pub struct RouteSummary {
     pub stitching_missing: usize,
     /// Residual conflicts resolved by push-and-shove instead of rip-up.
     pub shoves: usize,
+    /// Connections routed at their class's narrow width (the class width did not fit).
+    pub narrowed: Vec<String>,
     /// Match-group members re-routed through delay detours.
     pub detours: Vec<DetourSummary>,
     /// Tracks committed.
@@ -485,6 +487,7 @@ impl RouteSummary {
             stitching_vias: r.stitching_vias,
             stitching_missing: r.stitching_missing,
             shoves: r.shoves,
+            narrowed: r.connections.iter().filter(|c| c.narrowed).map(|c| c.net.clone()).collect(),
             detours: r
                 .detours
                 .iter()
