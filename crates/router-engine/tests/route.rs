@@ -611,3 +611,62 @@ fn phase_bumps_rise_at_most_twice_the_pair_gap() {
         }
     }
 }
+
+/// A one-pin SMD pad of radius `r` on `layer`, connected to `net`.
+fn smd_on(b: &mut Board, name: &str, at: Point, r: i64, layer: LayerId, net: NetId) {
+    let ps = b.add_padstack(Padstack::smd(format!("{name}_ps"), layer, Shape::circle(Point::ORIGIN, r)));
+    let fp = b.add_footprint(Footprint {
+        name: name.into(),
+        pins: vec![FootprintPin { name: "1".into(), padstack: ps, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+        courtyard: None,
+    });
+    let c = b.place_component(name, fp, Placement::front(at, 0)).unwrap();
+    let pad = b.component(c).pads[0];
+    b.connect_pad(pad, net).unwrap();
+}
+
+#[test]
+fn a_pair_changing_reference_plane_gets_one_symmetric_stitching_via() {
+    use router_core::layer::Layer;
+    // F.Cu over a GND plane, B.Cu over another GND plane: changing between them moves the
+    // return current from one plane to the other.
+    let st = Stackup::new(vec![
+        Layer::signal("F.Cu").with_thickness_below(200 * UM),
+        Layer::plane("In1.Cu", Some("GND")).with_thickness_below(1_000 * UM),
+        Layer::plane("In2.Cu", Some("GND")).with_thickness_below(200 * UM),
+        Layer::signal("B.Cu"),
+    ]);
+    let rules = Rules::new(NetClass::new("default", LayerRule::new(150 * UM, 150 * UM)));
+    let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, mm(20.0, 20.0)));
+    let mut b = Board::new("t", st, rules, outline);
+    let all = b.stackup().all();
+    let via = b.add_padstack(Padstack::through("Via", all, Shape::circle(Point::ORIGIN, 250 * UM), 250 * UM));
+    let d = b.rules.default_class();
+    b.rules.class_mut(d).via_padstack = Some(via);
+    b.add_net("GND", None).unwrap();
+    let diff = b.rules.add_class(NetClass::new("DIFF", LayerRule::diff(150 * UM, 200 * UM, 200 * UM)));
+    b.rules.class_mut(diff).via_padstack = Some(via);
+    b.rules.class_mut(diff).require_stitching_via_radius = Some(1_500 * UM);
+    b.rules.class_mut(diff).max_uncoupled_length = Some(2 * MM);
+    let (p, n) = (b.add_net("D_P", Some(diff)).unwrap(), b.add_net("D_N", Some(diff)).unwrap());
+    b.add_diff_pair("D", p, n, Some(diff)).unwrap();
+    smd_on(&mut b, "P1", mm(3.0, 10.25), 150 * UM, LayerId(0), p);
+    smd_on(&mut b, "N1", mm(3.0, 9.75), 150 * UM, LayerId(0), n);
+    smd_on(&mut b, "P2", mm(17.0, 10.25), 150 * UM, LayerId(3), p);
+    smd_on(&mut b, "N2", mm(17.0, 9.75), 150 * UM, LayerId(3), n);
+    let rep = route_board(&mut b, &RouteOptions::default());
+    assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
+    assert_clean_and_connected(&b);
+    assert!(rep.stitching_vias >= 1 && rep.stitching_missing == 0, "{rep:#?}");
+    let gnd = b.net_by_name("GND").unwrap();
+    let vias = |net: NetId| -> Vec<Point> { b.vias().filter(|(_, v)| v.net == net).map(|(_, v)| v.position).collect() };
+    let (pv, nv, gv) = (vias(p), vias(n), vias(gnd));
+    assert!(!pv.is_empty() && !nv.is_empty(), "the pair changes layer");
+    // One GND via per P/N via pair, each about as far from the P via as from the N via.
+    assert_eq!(gv.len(), pv.len().min(nv.len()), "P {pv:?} N {nv:?} GND {gv:?}");
+    for &g in &gv {
+        let near = |vs: &[Point]| vs.iter().map(|&v| (v - g).length()).fold(f64::INFINITY, f64::min);
+        let (dp, dn) = (near(&pv), near(&nv));
+        assert!((dp - dn).abs() <= 120_000.0, "GND via {g:?}: {dp} from P, {dn} from N");
+    }
+}

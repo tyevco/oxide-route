@@ -2,7 +2,10 @@
 //! that changes return plane (the layers it joins share no plane:
 //! `Stackup::shares_return_plane`) gets a GND via within that radius, so the return
 //! current can change plane next to the signal; it is placed at the nearest clear lattice
-//! node when none exists.
+//! node when none exists. A differential pair's two vias share one GND via, placed as near
+//! the perpendicular bisector of the pair's vias as the lattice allows (Sierra Circuits, PCB
+//! Via Design Guide p 55, High-Speed PCB Design Guide p 39: ground vias placed symmetrically
+//! with the signal vias, between them where there is room) so both legs see the same return.
 
 use router_core::board::ProbeKind;
 use router_core::ids::NetId;
@@ -19,7 +22,7 @@ fn gnd_via_within(board: &Board, p: Point, r: i64) -> bool {
 /// Adds stitching vias for the router's vias on `nets`. Returns (added, still missing).
 pub(crate) fn stitch(board: &mut Board, grid: &Grid, nets: &[NetId]) -> (usize, usize) {
     let st = board.stackup();
-    let needs: Vec<(Point, i64)> = board
+    let needs: Vec<(Point, i64, NetId)> = board
         .vias()
         .filter(|(_, v)| v.fixed == FixedState::Unfixed && nets.contains(&v.net))
         .filter_map(|(_, v)| {
@@ -46,7 +49,7 @@ pub(crate) fn stitch(board: &mut Board, grid: &Grid, nets: &[NetId]) -> (usize, 
                 })
                 .collect();
             let kept = used.iter().all(|&a| used.iter().all(|&b| st.shares_return_plane(a, b)));
-            (!kept).then_some((v.position, r))
+            (!kept).then_some((v.position, r, v.net))
         })
         .collect();
     if needs.is_empty() {
@@ -64,13 +67,53 @@ pub(crate) fn stitch(board: &mut Board, grid: &Grid, nets: &[NetId]) -> (usize, 
         return (0, needs.len());
     };
     let radius = board.padstack(ps).shapes.iter().map(|(_, s)| s.bbox().width() / 2).max().unwrap_or(0);
+    let partner = |n: NetId| {
+        board.diff_pairs().find_map(|(_, d)| {
+            if d.p == n {
+                Some(d.n)
+            } else if d.n == n {
+                Some(d.p)
+            } else {
+                None
+            }
+        })
+    };
+    // The partner leg's via changing layer with this one: the nearest within the radius.
+    let twins: Vec<Option<Point>> = needs
+        .iter()
+        .map(|&(p, r, n)| {
+            let m = partner(n)?;
+            needs
+                .iter()
+                .filter(|&&(q, _, k)| k == m && (q - p).norm2() <= r as i128 * r as i128)
+                .min_by_key(|&&(q, _, _)| (q - p).norm2())
+                .map(|&(q, _, _)| q)
+        })
+        .collect();
     let (mut added, mut missing) = (0, 0);
-    for (p, r) in needs {
+    for (k, (p, r, _)) in needs.into_iter().enumerate() {
         if gnd_via_within(board, p, r) {
             continue;
         }
         let reach = (r / grid.pitch).max(1);
-        let spot = grid.near(p, reach).into_iter().map(|(i, j)| grid.pt(i, j)).find(|&q| {
+        let mut spots: Vec<Point> = grid.near(p, reach).into_iter().map(|(i, j)| grid.pt(i, j)).collect();
+        if let Some(t) = twins[k] {
+            // Symmetric first: least difference in distance to the two vias, then nearest
+            // the pair's midpoint; spots out of the twin's reach last.
+            let mid = Point::new((p.x + t.x) / 2, (p.y + t.y) / 2);
+            let skew = |q: Point| ((q - p).length() - (q - t).length()).abs();
+            spots.sort_by(|&a, &b| {
+                let key = |q: Point| {
+                    (
+                        (q - t).norm2() > r as i128 * r as i128,
+                        (skew(q) / grid.pitch as f64 * 4.0).round() as i64,
+                        (q - mid).norm2(),
+                    )
+                };
+                key(a).cmp(&key(b))
+            });
+        }
+        let spot = spots.into_iter().find(|&q| {
             (q - p).norm2() <= r as i128 * r as i128
                 && edge_ok(board, q, board.rules.edge_clearance + radius)
                 && board

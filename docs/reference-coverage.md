@@ -133,10 +133,11 @@ centre-to-centre).** — **Done.**
   Pricing uneven breakouts changed no leg counts on the synthetic board: the asymmetry
   comes from crossed ends, where one leg must hop a layer.
 
-**Return (GND) vias next to pair vias.** — **Partial.**
+**Return (GND) vias next to pair vias.** — **Done.**
 - Sources: SC 20 p 55; SC 10 p 39.
-- Have: per-class stitching.
-- Missing: symmetric placement between the legs.
+- Implementation: per-class stitching (`require_stitching_via_radius`); a pair's two vias
+  share one GND via, placed as near their perpendicular bisector as the lattice allows
+  (`stitch`).
 
 **Correct skew near where it arises (within ~15 mm); match each layer segment separately.** — **Partial.**
 - Sources: SC 10 pp 36–37, 93; TI p 6.
