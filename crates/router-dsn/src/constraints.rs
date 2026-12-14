@@ -273,6 +273,8 @@ pub struct NetClassSection {
     /// Distance from the board edge the class keeps where it can (nm): priced by the
     /// router, warned by DRC; nets starting at edge connectors stay routable.
     pub edge_margin_nm: Option<Coord>,
+    /// Distance from the edge of the reference plane the class keeps where it can (nm).
+    pub reference_margin_nm: Option<Coord>,
     /// Most insertion loss (dB) the class's nets may have at `loss_frequency_ghz`
     /// (DRC warning). Needs `loss_frequency_ghz`.
     pub loss_budget_db: Option<f64>,
@@ -569,6 +571,7 @@ impl Constraints {
             positive(&format!("net_classes.{name}.max_parallel_length_nm"), c.max_parallel_length_nm)?;
             positive(&format!("net_classes.{name}.parallel_gap_nm"), c.parallel_gap_nm)?;
             positive(&format!("net_classes.{name}.edge_margin_nm"), c.edge_margin_nm)?;
+            positive(&format!("net_classes.{name}.reference_margin_nm"), c.reference_margin_nm)?;
             if c.loss_budget_db.is_some_and(|d| d.is_nan() || d <= 0.0) {
                 return bad(format!("net_classes.{name}.loss_budget_db must be positive"));
             }
@@ -851,6 +854,7 @@ impl Constraints {
                 class.max_parallel_length = spec.max_parallel_length_nm.or(class.max_parallel_length);
                 class.parallel_gap = spec.parallel_gap_nm.or(class.parallel_gap);
                 class.edge_margin = spec.edge_margin_nm.or(class.edge_margin);
+                class.reference_margin = spec.reference_margin_nm.or(class.reference_margin);
                 class.loss_budget_db = spec.loss_budget_db.or(class.loss_budget_db);
                 class.loss_frequency_ghz = spec.loss_frequency_ghz.or(class.loss_frequency_ghz);
                 class.rise_time_ps = spec.rise_time_ps.or(class.rise_time_ps);
