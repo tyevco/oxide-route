@@ -421,6 +421,16 @@ impl Stackup {
         a == b || ra.iter().any(|p| rb.contains(p))
     }
 
+    /// Length of via barrel left unused (nm): the barrel spans `span`, the signal enters and
+    /// leaves it on `used`; the longer of the two ends beyond the outermost used layers is
+    /// the stub. `0` when nothing uses the via.
+    pub fn via_stub(&self, span: LayerSet, used: LayerSet) -> Coord {
+        let (Some(s0), Some(s1), Some(u0), Some(u1)) = (span.first(), span.last(), used.first(), used.last()) else {
+            return 0;
+        };
+        (self.layer_z(s1) - self.layer_z(u1.min(s1))).max(self.layer_z(u0.max(s0)) - self.layer_z(s0)).max(0)
+    }
+
     /// Depth of a layer below the top copper (nm). Gaps without a known
     /// `thickness_below` share what is left of the board thickness equally.
     pub fn layer_z(&self, l: LayerId) -> Coord {
@@ -446,6 +456,25 @@ impl Stackup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn via_stubs_are_the_unused_barrel_beyond_the_used_layers() {
+        // Four layers, 1.6 mm, dielectrics 0.2 / 1.2 / 0.2 mm.
+        let mut st = Stackup::kicad_signal(4);
+        st.layer_mut(LayerId(0)).thickness_below = Some(200_000);
+        st.layer_mut(LayerId(1)).thickness_below = Some(1_200_000);
+        st.layer_mut(LayerId(2)).thickness_below = Some(200_000);
+        let all = st.all();
+        let set = |ls: &[u8]| ls.iter().map(|&l| LayerId(l)).collect::<LayerSet>();
+        assert_eq!(st.via_stub(all, set(&[0, 3])), 0);
+        // F.Cu → In1.Cu on a through via: 1.4 mm of barrel below In1.
+        assert_eq!(st.via_stub(all, set(&[0, 1])), 1_400_000);
+        // In1 → In2: 0.2 mm above and below; the longer end counts.
+        assert_eq!(st.via_stub(all, set(&[1, 2])), 200_000);
+        // A blind via F.Cu–In1.Cu used on both: no stub.
+        assert_eq!(st.via_stub(set(&[0, 1]), set(&[0, 1])), 0);
+        assert_eq!(st.via_stub(all, LayerSet::EMPTY), 0);
+    }
 
     #[test]
     fn layer_changes_that_keep_a_return_plane() {

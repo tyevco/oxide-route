@@ -50,6 +50,12 @@ pub struct NetClass {
     pub max_vias: Option<u32>,
     /// Maximum uncoupled breakout length for differential pairs (nm).
     pub max_uncoupled_length: Option<Coord>,
+    /// Longest via stub allowed (nm): barrel beyond the outermost layer the net uses at a
+    /// via (`Stackup::via_stub`). A stub resonates at c / (4 · L · √Dk); keeping that
+    /// above about 1.4× the highest frequency of interest gives roughly 0.25 mm at 10 GHz
+    /// in FR-4. `None`: unchecked (longer stubs need backdrilling).
+    #[serde(default)]
+    pub max_via_stub: Option<Coord>,
     /// Allowed intra-pair skew (ps).
     pub intra_pair_skew_tolerance_ps: Option<f64>,
     /// A layer change must have a GND stitching via within this radius (nm).
@@ -89,6 +95,7 @@ impl NetClass {
             via_padstack: None,
             max_vias: None,
             max_uncoupled_length: None,
+            max_via_stub: None,
             intra_pair_skew_tolerance_ps: None,
             require_stitching_via_radius: None,
             diff_pair_clearance: None,

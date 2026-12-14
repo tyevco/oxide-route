@@ -265,6 +265,10 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   are exact whole-net delays (escapes and via spans), and detour corners are pre-chamfered.
   Members further short get priority (lower present-overlap price, `tolerance / shortfall`);
   a member that would overshoot its ceiling takes top priority for its plain route.
+- A class's `max_via_stub` bounds the unused barrel of every via of its nets
+  (`Stackup::via_stub` over `Board::via_layers_used`; DRC `ViaStub`). The search never
+  takes a layer change that would exceed it, and a pair leg is checked whole
+  (`Path::max_stub`).
 - Return planes come from `Stackup::return_planes` (a layer's `reference_plane`, else the
   nearest planes on each side); a via joining layers that share one keeps its return path
   and gets no stitching via (`stitch`).

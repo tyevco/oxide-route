@@ -389,3 +389,29 @@ fn a_class_via_limit_is_kept_even_when_vias_would_be_cheaper() {
     // A limit the route meets changes nothing.
     assert_eq!(run(Some(2)).connections[0].length_mm, free.connections[0].length_mm);
 }
+
+#[test]
+fn a_class_stub_limit_hops_on_a_layer_that_uses_the_whole_barrel() {
+    // A wall on F.Cu only; through vias. Hopping on an inner layer leaves the barrel below it
+    // as a stub; hopping on B.Cu uses all of it.
+    let mut b = board(4, true);
+    let d = b.rules.default_class();
+    b.rules.class_mut(d).max_via_stub = Some(UM);
+    let a = b.add_net("A", None).unwrap();
+    tp(&mut b, "T1", mm(2.0, 3.0), 300 * UM, a);
+    tp(&mut b, "T2", mm(18.0, 3.0), 300 * UM, a);
+    b.add_keepout(Keepout {
+        name: None,
+        shape: Shape::rect(Rect::new(mm(9.0, 0.0), mm(11.0, 17.0))),
+        layers: LayerSet::single(LayerId(0)),
+        kind: KeepoutKind::All,
+        holes: Vec::new(),
+        net: None,
+    })
+    .unwrap();
+    let rep = route_board(&mut b, &RouteOptions::default());
+    assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
+    assert_clean_and_connected(&b); // DRC checks the stubs too
+    assert_eq!(rep.connections[0].vias, 2, "{rep:#?}");
+    assert!(b.tracks().all(|(_, t)| t.layer == LayerId(0) || t.layer == LayerId(3)));
+}
