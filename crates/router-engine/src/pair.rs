@@ -1175,6 +1175,11 @@ fn finish(
             n_path = crate::astar::chamfer(&e, nn, n_path);
         }
     }
+    // Breakout and ribbon vias of one leg are one connection: nothing negotiates them
+    // apart, so a candidate whose own holes clash is rejected here.
+    if p_path.hole_clash(board) || n_path.hole_clash(board) {
+        return Err("vias of one leg too close (hole to hole)".to_owned());
+    }
     Ok(PairRoute {
         p_net: pn,
         n_net: nn,

@@ -89,6 +89,30 @@ pub(crate) struct Path {
     pub vias: Vec<ViaAt>,
 }
 
+impl Path {
+    /// `true` if two of the path's vias (not at one point: a via reused) drill overlapping
+    /// dielectrics closer than `min_hole_to_hole` between walls, the rule DRC applies
+    /// (`Board::hole_conflicts`). One connection is not negotiated against itself, so its
+    /// own vias are checked here.
+    pub fn hole_clash(&self, board: &Board) -> bool {
+        let gap = board.rules.limits.min_hole_to_hole;
+        let info = |v: &ViaAt| {
+            let ps = board.padstack(v.padstack);
+            (v.at, ps.drill.unwrap_or(0), ps.layers())
+        };
+        let vias: Vec<_> = self.vias.iter().map(info).filter(|v| v.1 > 0).collect();
+        vias.iter().enumerate().any(|(i, &(p, dp, lp))| {
+            vias[i + 1..].iter().any(|&(q, dq, lq)| {
+                let (a0, a1, b0, b1) = (lp.first(), lp.last(), lq.first(), lq.last());
+                let overlap =
+                    matches!((a0, a1, b0, b1), (Some(a0), Some(a1), Some(b0), Some(b1)) if a0.max(b0) < a1.min(b1));
+                let need = (dp / 2 + dq / 2 + gap) as i128;
+                p != q && overlap && (q - p).norm2() < need * need
+            })
+        })
+    }
+}
+
 /// Search tunables (copied from the router options).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Tune {
@@ -490,7 +514,7 @@ pub(crate) fn route(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Access]) -
 /// [`route`], also returning the search cost of the path found (length weighted by layer
 /// delay and direction bias, congestion and overlap terms, vias).
 pub(crate) fn route_with_cost(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Access]) -> Option<(Path, f64)> {
-    route_search(env, net, src, dst).ok()
+    route_search(env, net, src, dst).ok().filter(|(p, _)| !p.hole_clash(env.board))
 }
 
 /// Why a search found no path.
@@ -841,5 +865,39 @@ mod tests {
         // Both pieces outside: joined as before.
         let outside = vec![seg(x + mm(1.0), x + mm(2.0)), seg(x + mm(2.0), x + mm(3.0))];
         assert_eq!(merge(&env, net, outside).len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod hole_tests {
+    use super::*;
+    use router_core::board::Padstack;
+    use router_core::rules::{LayerRule, NetClass, Rules};
+    use router_core::{Polygon, Rect, Shape, Stackup};
+
+    #[test]
+    fn a_paths_own_vias_keep_hole_to_hole() {
+        let rules = Rules::new(NetClass::new("d", LayerRule::new(150_000, 150_000)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(10_000_000, 10_000_000)));
+        let mut b = Board::new("t", Stackup::kicad_signal(4), rules, outline);
+        b.rules.limits.min_hole_to_hole = 250_000;
+        let all = b.stackup().all();
+        let through = b.add_padstack(Padstack::through("V", all, Shape::circle(Point::ORIGIN, 225_000), 250_000));
+        let via = |x: i64, ps| ViaAt { at: Point::new(x, 0), padstack: ps };
+        let path = |v: Vec<ViaAt>| Path { segs: Vec::new(), vias: v };
+        // Holes 0.25 mm: centres need 0.5 mm.
+        assert!(path(vec![via(0, through), via(400_000, through)]).hole_clash(&b));
+        assert!(!path(vec![via(0, through), via(500_000, through)]).hole_clash(&b));
+        assert!(!path(vec![via(0, through), via(0, through)]).hole_clash(&b), "one via, used twice");
+        // Microvias in different dielectrics (a stack) do not clash.
+        let mut l01 = LayerSet::EMPTY;
+        l01.insert(LayerId(0));
+        l01.insert(LayerId(1));
+        let mut l12 = LayerSet::EMPTY;
+        l12.insert(LayerId(1));
+        l12.insert(LayerId(2));
+        let m01 = b.add_padstack(Padstack::through("M01", l01, Shape::circle(Point::ORIGIN, 150_000), 100_000));
+        let m12 = b.add_padstack(Padstack::through("M12", l12, Shape::circle(Point::ORIGIN, 150_000), 100_000));
+        assert!(!path(vec![via(0, m01), via(100_000, m12)]).hole_clash(&b));
     }
 }
