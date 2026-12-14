@@ -296,6 +296,11 @@ pub struct ManufacturingLimits {
     /// `solder_mask_min_width`). Default 4 mil, green mask (other colours need 5 mil).
     #[serde(default = "default_mask_web")]
     pub min_mask_web: Coord,
+    /// Smallest distance from a drilled hole's wall to copper of another net on an inner
+    /// layer the fab holds (nm); `0` (default) takes it from the core count
+    /// (`drc::drill_to_copper`).
+    #[serde(default)]
+    pub min_drill_to_copper: Coord,
 }
 
 fn default_mask_web() -> Coord {
@@ -335,6 +340,7 @@ impl Default for ManufacturingLimits {
             etch_tolerance: 0.0,
             mask_expansion: 0,
             min_mask_web: default_mask_web(),
+            min_drill_to_copper: 0,
         }
     }
 }

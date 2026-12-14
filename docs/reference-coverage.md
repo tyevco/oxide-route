@@ -254,9 +254,15 @@ cheese).** — **Partial.**
 - Sources: SC 04 p 81; SC 25 p 17.
 - Missing: separate values for laser and mechanical drills.
 
-**Drill to copper on inner layers, by layer count.** — **Partial.**
+**Drill to copper on inner layers, by layer count.** — **Done.**
 - Sources: SC 04 pp 20–21; SC 25 p 17.
-- Have: one `min_hole_clearance`.
+- Implementation: DRC warns (`drc::drill_to_copper_checks`, `DrillToCopper`) where copper
+  of another net on an inner layer is closer to a drilled hole's wall than the fab
+  holds. The limit comes from the core count (`drc::core_count`, one per pair of inner
+  layers) and the 12 × 18 in panel column, the sequential column when any hole stops
+  short of a full span (`drc::drill_to_copper`). Sidecar `[board] min_drill_to_copper_nm`
+  overrides it. Pours are left to the antipad check. The real boards are clean as
+  designed: they keep a pad on every layer, so normal clearances already hold it.
 
 **Allowed via spans; at most about three sequential laminations.** — **Open.**
 - Sources: SC 08 pp 14, 23; SC 20 p 78.
