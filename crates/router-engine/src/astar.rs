@@ -530,6 +530,23 @@ impl<'a> Env<'a> {
         Some(soft)
     }
 
+    /// `true` if a track already on the board (escapes, locked wiring) of a net other than
+    /// `own` runs parallel to `a→b` on `layer`, overlapping it along its length, within
+    /// `gap` edge to edge (`half`: half the new track's width).
+    fn fixed_beside(&self, layer: LayerId, a: Point, b: Point, half: Coord, gap: Coord, own: [NetId; 2]) -> bool {
+        // Board tracks are at most a few mm wide: half of one is within a millimetre.
+        let reach = gap + half + router_core::units::MM;
+        let area =
+            Rect::new(Point::new(a.x.min(b.x), a.y.min(b.y)), Point::new(a.x.max(b.x), a.y.max(b.y))).inflate(reach);
+        self.board.query_rect(layer, area).any(|it| match it {
+            router_core::ItemRef::Track(t) => {
+                let t = self.board.track(t);
+                !own.contains(&t.net) && crate::soft::beside(a, b, t.seg.a, t.seg.b, half + t.width / 2 + gap)
+            }
+            _ => false,
+        })
+    }
+
     /// `true` if a GND via lies within `radius` of `p`.
     pub fn gnd_via_near(&self, p: Point, radius: Coord) -> bool {
         let b = self.board;
@@ -590,7 +607,7 @@ impl<'a> Env<'a> {
             Some((own, near))
                 if near[li].iter().any(|&(l, g)| {
                     let half = self.board.rules.limits.min_trace_width / 2;
-                    self.soft.runs_beside(l, a, b, half, g, *own)
+                    self.soft.runs_beside(l, a, b, half, g, *own) || self.fixed_beside(l, a, b, half, g, *own)
                 }) =>
             {
                 edge * (1.0 + PARALLEL_COST)
