@@ -620,7 +620,7 @@ pub fn load_board(d: &Design, opts: &LoadOptions) -> Result<LoadedBoard, DsnErro
         match (board.stackup().layer(l).kind, net, outline) {
             (LayerKind::Signal | LayerKind::Mixed, Some(net), Some(outline)) => {
                 let holes = ld.windows(&stackup, &p.windows, &what);
-                let zone = Zone { name: None, net, layer: l, outline, priority: 0, holes };
+                let zone = Zone { name: None, net, layer: l, outline, priority: 0, holes, thermal: None };
                 board.add_zone(zone).map_err(|e| board_error(p.shape.loc, e))?;
             }
             _ => {

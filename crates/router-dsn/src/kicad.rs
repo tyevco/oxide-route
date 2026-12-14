@@ -21,7 +21,10 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use router_core::board::{Footprint, FootprintPin, Keepout, KeepoutKind, NetKind, Padstack, Placement, Zone};
+use router_core::board::{
+    Footprint, FootprintPin, Keepout, KeepoutKind, NetKind, PadThermal, Padstack, Placement, ThermalRelief, Zone,
+    ZoneConnection,
+};
 use router_core::layer::{Layer, LayerKind, SolderMask};
 use router_core::rules::{LayerRule, NetClass, Rules};
 use router_core::units::{Coord, MM, UM};
@@ -284,6 +287,7 @@ pub fn read_kicad_with_rules(
         };
         let mut pins = Vec::new();
         let mut pad_nets: Vec<Option<String>> = Vec::new();
+        let mut pad_thermals: Vec<PadThermal> = Vec::new();
         for pad in fp.children("pad") {
             let (Some(pname), Some(ptype), Some(pshape)) = (pad.atom(0), pad.atom(1), pad.atom(2)) else { continue };
             let Some((px, py, prot)) = r.at(pad) else { continue };
@@ -336,6 +340,7 @@ pub fn read_kicad_with_rules(
             });
             pins.push(FootprintPin { name: pname.text.to_owned(), padstack: ps, offset, rotation_mdeg: prot - frot });
             pad_nets.push(net_name(pad));
+            pad_thermals.push(r.pad_thermal(pad, fp));
         }
         // Courtyard (local bounding box of the courtyard graphics).
         let mut cy: Option<Rect> = None;
@@ -394,6 +399,11 @@ pub fn read_kicad_with_rules(
             let members: Vec<_> = pads.iter().zip(&pin_names).filter(|(_, n)| g.contains(n)).map(|(&p, _)| p).collect();
             for w in members.windows(2) {
                 board.link_pads(w[0], w[1]);
+            }
+        }
+        for (&pad, &t) in pads.iter().zip(&pad_thermals) {
+            if t != PadThermal::default() {
+                board.set_pad_thermal(pad, t);
             }
         }
         for (pad, name) in pads.into_iter().zip(pad_nets) {
@@ -748,6 +758,48 @@ impl Reader<'_> {
             let (line, col) = self.lines.line_col(a.span.start);
             DsnError::invalid(Loc { line, col }, format!("bad number `{}`", a.text))
         })
+    }
+
+    /// A length child `(name v)` of `l`, in nm.
+    fn len_child(&self, l: &List<'_>, name: &str) -> Option<Coord> {
+        l.child(name).and_then(|c| c.atom(0)).and_then(|a| self.mm(a).ok())
+    }
+
+    /// A zone's thermal-relief settings: `(connect_pads [yes|no|thru_hole_only] …)` and
+    /// the fill's `thermal_gap` / `thermal_bridge_width` (KiCad's 0.5 mm defaults).
+    fn zone_thermal(&self, z: &List<'_>) -> ThermalRelief {
+        let connection = match z.child("connect_pads").and_then(|c| c.atom(0)).map(|a| a.text) {
+            Some("yes") => ZoneConnection::Solid,
+            Some("no") => ZoneConnection::None,
+            Some("thru_hole_only") => ZoneConnection::ThroughHoleThermal,
+            _ => ZoneConnection::Thermal,
+        };
+        let fill = z.child("fill");
+        let get = |name: &str| fill.and_then(|f| self.len_child(f, name));
+        ThermalRelief {
+            connection,
+            spoke_width: get("thermal_bridge_width").unwrap_or(MM / 2),
+            gap: get("thermal_gap").unwrap_or(MM / 2),
+        }
+    }
+
+    /// A pad's own thermal settings (`zone_connect`, `thermal_bridge_width` or KiCad 6's
+    /// `thermal_width`), falling back to its footprint's `zone_connect`.
+    fn pad_thermal(&self, pad: &List<'_>, fp: &List<'_>) -> PadThermal {
+        let connect = |l: &List<'_>| match l.child("zone_connect").and_then(|c| c.atom(0)).map(|a| a.text) {
+            Some("0") => Some(ZoneConnection::None),
+            Some("1") => Some(ZoneConnection::Thermal),
+            Some("2") => Some(ZoneConnection::Solid),
+            Some("3") => Some(ZoneConnection::ThroughHoleThermal),
+            _ => None,
+        };
+        PadThermal {
+            connection: connect(pad).or_else(|| connect(fp)),
+            spoke_width: self
+                .len_child(pad, "thermal_bridge_width")
+                .or_else(|| self.len_child(pad, "thermal_width"))
+                .filter(|&w| w > 0),
+        }
     }
 
     /// `(at x y [angle])` → (x, y in KiCad's frame, angle in millidegrees).
@@ -1250,9 +1302,17 @@ impl Reader<'_> {
         let Some(net) = net_name(z).and_then(|n| net_id(board, &n)) else { return };
         let priority = z.child("priority").and_then(|p| p.atom(0)).and_then(|a| a.text.parse().ok()).unwrap_or(0);
         let holes = self.holes(z, &rings[1..], "zone");
+        let thermal = Some(self.zone_thermal(z));
         for layer in layers.iter() {
-            let zone =
-                Zone { name: name.clone(), net, layer, outline: outline.clone(), priority, holes: holes.clone() };
+            let zone = Zone {
+                name: name.clone(),
+                net,
+                layer,
+                outline: outline.clone(),
+                priority,
+                holes: holes.clone(),
+                thermal,
+            };
             if let Err(e) = board.add_zone(zone) {
                 self.warn(Some(z), e.to_string());
             }

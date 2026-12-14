@@ -277,6 +277,9 @@ pub struct Pad {
     pub shapes: Vec<(LayerId, Shape)>,
     /// Plated drill diameter (through-hole pads).
     pub drill: Option<Coord>,
+    /// The pad's own thermal-relief settings (KiCad `zone_connect`, `thermal_bridge_width`).
+    #[serde(default)]
+    pub thermal: PadThermal,
 }
 
 impl Pad {
@@ -372,6 +375,46 @@ pub struct Zone {
     /// Cut-outs: no copper of the zone inside them.
     #[serde(default)]
     pub holes: Vec<Polygon>,
+    /// Thermal-relief settings, when the source gives them.
+    #[serde(default)]
+    pub thermal: Option<ThermalRelief>,
+}
+
+/// How a pour joins the pads of its net.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ZoneConnection {
+    /// Through thermal-relief spokes.
+    Thermal,
+    /// Solid (the pour runs into the pad).
+    Solid,
+    /// Not at all.
+    None,
+    /// Spokes on drilled pads, solid on surface pads.
+    ThroughHoleThermal,
+}
+
+/// A pour's thermal-relief settings (vias always join solid).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThermalRelief {
+    /// How pads join.
+    pub connection: ZoneConnection,
+    /// Width of each spoke (nm).
+    pub spoke_width: Coord,
+    /// Gap between pad and pour around the spokes (nm).
+    pub gap: Coord,
+}
+
+/// Spokes a thermal relief has (KiCad and most tools draw four; fewer survive where
+/// other copper blocks them).
+pub const THERMAL_SPOKES: i64 = 4;
+
+/// A pad's own thermal settings, over its pours'.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PadThermal {
+    /// Connection, when the pad sets one.
+    pub connection: Option<ZoneConnection>,
+    /// Spoke width (nm), when the pad sets one.
+    pub spoke_width: Option<Coord>,
 }
 
 /// A copper area of one net on one layer: an explicit [`Zone`], or the whole-board fill of
@@ -918,6 +961,7 @@ impl Board {
                 layers: shapes.iter().map(|(l, _)| *l).collect(),
                 shapes,
                 drill: ps.drill,
+                thermal: PadThermal::default(),
             });
         }
         let cid = self.components.insert(Component {
@@ -963,6 +1007,11 @@ impl Board {
     /// Enables / disables neck-down rules inside a component's courtyard.
     pub fn set_component_neckdown(&mut self, id: ComponentId, enabled: bool) {
         self.components[id].neckdown = enabled;
+    }
+
+    /// Sets a pad's own thermal-relief settings.
+    pub fn set_pad_thermal(&mut self, id: PadId, thermal: PadThermal) {
+        self.pads[id].thermal = thermal;
     }
 
     /// Sets the power a component dissipates (W).
