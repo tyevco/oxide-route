@@ -192,7 +192,21 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   understood becomes a warning. Pair rules land in a class derived from the pair's own
   (`DiffPair::class`); the nets keep their class. KiCad's `diff_pair_uncoupled` is the whole
   pair's, ours is per end (half of it), and it is a ceiling only: breakouts stay local
-  (`LOCAL_REACH`) however lax it is.
+  (`LOCAL_REACH`) however lax it is. A rule with `(layer …)` touches only those layers
+  (an outer pair gap never reaches stripline). Width / clearance rules land in a class
+  derived from the net's; derived classes are named `<base>+rules[k]` and the sidecar's
+  `[net_classes.<base>]` settings apply to them too (sidecar last, it wins). A clearance
+  rule that is not understood and exceeds every class clearance warns `UNENFORCED
+  CLEARANCE`; a pad-scoped clearance becomes a ring keepout (`Keepout::net`: its own net
+  may enter).
+- `--strip-routing` removes unlocked tracks and vias only; locked KiCad copper stays
+  `UserFixed`.
+- Holes of any nets keep `limits.min_hole_to_hole` between walls and never overlap
+  (`Board::hole_conflicts`, DRC `HoleToHole`); stacked microvias drill different
+  dielectrics and do not clash. Router via probes, stitching and commit check it, and
+  tentative same-net vias of different connections are negotiated apart
+  (`SoftIndex::hole_clashes`). A `.kicad_dru` `AB.isCoupledDiffPair()` clearance is the
+  pair's leg-to-leg clearance (`NetClass::diff_pair_clearance`), never a net clearance.
 - Length windows (`Board::length_windows`) are lengths in mm (copper plus via barrels), not
   delays: measured with `router_engine::length_windows`, met from below by
   `tune_length_windows` (after match groups) and from above, for pairs, by the length

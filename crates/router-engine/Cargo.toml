@@ -10,6 +10,7 @@ publish.workspace = true
 router-core.workspace = true
 rayon.workspace = true
 rstar.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 router-bga.workspace = true

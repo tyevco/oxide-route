@@ -50,6 +50,10 @@ pub(crate) fn stitch(board: &mut Board, grid: &Grid, nets: &[NetId]) -> (usize, 
                 && edge_ok(board, q, board.rules.edge_clearance + radius)
                 && board
                     .padstack(ps)
+                    .drill
+                    .is_none_or(|d| board.hole_conflicts(q, d, board.stackup().all(), None).is_empty())
+                && board
+                    .padstack(ps)
                     .shapes
                     .iter()
                     .all(|(l, s)| !board.has_conflict(&s.translated(q), *l, Some(gnd), ProbeKind::Via))

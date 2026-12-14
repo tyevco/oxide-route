@@ -238,7 +238,8 @@ pub fn read_kicad_with_rules(
     let mut padstacks: HashMap<String, router_core::ids::PadstackId> = HashMap::new();
     let mut refdes_seen: HashMap<String, usize> = HashMap::new();
     let default_clearance = board.rules.class(board.rules.default_class()).rule(LayerId(0)).clearance;
-    let hole_clearance = board.rules.limits.min_clearance.max(default_clearance);
+    let lim = board.rules.limits;
+    let hole_clearance = lim.min_clearance.max(default_clearance).max(lim.min_hole_clearance);
     for fp in root.children("footprint") {
         let Some((fx, fy, frot)) = r.at(fp) else {
             r.warn(Some(fp), "footprint without position skipped");
@@ -286,6 +287,7 @@ pub fn read_kicad_with_rules(
                         layers: all_copper,
                         kind: KeepoutKind::All,
                         holes: Vec::new(),
+                        net: None,
                     });
                 }
                 continue;
@@ -401,6 +403,7 @@ pub fn read_kicad_with_rules(
             layers: all_copper,
             kind: KeepoutKind::All,
             holes: Vec::new(),
+            net: None,
         });
     }
 
@@ -429,7 +432,9 @@ pub fn read_kicad_with_rules(
         if let Some(l) = t.child("layer").and_then(|l| l.atom(0)).and_then(|a| layer_of(a.text)) {
             tracks_on[l.idx()] += 1;
         }
-        if opts.strip_routing {
+        // Stripping removes the unlocked routing only: locked copper is the design's.
+        let f = fixed(t);
+        if opts.strip_routing && f == FixedState::Unfixed {
             continue;
         }
         let (Some(layer), Some(net)) = (
@@ -450,7 +455,6 @@ pub fn read_kicad_with_rules(
                 _ => continue,
             }
         };
-        let f = fixed(t);
         for s in pts.windows(2).filter(|s| s[0] != s[1]) {
             if let Err(e) = board.add_track(net, layer, s[0], s[1], w.max(1), f) {
                 r.warn(Some(t), e.to_string());
@@ -459,7 +463,7 @@ pub fn read_kicad_with_rules(
     }
     for v in root.children("via") {
         original_vias += 1;
-        if opts.strip_routing {
+        if opts.strip_routing && fixed(v) == FixedState::Unfixed {
             continue;
         }
         let (Some(at), Some(net)) = (r.point(v.child("at")), net_name(v).and_then(|n| net_id(&mut board, &n))) else {
@@ -574,6 +578,7 @@ fn add_copper_obstacle(board: &mut Board, layer: LayerId, pts: &[Point], width: 
         layers: LayerSet::single(layer),
         kind: KeepoutKind::All,
         holes: Vec::new(),
+        net: None,
     });
 }
 
@@ -633,6 +638,12 @@ fn rules_from_project(
         }
         if let Some(v) = nm(r.get("min_microvia_diameter")).filter(|&v| v > 0) {
             lim.min_microvia_pad = v;
+        }
+        if let Some(v) = nm(r.get("min_hole_to_hole")).filter(|&v| v > 0) {
+            lim.min_hole_to_hole = v;
+        }
+        if let Some(v) = nm(r.get("min_hole_clearance")).filter(|&v| v > 0) {
+            lim.min_hole_clearance = v;
         }
         if let Some(v) = nm(r.get("min_copper_edge_clearance")).filter(|&v| v > 0) {
             rules.edge_clearance = v;
@@ -865,40 +876,92 @@ impl Reader<'_> {
             }
         }
         let Some(su) = root.child("setup").and_then(|s| s.child("stackup")) else { return };
-        // Walk the layers in order, summing dielectric thickness below each copper layer.
-        let mut current: Option<usize> = None;
-        let mut below: Coord = 0;
-        let mut dk_sum = 0.0;
-        let mut dk_n = 0.0;
+        // One dielectric between two copper layers: thickness (nm) and Σ εr·t over the plies
+        // whose εr is known (with their thickness), so εr is thickness-weighted.
+        #[derive(Clone, Copy, Default)]
+        struct Gap {
+            t: Coord,
+            er_t: f64,
+            t_er: f64,
+        }
+        impl Gap {
+            fn er(self) -> Option<f64> {
+                (self.t_er > 0.0).then(|| self.er_t / self.t_er)
+            }
+            fn add(&mut self, o: Gap) {
+                self.t += o.t;
+                self.er_t += o.er_t;
+                self.t_er += o.t_er;
+            }
+        }
+        // Copper layers in stackup order with their own thickness, and the gap below each.
         let n = copper.len();
+        let mut cu_t: Vec<Coord> = vec![0; n];
+        let mut gap_below: Vec<Gap> = vec![Gap::default(); n];
+        let mut current: Option<usize> = None;
+        let mut all = Gap::default();
         for l in su.children("layer") {
             let Some(name) = l.atom(0).map(|a| a.text) else { continue };
             let ty = l.child("type").and_then(|t| t.atom(0)).map_or("", |a| a.text);
-            let th = l.child("thickness").and_then(|t| t.atom(0)).and_then(|a| self.mm(a).ok()).unwrap_or(0);
             if let Some(i) = copper.iter().position(|c| c == name) {
-                if let Some(prev) = current {
-                    if below > 0 {
-                        stackup.layer_mut(LayerId(prev as u8)).thickness_below = Some(below);
+                cu_t[i] = l.child("thickness").and_then(|t| t.atom(0)).and_then(|a| self.mm(a).ok()).unwrap_or(0);
+                current = Some(i);
+            } else if ty.contains("core") || ty.contains("prepreg") || ty.contains("dielectric") {
+                // A multi-ply dielectric is one layer whose plies are separated by the atom
+                // `addsublayer`, each with its own `(thickness …)` / `(epsilon_r …)`.
+                let mut plies: Vec<(Coord, Option<f64>)> = vec![(0, None)];
+                for node in l.args() {
+                    match node {
+                        sexpr::Node::Atom(a) if a.text == "addsublayer" => plies.push((0, None)),
+                        sexpr::Node::List(c) if c.head() == "thickness" => {
+                            if let Some(t) = c.atom(0).and_then(|a| self.mm(a).ok()) {
+                                plies.last_mut().expect("one ply").0 = t;
+                            }
+                        }
+                        sexpr::Node::List(c) if c.head() == "epsilon_r" => {
+                            plies.last_mut().expect("one ply").1 = c.atom(0).and_then(|a| a.text.parse::<f64>().ok());
+                        }
+                        _ => {}
                     }
                 }
-                current = Some(i);
-                below = 0;
-            } else if ty.contains("core") || ty.contains("prepreg") || ty.contains("dielectric") {
-                below += th;
-                if let Some(e) = l.child("epsilon_r").and_then(|e| e.atom(0)).and_then(|a| a.text.parse::<f64>().ok()) {
-                    dk_sum += e;
-                    dk_n += 1.0;
+                let mut g = Gap::default();
+                for (t, er) in plies {
+                    g.t += t;
+                    if let Some(er) = er.filter(|e| e.is_finite() && *e >= 1.0) {
+                        g.er_t += er * t as f64;
+                        g.t_er += t as f64;
+                    }
+                }
+                all.add(g);
+                if let Some(i) = current {
+                    gap_below[i].add(g);
                 }
             }
         }
-        if dk_n > 0.0 {
-            let er = dk_sum / dk_n;
-            for i in 0..n {
-                // Inner layers are stripline (Dk_eff = εr); outer layers microstrip.
-                let outer = i == 0 || i + 1 == n;
-                let eff = if outer { (er + 1.0) / 2.0 + (er - 1.0) / 2.0 * 0.277 } else { er };
-                stackup.layer_mut(LayerId(i as u8)).dk_eff = Some((eff * 100.0).round() / 100.0);
+        // Copper centre to the next copper centre: half of each copper plus the dielectric.
+        for i in 0..n.saturating_sub(1) {
+            let g = gap_below[i];
+            if g.t > 0 {
+                stackup.layer_mut(LayerId(i as u8)).thickness_below = Some(cu_t[i] / 2 + g.t + cu_t[i + 1] / 2);
             }
+        }
+        let round = |x: f64| (x * 100.0).round() / 100.0;
+        for i in 0..n {
+            // Outer layers are microstrip over the one dielectric they sit on; inner layers
+            // stripline in the two dielectrics around them.
+            let outer = i == 0 || i + 1 == n;
+            let mut around = Gap::default();
+            if i + 1 < n {
+                around.add(gap_below[i]);
+            }
+            if i > 0 {
+                around.add(gap_below[i - 1]);
+            }
+            let Some(er) = around.er() else { continue };
+            let eff = if outer { (er + 1.0) / 2.0 + (er - 1.0) / 2.0 * 0.277 } else { er };
+            stackup.layer_mut(LayerId(i as u8)).dk_eff = Some(round(eff));
+        }
+        if let Some(er) = all.er() {
             stackup.set_via_dk(Some(er));
         }
     }
@@ -1057,7 +1120,7 @@ impl Reader<'_> {
                 }
             }
             let holes = self.holes(z, &rings[1..], "rule area");
-            let _ = board.add_keepout(Keepout { name, shape: Shape::polygon(outline), layers, kind, holes });
+            let _ = board.add_keepout(Keepout { name, shape: Shape::polygon(outline), layers, kind, holes, net: None });
             return;
         }
         let Some(net) = net_name(z).and_then(|n| net_id(board, &n)) else { return };

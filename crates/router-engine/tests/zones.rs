@@ -91,6 +91,7 @@ fn cut_outs_in_zones_and_rule_areas() {
         layers: LayerSet::single(LayerId(0)),
         kind: KeepoutKind::Track,
         holes: vec![rect(mm(8.0, 8.0), mm(22.0, 12.0))],
+        net: None,
     })
     .unwrap();
     let sig = b.add_net("S", None).unwrap();

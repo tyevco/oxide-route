@@ -413,6 +413,7 @@ dependencies = [
  "router-core",
  "router-dsn",
  "rstar",
+ "tracing",
 ]
 
 [[package]]

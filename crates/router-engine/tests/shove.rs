@@ -113,6 +113,7 @@ fn tuner_shoves_neighbours_to_make_room() {
         layers,
         kind: KeepoutKind::All,
         holes: Vec::new(),
+        net: None,
     })
     .unwrap();
     tp(&mut b, "A1", mm(2.8, 16.0), n1);
@@ -181,6 +182,7 @@ fn tuner_nests_a_bump_inside_a_neighbours_bump() {
         layers,
         kind: KeepoutKind::All,
         holes: Vec::new(),
+        net: None,
     })
     .unwrap();
     tp(&mut b, "N1", mm(3.0, 16.0), n);

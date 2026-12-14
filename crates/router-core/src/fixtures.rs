@@ -606,6 +606,7 @@ pub fn bga_ddr_fixture(spec: &BgaFixtureSpec) -> BgaFixture {
             layers: b.stackup().all(),
             kind: KeepoutKind::All,
             holes: Vec::new(),
+            net: None,
         })
         .expect("keepout");
     }
@@ -815,6 +816,7 @@ pub fn primitives_showcase() -> Board {
         layers: all,
         kind: KeepoutKind::All,
         holes: Vec::new(),
+        net: None,
     })
     .expect("keepout");
     b

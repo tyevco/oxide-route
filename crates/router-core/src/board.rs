@@ -422,6 +422,20 @@ pub struct Keepout {
     /// as a ring).
     #[serde(default)]
     pub holes: Vec<Polygon>,
+    /// Copper of this net may enter: the keepout is a clearance ring around that net's
+    /// copper (a pad-scoped clearance rule), not a ban on everything.
+    #[serde(default)]
+    pub net: Option<NetId>,
+}
+
+/// `true` if holes spanning copper layers `a` and `b` drill a common dielectric: a stacked
+/// microvia (L1–L2 over L2–L3) shares a copper layer but no dielectric, so it is not a
+/// hole-to-hole clash.
+fn drills_overlap(a: LayerSet, b: LayerSet) -> bool {
+    match (a.first(), a.last(), b.first(), b.last()) {
+        (Some(a0), Some(a1), Some(b0), Some(b1)) => a0.max(b0) < a1.min(b1),
+        _ => false,
+    }
 }
 
 impl Keepout {
@@ -429,6 +443,11 @@ impl Keepout {
     /// not lie wholly inside a cut-out.
     pub fn blocks(&self, shape: &Shape) -> bool {
         self.shape.intersects(shape) && !self.holes.iter().any(|h| shape.within(h, 0))
+    }
+
+    /// `true` if copper of `net` is exempt (the keepout's own net).
+    pub fn exempts(&self, net: Option<NetId>) -> bool {
+        self.net.is_some() && self.net == net
     }
 }
 
@@ -729,8 +748,9 @@ impl Board {
                 if let Some(pid) = self.diff_pair_of(a).filter(|&p| self.diff_pair_of(b) == Some(p)) {
                     let pair = &self.diff_pairs[pid];
                     let class = pair.class.unwrap_or(self.nets[a].class);
-                    if let Some(gap) = self.rules.class(class).rule(layer).diff_pair_gap {
-                        return base.min(gap.max(self.rules.limits.min_clearance));
+                    let class = self.rules.class(class);
+                    if let Some(legs) = class.diff_pair_clearance.or(class.rule(layer).diff_pair_gap) {
+                        return base.min(legs.max(self.rules.limits.min_clearance));
                     }
                 }
             }
@@ -1281,6 +1301,42 @@ impl Board {
         }
     }
 
+    /// Drilled items (vias, drilled pads) whose hole is too close to a hole of
+    /// diameter `drill` at `p` spanning `layers`: the walls closer than
+    /// `limits.min_hole_to_hole`, or overlapping. Any net counts (drilling does not care);
+    /// `skip` is left out. Sorted for determinism.
+    pub fn hole_conflicts(&self, p: Point, drill: Coord, layers: LayerSet, skip: Option<ItemRef>) -> Vec<ItemRef> {
+        let gap = self.rules.limits.min_hole_to_hole;
+        if drill <= 0 {
+            return Vec::new();
+        }
+        let max_other = self.padstacks.values().filter_map(|ps| ps.drill).fold(drill, Coord::max);
+        let reach = drill / 2 + gap + max_other / 2;
+        let mut out: Vec<ItemRef> = Vec::new();
+        for l in layers.iter() {
+            for it in self.index.query(l, Rect::from_center(p, reach, reach)) {
+                if Some(it) == skip || out.contains(&it) {
+                    continue;
+                }
+                let (q, d, span) = match it {
+                    ItemRef::Via(v) => (self.vias[v].position, self.vias[v].drill, self.vias[v].layers),
+                    ItemRef::Pad(id) => (self.pads[id].position, self.pads[id].drill, self.pads[id].layers),
+                    _ => continue,
+                };
+                let Some(d) = d.filter(|&d| d > 0) else { continue };
+                if !drills_overlap(layers, span) {
+                    continue;
+                }
+                let need = (drill / 2 + d / 2 + gap) as i128;
+                if (q - p).norm2() < need * need {
+                    out.push(it);
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
     /// Items that a new piece of copper (`shape` on `layer`, belonging to `net`) would
     /// violate: other-net copper closer than the clearance of
     /// [`Board::effective_clearance`] (neck-down aware, anchored at the shape's centre),
@@ -1338,7 +1394,7 @@ impl Board {
                     KeepoutKind::Track => kind == ProbeKind::Track,
                     KeepoutKind::Via => kind == ProbeKind::Via,
                 };
-                return applies && self.keepouts[k].blocks(shape);
+                return applies && !self.keepouts[k].exempts(net) && self.keepouts[k].blocks(shape);
             }
             let other_net = self.item_net(item);
             if net.is_some() && other_net == net {
@@ -1545,6 +1601,7 @@ mod tests {
             layers: LayerSet::single(LayerId(0)),
             kind: KeepoutKind::Via,
             holes: Vec::new(),
+            net: None,
         })
         .unwrap();
         // Parallel track of net C, 150 µm centerline distance => 50 µm gap < 100 µm.

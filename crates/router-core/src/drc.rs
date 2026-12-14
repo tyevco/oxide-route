@@ -31,6 +31,9 @@ pub enum ViolationKind {
     TrackWidth,
     /// A via drill or pad is below the fabrication minimum.
     ViaSize,
+    /// A via's hole is closer to another hole (any net) than `min_hole_to_hole`, or
+    /// overlaps it (co-located vias).
+    HoleToHole,
 }
 
 /// One rule violation.
@@ -144,7 +147,7 @@ fn check_occurrence(board: &Board, item: ItemRef, layer: LayerId, reach: Coord) 
                 _ => false,
             };
             pairs += 1;
-            if applies && ko.blocks(&shape) {
+            if applies && !ko.exempts(net) && ko.blocks(&shape) {
                 out.push(Violation {
                     kind: ViolationKind::Keepout,
                     layer: Some(layer),
@@ -241,6 +244,37 @@ fn check_occurrence(board: &Board, item: ItemRef, layer: LayerId, reach: Coord) 
 fn check_items(board: &Board) -> Vec<Violation> {
     let mut out = Vec::new();
     let limits = board.rules.limits;
+    for (id, v) in board.vias() {
+        let Some(drill) = v.drill else { continue };
+        for other in board.hole_conflicts(v.position, drill, v.layers, Some(ItemRef::Via(id))) {
+            // Each via pair once (from the lower id); via-to-pad from the via.
+            if matches!(other, ItemRef::Via(o) if o < id) {
+                continue;
+            }
+            let (q, d) = match other {
+                ItemRef::Via(o) => (board.via(o).position, board.via(o).drill.unwrap_or(0)),
+                ItemRef::Pad(p) => (board.pad(p).position, board.pad(p).drill.unwrap_or(0)),
+                _ => continue,
+            };
+            let wall = v.position.dist(q) - (drill + d) as f64 / 2.0;
+            out.push(Violation {
+                kind: ViolationKind::HoleToHole,
+                layer: None,
+                a: ItemRef::Via(id),
+                b: Some(other),
+                location: v.position,
+                required: limits.min_hole_to_hole,
+                actual: wall,
+                message: format!(
+                    "{} hole is {:.4} mm from the hole of {} (minimum {:.4} mm)",
+                    describe(board, ItemRef::Via(id)),
+                    wall / 1e6,
+                    describe(board, other),
+                    to_mm(limits.min_hole_to_hole)
+                ),
+            });
+        }
+    }
     for (id, t) in board.tracks() {
         let class = board.rules.class(board.net(t.net).class);
         let in_neck = board.in_neckdown_region(t.seg.a) && board.in_neckdown_region(t.seg.b);
@@ -433,6 +467,43 @@ mod tests {
     }
 
     #[test]
+    fn hole_to_hole_counts_own_net_vias_but_not_stacked_microvias() {
+        let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
+        let mut b = Board::new("holes", Stackup::kicad_signal(4), rules, outline);
+        b.rules.limits.min_hole_to_hole = 250 * UM;
+        let gnd = b.add_net("GND", None).unwrap();
+        let ps = b.add_padstack(Padstack::through(
+            "Via[0-3]_600:300_um",
+            LayerSet::all(4),
+            Shape::circle(Point::ORIGIN, 300 * UM),
+            300 * UM,
+        ));
+        let at = Point::new(5 * MM, 5 * MM);
+        b.add_via(gnd, at, ps, None, FixedState::Unfixed).unwrap();
+        assert!(check(&b).is_clean());
+        // A second GND via on the same spot: same net, so no clearance issue, but a
+        // co-located hole.
+        b.add_via(gnd, at, ps, None, FixedState::Unfixed).unwrap();
+        assert_eq!(check(&b).count(ViolationKind::HoleToHole), 1);
+        // Walls 0.2 mm apart (< 0.25 mm), one more.
+        b.add_via(gnd, Point::new(5 * MM + 500 * UM, 5 * MM), ps, None, FixedState::Unfixed).unwrap();
+        assert_eq!(check(&b).count(ViolationKind::HoleToHole), 3, "{:#?}", check(&b).violations);
+        assert!(!b.hole_conflicts(Point::new(5 * MM + 300 * UM, 5 * MM), 300 * UM, LayerSet::all(4), None).is_empty());
+        // Stacked microvias L1-L2 over L2-L3 drill different dielectrics: fine.
+        let micro = b.add_padstack(Padstack::through(
+            "Via[0-1]_250:100_um",
+            LayerSet::all(4),
+            Shape::circle(Point::ORIGIN, 125 * UM),
+            100 * UM,
+        ));
+        let m = Point::new(12 * MM, 12 * MM);
+        b.add_via(gnd, m, micro, Some((LayerId(0), LayerId(1))), FixedState::Unfixed).unwrap();
+        b.add_via(gnd, m, micro, Some((LayerId(1), LayerId(2))), FixedState::Unfixed).unwrap();
+        assert_eq!(check(&b).count(ViolationKind::HoleToHole), 3);
+    }
+
+    #[test]
     fn edge_keepout_width_and_via_checks() {
         let mut b = board();
         let a = b.add_net("A", None).unwrap();
@@ -452,6 +523,7 @@ mod tests {
             layers: LayerSet::all(2),
             kind: crate::board::KeepoutKind::All,
             holes: Vec::new(),
+            net: None,
         })
         .unwrap();
         b.add_track(

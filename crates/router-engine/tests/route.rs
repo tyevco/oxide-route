@@ -49,6 +49,7 @@ fn keepout(b: &mut Board, a: Point, c: Point) {
         layers,
         kind: KeepoutKind::All,
         holes: Vec::new(),
+        net: None,
     })
     .unwrap();
 }
@@ -173,6 +174,7 @@ fn coupled_pair_changes_layer_mid_route() {
             layers: LayerSet::single(LayerId(1)),
             kind: KeepoutKind::All,
             holes: Vec::new(),
+            net: None,
         })
         .unwrap();
     }

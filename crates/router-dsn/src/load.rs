@@ -439,6 +439,7 @@ pub fn load_board(d: &Design, opts: &LoadOptions) -> Result<LoadedBoard, DsnErro
                     layers,
                     kind: k.kind,
                     holes: Vec::new(),
+                    net: None,
                 };
                 board.add_keepout(k).map_err(|e| board_error(p.loc, e))?;
             }
@@ -525,7 +526,14 @@ pub fn load_board(d: &Design, opts: &LoadOptions) -> Result<LoadedBoard, DsnErro
         let what = format!("keepout `{}`", k.name.as_deref().unwrap_or(""));
         if let Some((shape, layers)) = ld.shape_on_layers(&stackup, &k.shape, &what) {
             board
-                .add_keepout(Keepout { name: k.name.clone(), shape, layers, kind: k.kind, holes: Vec::new() })
+                .add_keepout(Keepout {
+                    name: k.name.clone(),
+                    shape,
+                    layers,
+                    kind: k.kind,
+                    holes: Vec::new(),
+                    net: None,
+                })
                 .map_err(|e| board_error(k.shape.loc, e))?;
         }
     }
