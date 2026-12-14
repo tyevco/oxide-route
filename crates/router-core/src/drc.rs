@@ -103,6 +103,8 @@ pub enum ViolationKind {
     OpenViaInPad,
     /// A via shared between decoupling capacitors.
     SharedDecouplingVia,
+    /// A plane's clearance hole around another net's drill smaller than drill + 16 mil.
+    AntipadSize,
 }
 
 /// One rule violation.
@@ -199,6 +201,7 @@ pub fn check(board: &Board) -> DrcReport {
     warnings.extend(fab_edge_clearances(board));
     warnings.extend(open_vias_in_pads(board));
     warnings.extend(shared_decoupling_vias(board));
+    warnings.extend(antipad_sizes(board));
     DrcReport { violations, items_checked: occurrences.len(), pairs_checked, warnings }
 }
 
@@ -740,6 +743,80 @@ pub fn guard_traces(board: &Board) -> Vec<Violation> {
                 st.layer(l).name,
                 to_mm(q.x),
                 to_mm(q.y),
+            ),
+        });
+    }
+    out
+}
+
+/// Plane copper kept back from another net's drill wall: the antipad is to be the drill
+/// plus 16 mil (IPC-4761; Sierra Circuits, *PCB Via Design Guide* p 43 and *DFM Handbook*
+/// p 38; Ritchey, *Right the First Time* vol. 1 p 592), so drill wander and plating
+/// cannot reach the plane. Taken as its metric round figure, 0.2 mm a side (a 0.2 mm
+/// drill in a 0.6 mm hole passes; 8 mil exactly would fail it by 3 µm).
+pub const ANTIPAD_RING: Coord = 200_000;
+
+/// Drilled items (vias, plated pins) of other nets whose clearance hole in a plane (their
+/// copper on the layer, or their drill where it has none, grown by the pour's clearance)
+/// leaves less than [`ANTIPAD_RING`] between the drill wall and the plane. One warning
+/// per plane with the count and the tightest item.
+pub fn antipad_sizes(board: &Board) -> Vec<Violation> {
+    let st = board.stackup();
+    let mut out = Vec::new();
+    for area in board.copper_areas() {
+        if st.layer(area.layer).kind == crate::layer::LayerKind::Signal {
+            continue;
+        }
+        let mut count = 0;
+        let mut worst: Option<(ItemRef, Point, f64, Coord)> = None;
+        for it in board.query_rect(area.layer, area.outline.bbox()) {
+            let net = board.item_net(it);
+            if net == Some(area.net) {
+                continue;
+            }
+            let (shape, drill, at) = match it {
+                ItemRef::Via(v) => {
+                    let v = board.via(v);
+                    (v.shape_on(area.layer).cloned(), v.drill, v.position)
+                }
+                ItemRef::Pad(p) => {
+                    let p = board.pad(p);
+                    (p.shape_on(area.layer).cloned(), p.drill, p.position)
+                }
+                _ => continue,
+            };
+            let Some(drill) = drill.filter(|&d| d > 0) else { continue };
+            if !area.contains(at) {
+                continue;
+            }
+            let reach = shape.map_or(drill as f64 / 2.0, |s| s.depth_of(at).max(drill as f64 / 2.0));
+            let ring = reach + board.required_clearance(area.layer, Some(area.net), net) as f64 - drill as f64 / 2.0;
+            if ring >= ANTIPAD_RING as f64 {
+                continue;
+            }
+            count += 1;
+            if worst.is_none_or(|w| ring < w.2) {
+                worst = Some((it, at, ring, drill));
+            }
+        }
+        let Some((it, at, ring, drill)) = worst else { continue };
+        out.push(Violation {
+            kind: ViolationKind::AntipadSize,
+            layer: Some(area.layer),
+            a: it,
+            b: None,
+            location: at,
+            required: ANTIPAD_RING,
+            actual: ring,
+            message: format!(
+                "antipad size: {count} clearance hole(s) in {} on {} are under drill + 0.4 mm; the tightest, {} at ({:.3}, {:.3}) mm, is {:.3} mm for a {:.3} mm drill",
+                board.net(area.net).name,
+                st.layer(area.layer).name,
+                describe(board, it),
+                to_mm(at.x),
+                to_mm(at.y),
+                to_mm(drill) + 2.0 * ring / 1e6,
+                to_mm(drill),
             ),
         });
     }
@@ -2902,6 +2979,32 @@ mod tests {
         )
         .unwrap();
         assert!(shared_decoupling_vias(&b).is_empty());
+    }
+
+    #[test]
+    fn plane_antipads_are_drill_plus_0_4_mm() {
+        let mut st = Stackup::kicad_signal(4);
+        st.layer_mut(LayerId(1)).kind = crate::layer::LayerKind::Plane;
+        st.layer_mut(LayerId(1)).plane_net = Some("GND".into());
+        let mut b = Board::new(
+            "ap",
+            st,
+            Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM))),
+            Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM))),
+        );
+        b.add_net("GND", None).unwrap();
+        let sig = b.add_net("SIG", None).unwrap();
+        let all = b.stackup().all();
+        // 0.4 mm pad, 0.2 mm drill, 0.1 mm clearance: a 0.6 mm hole, exactly enough.
+        let ps = b.add_padstack(Padstack::through("V", all, Shape::circle(Point::ORIGIN, 200 * UM), 200 * UM));
+        let v = b.add_via(sig, Point::new(10 * MM, 10 * MM), ps, None, FixedState::Unfixed).unwrap();
+        assert!(antipad_sizes(&b).is_empty());
+        // Its pad on the plane removed (non-functional): the hole is drill + 0.2 mm.
+        b.remove_via_pad(v, LayerId(1));
+        let w = antipad_sizes(&b);
+        assert_eq!(w.len(), 1, "{w:#?}");
+        assert!((w[0].actual - 100_000.0).abs() < 1.0, "{}", w[0].actual);
+        assert!(w[0].message.contains("0.400 mm for a 0.200 mm drill"), "{}", w[0].message);
     }
 
     #[test]
