@@ -670,3 +670,45 @@ fn sidecar_partitions_name_their_classes() {
     assert_eq!(b.partitions.len(), 1);
     assert_eq!(b.partitions[0].classes, vec![b.rules.class_by_name("Ground").unwrap()]);
 }
+
+#[test]
+fn a_pad_clearance_override_becomes_a_ring_only_its_net_may_enter() {
+    let src = std::fs::read_to_string(fixture("mini.kicad_pcb")).unwrap();
+    let old = r#"(roundrect_rratio 0.25) (net "SIG"))"#;
+    assert_eq!(src.matches(old).count(), 1);
+    let pro = std::fs::read_to_string(fixture("mini.kicad_pro")).unwrap();
+    let plain = router_dsn::read_kicad(&src, Some(&pro), &KicadOptions::default()).unwrap();
+    let new = r#"(roundrect_rratio 0.25) (clearance 1) (net "SIG"))"#;
+    let kb = router_dsn::read_kicad(&src.replace(old, new), Some(&pro), &KicadOptions::default()).unwrap();
+    let rings: Vec<_> = kb
+        .board
+        .keepouts()
+        .filter(|(_, k)| k.name.as_deref().is_some_and(|n| n.starts_with("pad clearance:")))
+        .map(|(_, k)| k)
+        .collect();
+    assert_eq!(rings.len(), 1);
+    assert_eq!(rings[0].kind, KeepoutKind::All);
+    assert_eq!(rings[0].net, kb.board.net_by_name("SIG"));
+    assert_eq!(kb.board.keepouts().count(), plain.board.keepouts().count() + 1);
+}
+
+/// A custom pad's stroked primitives (a ring drawn round a fiducial) are not part of its
+/// shape: the pad is its anchor, and the ring is copper only its own net may cross.
+#[test]
+fn a_custom_pads_stroked_ring_is_an_obstacle_not_its_shape() {
+    let src = std::fs::read_to_string(fixture("mini.kicad_pcb")).unwrap();
+    let old =
+        r#"(primitives (gr_poly (pts (xy -0.2 -0.2) (xy 0.6 -0.2) (xy 0.6 0.2) (xy -0.2 0.2)) (width 0) (fill yes)))"#;
+    assert_eq!(src.matches(old).count(), 1);
+    let new = r#"(primitives (gr_circle (center 0 0) (end 1 0) (width 0.2) (fill no)))"#;
+    let pro = std::fs::read_to_string(fixture("mini.kicad_pro")).unwrap();
+    let kb = router_dsn::read_kicad(&src.replace(old, new), Some(&pro), &KicadOptions::default()).unwrap();
+    let b = &kb.board;
+    let pad = b.pad(b.pad_by_pin("U1", "2").unwrap());
+    // The 0.4 mm anchor, not a 2.2 mm hull.
+    assert_eq!(pad.shapes[0].1.bbox().width(), 400 * UM);
+    let ring: Vec<_> = b.keepouts().filter(|(_, k)| k.name.as_deref() == Some("U1-2 copper")).map(|(_, k)| k).collect();
+    assert!(ring.len() >= 16, "{}", ring.len());
+    assert!(ring.iter().all(|k| k.net == b.net_by_name("GND") && k.kind == KeepoutKind::All));
+    assert!(!kb.warnings.iter().any(|w| w.message.contains("convex hull")));
+}

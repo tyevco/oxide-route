@@ -164,7 +164,31 @@ impl SoftIndex {
                 return None;
             }
             let required = board.effective_clearance(layer, Some(net), Some(other.net), anchor, other.anchor());
-            (!shape.clearance_ok(&other.shape, required)).then_some((e.id, other))
+            // A via's drill keeps the hole clearance whatever its pad clearance allows.
+            let hc = board.rules.limits.min_hole_clearance;
+            let hole = |d: Coord| !shape.clearance_ok(&Shape::circle(other.anchor(), d / 2), hc);
+            let clash = !shape.clearance_ok(&other.shape, required) || (hc > 0 && other.drill.is_some_and(hole));
+            clash.then_some((e.id, other))
+        })
+    }
+
+    /// Other nets' tentative copper on `layer` closer than `min_hole_clearance` to a drill
+    /// of diameter `drill` at `p`.
+    pub fn hole_copper<'a>(
+        &'a self,
+        board: &'a Board,
+        p: Point,
+        drill: Coord,
+        layer: LayerId,
+        net: NetId,
+    ) -> impl Iterator<Item = (usize, &'a SoftItem)> + 'a {
+        let hc = board.rules.limits.min_hole_clearance;
+        let hole = Shape::circle(p, drill / 2);
+        let r = drill / 2 + hc + self.reach;
+        let env = router_core::Rect::from_center(p, r, r).to_aabb();
+        self.trees[layer.idx()].locate_in_envelope_intersecting(env).filter_map(move |e| {
+            let other = self.items[e.id].as_ref()?;
+            (hc > 0 && other.net != net && !hole.clearance_ok(&other.shape, hc)).then_some((e.id, other))
         })
     }
 

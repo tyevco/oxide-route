@@ -129,6 +129,7 @@ fn tuner_shoves_neighbours_to_make_room() {
         nets: vec![t],
         tolerance_ps: 1.0,
         meander_gap_multiplier: 3.0,
+        by_length: false,
     });
     let gap = net_delay(&b, r).total_ps() - net_delay(&b, t).total_ps();
     assert!(gap > 10.0, "{gap}");
@@ -205,6 +206,7 @@ fn tuner_nests_a_bump_inside_a_neighbours_bump() {
         nets: vec![t],
         tolerance_ps: 1.0,
         meander_gap_multiplier: 3.0,
+        by_length: false,
     });
     assert!(net_delay(&b, r).total_ps() - net_delay(&b, t).total_ps() > 20.0);
     let n_before: Vec<_> = b.tracks().filter(|(_, x)| x.net == n).map(|(_, x)| x.seg).collect();

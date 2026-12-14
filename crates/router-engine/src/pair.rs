@@ -36,11 +36,12 @@ use router_core::units::{Coord, MM, UM};
 use router_core::{Board, FixedState, LayerId, LayerSet, Point, Shape};
 
 use crate::access::{Access, Conn};
-use crate::astar::{Env, F, NoRoute, Path, Seg, route, route_search};
+use crate::astar::{Avoid, Env, F, NoRoute, Path, Seg, route, route_search};
 use crate::fx::{FxMap, FxSet};
 use crate::grid::{DIRS, dir_of, octile, turn};
 use crate::pathfinder::{JobRoute, PairReport, RouteOptions};
 use crate::soft::SoftItem;
+use crate::soft::shape_anchor;
 
 /// A differential pair to route as one job.
 #[derive(Clone, Debug)]
@@ -89,40 +90,79 @@ fn centroid(a: &[Access]) -> Point {
     Point::new(s.x / n, s.y / n)
 }
 
-/// Splits connections into pair jobs (both nets of a pair with exactly one connection
-/// each) and single connections.
-pub(crate) fn pair_jobs(board: &Board, conns: Vec<Conn>) -> (Vec<PairJob>, Vec<Conn>) {
+/// Most connections per net of a branched pair (a pair through a series or ESD part, or
+/// to two connectors) that are paired up segment by segment.
+const MAX_PAIR_SEGMENTS: usize = 4;
+
+/// Splits connections into pair jobs and single connections. A pair whose nets have one
+/// connection each is one job; a branched pair whose nets have the same number of
+/// connections, each P connection running beside an N one (ends within
+/// `PAIR_SEGMENT_REACH` of each other), is one job per segment. Pairs that fit neither
+/// are routed single-ended and listed with the reason (the third value).
+pub(crate) fn pair_jobs(board: &Board, conns: Vec<Conn>) -> (Vec<PairJob>, Vec<Conn>, Vec<(DiffPairId, String)>) {
     let mut count: HashMap<NetId, usize> = HashMap::new();
     for c in &conns {
         *count.entry(c.net).or_default() += 1;
     }
     let mut taken: HashSet<NetId> = HashSet::new();
     let mut jobs = Vec::new();
+    let mut skipped = Vec::new();
+    let dist = |a: &[Access], b: &[Access]| (centroid(a) - centroid(b)).length();
     for (pid, d) in board.diff_pairs() {
-        if count.get(&d.p) != Some(&1) || count.get(&d.n) != Some(&1) {
+        let (kp, kn) = (count.get(&d.p).copied().unwrap_or(0), count.get(&d.n).copied().unwrap_or(0));
+        if kp == 0 && kn == 0 {
             continue;
         }
-        let mut p = conns.iter().find(|c| c.net == d.p).expect("counted").clone();
-        let mut n = conns.iter().find(|c| c.net == d.n).expect("counted").clone();
-        // Pair up the ends.
-        let dist = |a: &[Access], b: &[Access]| (centroid(a) - centroid(b)).length();
-        if dist(&p.src, &n.dst) + dist(&p.dst, &n.src) < dist(&p.src, &n.src) + dist(&p.dst, &n.dst) {
-            std::mem::swap(&mut n.src, &mut n.dst);
+        let ps: Vec<&Conn> = conns.iter().filter(|c| c.net == d.p).collect();
+        let mut ns: Vec<&Conn> = conns.iter().filter(|c| c.net == d.n).collect();
+        if kp != kn || kp > MAX_PAIR_SEGMENTS {
+            skipped.push((pid, format!("routed single-ended: {kp} connection(s) on P, {kn} on N")));
+            continue;
         }
-        // Source = the BGA (escape) end when only the other end lacks escapes.
-        let esc = |a: &[Access]| a.iter().any(|x| x.escape);
-        if !esc(&p.src) && esc(&p.dst) {
-            std::mem::swap(&mut p.src, &mut p.dst);
-            std::mem::swap(&mut n.src, &mut n.dst);
+        // Each P connection with the N connection whose ends lie nearest.
+        let mut segs: Vec<(Conn, Conn)> = Vec::new();
+        for p in &ps {
+            let span = |n: &Conn| {
+                let straight = dist(&p.src, &n.src).max(dist(&p.dst, &n.dst));
+                let crossed = dist(&p.src, &n.dst).max(dist(&p.dst, &n.src));
+                straight.min(crossed)
+            };
+            let Some((i, reach)) = ns.iter().enumerate().map(|(i, n)| (i, span(n))).min_by(|a, b| a.1.total_cmp(&b.1))
+            else {
+                break;
+            };
+            if kp > 1 && reach > PAIR_SEGMENT_REACH as f64 {
+                break;
+            }
+            segs.push(((*p).clone(), ns.remove(i).clone()));
+        }
+        if segs.len() != kp {
+            skipped.push((pid, "routed single-ended: its branches do not run side by side".into()));
+            continue;
         }
         let class = d.class.unwrap_or(board.net(d.p).class);
+        for (mut p, mut n) in segs {
+            // Pair up the ends.
+            if dist(&p.src, &n.dst) + dist(&p.dst, &n.src) < dist(&p.src, &n.src) + dist(&p.dst, &n.dst) {
+                std::mem::swap(&mut n.src, &mut n.dst);
+            }
+            // Source = the BGA (escape) end when only the other end lacks escapes.
+            let esc = |a: &[Access]| a.iter().any(|x| x.escape);
+            if !esc(&p.src) && esc(&p.dst) {
+                std::mem::swap(&mut p.src, &mut p.dst);
+                std::mem::swap(&mut n.src, &mut n.dst);
+            }
+            jobs.push(PairJob { pair: pid, class, p, n });
+        }
         taken.insert(d.p);
         taken.insert(d.n);
-        jobs.push(PairJob { pair: pid, class, p, n });
     }
     let singles = conns.into_iter().filter(|c| !taken.contains(&c.net)).collect();
-    (jobs, singles)
+    (jobs, singles, skipped)
 }
+
+/// How far apart (nm) the ends of a branched pair's P and N segments may be.
+const PAIR_SEGMENT_REACH: Coord = 3_000_000;
 
 /// The closest (P, N) access points of one end.
 fn end_pair(p: &[Access], n: &[Access]) -> Option<(Access, Access)> {
@@ -478,7 +518,7 @@ fn ribbon_on(
         let other = if arriving { (i - di, j - dj) } else { (i + di, j + dj) };
         let (lp, ln) = rib.legs_at((i, j), dir, p_left);
         let (op, on) = rib.legs_at(other, dir, p_left);
-        let stubs = [vec![(layer, Shape::track(lp, op, w))], vec![(layer, Shape::track(ln, on, w))]];
+        let stubs = [vec![(layer, Shape::track(lp, op, w), None)], vec![(layer, Shape::track(ln, on, w), None)]];
         let at = |q: Point| Access::at(q, LayerSet::single(layer), false);
         let jobs = if arriving {
             [(at(lp), pt.clone()), (at(ln), nt.clone())]
@@ -980,20 +1020,26 @@ impl<'e, 'a> BreakoutCtx<'e, 'a> {
     }
 
     /// `true` if `path` keeps the pair clearance from `partner` copper.
-    fn clear_of(&self, path: &Path, partner: &[(LayerId, Shape)]) -> bool {
-        self.copper(path).iter().all(|(l, s)| {
+    fn clear_of(&self, path: &Path, partner: &[Avoid]) -> bool {
+        let hc = self.env.board.rules.limits.min_hole_clearance;
+        let hole_ok = |a: &Shape, b: &Shape, drill: Option<Coord>| {
+            drill.is_none_or(|d| hc <= 0 || a.clearance_ok(&Shape::circle(shape_anchor(b), d / 2), hc))
+        };
+        self.copper(path).iter().all(|(l, s, sd)| {
             let gap = self.pair_clear.iter().find(|(pl, _)| pl == l).map_or(0, |&(_, g)| g);
-            partner.iter().all(|(pl, ps)| pl != l || s.clearance_ok(ps, gap))
+            partner
+                .iter()
+                .all(|(pl, ps, pd)| pl != l || (s.clearance_ok(ps, gap) && hole_ok(s, ps, *pd) && hole_ok(ps, s, *sd)))
         })
     }
 
     /// Copper of a path as (layer, shape).
-    fn copper(&self, p: &Path) -> Vec<(LayerId, Shape)> {
-        let mut out: Vec<(LayerId, Shape)> =
-            p.segs.iter().map(|s| (s.layer, Shape::track(s.a, s.b, s.width))).collect();
+    fn copper(&self, p: &Path) -> Vec<Avoid> {
+        let mut out: Vec<Avoid> = p.segs.iter().map(|s| (s.layer, Shape::track(s.a, s.b, s.width), None)).collect();
         for v in &p.vias {
-            for (l, sh) in &self.env.board.padstack(v.padstack).shapes {
-                out.push((*l, sh.translated(v.at)));
+            let ps = self.env.board.padstack(v.padstack);
+            for (l, sh) in &ps.shapes {
+                out.push((*l, sh.translated(v.at), ps.drill));
             }
         }
         out
@@ -1013,7 +1059,7 @@ impl<'e, 'a> BreakoutCtx<'e, 'a> {
     fn route(
         &self,
         jobs: &[(Access, Access); 2],
-        copper: &[Vec<(LayerId, Shape)>; 2],
+        copper: &[Vec<Avoid>; 2],
         extra: &[SoftItem],
     ) -> Result<[Path; 2], bool> {
         let mut proven = true;
@@ -1036,9 +1082,9 @@ impl<'e, 'a> BreakoutCtx<'e, 'a> {
                         break;
                     }
                 };
-                for (l, sh) in self.copper(&path) {
-                    ex.push(SoftItem { net, conn: usize::MAX, layer: l, shape: sh.clone(), drill: None });
-                    cu[k].push((l, sh));
+                for (l, sh, drill) in self.copper(&path) {
+                    ex.push(SoftItem { net, conn: usize::MAX, layer: l, shape: sh.clone(), drill });
+                    cu[k].push((l, sh, drill));
                 }
                 got[k] = Some(path);
             }
@@ -1085,7 +1131,7 @@ fn finish(
     let mut leg_vias: [Vec<crate::astar::ViaAt>; 2] = [Vec::new(), Vec::new()];
     let mut legs: [Vec<Point>; 2] = [Vec::new(), Vec::new()];
     // Copper of each leg, for the breakouts to keep clear of.
-    let mut copper: [Vec<(LayerId, Shape)>; 2] = [Vec::new(), Vec::new()];
+    let mut copper: [Vec<Avoid>; 2] = [Vec::new(), Vec::new()];
     let mut coupled_len = 0.0;
     let mut add_seg = |k: usize, lyr: LayerId, a: Point, b: Point| -> Result<(), String> {
         if a == b {
@@ -1100,10 +1146,10 @@ fn finish(
             shape: Shape::track(a, b, width),
             drill: None,
         });
-        copper[k].push((lyr, Shape::track(a, b, width)));
+        copper[k].push((lyr, Shape::track(a, b, width), None));
         Ok(())
     };
-    let mut via_copper: Vec<(usize, LayerId, Shape)> = Vec::new();
+    let mut via_copper: Vec<(usize, LayerId, Shape, Option<Coord>)> = Vec::new();
     for (r, (lk, states)) in runs.iter().enumerate() {
         let rib = ribs[*lk].as_ref().ok_or("no pair rule on a ribbon layer")?;
         let centre: Vec<Point> = crate::astar::simplify(&states.iter().map(|s| grid.pt(s.0, s.1)).collect::<Vec<_>>());
@@ -1134,7 +1180,7 @@ fn finish(
             }
             leg_vias[k].push(crate::astar::ViaAt { at: v, padstack: pv.ps });
             for (l, sh) in &board.padstack(pv.ps).shapes {
-                via_copper.push((k, *l, sh.translated(v)));
+                via_copper.push((k, *l, sh.translated(v), board.padstack(pv.ps).drill));
             }
             for w in new.windows(2) {
                 add_seg(k, to.layer, w[0], w[1])?;
@@ -1142,9 +1188,9 @@ fn finish(
         }
         coupled_len += pv.k as f64 * grid.pitch as f64;
     }
-    for (k, l, sh) in via_copper {
-        extra.push(SoftItem { net: nets[k], conn: usize::MAX, layer: l, shape: sh.clone(), drill: None });
-        copper[k].push((l, sh));
+    for (k, l, sh, drill) in via_copper {
+        extra.push(SoftItem { net: nets[k], conn: usize::MAX, layer: l, shape: sh.clone(), drill });
+        copper[k].push((l, sh, drill));
     }
     let [segs_p, segs_n] = segs;
     let [leg_p, leg_n] = legs;
@@ -1172,9 +1218,9 @@ fn finish(
         };
         for (k, p) in found.into_iter().enumerate() {
             let net = bo.nets[k];
-            for (l, sh) in bo.copper(&p) {
-                extra.push(SoftItem { net, conn: usize::MAX, layer: l, shape: sh.clone(), drill: None });
-                copper[k].push((l, sh));
+            for (l, sh, drill) in bo.copper(&p) {
+                extra.push(SoftItem { net, conn: usize::MAX, layer: l, shape: sh.clone(), drill });
+                copper[k].push((l, sh, drill));
             }
             let len: f64 = p.segs.iter().map(|s| (s.b - s.a).length()).sum();
             breakout[end] = breakout[end].max(len);
@@ -1431,8 +1477,9 @@ pub(crate) fn route_pair(env: &Env<'_>, pj: &PairJob) -> Result<PairRoute, Strin
             });
         }
         for v in &path.vias {
-            for (l, sh) in &board.padstack(v.padstack).shapes {
-                out.push(SoftItem { net, conn: usize::MAX, layer: *l, shape: sh.translated(v.at), drill: None });
+            let ps = board.padstack(v.padstack);
+            for (l, sh) in &ps.shapes {
+                out.push(SoftItem { net, conn: usize::MAX, layer: *l, shape: sh.translated(v.at), drill: ps.drill });
             }
         }
         out

@@ -134,26 +134,24 @@ pub(crate) enum Goal {
 /// Width rule for escape tracks.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Widths {
-    /// Width inside the neck-down courtyard (`None` when neck-down does not apply).
-    pub neck: Option<Coord>,
+    /// Neck-down applies to this escape.
+    pub neck: bool,
     /// Class width on the layer (already floored at the fabrication minimum).
     pub class: Coord,
+    net: NetId,
+    layer: LayerId,
 }
 
 impl Widths {
     pub fn for_net(board: &Board, net: NetId, layer: LayerId, neck_active: bool) -> Self {
         let lim = board.rules.limits;
         let class = board.rules.class(board.net(net).class).rule(layer).trace_width.max(lim.min_trace_width);
-        let neck = match board.rules.neckdown {
-            Some(nd) if neck_active => Some(nd.trace_width.max(lim.min_trace_width).min(class)),
-            _ => None,
-        };
-        Widths { neck, class }
+        Widths { neck: neck_active && board.rules.neckdown.is_some(), class, net, layer }
     }
 
     pub fn of(&self, board: &Board, a: Point, b: Point) -> Coord {
-        match self.neck {
-            Some(w) if board.in_neckdown_region(a) && board.in_neckdown_region(b) => w,
+        match board.neck_width_for(self.net, self.layer, a, b) {
+            Some(w) if self.neck => w.min(self.class),
             _ => self.class,
         }
     }

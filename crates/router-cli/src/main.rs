@@ -202,6 +202,13 @@ struct RouteArgs {
     /// before.
     #[arg(long)]
     no_pair_vias: bool,
+    /// GND stitching via within this radius (mm) of every router via of a differential
+    /// pair or impedance-controlled class that declares no `require_stitching_via_radius`.
+    #[arg(long)]
+    stitch_radius_mm: Option<f64>,
+    /// Stitch every layer change, also those between layers that share a return plane.
+    #[arg(long)]
+    stitch_all: bool,
     /// Do not detour match-group members that are short of their group's target delay
     /// (by default they are re-routed through bumps that land just under it).
     #[arg(long)]
@@ -615,11 +622,14 @@ fn run_route(board: &mut Board, args: &RouteArgs, snap: router_core::units::Coor
         snap,
         delay_detours: !args.no_detours,
         pair_vias: !args.no_pair_vias,
+        stitch_radius: args.stitch_radius_mm.map(|mm| (mm * 1e6).round() as i64),
+        stitch_all: args.stitch_all,
         ..router_engine::RouteOptions::default()
     };
     let report = router_engine::route_board(board, &opts);
+    // Passes were logged as they ran; the summary is for debugging only.
     for it in &report.iterations {
-        info!(
+        tracing::debug!(
             phase = "route",
             iteration = it.iteration,
             rerouted = it.rerouted,
@@ -639,6 +649,10 @@ fn run_route(board: &mut Board, args: &RouteArgs, snap: router_core::units::Coor
         );
         if let Some(n) = &p.note {
             warn!(phase = "route", pair = %p.name, "{n}");
+        }
+        // Unequal via counts convert modes (TI p 12): a fault, not only a figure.
+        if p.leg_vias[0] != p.leg_vias[1] {
+            warn!(phase = "route", pair = %p.name, "unequal via counts on the legs: P {}, N {}", p.leg_vias[0], p.leg_vias[1]);
         }
     }
     for d in &report.detours {
@@ -721,14 +735,19 @@ fn run_post(
                 "match group"
             );
             for n in g.nets.iter().filter(|n| (g.target_ps - n.after_ps).abs() > g.tolerance_ps) {
-                warn!(
-                    phase = "tune",
-                    group = %g.name,
-                    net = %n.net,
-                    "{:.1} ps short of the target after {} meander cycles",
-                    g.target_ps - n.after_ps,
-                    n.meanders
-                );
+                let off = g.target_ps - n.after_ps;
+                // The tuner only lengthens movable copper: say why a member was not tried.
+                let movable = board.net_by_name(&n.net).is_some_and(|id| {
+                    board.tracks().any(|(_, t)| t.net == id && t.fixed == router_core::FixedState::Unfixed)
+                });
+                let why = if off < 0.0 {
+                    format!("{:.1} ps over the target (the tuner only adds delay)", -off)
+                } else if !movable {
+                    format!("{off:.1} ps short of the target: its copper is locked, so it was not tuned")
+                } else {
+                    format!("{off:.1} ps short of the target after {} meander cycles", n.meanders)
+                };
+                warn!(phase = "tune", group = %g.name, net = %n.net, "{why}");
             }
         }
         // Length windows (KiCad `length` rules): nets under their minimum are lengthened.

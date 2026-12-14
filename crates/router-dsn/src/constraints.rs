@@ -1167,12 +1167,16 @@ impl Constraints {
                 warn(format!("match group `{}` has no member nets in the design; skipped", g.name));
                 continue;
             }
+            // A sidecar group (in ps: matched in delay) replaces a `.kicad_dru` group of the
+            // same name (in mm: matched in length).
+            board.match_groups.retain(|m| m.name != g.name);
             board.match_groups.push(MatchGroup {
                 name: g.name.clone(),
                 reference,
                 nets,
                 tolerance_ps: g.tolerance_ps,
                 meander_gap_multiplier: g.meander_gap_multiplier.unwrap_or(3.0),
+                by_length: false,
             });
         }
 

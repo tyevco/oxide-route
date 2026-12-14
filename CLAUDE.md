@@ -198,7 +198,10 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
 - Delays are always compared in ps from `router_engine::net_delays` (layer `ps/mm` plus
   via barrels between the layers actually used, clipped to each via's own span so a
   stacked microvia counts once, from `Stackup::layer_z`), never raw length;
-  intra-pair skew is pin-to-pin (escapes included).
+  intra-pair skew is pin-to-pin (escapes included). The exception is a `.kicad_dru` mm
+  `skew` group (`MatchGroup::by_length`): it is matched in KiCad's length model (copper
+  plus barrels) by tuning on `Stackup::uniform` at the fastest layer's velocity; a sidecar
+  `[[match_groups]]` of the same name replaces it and is matched in delay.
 - Push-and-shove only moves `Unfixed` single-ended tracks (never diff-pair legs, pads, vias
   or locked copper), stays octilinear, and runs on a board clone (transactional).
 - Meanders keep ≥ `meander_gap_multiplier` widths between parallel legs, never enter
@@ -220,13 +223,18 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   `[net_classes.<base>]` settings apply to them too (sidecar last, it wins). A clearance
   rule that is not understood and exceeds every class clearance warns `UNENFORCED
   CLEARANCE`; a pad-scoped clearance becomes a ring keepout (`Keepout::net`: its own net
-  may enter). A `track_width` / `clearance` rule over courtyards
-  (`A.intersectsCourtyard('REF')`) makes those components neck-down courtyards, and one
-  over named rule areas that forbid nothing (`A.intersectsArea('NAME')`, `Board::rule_areas`)
-  makes them neck-down areas (`Board::neckdown_areas`); an area clearance above every class
-  clearance stays `UNENFORCED CLEARANCE`. Neck-down only relaxes (DRC requires `min(neck
-  width, class requirement)`), never tightens, and a rule that gives no width narrows no
-  track.
+  may enter), and so does a KiCad pad / footprint local clearance above the class's. A
+  `track_width` / `clearance` rule over courtyards (`A.intersectsCourtyard('REF')`) or over
+  named rule areas that forbid nothing (`A.intersectsArea('NAME')`, `Board::rule_areas`)
+  becomes one `NeckRegion` per outline carrying only that rule's width / clearance and
+  `(layer …)` scope (`Board::neck_width_for`, `neck_clearance`): a width-only rule never
+  relaxes clearance, a clearance-only rule never narrows, and a class `min_trace_width` or
+  the fab minimum still floors the width. An area clearance above every class clearance
+  stays `UNENFORCED CLEARANCE`. Neck-down only relaxes (DRC requires `min(neck width,
+  class requirement)`), never tightens. Zone rules (`A.Type == 'Zone'`, optionally `B` a
+  footprint or pad) become `Rules::pour_clearances` (used by `fill`), and `A.Parent ==
+  B.Parent` pad rules `Rules::same_part_pad_clearance`.
+- DRC clearance compares with KiCad's 0.5 µm epsilon (`drc::DRC_EPSILON`); probes do not.
 - `--strip-routing` removes unlocked tracks and vias only; locked KiCad copper stays
   `UserFixed`. `--strip-locked` (`KicadOptions::strip_locked`) removes it too; `bench`
   strips it on external boards so they are routed whole, as their baselines were.
@@ -236,7 +244,14 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   tentative same-net vias of different connections are negotiated apart
   (`SoftIndex::hole_clashes`); a connection's own vias (a pair leg's breakouts and ribbon
   vias included) are checked with `Path::hole_clash`, and a candidate that clashes is
-  rejected. A `.kicad_dru` `AB.isCoupledDiffPair()` clearance is the
+  rejected. Drills keep `limits.min_hole_clearance` (KiCad `hole_clearance`) from other
+  nets' copper: `Board::hole_copper_conflicts` in via probes, fanout, stitching and via
+  arrays, the drills of fixed and tentative vias / pads in clearance probes, and DRC
+  `HoleClearance`. The via probe counts tentative copper only the hole reaches (copper
+  its pad already overlaps is counted once). Pair breakouts and legs keep it from the
+  partner's vias too (`astar::Avoid` carries each via pad's drill). Inside neck-down
+  regions whose clearance plus a via's ring is under it, vias cost `HOLE_NECK_COST` more
+  (`Env::hole_binds`). A `.kicad_dru` `AB.isCoupledDiffPair()` clearance is the
   pair's leg-to-leg clearance (`NetClass::diff_pair_clearance`), never a net clearance.
 - Length windows (`Board::length_windows`) are lengths in mm (copper plus via barrels), not
   delays: measured with `router_engine::length_windows`, met from below by
@@ -317,7 +332,15 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   locked-leg corners whose stub is movable; diff-pair nets are never reshaped.
 - Return planes come from `Stackup::return_planes` (a layer's `reference_plane`, else the
   nearest planes on each side); a via joining layers that share one keeps its return path
-  and gets no stitching via (`stitch`).
+  and gets no stitching via (`stitch`). `--stitch-radius-mm` gives return-sensitive
+  classes (pairs, impedance targets) that declare no radius one; `--stitch-all` stitches
+  every layer change.
+- Every inferred pair is in `RouteReport::pairs`: a branched pair whose nets have equal
+  connection counts (≤ `MAX_PAIR_SEGMENTS`), each P segment beside an N one, is routed as
+  one coupled job per segment (phase matched once, on its last); others are routed
+  single-ended and listed `coupled: false` with the reason. Unequal leg via counts warn.
+- A custom pad's shape is its anchor plus filled primitives; stroked primitives (rings,
+  lines, arcs, unfilled shapes) become keepouts only the pad's net may cross.
 - Board-edge tests use `Board::edge_ok` (exact, indexed outline). Caches that live across
   negotiation passes may only remember outcomes congestion cannot change (e.g. a search
   that ran out of states, never one that ran out of budget), so speed-ups keep results

@@ -439,6 +439,19 @@ impl ClassClearance {
     }
 }
 
+/// The clearance pours of some nets keep from other copper (or from some parts' pads).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PourClearance {
+    /// Nets whose pours it covers (`None`: every pour).
+    pub zone_nets: Option<Vec<crate::ids::NetId>>,
+    /// Parts whose pads it covers (`None`: all copper).
+    pub components: Option<Vec<crate::ids::ComponentId>>,
+    /// Layers (`None`: every layer).
+    pub layers: Option<crate::layer::LayerSet>,
+    /// The clearance (nm).
+    pub clearance: Coord,
+}
+
 /// Reduced width/clearance allowed inside neck-down regions (BGA courtyards).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NeckDown {
@@ -472,6 +485,14 @@ pub struct Rules {
     /// Clearances between classes over their own (`Rules::clearance` takes the largest).
     #[serde(default)]
     pub class_clearances: Vec<ClassClearance>,
+    /// Clearances pours keep (KiCad rules on `A.Type == 'Zone'`): they shape the pour
+    /// raster that judges connectivity, never routing. Later entries win.
+    #[serde(default)]
+    pub pour_clearances: Vec<PourClearance>,
+    /// Clearance between pads of one part (KiCad `A.Parent == B.Parent`): the land
+    /// pattern's own spacing. Pads are never routed, so only DRC uses it.
+    #[serde(default)]
+    pub same_part_pad_clearance: Option<Coord>,
     /// Highest frequency of EMC concern (GHz): the perimeter via fence is spaced for it
     /// (`drc::via_fence`). Without it, the knee of the fastest class rise time.
     #[serde(default)]
@@ -495,6 +516,8 @@ impl Rules {
             class_width_is_minimum: true,
             voltage_env: Default::default(),
             class_clearances: Vec::new(),
+            pour_clearances: Vec::new(),
+            same_part_pad_clearance: None,
             emc_frequency_ghz: None,
         }
     }

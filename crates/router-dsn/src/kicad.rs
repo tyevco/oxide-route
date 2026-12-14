@@ -312,6 +312,10 @@ pub fn read_kicad_with_rules(
         let mut pad_thermals: Vec<PadThermal> = Vec::new();
         let mut pad_masks: Vec<PadMask> = Vec::new();
         let fp_margin = r.len_child(fp, "solder_mask_margin");
+        // Local clearance overrides (footprint, then pad): rings other copper keeps out of.
+        let fp_clearance = r.local_clearance(fp);
+        let mut pad_clearances: Vec<Option<Coord>> = Vec::new();
+        let mut pad_strokes: Vec<(usize, Vec<Point>, Coord, LayerSet)> = Vec::new();
         // Pad numbers with paste per side, paste-only aperture pads included.
         let mut pasted: std::collections::HashSet<(String, char)> = Default::default();
         for pad in fp.children("pad") {
@@ -354,6 +358,14 @@ pub fn read_kicad_with_rules(
                 r.warn(Some(pad), format!("{refdes} pad {}: unsupported shape `{}`", pname.text, pshape.text));
                 continue;
             };
+            // Stroked primitives of a custom pad (rings, lines, arcs): copper of the pad
+            // kept as obstacles only its own net may cross (not part of its shape).
+            if pshape.text == "custom" {
+                let t = router_core::geom::Transform::new(to_board(offset), prot, false);
+                for (pts, w) in r.pad_strokes(pad) {
+                    pad_strokes.push((pins.len(), pts.into_iter().map(|q| t.apply(q)).collect(), w, layers));
+                }
+            }
             // Copper offset from the hole (`(drill … (offset x y))`).
             let shape = match drill.map(|d| d.2) {
                 Some(o) if o != Point::ORIGIN => shape.translated(o),
@@ -376,6 +388,7 @@ pub fn read_kicad_with_rules(
             });
             pins.push(FootprintPin { name: pname.text.to_owned(), padstack: ps, offset, rotation_mdeg: prot - frot });
             pad_nets.push(net_name(pad));
+            pad_clearances.push(r.local_clearance(pad).or(fp_clearance).filter(|&c| c > 0));
             pad_thermals.push(r.pad_thermal(pad, fp));
             let mask_layers: Vec<&str> =
                 pad.child("layers").map(|l| l.atoms().map(|a| a.text).collect()).unwrap_or_default();
@@ -455,10 +468,47 @@ pub fn read_kicad_with_rules(
                 board.set_pad_thermal(pad, t);
             }
         }
-        for (pad, name) in pads.into_iter().zip(pad_nets) {
+        for (&pad, name) in pads.iter().zip(pad_nets) {
             if let Some(n) = name.and_then(|n| net_id(&mut board, &n)) {
                 if let Err(e) = board.connect_pad(pad, n) {
                     r.warn(Some(fp), e.to_string());
+                }
+            }
+        }
+        for (k, pts, w, layers) in &pad_strokes {
+            let p = board.pad(pads[*k]).clone();
+            for l in layers.iter() {
+                let cl = board.rules.class(board.class_of(p.net)).rule(l).clearance;
+                for seg in pts.windows(2) {
+                    let _ = board.add_keepout(Keepout {
+                        name: Some(format!("{refdes}-{} copper", p.pin)),
+                        shape: Shape { inflate: (*w / 2).max(1) + cl, ..Shape::track(seg[0], seg[1], 0) },
+                        layers: LayerSet::single(l),
+                        kind: KeepoutKind::All,
+                        holes: Vec::new(),
+                        net: p.net,
+                    });
+                }
+            }
+        }
+        // A pad clearance above its class's becomes a ring only its own net may enter.
+        for (&pad, cl) in pads.iter().zip(&pad_clearances) {
+            let Some(cl) = *cl else { continue };
+            let p = board.pad(pad).clone();
+            for (layer, shape) in &p.shapes {
+                if cl <= board.rules.class(board.class_of(p.net)).rule(*layer).clearance {
+                    continue;
+                }
+                let k = Keepout {
+                    name: Some(format!("pad clearance: {refdes}-{}", p.pin)),
+                    shape: Shape { core: shape.core.clone(), inflate: shape.inflate + cl },
+                    layers: LayerSet::single(*layer),
+                    kind: KeepoutKind::All,
+                    holes: Vec::new(),
+                    net: p.net,
+                };
+                if let Err(e) = board.add_keepout(k) {
+                    r.warn(Some(fp), format!("{refdes}-{}: pad clearance: {e}", p.pin));
                 }
             }
         }
@@ -720,6 +770,13 @@ fn add_copper_obstacle(board: &mut Board, layer: LayerId, pts: &[Point], width: 
     });
 }
 
+/// `true` for a stroked custom-pad primitive: a line or arc, or a circle / polygon /
+/// rectangle drawn without fill.
+fn is_stroke(g: &List<'_>) -> bool {
+    let unfilled = g.child("fill").and_then(|f| f.atom(0)).is_some_and(|a| matches!(a.text, "no" | "none"));
+    matches!(g.head(), "gr_line" | "gr_arc") || (unfilled && matches!(g.head(), "gr_circle" | "gr_poly" | "gr_rect"))
+}
+
 /// Rules and per-class via sizes from the project JSON.
 fn rules_from_project(
     pro: Option<&serde_json::Value>,
@@ -860,6 +917,30 @@ impl Reader<'_> {
         l.child(name).and_then(|c| c.atom(0)).and_then(|a| self.mm(a).ok())
     }
 
+    /// The stroked primitives of a custom pad (lines, arcs, unfilled circles and
+    /// polygons), as polylines in the pad's frame with their stroke width; closed shapes
+    /// repeat their first point.
+    fn pad_strokes(&self, pad: &List<'_>) -> Vec<(Vec<Point>, Coord)> {
+        let Some(prims) = pad.child("primitives") else { return Vec::new() };
+        prims
+            .lists()
+            .filter(|g| is_stroke(g))
+            .filter_map(|g| {
+                let w = g.child("width").and_then(|w| w.atom(0)).and_then(|a| self.mm(a).ok()).unwrap_or(0);
+                let mut pts = self.graphic_points(g);
+                if matches!(g.head(), "gr_circle" | "gr_poly" | "gr_rect") && pts.len() > 2 {
+                    pts.push(pts[0]);
+                }
+                (pts.len() >= 2 && w > 0).then_some((pts, w))
+            })
+            .collect()
+    }
+
+    /// A footprint's or pad's local clearance override (`clearance`, older `local_clearance`).
+    fn local_clearance(&self, l: &List<'_>) -> Option<Coord> {
+        self.len_child(l, "clearance").or_else(|| self.len_child(l, "local_clearance"))
+    }
+
     /// A zone's thermal-relief settings: `(connect_pads [yes|no|thru_hole_only] …)` and
     /// the fill's `thermal_gap` / `thermal_bridge_width` (KiCad's 0.5 mm defaults).
     fn zone_thermal(&self, z: &List<'_>) -> ThermalRelief {
@@ -992,12 +1073,19 @@ impl Reader<'_> {
                         return Some(Shape { inflate: w / 2, ..Shape::polygon(poly) });
                     }
                 }
+                let mut filled = 0;
                 if let Some(prims) = pad.child("primitives") {
-                    for g in prims.lists() {
+                    // Stroked primitives are not part of the shape (see `pad_strokes`).
+                    for g in prims.lists().filter(|g| !is_stroke(g)) {
                         pts.extend(self.graphic_points(g));
                         let w = g.child("width").and_then(|w| w.atom(0)).and_then(|a| self.mm(a).ok()).unwrap_or(0);
                         grow = grow.max(w / 2);
+                        filled += 1;
                     }
+                }
+                if filled == 0 {
+                    // The anchor alone: exact.
+                    return Some(Polygon::try_new(pts).map_or(Shape::rect(rect), Shape::polygon));
                 }
                 self.warn(Some(pad), "custom pad approximated by the convex hull of its primitives");
                 let hull = convex_hull(&pts);

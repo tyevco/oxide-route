@@ -338,10 +338,10 @@
     "routable_nets": 120,
     "router_drc": 0,
     "pairs_coupled": 0,
-    "pairs": 0,
-    "worst_skew_ps": 0,
+    "pairs": 1,
+    "worst_skew_ps": 24.58097548764914,
     "groups": [],
-    "outside_ps": 0,
+    "outside_ps": 0.0,
     "window_nets": 0,
     "window_misses": 0,
     "warnings": {
@@ -353,8 +353,8 @@
     "vias": 445,
     "length_mm": 2077.607421840335,
     "converged": true,
-    "route_s": 2.311179212,
-    "total_s": 2.549418565,
+    "route_s": 2.726644999,
+    "total_s": 3.370390645,
     "error": null
   },
   {
@@ -381,16 +381,16 @@
   },
   {
     "name": "prettycool-caliper-slider",
-    "routed": 377,
-    "connections": 377,
+    "routed": 389,
+    "connections": 389,
     "open_nets": 0,
     "routable_nets": 82,
     "router_drc": 0,
     "pairs_coupled": 0,
     "pairs": 0,
-    "worst_skew_ps": 0,
+    "worst_skew_ps": 0.0,
     "groups": [],
-    "outside_ps": 0,
+    "outside_ps": 0.0,
     "window_nets": 0,
     "window_misses": 0,
     "warnings": {
@@ -400,11 +400,11 @@
       "FabEdgeClearance": 1,
       "SharedDecouplingVia": 3
     },
-    "vias": 506,
+    "vias": 518,
     "length_mm": 2821.9278745386678,
     "converged": true,
-    "route_s": 7.490213924,
-    "total_s": 8.104660082,
+    "route_s": 9.406558733,
+    "total_s": 10.443230238,
     "error": null
   },
   {

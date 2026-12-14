@@ -85,7 +85,7 @@ impl Fill {
                     if net == Some(area.net) {
                         continue;
                     }
-                    board.required_clearance(area.layer, Some(area.net), net) + half
+                    board.pour_clearance(area.layer, area.net, item) + half
                 }
             };
             // Long tracks are cut into pieces so the cells tested stay near the copper.

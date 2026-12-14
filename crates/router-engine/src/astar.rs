@@ -25,7 +25,7 @@ use std::collections::BinaryHeap;
 use router_core::board::ProbeKind;
 use router_core::ids::{NetId, PadstackId};
 use router_core::units::Coord;
-use router_core::{Board, LayerId, LayerSet, NetKind, Point, Polygon, Rect, Shape};
+use router_core::{Board, LayerId, LayerSet, NetKind, Point, Rect, Shape};
 
 use crate::access::Access;
 use crate::fx::FxMap;
@@ -212,11 +212,19 @@ pub(crate) struct Tune {
 }
 
 /// Price of each other-net hole a via's plane void would merge with, in vias.
+/// Extra via cost (× `via_cost`) where a neck-down clearance is tighter than the hole
+/// clearance allows next to a via (`Env::hole_binds`).
+const HOLE_NECK_COST: f64 = 2.0;
+
 const ANTIPAD_COST: f64 = 1.0;
 /// Largest pad half-width looked for around a via (nm) by the antipad price.
 const MAX_ANTIPAD_PAD: Coord = 1_500_000;
 
 /// Everything a search needs, shared across searches.
+/// Copper a search keeps clear of: (layer, shape, drill of a via pad centred on the
+/// shape), so the search also keeps `min_hole_clearance` from the hole.
+pub(crate) type Avoid = (LayerId, Shape, Option<Coord>);
+
 pub(crate) struct Env<'a> {
     pub board: &'a Board,
     pub grid: &'a Grid,
@@ -228,13 +236,12 @@ pub(crate) struct Env<'a> {
     /// Relative delay per routable layer (≥ 1).
     pub delay: Vec<f64>,
     pub bias: Vec<Bias>,
-    neck: Vec<Polygon>,
     /// Extra tentative copper not (yet) in the soft index (e.g. the other leg of a pair).
     pub extra: Vec<SoftItem>,
     /// Restricts the search to lattice nodes inside this rectangle (pair breakouts).
     pub bounds: Option<Rect>,
     /// Same-net copper this search must keep `avoid_gap` from (earlier legs of a detour).
-    pub avoid: Vec<(LayerId, Shape)>,
+    pub avoid: Vec<Avoid>,
     pub avoid_gap: Coord,
     /// Per-layer overrides of `avoid_gap` (e.g. a pair's clearance, which follows the
     /// layer's diff-pair gap).
@@ -353,16 +360,6 @@ impl<'a> Env<'a> {
                 }
             })
             .collect();
-        let neck = if board.rules.neckdown.is_some() {
-            board
-                .components()
-                .filter(|(_, c)| c.neckdown)
-                .filter_map(|(_, c)| c.courtyard.clone())
-                .chain(board.neckdown_areas.iter().cloned())
-                .collect()
-        } else {
-            Vec::new()
-        };
         // Off on boards with match groups or length windows: moving vias off crowded
         // antipads reshuffles the routes the delay stage, tuner and length repair balance
         // (a DDR address group lost its window, a USB board two connections).
@@ -397,7 +394,6 @@ impl<'a> Env<'a> {
             layers,
             delay,
             bias,
-            neck,
             extra: Vec::new(),
             bounds: None,
             avoid: Vec::new(),
@@ -448,7 +444,6 @@ impl<'a> Env<'a> {
             layers: self.layers.clone(),
             delay: self.delay.clone(),
             bias: self.bias.clone(),
-            neck: self.neck.clone(),
             extra,
             bounds: self.bounds,
             avoid: self.avoid.clone(),
@@ -481,9 +476,32 @@ impl<'a> Env<'a> {
     }
 
     /// `true` if `shape` on `layer` keeps the avoid gap from the avoided same-net copper.
+    /// `true` when a via of padstack `ps` at `p` sits where a neck-down clearance plus its
+    /// annular ring is less than `min_hole_clearance` on some layer of its span.
+    pub(crate) fn hole_binds(&self, ps: PadstackId, p: Point) -> bool {
+        let b = self.board;
+        let hc = b.rules.limits.min_hole_clearance;
+        let pad = b.padstack(ps);
+        let Some(drill) = pad.drill.filter(|_| hc > 0) else { return false };
+        if !b.in_neckdown_region(p) {
+            return false;
+        }
+        pad.shapes.iter().any(|(l, s)| {
+            let ring = s.bbox().width().min(s.bbox().height()) / 2 - drill / 2;
+            b.neck_clearance(*l, p, p).is_some_and(|c| c + ring < hc)
+        })
+    }
+
     pub(crate) fn avoid_ok(&self, shape: &Shape, layer: LayerId) -> bool {
         let gap = self.avoid_gaps.iter().find(|(l, _)| *l == layer).map_or(self.avoid_gap, |&(_, g)| g);
-        self.avoid.iter().all(|(l, s)| *l != layer || shape.clearance_ok(s, gap))
+        let hc = self.board.rules.limits.min_hole_clearance;
+        self.avoid.iter().all(|(l, s, drill)| {
+            *l != layer
+                || (shape.clearance_ok(s, gap)
+                    && drill.is_none_or(|d| {
+                        hc <= 0 || shape.clearance_ok(&Shape::circle(crate::soft::shape_anchor(s), d / 2), hc)
+                    }))
+        })
     }
 
     /// Overlaps of `shape` with other nets' tentative copper (soft index + extra).
@@ -491,9 +509,11 @@ impl<'a> Env<'a> {
         let mut n = self.soft.count(self.board, shape, layer, net);
         if !self.extra.is_empty() {
             let anchor = crate::soft::shape_anchor(shape);
+            let hc = self.board.rules.limits.min_hole_clearance;
             for it in self.extra.iter().filter(|it| it.layer == layer && it.net != net) {
                 let req = self.board.effective_clearance(layer, Some(net), Some(it.net), anchor, it.anchor());
-                if !shape.clearance_ok(&it.shape, req) {
+                let hole = |d: Coord| hc > 0 && !shape.clearance_ok(&Shape::circle(it.anchor(), d / 2), hc);
+                if !shape.clearance_ok(&it.shape, req) || it.drill.is_some_and(hole) {
                     n += 1;
                 }
             }
@@ -503,10 +523,6 @@ impl<'a> Env<'a> {
 
     pub fn layer_index(&self, l: LayerId) -> Option<usize> {
         self.layers.iter().position(|&x| x == l)
-    }
-
-    fn in_neck(&self, p: Point) -> bool {
-        self.neck.iter().any(|c| c.bbox().contains(p) && c.contains(p))
     }
 
     /// Track width for `net` on `layer` between `a` and `b` (neck-down inside courtyards).
@@ -522,9 +538,9 @@ impl<'a> Env<'a> {
         let near = |p: Point, c: Point, r: Coord| (p - c).norm2() <= r as i128 * r as i128;
         let pin = self.pin_necks.iter().filter(|&&(c, r, _)| near(a, c, r) && near(b, c, r)).map(|n| n.2).min();
         let class = pin.map_or(class, |w| w.min(class));
-        match rules.neckdown {
-            Some(nd) if self.in_neck(a) && self.in_neck(b) => nd.trace_width.max(lim.min_trace_width).min(class),
-            _ => class,
+        match self.board.neck_width_for(net, layer, a, b) {
+            Some(w) => w.min(class),
+            None => class,
         }
     }
 
@@ -580,7 +596,16 @@ impl<'a> Env<'a> {
             }
             soft += self.overlaps(&shape, *l, net);
             if let Some(d) = pad.drill {
+                if !self.board.hole_copper_conflicts(p, d, *l, Some(net)).is_empty() {
+                    return None;
+                }
                 soft += self.soft.hole_clashes(self.board, p, d, *l, net).count();
+                // Only copper the pad itself does not already overlap (counted above).
+                soft += self
+                    .soft
+                    .hole_copper(self.board, p, d, *l, net)
+                    .filter(|&(id, _)| !self.soft.conflicts(self.board, &shape, *l, net).any(|(c, _)| c == id))
+                    .count();
             }
         }
         Some(soft)
@@ -1190,6 +1215,12 @@ fn search(
             // A via whose plane void merges with another net's slots the plane: kept apart
             // where there is room (Bogatin, *SI/PI Simplified* pp 247–248).
             cost += env.tune.via_cost * ANTIPAD_COST * crowd as f64;
+            // Where a neck-down clearance lets copper closer to a via pad than the hole
+            // clearance lets it to the drill, a via costs its neighbours more room than
+            // the copper rule shows: dropped outside such regions where possible.
+            if env.hole_binds(ps, here) {
+                cost += env.tune.via_cost * HOLE_NECK_COST;
+            }
             // Every change is priced as if it changed return plane, also one that keeps a
             // plane (which needs no stitching via, and gets none: see `stitch`): pricing
             // only plane changes made layer hops cheap and the delay stage worse.

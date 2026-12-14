@@ -426,6 +426,17 @@ impl Stackup {
         self.via_dk.unwrap_or_else(|| self.layers.iter().map(Layer::effective_dk).fold(DEFAULT_DK_EFF, f64::max))
     }
 
+    /// A copy with one Dk on every layer and in the via barrels: its delays are lengths
+    /// (copper plus barrels) at one velocity, for matching in length.
+    pub fn uniform(&self, dk: f64) -> Stackup {
+        let mut s = self.clone();
+        for l in &mut s.layers {
+            l.dk_eff = Some(dk);
+        }
+        s.via_dk = Some(dk);
+        s
+    }
+
     /// Sets the via barrel Dk.
     pub fn set_via_dk(&mut self, dk: Option<f64>) {
         self.via_dk = dk;
@@ -520,7 +531,14 @@ impl Stackup {
             if !next_to(i.checked_sub(1)) && !next_to((i + 1 < n).then_some(i + 1)) {
                 out.push(format!("{} has no plane next to it: its return path is loose", name(i)));
             }
-            if i + 1 < n && !plane(i + 1) {
+            // Two signal layers couple broadside only when they sit closer to each other
+            // than to their planes; a thick core between them decouples them (with the
+            // stackup's thicknesses known; without them, assume they couple).
+            let z = |k: usize| self.layer_z(LayerId(k as u8));
+            let to_plane = |k: usize| (0..n).filter(|&j| plane(j)).map(|j| (z(j) - z(k)).abs()).min().unwrap_or(0);
+            let known = self.layers[i].thickness_below.is_some();
+            let coupled = !known || i + 1 >= n || (z(i + 1) - z(i)).abs() < 2 * to_plane(i).max(to_plane(i + 1));
+            if i + 1 < n && !plane(i + 1) && coupled {
                 out.push(format!(
                     "{} and {} are adjacent signal layers: route them orthogonally (broadside coupling)",
                     name(i),
@@ -593,6 +611,20 @@ impl Stackup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_uniform_stackup_measures_length_at_one_velocity() {
+        let mut st = Stackup::new(vec![Layer::signal("F.Cu"), Layer::signal("In1.Cu"), Layer::signal("B.Cu")]);
+        st.layer_mut(LayerId(0)).dk_eff = Some(3.0);
+        st.layer_mut(LayerId(1)).dk_eff = Some(4.0);
+        let u = st.uniform(3.0);
+        let (a, b) = (LayerId(0), LayerId(1));
+        assert_eq!(u.layer(a).ps_per_mm(), u.layer(b).ps_per_mm());
+        // Barrels at the same rate: delay / rate is the barrel length.
+        let mm = (u.layer_z(a) - u.layer_z(b)).abs() as f64 / 1e6;
+        assert!((u.via_delay_ps(a, b) / u.layer(a).ps_per_mm() - mm).abs() < 1e-9);
+        assert_ne!(st.layer(a).ps_per_mm(), st.layer(b).ps_per_mm());
+    }
 
     #[test]
     fn stackup_advice_names_what_a_build_misses() {

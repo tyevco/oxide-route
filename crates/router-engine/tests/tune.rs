@@ -76,6 +76,7 @@ fn coupled_pair_is_tuned_without_skew() {
         nets: vec![p],
         tolerance_ps: 1.0,
         meander_gap_multiplier: 3.0,
+        by_length: false,
     });
     let skew = |b: &Board| {
         let d = net_delays(b, &[p, n]);
@@ -118,6 +119,7 @@ fn single_ended_members_reach_the_slowest() {
         nets: nets.clone(),
         tolerance_ps: 0.5,
         meander_gap_multiplier: 3.0,
+        by_length: false,
     });
     let target = nets.iter().map(|&n| net_delay(&b, n).total_ps()).fold(f64::MIN, f64::max);
 

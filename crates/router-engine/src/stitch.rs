@@ -20,13 +20,25 @@ fn gnd_via_within(board: &Board, p: Point, r: i64) -> bool {
 }
 
 /// Adds stitching vias for the router's vias on `nets`. Returns (added, still missing).
-pub(crate) fn stitch(board: &mut Board, grid: &Grid, nets: &[NetId]) -> (usize, usize) {
+/// `default_radius` applies to return-sensitive classes (differential pairs, impedance
+/// targets) that declare no radius; `all` stitches layer changes that keep their return
+/// plane too.
+pub(crate) fn stitch(
+    board: &mut Board,
+    grid: &Grid,
+    nets: &[NetId],
+    default_radius: Option<i64>,
+    all: bool,
+) -> (usize, usize) {
     let st = board.stackup();
     let needs: Vec<(Point, i64, NetId)> = board
         .vias()
         .filter(|(_, v)| v.fixed == FixedState::Unfixed && nets.contains(&v.net))
         .filter_map(|(_, v)| {
-            let r = board.rules.class(board.net(v.net).class).require_stitching_via_radius?;
+            let class = board.rules.class(board.net(v.net).class);
+            let sensitive =
+                board.diff_pair_of(v.net).is_some() || class.impedance.is_some() || class.diff_impedance.is_some();
+            let r = class.require_stitching_via_radius.or(default_radius.filter(|_| sensitive))?;
             // Layers the net leaves the via on; a change between layers that share a
             // return plane keeps its return path and needs no stitching via.
             let used: Vec<LayerId> = v
@@ -49,7 +61,7 @@ pub(crate) fn stitch(board: &mut Board, grid: &Grid, nets: &[NetId]) -> (usize, 
                 })
                 .collect();
             let kept = used.iter().all(|&a| used.iter().all(|&b| st.shares_return_plane(a, b)));
-            (!kept).then_some((v.position, r, v.net))
+            (all || !kept).then_some((v.position, r, v.net))
         })
         .collect();
     if needs.is_empty() {
@@ -125,6 +137,7 @@ pub(crate) fn stitch(board: &mut Board, grid: &Grid, nets: &[NetId]) -> (usize, 
                     .shapes
                     .iter()
                     .all(|(l, s)| !board.has_conflict(&s.translated(q), *l, Some(gnd), ProbeKind::Via))
+                && board.padstack(ps).drill.is_none_or(|d| board.hole_clear(q, d, board.stackup().all(), Some(gnd)))
         });
         match spot.and_then(|q| board.add_via(gnd, q, ps, None, FixedState::Unfixed).ok()) {
             Some(_) => added += 1,

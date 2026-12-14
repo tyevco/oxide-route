@@ -697,6 +697,7 @@ pub fn bga_ddr_fixture(spec: &BgaFixtureSpec) -> BgaFixture {
             nets: ids(&b, nets),
             tolerance_ps: tol,
             meander_gap_multiplier: 3.0,
+            by_length: false,
         };
         b.match_groups.push(mg);
     }

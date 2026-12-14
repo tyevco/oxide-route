@@ -43,6 +43,7 @@ fn board() -> (Board, NetId, NetId) {
         nets: vec![a],
         tolerance_ps: 5.0,
         meander_gap_multiplier: 3.0,
+        by_length: false,
     });
     (b, r, a)
 }

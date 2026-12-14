@@ -60,6 +60,11 @@ pub struct RouteOptions {
     pub phase_match: bool,
     /// Add GND stitching vias next to layer changes of classes that require them.
     pub stitching_vias: bool,
+    /// Stitching radius for return-sensitive classes (pairs, impedance targets) that
+    /// declare none (`None`: only classes with `require_stitching_via_radius` stitch).
+    pub stitch_radius: Option<Coord>,
+    /// Stitch every layer change, also those that keep their return plane.
+    pub stitch_all: bool,
     /// Remove existing unlocked tracks and vias of the routed nets first.
     pub remove_existing: bool,
     /// Output grid: computed geometry (pair legs, mitres, phase bumps) is rounded to
@@ -104,6 +109,8 @@ impl Default for RouteOptions {
             diff_pairs: true,
             phase_match: true,
             stitching_vias: true,
+            stitch_radius: None,
+            stitch_all: false,
             remove_existing: true,
             snap: 100,
             delay_detours: true,
@@ -950,8 +957,8 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     for &n in &nets {
         conns.extend(net_connections(board, n, by_net.get(n).map_or(&[][..], |v| &v[..]), opts.trust_pours));
     }
-    let (pairs, singles): (Vec<PairJob>, Vec<Conn>) =
-        if opts.diff_pairs { pair_jobs(board, conns) } else { (Vec::new(), conns) };
+    let (pairs, singles, skipped_pairs): (Vec<PairJob>, Vec<Conn>, Vec<(DiffPairId, String)>) =
+        if opts.diff_pairs { pair_jobs(board, conns) } else { (Vec::new(), conns, Vec::new()) };
     let mut jobs: Vec<Job> = pairs.into_iter().map(Job::Pair).collect();
     let n_pairs = jobs.len();
     let mut singles = singles;
@@ -964,7 +971,10 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         board,
         jobs: &jobs,
         grid: Grid::aligned(board.outline().bbox(), opts.pitch, opts.grid_origin),
-        soft: SoftIndex::new(board.stackup().len(), board.rules.max_clearance()),
+        soft: SoftIndex::new(
+            board.stackup().len(),
+            board.rules.max_clearance().max(board.rules.limits.min_hole_clearance),
+        ),
         cong: Congestion { history: Default::default(), pf: opts.present_factor },
         tune: tune(opts),
         zone: courtyard_zone(board),
@@ -1243,8 +1253,31 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     }
     for (k, job) in jobs.iter().enumerate().take(n_pairs) {
         let Job::Pair(pj) = job else { continue };
-        let rep = crate::pair::finish_pair(board, pj, routes[k].as_ref(), errors[k].as_deref(), opts);
+        // A branched pair is matched once, on its last segment (skew is pin-to-pin over
+        // the whole nets, so every segment would otherwise correct it again).
+        let last = !jobs[k + 1..n_pairs].iter().any(|j| matches!(j, Job::Pair(q) if q.pair == pj.pair));
+        let o = RouteOptions { phase_match: opts.phase_match && last, ..opts.clone() };
+        let rep = crate::pair::finish_pair(board, pj, routes[k].as_ref(), errors[k].as_deref(), &o);
         report.pairs.push(rep);
+    }
+    // Pairs routed single-ended are listed too, with the reason.
+    for (pid, why) in skipped_pairs {
+        let d = board.diff_pair(pid);
+        let delays = crate::delay::net_delays(board, &[d.p, d.n]);
+        let skew = delays.get(&d.p).zip(delays.get(&d.n)).map_or(0.0, |(a, b)| a.total_ps() - b.total_ps());
+        report.pairs.push(PairReport {
+            name: d.name.clone(),
+            coupled: false,
+            layer: None,
+            coupled_mm: 0.0,
+            uncoupled_mm: 0.0,
+            max_uncoupled_mm: None,
+            skew_ps_before: skew,
+            skew_ps: skew,
+            bumps: 0,
+            leg_vias: [0, 0],
+            note: Some(why),
+        });
     }
     // Track of return-sensitive nets left over reference-plane gaps.
     let refmap = router_core::reference::ReferenceMap::new(board);
@@ -1275,7 +1308,7 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     }
     (report.current_vias, report.current_vias_short) = crate::via_array::reinforce(board, opts.snap.max(1));
     if opts.stitching_vias {
-        let (added, missing) = crate::stitch::stitch(board, &grid, &nets);
+        let (added, missing) = crate::stitch::stitch(board, &grid, &nets, opts.stitch_radius, opts.stitch_all);
         report.stitching_vias = added;
         report.stitching_missing = missing;
     }

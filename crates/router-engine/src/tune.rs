@@ -932,6 +932,15 @@ pub fn tune_match_groups(board: &mut Board, opts: &TuneOptions) -> TuneReport {
         if opts.groups.as_ref().is_some_and(|only| !only.contains(&g.name)) {
             continue;
         }
+        // A group whose limit is a length (KiCad `skew` in mm) is matched in length:
+        // copper plus via barrels, as KiCad measures it. Tuning runs against a copy of
+        // the stackup with one velocity everywhere (the fastest layer's, the one the
+        // tolerance was converted with), so every delay below is length × that rate.
+        let saved = g.by_length.then(|| {
+            let real = board.stackup().clone();
+            *board.stackup_mut() = real.uniform(length_dk(&real));
+            real
+        });
         // Units: pair members tuned together.
         let mut units: Vec<Unit> = Vec::new();
         for net in g.reference.into_iter().chain(g.nets.iter().copied()) {
@@ -1008,6 +1017,9 @@ pub fn tune_match_groups(board: &mut Board, opts: &TuneOptions) -> TuneReport {
         let spread =
             |v: &[f64]| v.iter().copied().fold(f64::MIN, f64::max) - v.iter().copied().fold(f64::MAX, f64::min);
         let after: Vec<f64> = nets.iter().map(|n| n.after_ps).collect();
+        if let Some(real) = saved {
+            *board.stackup_mut() = real;
+        }
         report.groups.push(GroupTune {
             name: g.name.clone(),
             target_ps: target,
@@ -1019,6 +1031,12 @@ pub fn tune_match_groups(board: &mut Board, opts: &TuneOptions) -> TuneReport {
         });
     }
     report
+}
+
+/// The Dk whose velocity a length-matched group is measured at: the fastest routable
+/// layer's (the rate its mm tolerance was converted to ps with).
+pub(crate) fn length_dk(st: &router_core::Stackup) -> f64 {
+    st.routable().iter().map(|l| st.layer(l).effective_dk()).fold(f64::INFINITY, f64::min)
 }
 
 /// One net (or pair) brought up to its length window's minimum.

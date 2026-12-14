@@ -448,6 +448,23 @@ pub struct RuleArea {
     pub outline: Polygon,
 }
 
+/// A region where a custom rule relaxes the track width and / or the clearance (a KiCad
+/// rule over courtyards or rule areas). Each region keeps its own rule's values and
+/// layers: a width-only rule never relaxes clearance, a clearance-only rule never narrows.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NeckRegion {
+    /// The rule that made it, for reports.
+    pub name: String,
+    /// Outline (a courtyard or a rule area).
+    pub outline: Polygon,
+    /// Track width allowed inside (nm), if the rule gives one.
+    pub width: Option<Coord>,
+    /// Clearance allowed inside (nm), if the rule gives one.
+    pub clearance: Option<Coord>,
+    /// Layers the rule is limited to (`None`: every layer).
+    pub layers: Option<LayerSet>,
+}
+
 /// How a pour joins the pads of its net.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ZoneConnection {
@@ -613,6 +630,11 @@ pub struct MatchGroup {
     pub nets: Vec<NetId>,
     /// Allowed deviation from the reference (ps).
     pub tolerance_ps: f64,
+    /// The limit is a length (KiCad `skew` in mm): members are matched in length (copper
+    /// plus via barrels), not in delay. The tolerance is that length at the fastest
+    /// routable layer's velocity.
+    #[serde(default)]
+    pub by_length: bool,
     /// Minimum gap between serpentine legs as a multiple of the trace width.
     pub meander_gap_multiplier: f64,
 }
@@ -689,8 +711,9 @@ pub struct Board {
     pub partitions: Vec<Partition>,
     /// Named regions custom rules refer to (they constrain nothing by themselves).
     pub rule_areas: Vec<RuleArea>,
-    /// Regions where the neck-down rules apply, besides neck-down courtyards.
-    pub neckdown_areas: Vec<Polygon>,
+    /// Regions with their own relaxed width / clearance, besides the neck-down courtyards
+    /// of `rules.neckdown`.
+    pub neck_regions: Vec<NeckRegion>,
     stackup: Stackup,
     outline: Polygon,
     /// Edge index of the outline (shared by clones: the outline never changes).
@@ -728,7 +751,7 @@ impl Board {
             length_windows: Vec::new(),
             bend_areas: Vec::new(),
             rule_areas: Vec::new(),
-            neckdown_areas: Vec::new(),
+            neck_regions: Vec::new(),
             partitions: Vec::new(),
             stackup,
             outline_index: std::sync::Arc::new(crate::geom::EdgeIndex::new(&outline)),
@@ -1613,10 +1636,52 @@ impl Board {
     }
 
     /// `true` if `p` is inside the courtyard of a component with neck-down enabled, or in
-    /// a neck-down area.
+    /// a neck region.
     pub fn in_neckdown_region(&self, p: Point) -> bool {
-        self.components.values().any(|c| c.neckdown && c.courtyard.as_ref().is_some_and(|cy| cy.contains(p)))
-            || self.neckdown_areas.iter().any(|a| a.contains(p))
+        self.in_neck_courtyard(p) || self.neck_regions.iter().any(|r| r.outline.contains(p))
+    }
+
+    fn in_neck_courtyard(&self, p: Point) -> bool {
+        self.rules.neckdown.is_some()
+            && self.components.values().any(|c| c.neckdown && c.courtyard.as_ref().is_some_and(|cy| cy.contains(p)))
+    }
+
+    /// Regions containing both `a` and `b` on `layer`, with the value `f` picks.
+    fn neck_value(
+        &self,
+        layer: LayerId,
+        a: Point,
+        b: Point,
+        f: impl Fn(&NeckRegion) -> Option<Coord>,
+    ) -> Option<Coord> {
+        self.neck_regions
+            .iter()
+            .filter(|r| r.layers.is_none_or(|ls| ls.contains(layer)))
+            .filter_map(|r| f(r).filter(|_| r.outline.contains(a) && r.outline.contains(b)))
+            .min()
+    }
+
+    /// The relaxed track width between `a` and `b` on `layer`, if a neck-down courtyard or a
+    /// neck region with a width holds both (the narrowest applies).
+    pub fn neck_width(&self, layer: LayerId, a: Point, b: Point) -> Option<Coord> {
+        let court = self.rules.neckdown.filter(|_| self.in_neck_courtyard(a) && self.in_neck_courtyard(b));
+        let region = self.neck_value(layer, a, b, |r| r.width);
+        court.map(|n| n.trace_width).into_iter().chain(region).min()
+    }
+
+    /// [`Board::neck_width`] for `net`'s tracks: never below the fab minimum, nor below the
+    /// minimum width its class declares (a `track_width min` wins over a neck-down).
+    pub fn neck_width_for(&self, net: NetId, layer: LayerId, a: Point, b: Point) -> Option<Coord> {
+        let floor = self.rules.class(self.net(net).class).min_trace_width.unwrap_or(0);
+        self.neck_width(layer, a, b).map(|w| w.max(self.rules.limits.min_trace_width).max(floor))
+    }
+
+    /// The relaxed clearance between copper at `a` and `b` on `layer`, if a neck-down
+    /// courtyard or a neck region with a clearance holds both.
+    pub fn neck_clearance(&self, layer: LayerId, a: Point, b: Point) -> Option<Coord> {
+        let court = self.rules.neckdown.filter(|_| self.in_neck_courtyard(a) && self.in_neck_courtyard(b));
+        let region = self.neck_value(layer, a, b, |r| r.clearance);
+        court.map(|n| n.clearance).into_iter().chain(region).min()
     }
 
     /// Clearance required between copper of nets `a` and `b` on `layer` whose anchors are
@@ -1632,11 +1697,62 @@ impl Board {
         pb: Point,
     ) -> Coord {
         let required = self.required_clearance(layer, a, b);
-        match self.rules.neckdown {
-            Some(nd) if self.in_neckdown_region(pa) && self.in_neckdown_region(pb) => {
-                required.min(nd.clearance.max(self.rules.limits.min_clearance)).max(self.voltage_clearance(layer, a, b))
-            }
-            _ => required,
+        match self.neck_clearance(layer, pa, pb) {
+            Some(c) => required.min(c.max(self.rules.limits.min_clearance)).max(self.voltage_clearance(layer, a, b)),
+            None => required,
+        }
+    }
+
+    /// The clearance a pour of `zone_net` on `layer` keeps from `item` of another net: the
+    /// nets' clearance, unless a pour rule (`Rules::pour_clearances`, the last that
+    /// matches) says otherwise.
+    pub fn pour_clearance(&self, layer: LayerId, zone_net: NetId, item: ItemRef) -> Coord {
+        let comp = match item {
+            ItemRef::Pad(p) => Some(self.pads[p].component),
+            _ => None,
+        };
+        let rule = self.rules.pour_clearances.iter().rev().find(|r| {
+            r.layers.is_none_or(|ls| ls.contains(layer))
+                && r.zone_nets.as_ref().is_none_or(|ns| ns.contains(&zone_net))
+                && r.components.as_ref().is_none_or(|cs| comp.is_some_and(|c| cs.contains(&c)))
+        });
+        match rule {
+            Some(r) => r.clearance.max(self.rules.limits.min_clearance),
+            None => self.required_clearance(layer, Some(zone_net), self.item_net(item)),
+        }
+    }
+
+    /// Copper of nets other than `net` on `layer` closer than `limits.min_hole_clearance`
+    /// to a drill of diameter `drill` at `p` (KiCad `hole_clearance`: it binds for vias
+    /// too, wherever the pad clearance is below the hole clearance less the annular
+    /// ring). Empty when the limit is 0.
+    pub fn hole_copper_conflicts(&self, p: Point, drill: Coord, layer: LayerId, net: Option<NetId>) -> Vec<ItemRef> {
+        let hc = self.rules.limits.min_hole_clearance;
+        if hc <= 0 {
+            return Vec::new();
+        }
+        let hole = Shape::circle(p, drill / 2);
+        let r = drill / 2 + hc;
+        self.index
+            .query(layer, Rect::from_center(p, r, r))
+            .filter(|&it| it.is_copper() && (net.is_none() || self.item_net(it) != net))
+            .filter(|&it| self.item_shape(it, layer).is_some_and(|s| !hole.clearance_ok(&s, hc)))
+            .collect()
+    }
+
+    /// `true` if a drill of diameter `drill` at `p` keeps `limits.min_hole_clearance` from
+    /// other nets' copper on every copper layer of `layers` (KiCad `hole_clearance`).
+    pub fn hole_clear(&self, p: Point, drill: Coord, layers: LayerSet, net: Option<NetId>) -> bool {
+        layers.iter().all(|l| self.hole_copper_conflicts(p, drill, l, net).is_empty())
+    }
+
+    /// The drill of a drilled item of another net on `layer`, as (centre, diameter): the
+    /// hole other copper keeps `min_hole_clearance` from.
+    fn item_hole(&self, item: ItemRef) -> Option<(Point, Coord)> {
+        match item {
+            ItemRef::Via(v) => self.vias[v].drill.map(|d| (self.vias[v].position, d)),
+            ItemRef::Pad(p) => self.pads[p].drill.filter(|&d| d > 0).map(|d| (self.pads[p].position, d)),
+            _ => None,
         }
     }
 
@@ -1718,13 +1834,14 @@ impl Board {
         net: Option<NetId>,
         kind: ProbeKind,
     ) -> impl Iterator<Item = ItemRef> + 's {
-        let reach = shape.bbox().inflate(self.rules.max_clearance());
+        let hc = self.rules.limits.min_hole_clearance;
+        let reach = shape.bbox().inflate(self.rules.max_clearance().max(hc));
         let anchor = match &shape.core {
             crate::geom::Core::Point(p) => *p,
             crate::geom::Core::Segment(s) => s.a.midpoint(s.b),
             crate::geom::Core::Polygon(p) => p.bbox().center(),
         };
-        let neck = self.rules.neckdown.is_some() && self.in_neckdown_region(anchor);
+        let neck = (self.rules.neckdown.is_some() || !self.neck_regions.is_empty()) && self.in_neckdown_region(anchor);
         self.index.query(layer, reach).filter(move |&item| {
             let Some(other) = self.item_shape(item, layer) else { return false };
             if let ItemRef::Keepout(k) = item {
@@ -1744,7 +1861,9 @@ impl Board {
             } else {
                 self.required_clearance(layer, net, other_net)
             };
-            !shape.clearance_ok(&other, required)
+            // A drill keeps the hole clearance whatever the pad clearance allows.
+            let hole = |&(c, d): &(Point, Coord)| !shape.clearance_ok(&Shape::circle(c, d / 2), hc);
+            !shape.clearance_ok(&other, required) || (hc > 0 && self.item_hole(item).as_ref().is_some_and(hole))
         })
     }
 

@@ -183,7 +183,7 @@ fn free_ends(path: &Path, zone: &[Rect]) -> Option<(Point, Point)> {
 
 /// Same-net copper of earlier legs, clipped back by `r0` around the waypoint `w` the next
 /// leg starts from (so it can leave the waypoint).
-fn avoid_list(legs: &[Path], w: Point, r0: f64) -> Vec<(LayerId, Shape)> {
+fn avoid_list(legs: &[Path], w: Point, r0: f64) -> Vec<crate::astar::Avoid> {
     let mut out = Vec::new();
     for s in legs.iter().flat_map(|p| p.segs.iter()) {
         let (mut a, mut b) = (s.a, s.b);
@@ -200,7 +200,7 @@ fn avoid_list(legs: &[Path], w: Point, r0: f64) -> Vec<(LayerId, Shape)> {
             }
         }
         if a != b {
-            out.push((s.layer, Shape::track(a, b, s.width)));
+            out.push((s.layer, Shape::track(a, b, s.width), None));
         }
     }
     out

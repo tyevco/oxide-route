@@ -271,24 +271,40 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
    `&&` / `||` / parentheses) and `(layer outer|inner|"X.Cu")` scopes, with
    `diff_pair_gap`, `diff_pair_uncoupled`, `skew` (within pairs, or across nets as a match
    group), `length`, `track_width` and `clearance` (on pads: a clearance ring only other
-   nets must keep out of). Still not read: conditions about `B` (class-to-class
-   clearance), area conditions (`intersectsArea`; courtyard conditions are read as
-   neck-down courtyards), `A.Parent == B.Parent`,
-   `hole_clearance` / `hole_to_hole` / `courtyard_clearance` constraints. A clearance rule
+   nets must keep out of; so does a pad's own local clearance). Courtyard and area
+   conditions (`intersectsCourtyard`, `intersectsArea`) become per-rule neck-down regions
+   (`NeckRegion`: only that rule's width / clearance, on its layers); `A.Type == 'Zone'`
+   (with `B.memberOfFootprint` / `B.Type == 'Pad'`) becomes a pour clearance;
+   `A.Parent == B.Parent` a same-part pad clearance. Still not read: other conditions
+   about `B` (class-to-class clearance), `hole_clearance` / `hole_to_hole` /
+   `courtyard_clearance` constraints (the `.kicad_pro` values are used). A clearance rule
    that is not understood and asks for more than any class gives is reported as
    `UNENFORCED CLEARANCE`. Hole-to-hole is checked (`Board::hole_conflicts`, DRC
    `HoleToHole`, the router's via probe) with `.kicad_pro`'s `min_hole_to_hole`; plain
-   holes keep `min_hole_clearance`. Tentative same-net vias of different connections
+   holes keep `min_hole_clearance`, and so do via and pad drills (DRC `HoleClearance`,
+   router probes). Tentative same-net vias of different connections
    are negotiated apart (`SoftIndex::hole_clashes`), and a connection's own vias are
    checked against each other. `AB.isCoupledDiffPair()` clearance
    is the leg-to-leg clearance of the pair (`NetClass::diff_pair_clearance`). A
    `track_width` `opt` is the width and its `min` the narrow fallback; a min-only rule is
    not a fallback. Diff-pair *width* (separate from track width in
-   KiCad) is not used, and intra-pair skew is matched as delay, not KiCad's length.
+   KiCad) is not used. Intra-pair skew is matched as delay; a cross-net mm `skew` group
+   is matched in KiCad's length model (copper plus barrels).
 8. **Return paths on imported boards.** KiCad has no stitching-via requirement per net
-   class, so none are added, and stitching fences or via shields are not generated.
+   class, so none are added by default; `--stitch-radius-mm` gives pairs and impedance
+   classes one. Stitching fences or via shields are not generated.
 9. **Writer scope.** The KiCad writer replaces all routing (imported arcs come back as
    segments) and leaves zone fills stale. Refill in KiCad after opening.
+10. **Pours cut by routing.** Router tracks still cut pours: the pour repair reconnects
+    islands of zoned nets afterwards, but routes are not priced for splitting a pour or
+    starving a thermal below `min_resolved_spokes` while they are searched.
+11. **Branched pairs.** A pair whose nets branch differently (unequal connection counts,
+    or branches that do not run side by side) is routed single-ended and reported so.
+12. **Hole clearance in relaxed regions.** Where a neck-down clearance is far below
+    `min_hole_clearance` minus a via's annular ring, vias need much more room than the
+    copper rule shows. A dense board with a large neck-down area there still leaves pairs
+    unrouted (negotiation plateaus); vias are only priced up there (`HOLE_NECK_COST`), not
+    planned around it.
 
 ## Closed
 

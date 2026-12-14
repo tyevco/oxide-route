@@ -34,6 +34,9 @@ pub enum ViolationKind {
     /// A via's hole is closer to another hole (any net) than `min_hole_to_hole`, or
     /// overlaps it (co-located vias).
     HoleToHole,
+    /// Other copper is closer to a plated hole (a via's or a pad's drill) than
+    /// `min_hole_clearance` (KiCad `hole_clearance`), whatever its pad clearance allows.
+    HoleClearance,
     /// A plated hole's pad leaves less copper around the drill than `min_annular_ring`
     /// on some layer.
     AnnularRing,
@@ -2821,8 +2824,17 @@ fn check_occurrence(board: &Board, item: ItemRef, layer: LayerId, reach: Coord) 
             }
         }
         pairs += 1;
-        let required = board.effective_clearance(layer, net, onet, board.item_anchor(item), board.item_anchor(other));
-        match shape.dist_cmp(&oshape, required) {
+        let mut required =
+            board.effective_clearance(layer, net, onet, board.item_anchor(item), board.item_anchor(other));
+        // Pads of one part keep the land pattern's spacing when a rule gives one.
+        if let (ItemRef::Pad(a), ItemRef::Pad(b), Some(c)) = (item, other, board.rules.same_part_pad_clearance) {
+            if board.pad(a).component == board.pad(b).component {
+                required = c;
+            }
+        }
+        // Copper within `DRC_EPSILON` of the limit passes, as in KiCad's DRC (exported
+        // designs carry nm rounding); router probes stay exact.
+        match shape.dist_cmp(&oshape, (required - DRC_EPSILON).max(0)) {
             Ordering::Less => {
                 let short = shape.intersects(&oshape);
                 let gap = shape.gap(&oshape).max(0.0);
@@ -2843,8 +2855,13 @@ fn check_occurrence(board: &Board, item: ItemRef, layer: LayerId, reach: Coord) 
                             describe(board, other)
                         )
                     } else {
+                        // Enough digits that the two figures differ (a gap just under the
+                        // limit must not read "0.1500 < 0.1500").
+                        let digits = (4..=6)
+                            .find(|&d| format!("{:.d$}", gap / 1e6) != format!("{:.d$}", to_mm(required)))
+                            .unwrap_or(6);
                         format!(
-                            "clearance {:.4} mm < {:.4} mm between {} and {} on {lname} near {at}",
+                            "clearance {:.digits$} mm < {:.digits$} mm between {} and {} on {lname} near {at}",
                             gap / 1e6,
                             to_mm(required),
                             describe(board, item),
@@ -2887,9 +2904,68 @@ fn check_occurrence(board: &Board, item: ItemRef, layer: LayerId, reach: Coord) 
     (out, pairs)
 }
 
+/// Clearance shortfalls up to this much are not reported (KiCad's `DRCEpsilon`, 0.5 µm):
+/// designs drawn in another tool carry nm rounding at the limit.
+pub const DRC_EPSILON: Coord = 500;
+
+/// Plated holes (vias, drilled pads) closer than `min_hole_clearance` to other nets'
+/// copper, on every copper layer the hole passes. One violation per hole and item.
+fn hole_clearances(board: &Board) -> Vec<Violation> {
+    let hc = board.rules.limits.min_hole_clearance;
+    let mut out = Vec::new();
+    if hc <= 0 {
+        return out;
+    }
+    let holes = board
+        .vias()
+        .filter_map(|(id, v)| v.drill.map(|d| (ItemRef::Via(id), v.position, d, v.layers, Some(v.net))))
+        .chain(board.pads().filter_map(|(id, p)| {
+            // Plated: a drilled pad with copper.
+            p.drill
+                .filter(|&d| d > 0 && !p.shapes.is_empty())
+                .map(|d| (ItemRef::Pad(id), p.position, d, p.layers, p.net))
+        }))
+        .collect::<Vec<_>>();
+    for (hole, at, drill, layers, net) in holes {
+        let mut seen = std::collections::BTreeSet::new();
+        for l in layers.iter() {
+            for other in board.hole_copper_conflicts(at, drill, l, net) {
+                // Pads of one part sit as the land pattern places them.
+                if let (ItemRef::Pad(a), ItemRef::Pad(b)) = (hole, other) {
+                    if board.pad(a).component == board.pad(b).component {
+                        continue;
+                    }
+                }
+                if !seen.insert(other) {
+                    continue;
+                }
+                let gap = board.item_shape(other, l).map_or(0.0, |s| Shape::circle(at, drill / 2).gap(&s));
+                out.push(Violation {
+                    kind: ViolationKind::HoleClearance,
+                    layer: Some(l),
+                    a: hole,
+                    b: Some(other),
+                    location: at,
+                    required: hc,
+                    actual: gap,
+                    message: format!(
+                        "hole clearance {:.4} mm < {:.4} mm between the hole of {} and {} on {}",
+                        gap / 1e6,
+                        to_mm(hc),
+                        describe(board, hole),
+                        describe(board, other),
+                        board.stackup().layer(l).name
+                    ),
+                });
+            }
+        }
+    }
+    out
+}
+
 /// Per-item (non-pairwise) checks: track widths and via sizes.
 fn check_items(board: &Board) -> Vec<Violation> {
-    let mut out = Vec::new();
+    let mut out = hole_clearances(board);
     let limits = board.rules.limits;
     for (id, v) in board.vias() {
         let Some(drill) = v.drill else { continue };
@@ -2924,12 +3000,11 @@ fn check_items(board: &Board) -> Vec<Violation> {
     }
     for (id, t) in board.tracks() {
         let class = board.rules.class(board.net(t.net).class);
-        let in_neck = board.in_neckdown_region(t.seg.a) && board.in_neckdown_region(t.seg.b);
-        // Neck-down relaxes the class's width inside its courtyards; it never asks more.
+        // Neck-down relaxes the class's width inside its regions; it never asks more.
         let class_req = class.required_width(t.layer, board.rules.class_width_is_minimum, &limits);
-        let required = match (in_neck, board.rules.neckdown) {
-            (true, Some(nd)) => nd.trace_width.max(limits.min_trace_width).min(class_req),
-            _ => class_req,
+        let required = match board.neck_width_for(t.net, t.layer, t.seg.a, t.seg.b) {
+            Some(w) => w.min(class_req),
+            None => class_req,
         };
         if t.width < required {
             out.push(Violation {
@@ -3147,7 +3222,7 @@ fn check_holes(board: &Board) -> Vec<Violation> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::board::{FixedState, Footprint, FootprintPin, Keepout, Padstack, Placement};
+    use crate::board::{FixedState, Footprint, FootprintPin, Keepout, Padstack, Placement, ProbeKind};
     use crate::geom::Polygon;
     use crate::layer::{LayerSet, Stackup};
     use crate::rules::{LayerRule, NeckDown, NetClass, Rules};
@@ -3183,12 +3258,12 @@ mod tests {
         )
         .unwrap();
         assert!(check(&b).is_clean());
-        // One nanometer closer: violation.
+        // A micrometre closer: violation (shortfalls under `DRC_EPSILON` are rounding).
         b.add_track(
             c,
             l,
-            Point::new(2 * MM, 5 * MM - 200 * UM + 1),
-            Point::new(8 * MM, 5 * MM - 200 * UM + 1),
+            Point::new(2 * MM, 5 * MM - 200 * UM + UM),
+            Point::new(8 * MM, 5 * MM - 200 * UM + UM),
             100 * UM,
             FixedState::Unfixed,
         )
@@ -3379,6 +3454,84 @@ mod tests {
         assert_eq!(r.violations[0].actual, 3.0);
         b.rules.limits.max_stacked_microvias = 3;
         assert!(check(&b).is_clean());
+    }
+
+    #[test]
+    fn via_drills_keep_the_hole_clearance_from_other_copper() {
+        use crate::board::NeckRegion;
+        let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 150 * UM)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
+        let mut b = Board::new("hc", Stackup::kicad_signal(4), rules, outline);
+        b.rules.limits.min_hole_clearance = 250 * UM;
+        // A region where the pad clearance drops to 0.09 mm.
+        b.neck_regions.push(NeckRegion {
+            name: "fanout".into(),
+            outline: Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM))),
+            width: None,
+            clearance: Some(90 * UM),
+            layers: None,
+        });
+        let (gnd, sig) = (b.add_net("GND", None).unwrap(), b.add_net("S", None).unwrap());
+        // 0.45 mm pad, 0.2 mm drill: annular 0.125 mm.
+        let ps = b.add_padstack(Padstack::through(
+            "via",
+            LayerSet::all(4),
+            Shape::circle(Point::ORIGIN, 225 * UM),
+            200 * UM,
+        ));
+        let at = Point::new(5 * MM, 5 * MM);
+        b.add_via(gnd, at, ps, None, FixedState::Unfixed).unwrap();
+        // A 0.2 mm track whose edge is 0.09 mm from the pad: pad clearance met, but the
+        // drill is 0.215 mm from the track.
+        let y = 5 * MM + 225 * UM + 90 * UM + 100 * UM;
+        let probe = Shape::track(Point::new(4 * MM, y), Point::new(6 * MM, y), 200 * UM);
+        assert!(b.has_conflict(&probe, LayerId(0), Some(sig), ProbeKind::Track), "the router may not place it");
+        b.add_track(sig, LayerId(0), Point::new(4 * MM, y), Point::new(6 * MM, y), 200 * UM, FixedState::Unfixed)
+            .unwrap();
+        let r = check(&b);
+        assert_eq!(r.count(ViolationKind::Clearance), 0, "{:#?}", r.violations);
+        assert_eq!(r.count(ViolationKind::HoleClearance), 1, "{:#?}", r.violations);
+        assert!(!b.hole_clear(at, 200 * UM, LayerSet::all(4), Some(gnd)));
+        // Without a hole clearance rule there is nothing to keep.
+        b.rules.limits.min_hole_clearance = 0;
+        assert!(check(&b).is_clean());
+    }
+
+    #[test]
+    fn neck_regions_relax_only_their_own_rule() {
+        use crate::board::NeckRegion;
+        let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(400 * UM, 150 * UM)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(30 * MM, 30 * MM)));
+        let mut b = Board::new("neck", Stackup::kicad_signal(4), rules, outline);
+        let square = |x: Coord| Polygon::from_rect(&Rect::new(Point::new(x, 0), Point::new(x + 10 * MM, 10 * MM)));
+        let outer = LayerSet::single(LayerId(0)).union(LayerSet::single(LayerId(3)));
+        // Width only, outer layers (a sense-track rule); clearance only (a fanout rule).
+        b.neck_regions.push(NeckRegion {
+            name: "w".into(),
+            outline: square(0),
+            width: Some(200 * UM),
+            clearance: None,
+            layers: Some(outer),
+        });
+        b.neck_regions.push(NeckRegion {
+            name: "c".into(),
+            outline: square(15 * MM),
+            width: None,
+            clearance: Some(90 * UM),
+            layers: None,
+        });
+        let (w, c) = (Point::new(5 * MM, 5 * MM), Point::new(20 * MM, 5 * MM));
+        assert_eq!(b.neck_width(LayerId(0), w, w), Some(200 * UM));
+        assert_eq!(b.neck_width(LayerId(1), w, w), None, "layer-scoped");
+        assert_eq!(b.neck_clearance(LayerId(0), w, w), None, "a width rule relaxes no clearance");
+        assert_eq!(b.neck_width(LayerId(0), c, c), None, "a clearance rule narrows nothing");
+        assert_eq!(b.neck_clearance(LayerId(1), c, c), Some(90 * UM));
+        // A declared minimum width wins over the neck-down.
+        let net = b.add_net("P", None).unwrap();
+        assert_eq!(b.neck_width_for(net, LayerId(0), w, w), Some(200 * UM));
+        let class = b.net(net).class;
+        b.rules.class_mut(class).min_trace_width = Some(400 * UM);
+        assert_eq!(b.neck_width_for(net, LayerId(0), w, w), Some(400 * UM));
     }
 
     #[test]
