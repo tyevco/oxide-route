@@ -368,8 +368,18 @@ or 10H (Russ).** — **Done.**
   preference, not a clearance, so nets that start at edge connectors stay routable. TI's
   90 mil plane-edge margin can be given the same way when planes fill the board.
 
-**Mixed-signal partitioning: one ground, regions per class, bridges.** — **Open.**
+**Mixed-signal partitioning: one ground, regions per class, bridges.** — **Partial.**
 - Sources: Ott pp 684–688; Montrose pp 166–171.
+- Have: sidecar `[[partitions]]` (name, outline in board mm, `classes`) become
+  `Board::partitions`. A partition class's signal nets belong inside it; signal nets of
+  classes no partition names stay out of all of them (Ott pp 684–686, one ground plane
+  with sections). The router prices moves ending outside a job's section like the edge
+  margin, a preference (`astar::Sections`). DRC `Partition` (`drc::partitions`) reports
+  each net's stray track length. Power, ground and area nets go anywhere.
+- Already covered: a trace over a split plane is priced and reported through the
+  reference-plane gaps (`reference::ReferenceMap`), which is what a bridge avoids.
+- Missing: no check that parts straddling a partition (converters) sit on its boundary;
+  split ground nets are not flagged as such.
 
 ## 7. Power delivery and thermal
 

@@ -411,6 +411,35 @@ fn edge_margin(board: &Board, job: &Job) -> Coord {
     board.rules.class(class).edge_margin.unwrap_or(0)
 }
 
+/// A job's mixed-signal sections (`drc::partitions`): signal nets of a partition's class
+/// belong inside it; other signal nets stay out of every partition. Nets with copper
+/// areas and power or ground nets go anywhere.
+fn sections<'a>(board: &'a Board, job: &Job) -> crate::astar::Sections<'a> {
+    let mut out = crate::astar::Sections::default();
+    if board.partitions.is_empty() {
+        return out;
+    }
+    let class = match job {
+        Job::Single(c) => {
+            let net = board.net(c.net);
+            if net.kind != router_core::board::NetKind::Signal || crate::access::is_plane_net(board, c.net) {
+                return out;
+            }
+            net.class
+        }
+        Job::Pair(pj) => pj.class,
+    };
+    for p in &board.partitions {
+        if p.classes.contains(&class) {
+            out.home.push(&p.outline);
+        }
+    }
+    if out.home.is_empty() {
+        out.away = board.partitions.iter().map(|p| &p.outline).collect();
+    }
+    out
+}
+
 /// `true` if a job's copper should stay over its reference plane: differential pairs,
 /// members of match groups and classes with an impedance target.
 fn needs_reference(board: &Board, job: &Job) -> bool {
@@ -465,6 +494,7 @@ impl Negotiation<'_> {
             env.masks = Some(&self.masks);
             env.refmap = self.ref_jobs[k].then_some(&self.refmap);
             env.edge_margin = edge_margin(board, &self.jobs[k]);
+            env.sections = sections(board, &self.jobs[k]);
             env.breakouts = Some(&self.breakouts[k]);
             env.ribbon_boost = 3;
             let fresh = crate::pair::route_pair(&env, pj)
@@ -553,6 +583,7 @@ impl Negotiation<'_> {
                         env.masks = Some(&self.masks);
                         env.refmap = self.ref_jobs[k].then_some(&self.refmap);
                         env.edge_margin = edge_margin(board, &self.jobs[k]);
+                        env.sections = sections(board, &self.jobs[k]);
                         // A job that failed twice (from both ends) is guided whatever its length.
                         if self.boost[k] >= 4 {
                             env.guide_span = 0;
