@@ -412,6 +412,9 @@ pub struct RouteSummary {
     pub stitching_vias: usize,
     /// Signal vias still without a GND via in reach.
     pub stitching_missing: usize,
+    /// Return-sensitive nets with track over reference-plane gaps: (net, mm).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reference_gaps: Vec<(String, f64)>,
     /// Residual conflicts resolved by push-and-shove instead of rip-up.
     pub shoves: usize,
     /// Connections routed at their class's narrow width (the class width did not fit).
@@ -492,6 +495,7 @@ impl RouteSummary {
                 .collect(),
             stitching_vias: r.stitching_vias,
             stitching_missing: r.stitching_missing,
+            reference_gaps: r.reference_gaps.clone(),
             shoves: r.shoves,
             narrowed: r.connections.iter().filter(|c| c.narrowed).map(|c| c.net.clone()).collect(),
             detours: r

@@ -193,6 +193,9 @@ pub struct RouteReport {
     pub stitching_vias: usize,
     /// Signal vias still without a GND via in reach.
     pub stitching_missing: usize,
+    /// Nets that need a continuous return path (pairs, match groups, impedance classes)
+    /// with track over a gap in their reference plane: (net, mm over the gap).
+    pub reference_gaps: Vec<(String, f64)>,
     /// Tracks committed.
     pub tracks: usize,
     /// Vias committed.
@@ -393,6 +396,24 @@ pub(crate) struct Negotiation<'b> {
     pub masks: crate::guide::Masks,
     /// Pair jobs: last coupled layer, layers whose ribbon failed (see `Env::ribbon_memory`).
     pub ribbon_memory: Vec<(Option<LayerId>, LayerSet)>,
+    /// Gaps in the reference planes (fixed for the run).
+    pub refmap: router_core::reference::ReferenceMap,
+    /// Per job: whether it needs a continuous return path (see [`needs_reference`]).
+    pub ref_jobs: Vec<bool>,
+}
+
+/// `true` if a job's copper should stay over its reference plane: differential pairs,
+/// members of match groups and classes with an impedance target.
+fn needs_reference(board: &Board, job: &Job) -> bool {
+    match job {
+        Job::Pair(_) => true,
+        Job::Single(c) => {
+            let class = board.rules.class(board.net(c.net).class);
+            class.impedance.is_some()
+                || class.diff_impedance.is_some()
+                || board.match_groups.iter().any(|g| g.nets.contains(&c.net) || g.reference == Some(c.net))
+        }
+    }
 }
 
 const MAX_BOOST: usize = 16;
@@ -429,6 +450,7 @@ impl Negotiation<'_> {
             tn.pf_scale = PAIR_PRIORITY;
             let mut env = Env::new(board, &self.grid, &self.soft, &self.cong, tn);
             env.masks = Some(&self.masks);
+            env.refmap = self.ref_jobs[k].then_some(&self.refmap);
             env.breakouts = Some(&self.breakouts[k]);
             env.ribbon_boost = 3;
             let fresh = crate::pair::route_pair(&env, pj)
@@ -515,6 +537,7 @@ impl Negotiation<'_> {
                         // ribbon search every pass.
                         env.ribbons = !self.uncoupled[k];
                         env.masks = Some(&self.masks);
+                        env.refmap = self.ref_jobs[k].then_some(&self.refmap);
                         // A job that failed twice (from both ends) is guided whatever its length.
                         if self.boost[k] >= 4 {
                             env.guide_span = 0;
@@ -822,6 +845,8 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
             .collect(),
         masks: crate::guide::Masks::new(board),
         ribbon_memory: vec![(None, LayerSet::EMPTY); jobs.len()],
+        refmap: router_core::reference::ReferenceMap::new(board),
+        ref_jobs: jobs.iter().map(|j| needs_reference(board, j)).collect(),
     };
     report.converged = neg.run((0..jobs.len()).collect(), opts.max_iterations.max(1), opts, &mut report);
     // Length repair. A pair that came out over its length window's maximum cannot be
@@ -978,6 +1003,33 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         let Job::Pair(pj) = job else { continue };
         let rep = crate::pair::finish_pair(board, pj, routes[k].as_ref(), errors[k].as_deref(), opts);
         report.pairs.push(rep);
+    }
+    // Track of return-sensitive nets left over reference-plane gaps.
+    let refmap = router_core::reference::ReferenceMap::new(board);
+    if !refmap.is_empty() {
+        let mut sensitive: Vec<NetId> = Vec::new();
+        for job in jobs.iter().filter(|j| needs_reference(board, j)) {
+            match job {
+                Job::Single(c) => sensitive.push(c.net),
+                Job::Pair(pj) => {
+                    let p = board.diff_pair(pj.pair);
+                    sensitive.extend([p.p, p.n]);
+                }
+            }
+        }
+        sensitive.sort();
+        sensitive.dedup();
+        for net in sensitive {
+            let mm: f64 = board
+                .tracks()
+                .filter(|(_, t)| t.net == net)
+                .map(|(_, t)| refmap.gap_length(t.layer, t.seg.a, t.seg.b))
+                .sum::<f64>()
+                / 1e6;
+            if mm >= 0.01 {
+                report.reference_gaps.push((board.net(net).name.clone(), mm));
+            }
+        }
     }
     if opts.stitching_vias {
         let (added, missing) = crate::stitch::stitch(board, &grid, &nets);
