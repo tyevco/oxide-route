@@ -898,11 +898,14 @@ fn path_ps(board: &Board, p: &Path) -> f64 {
 /// the smallest maximum of a window with one of its nets, less the copper already on the
 /// board. `None` without such a window.
 pub(crate) fn length_room(board: &Board, pj: &PairJob) -> Option<f64> {
+    // A loss budget is a ceiling too (Bogatin SI/PI pp 460–463).
+    let loss = [pj.p.net, pj.n.net].into_iter().filter_map(|n| router_core::drc::loss_length_ceiling(board, n));
     let max = board
         .length_windows
         .iter()
         .filter(|w| w.nets.contains(&pj.p.net) || w.nets.contains(&pj.n.net))
         .filter_map(|w| w.max)
+        .chain(loss)
         .min()?;
     let d = crate::delay::net_delays(board, &[pj.p.net, pj.n.net]);
     Some(max as f64 - d[&pj.p.net].routed_mm().max(d[&pj.n.net].routed_mm()) * MM as f64)

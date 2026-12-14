@@ -2172,6 +2172,28 @@ pub fn topology_stubs(board: &Board) -> Vec<Violation> {
     out
 }
 
+/// The longest track (nm) a net's class loss budget allows: what the budget leaves after
+/// its fixed loss and the net's present vias, on the routable layer that loses least per
+/// mm at the class's width there (so a route the budget can carry is never called too
+/// long; `loss_budgets` judges the real layers). `None` without a budget.
+pub fn loss_length_ceiling(board: &Board, net: crate::ids::NetId) -> Option<Coord> {
+    let class = board.rules.class(board.net(net).class);
+    let (budget, f) = (class.loss_budget_db?, class.loss_frequency_ghz?);
+    let z0 = class.impedance.or(class.diff_impedance.map(|z| z / 2.0)).unwrap_or(crate::loss::DEFAULT_Z0);
+    let st = board.stackup();
+    let best = st
+        .routable()
+        .iter()
+        .map(|l| crate::loss::db_per_mm(st, l, class.rule(l).trace_width, z0, f))
+        .fold(f64::INFINITY, f64::min);
+    if !best.is_finite() || best <= 0.0 {
+        return None;
+    }
+    let vias = board.vias().filter(|(_, v)| v.net == net).count();
+    let fixed = class.loss_fixed_db.unwrap_or(0.0) + vias as f64 * class.loss_per_via_db.unwrap_or(0.0);
+    Some(((budget - fixed).max(0.0) / best * 1e6) as Coord)
+}
+
 /// Nets over their class's loss budget: the insertion loss of the net's tracks at the
 /// class's `loss_frequency_ghz` (`crate::loss`: conductor and dielectric estimates per
 /// layer, at each track's width and the class's impedance target, else 50 Ω; half the
@@ -3536,6 +3558,26 @@ mod tests {
         assert_eq!(w.len(), 2, "{msgs:#?}");
         assert!(msgs.iter().any(|m| m.starts_with("partition: AIN (ANALOG) runs 6.3 mm outside ANALOG")), "{msgs:#?}");
         assert!(msgs.iter().any(|m| m.starts_with("partition: CLK (DEFAULT) runs 6.0 mm inside ANALOG")), "{msgs:#?}");
+    }
+
+    #[test]
+    fn loss_budget_gives_a_length_ceiling() {
+        let mut b = board();
+        let net = b.add_net("S", None).unwrap();
+        assert_eq!(loss_length_ceiling(&b, net), None);
+        let d = b.rules.default_class();
+        let c = b.rules.class_mut(d);
+        c.loss_budget_db = Some(2.0);
+        c.loss_frequency_ghz = Some(5.0);
+        c.loss_fixed_db = Some(1.0);
+        let st = b.stackup();
+        let per_mm = st
+            .routable()
+            .iter()
+            .map(|l| crate::loss::db_per_mm(st, l, 100 * UM, crate::loss::DEFAULT_Z0, 5.0))
+            .fold(f64::INFINITY, f64::min);
+        let max = loss_length_ceiling(&b, net).unwrap() as f64 / 1e6;
+        assert!((max * per_mm - 1.0).abs() < 1e-3, "{max} mm at {per_mm} dB/mm");
     }
 
     #[test]

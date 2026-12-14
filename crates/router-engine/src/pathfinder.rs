@@ -951,7 +951,8 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     // cannot afford to cross anything), in rounds of falling price: a gentle round often
     // helps a little and converges, a cheap one helps more where it converges at all. A
     // round stops as soon as it gives a connection up.
-    if report.converged && !board.length_windows.is_empty() {
+    let ceilings = !board.length_windows.is_empty() || board.rules.classes().any(|(_, c)| c.loss_budget_db.is_some());
+    if report.converged && ceilings {
         let over = |neg: &Negotiation<'_>| -> Vec<(usize, f64)> {
             (0..jobs.len())
                 .filter_map(|k| match (&jobs[k], &neg.routes[k]) {
