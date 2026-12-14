@@ -87,9 +87,13 @@ centre-to-centre).** — **Done.**
 - Inside neck-down courtyards it relaxes like any clearance; TI exempts the package
   escape.
 
-**NEXT saturates at L = t_r·v/2; FEXT grows with coupled length on microstrip only.** — **Open.**
+**NEXT saturates at L = t_r·v/2; FEXT grows with coupled length on microstrip only.** — **Partial.**
 - Sources: Bogatin SI/PI pp 516–518, 534–535; Russ p 139.
-- Would fit: a DRC on parallel-run length per pair of nets on outer layers.
+- Have: sidecar `max_parallel_length_nm` / `parallel_gap_nm` per class. DRC warns
+  (`drc::parallel_runs`) when a net shares more than that length side by side with one
+  other net; a diff pair's partner is not counted.
+- Missing: the router does not price parallel runs, and the limit is not derived from a
+  rise time.
 
 **Adjacent signal layers routed orthogonally (broadside coupling).** — **Partial.**
 - Sources: Ritchey v1 pp 254, 414; TI p 14; SC 18 p 25.

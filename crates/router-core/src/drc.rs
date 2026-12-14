@@ -49,6 +49,9 @@ pub enum ViolationKind {
     /// them can trap etchant (an acid trap). A warning (`DrcReport::warnings`), not a
     /// violation: fabs disagree on whether it still matters.
     AcuteAngle,
+    /// Two nets run side by side (within the class's `parallel_gap`) for longer in total
+    /// than its `max_parallel_length`: crosstalk. A warning (`DrcReport::warnings`).
+    ParallelRun,
 }
 
 /// One rule violation.
@@ -125,7 +128,104 @@ pub fn check(board: &Board) -> DrcReport {
     // Multi-layer items (through-hole pads, vias) violate on every layer they span; report
     // each (kind, a, b) once.
     violations.dedup_by(|x, y| x.kind == y.kind && x.a == y.a && x.b == y.b);
-    DrcReport { violations, items_checked: occurrences.len(), pairs_checked, warnings: acute_angles(board) }
+    let mut warnings = acute_angles(board);
+    warnings.extend(parallel_runs(board));
+    DrcReport { violations, items_checked: occurrences.len(), pairs_checked, warnings }
+}
+
+/// Nets of classes with a `max_parallel_length` that share more than that length side by
+/// side with another net: the sum, over the net's tracks, of the stretches where a parallel
+/// track of the other net on the same layer lies within `parallel_gap` edge to edge.
+/// Crosstalk between two traces grows with their coupled length (far-end on microstrip;
+/// near-end until half a rise time of travel: Bogatin, *SI/PI Simplified* pp 516–518,
+/// 534–535). A diff pair's partner is meant to couple and is not counted.
+pub fn parallel_runs(board: &Board) -> Vec<Violation> {
+    use std::collections::HashMap;
+    let partner: HashMap<crate::ids::NetId, crate::ids::NetId> =
+        board.diff_pairs().flat_map(|(_, p)| [(p.p, p.n), (p.n, p.p)]).collect();
+    // (net, other) -> (total nm, longest single run nm, its tracks and place)
+    type Run = (f64, f64, ItemRef, ItemRef, Point, LayerId);
+    let mut runs: HashMap<(crate::ids::NetId, crate::ids::NetId), Run> = HashMap::new();
+    for (id, t) in board.tracks() {
+        let class = board.rules.class(board.net(t.net).class);
+        let (Some(_), Some(gap)) = (class.max_parallel_length, class.parallel_gap) else { continue };
+        let d = t.seg.b - t.seg.a;
+        let len = (d.dot(d) as f64).sqrt();
+        if len == 0.0 {
+            continue;
+        }
+        let bbox = Rect::new(t.seg.a, t.seg.b);
+        let reach = gap + t.width / 2;
+        let area = Rect::new(
+            Point::new(bbox.min.x - reach, bbox.min.y - reach),
+            Point::new(bbox.max.x + reach, bbox.max.y + reach),
+        );
+        for it in board.query_rect(t.layer, area) {
+            let ItemRef::Track(o) = it else { continue };
+            let ot = board.track(o);
+            if ot.net == t.net || ot.layer != t.layer || partner.get(&t.net) == Some(&ot.net) {
+                continue;
+            }
+            let e = ot.seg.b - ot.seg.a;
+            if e.dot(e) == 0 || d.cross(e) != 0 {
+                continue; // not parallel
+            }
+            let centre = (d.cross(ot.seg.a - t.seg.a) as f64).abs() / len;
+            if centre - (t.width + ot.width) as f64 / 2.0 > gap as f64 {
+                continue;
+            }
+            let along = |p: Point| d.dot(p - t.seg.a) as f64 / len;
+            let (s0, s1) = (along(ot.seg.a), along(ot.seg.b));
+            let overlap = (s0.max(s1).min(len) - s0.min(s1).max(0.0)).max(0.0);
+            if overlap <= 0.0 {
+                continue;
+            }
+            let at = t.seg.a
+                + Point::new(
+                    (d.x as f64 * s0.min(s1).max(0.0) / len) as Coord,
+                    (d.y as f64 * s0.min(s1).max(0.0) / len) as Coord,
+                );
+            let r = runs.entry((t.net, ot.net)).or_insert((0.0, 0.0, ItemRef::Track(id), it, at, t.layer));
+            r.0 += overlap;
+            if overlap > r.1 {
+                *r = (r.0, overlap, ItemRef::Track(id), it, at, t.layer);
+            }
+        }
+    }
+    let mut keys: Vec<_> = runs.keys().copied().collect();
+    keys.sort();
+    let mut out = Vec::new();
+    for (n, m) in keys {
+        let (total, _, a, b, at, layer) = runs[&(n, m)];
+        let limit = board.rules.class(board.net(n).class).max_parallel_length.unwrap_or(Coord::MAX);
+        // Both nets limited: one warning for the pair, from the stricter side.
+        if let Some(&(back, ..)) = runs.get(&(m, n)) {
+            let other = board.rules.class(board.net(m).class).max_parallel_length.unwrap_or(Coord::MAX);
+            if (other, m) < (limit, n) && back > other as f64 {
+                continue;
+            }
+        }
+        if total <= limit as f64 {
+            continue;
+        }
+        out.push(Violation {
+            kind: ViolationKind::ParallelRun,
+            layer: Some(layer),
+            a,
+            b: Some(b),
+            location: at,
+            required: limit,
+            actual: total,
+            message: format!(
+                "parallel run: {} runs {:.2} mm beside {} (limit {:.2} mm)",
+                board.net(n).name,
+                total / 1e6,
+                board.net(m).name,
+                to_mm(limit)
+            ),
+        });
+    }
+    out
 }
 
 /// Tracks of one net meeting at an acute angle: at a shared end point, or where one ends on
@@ -952,5 +1052,35 @@ mod tests {
             .collect();
         assert_eq!(nets, ["A", "D"], "{:#?}", r.warnings);
         assert!((r.warnings[0].actual - 21.8).abs() < 0.1 && (r.warnings[1].actual - 45.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn long_parallel_runs_between_nets_are_warnings() {
+        let mut b = board();
+        let d = b.rules.default_class();
+        b.rules.class_mut(d).max_parallel_length = Some(5 * MM);
+        b.rules.class_mut(d).parallel_gap = Some(300 * UM);
+        let l = LayerId(0);
+        let pt = |x: i64, y: i64| Point::new(x * UM, y * UM);
+        let mut tr = |net: &str, a: Point, c: Point| {
+            let n = b.net_by_name(net).unwrap_or_else(|| b.add_net(net, None).unwrap());
+            b.add_track(n, l, a, c, 100 * UM, FixedState::Unfixed).unwrap();
+        };
+        // A and B: 0.3 mm apart edge to edge for 8 mm (B in two pieces).
+        tr("A", pt(1_000, 1_000), pt(11_000, 1_000));
+        tr("B", pt(1_000, 1_400), pt(5_000, 1_400));
+        tr("B", pt(5_000, 1_400), pt(9_000, 1_400));
+        // C and D: 0.5 mm apart: not coupled enough to count.
+        tr("C", pt(1_000, 5_000), pt(11_000, 5_000));
+        tr("D", pt(1_000, 5_600), pt(11_000, 5_600));
+        let r = check(&b);
+        assert!(r.is_clean(), "{:#?}", r.violations);
+        let runs: Vec<&Violation> = r.warnings.iter().filter(|w| w.kind == ViolationKind::ParallelRun).collect();
+        assert_eq!(runs.len(), 1, "{runs:#?}");
+        assert!((runs[0].actual / 1e6 - 8.0).abs() < 1e-6 && runs[0].required == 5 * MM);
+        assert!(runs[0].message.contains("A runs 8.00 mm beside B"), "{}", runs[0].message);
+        // A tighter gap leaves A and B uncounted.
+        b.rules.class_mut(d).parallel_gap = Some(200 * UM);
+        assert!(check(&b).warnings.iter().all(|w| w.kind != ViolationKind::ParallelRun));
     }
 }

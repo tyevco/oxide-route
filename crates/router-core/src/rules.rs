@@ -56,6 +56,15 @@ pub struct NetClass {
     /// in FR-4. `None`: unchecked (longer stubs need backdrilling).
     #[serde(default)]
     pub max_via_stub: Option<Coord>,
+    /// Crosstalk: longest total run (nm) a net of the class may share side by side with any
+    /// one other net, counting segments within `parallel_gap` edge to edge. Coupled noise
+    /// grows with that length until it saturates near half a rise time of travel; DRC warns
+    /// past it (`drc::parallel_runs`). `None`: unchecked.
+    #[serde(default)]
+    pub max_parallel_length: Option<Coord>,
+    /// Edge-to-edge gap (nm) under which runs count for `max_parallel_length`.
+    #[serde(default)]
+    pub parallel_gap: Option<Coord>,
     /// Allowed intra-pair skew (ps).
     pub intra_pair_skew_tolerance_ps: Option<f64>,
     /// A layer change must have a GND stitching via within this radius (nm).
@@ -101,6 +110,8 @@ impl NetClass {
             max_vias: None,
             max_uncoupled_length: None,
             max_via_stub: None,
+            max_parallel_length: None,
+            parallel_gap: None,
             intra_pair_skew_tolerance_ps: None,
             require_stitching_via_radius: None,
             diff_pair_clearance: None,

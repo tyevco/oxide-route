@@ -22,8 +22,11 @@ pub struct DrcSummary {
     pub by_kind: BTreeMap<String, usize>,
     /// First few violation messages.
     pub samples: Vec<String>,
-    /// Manufacturability warnings (acute angles), which do not make the board unclean.
+    /// Warnings (acute angles, parallel runs), which do not make the board unclean.
     pub warnings: usize,
+    /// Warnings per kind.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub warnings_by_kind: BTreeMap<String, usize>,
     /// First few warning messages.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warning_samples: Vec<String>,
@@ -48,6 +51,10 @@ impl DrcSummary {
             by_kind,
             samples: r.violations.iter().take(10).map(|v| v.message.clone()).collect(),
             warnings: r.warnings.len(),
+            warnings_by_kind: r.warnings.iter().fold(BTreeMap::new(), |mut m, w| {
+                *m.entry(format!("{:?}", w.kind)).or_insert(0) += 1;
+                m
+            }),
             warning_samples: r.warnings.iter().take(10).map(|v| v.message.clone()).collect(),
             items_checked: r.items_checked,
             pairs_checked: r.pairs_checked,
