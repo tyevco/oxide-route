@@ -27,6 +27,7 @@ pub mod geom;
 pub mod ids;
 pub mod impedance;
 pub mod layer;
+pub mod loss;
 pub mod reference;
 pub mod rules;
 pub mod spatial;

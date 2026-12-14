@@ -68,7 +68,7 @@ fn multi_ply_dielectric_is_summed_and_thickness_weighted() {
     let src = std::fs::read_to_string(fixture("mini.kicad_pcb")).unwrap();
     let old = r#"(layer "dielectric 2" (type "core") (thickness 1.0) (epsilon_r 4.5))"#;
     assert!(src.contains(old));
-    let new = r#"(layer "dielectric 2" (type "prepreg") (thickness 0.1) (material "2116") (epsilon_r 4.0) (loss_tangent 0.02) addsublayer (type "core") (thickness 0.7) (epsilon_r 4.6) addsublayer (thickness 0.1) (epsilon_r 4.0))"#;
+    let new = r#"(layer "dielectric 2" (type "prepreg") (thickness 0.1) (material "2116") (epsilon_r 4.0) (loss_tangent 0.02) addsublayer (type "core") (thickness 0.7) (epsilon_r 4.6) (loss_tangent 0.01) addsublayer (thickness 0.1) (epsilon_r 4.0))"#;
     let pro = std::fs::read_to_string(fixture("mini.kicad_pro")).unwrap();
     let kb = router_dsn::read_kicad(&src.replace(old, new), Some(&pro), &KicadOptions::default()).unwrap();
     let st = kb.board.stackup();
@@ -76,6 +76,14 @@ fn multi_ply_dielectric_is_summed_and_thickness_weighted() {
     // The sandwich's εr is thickness-weighted over its plies.
     let sandwich = (0.1 * 4.0 + 0.7 * 4.6 + 0.1 * 4.0) / 0.9;
     assert!((st.layer(LayerId(1)).dielectric_er.unwrap() - sandwich).abs() < 1e-9);
+    // Its loss tangent too, over the plies that give one (the third does not).
+    let df = (0.1 * 0.02 + 0.7 * 0.01) / 0.8;
+    assert!((st.layer(LayerId(1)).dielectric_df.unwrap() - df).abs() < 1e-9);
+    // In1 and In2 sit on it; the other dielectrics give none, so that is what they see.
+    // F.Cu sees only its own dielectric: the FR4 default.
+    assert!((st.loss_tangent(LayerId(1)) - df).abs() < 1e-9);
+    assert!((st.loss_tangent(LayerId(2)) - df).abs() < 1e-9);
+    assert_eq!(st.loss_tangent(LayerId(0)), router_core::loss::DEFAULT_DF);
     // In2's only plane is In1 (B.Cu is a signal layer): an embedded microstrip under
     // 0.2 mm of εr 4.5 and B.Cu's side, so εeff is below both dielectrics but well above
     // a bare microstrip's.
@@ -426,4 +434,20 @@ fn etch_tolerance_sizes_current_widths_for_the_least_material_trace() {
     // Drawn 1 / 0.8 wider, to the micrometre.
     assert!((etched as f64 - plain as f64 / 0.8).abs() <= 2000.0, "{plain} {etched}");
     assert!(router_dsn::Constraints::from_toml("[board]\netch_tolerance = 0.9\n").is_err());
+}
+
+#[test]
+fn sidecar_loss_budgets_and_loss_tangents() {
+    let mut kb = read_kicad_file(fixture("mini.kicad_pcb"), &KicadOptions::default()).unwrap();
+    let toml = "[net_classes.Ground]\nloss_budget_db = 8.0\nloss_frequency_ghz = 2.5\n\
+                [[stackup.layers]]\nname = \"F.Cu\"\ndielectric_df = 0.004\n";
+    router_dsn::Constraints::from_toml(toml).unwrap().apply(&mut kb.board);
+    let b = &kb.board;
+    let g = b.rules.class(b.rules.class_by_name("Ground").unwrap());
+    assert_eq!((g.loss_budget_db, g.loss_frequency_ghz), (Some(8.0), Some(2.5)));
+    assert_eq!(b.stackup().loss_tangent(LayerId(0)), 0.004);
+    // A budget needs its frequency, and the other way round.
+    assert!(router_dsn::Constraints::from_toml("[net_classes.X]\nloss_budget_db = 8.0\n").is_err());
+    assert!(router_dsn::Constraints::from_toml("[net_classes.X]\nloss_frequency_ghz = 2.0\n").is_err());
+    assert!(router_dsn::Constraints::from_toml("[[stackup.layers]]\nname = \"F.Cu\"\ndielectric_df = 1.5\n").is_err());
 }

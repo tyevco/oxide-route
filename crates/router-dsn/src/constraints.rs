@@ -181,6 +181,8 @@ pub struct StackupLayer {
     pub dielectric_thickness_nm: Option<Coord>,
     /// εr of the dielectric between this layer and the next one down.
     pub dielectric_er: Option<f64>,
+    /// Loss tangent (Df) of that dielectric, for loss budgets.
+    pub dielectric_df: Option<f64>,
 }
 
 /// BGA fanout style.
@@ -242,6 +244,11 @@ pub struct NetClassSection {
     /// Distance from the board edge the class keeps where it can (nm): priced by the
     /// router, warned by DRC; nets starting at edge connectors stay routable.
     pub edge_margin_nm: Option<Coord>,
+    /// Most insertion loss (dB) the class's nets may have at `loss_frequency_ghz`
+    /// (DRC warning). Needs `loss_frequency_ghz`.
+    pub loss_budget_db: Option<f64>,
+    /// Frequency (GHz, usually the Nyquist frequency) the loss budget is measured at.
+    pub loss_frequency_ghz: Option<f64>,
     /// Edge-to-edge gap under which runs count for `max_parallel_length_nm` (nm; default:
     /// the class clearance's double).
     pub parallel_gap_nm: Option<Coord>,
@@ -458,6 +465,9 @@ impl Constraints {
             if l.dk_eff.is_some_and(|dk| !(1.0..=100.0).contains(&dk)) {
                 return bad(format!("stackup layer {}: dk_eff must be between 1 and 100", l.name));
             }
+            if l.dielectric_df.is_some_and(|df| df.is_nan() || !(0.0..1.0).contains(&df)) {
+                return bad(format!("stackup layer {}: dielectric_df must be at least 0 and below 1", l.name));
+            }
             if l.dielectric_er.is_some_and(|er| !(1.0..=100.0).contains(&er)) {
                 return bad(format!("stackup layer {}: dielectric_er must be between 1 and 100", l.name));
             }
@@ -500,6 +510,15 @@ impl Constraints {
             positive(&format!("net_classes.{name}.max_parallel_length_nm"), c.max_parallel_length_nm)?;
             positive(&format!("net_classes.{name}.parallel_gap_nm"), c.parallel_gap_nm)?;
             positive(&format!("net_classes.{name}.edge_margin_nm"), c.edge_margin_nm)?;
+            if c.loss_budget_db.is_some_and(|d| d.is_nan() || d <= 0.0) {
+                return bad(format!("net_classes.{name}.loss_budget_db must be positive"));
+            }
+            if c.loss_frequency_ghz.is_some_and(|f| f.is_nan() || f <= 0.0 || f > 200.0) {
+                return bad(format!("net_classes.{name}.loss_frequency_ghz must be above 0 and at most 200"));
+            }
+            if c.loss_budget_db.is_some() != c.loss_frequency_ghz.is_some() {
+                return bad(format!("net_classes.{name}: loss_budget_db and loss_frequency_ghz go together"));
+            }
             positive(
                 &format!("net_classes.{name}.require_stitching_via_radius_nm"),
                 c.require_stitching_via_radius_nm,
@@ -608,6 +627,7 @@ impl Constraints {
             layer.copper_thickness = l.copper_thickness_nm.or(layer.copper_thickness);
             layer.dielectric_thickness = l.dielectric_thickness_nm.or(layer.dielectric_thickness);
             layer.dielectric_er = l.dielectric_er.or(layer.dielectric_er);
+            layer.dielectric_df = l.dielectric_df.or(layer.dielectric_df);
         }
         if let Some(t) = self.stackup.solder_mask_thickness_nm {
             let mask = Some(SolderMask { thickness: t, er: self.stackup.solder_mask_er.unwrap_or(3.5) });
@@ -752,6 +772,8 @@ impl Constraints {
                 class.max_parallel_length = spec.max_parallel_length_nm.or(class.max_parallel_length);
                 class.parallel_gap = spec.parallel_gap_nm.or(class.parallel_gap);
                 class.edge_margin = spec.edge_margin_nm.or(class.edge_margin);
+                class.loss_budget_db = spec.loss_budget_db.or(class.loss_budget_db);
+                class.loss_frequency_ghz = spec.loss_frequency_ghz.or(class.loss_frequency_ghz);
                 if class.max_parallel_length.is_some() && class.parallel_gap.is_none() {
                     class.parallel_gap = Some(2 * class.max_clearance());
                 }

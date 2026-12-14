@@ -61,6 +61,9 @@ pub enum ViolationKind {
     /// GND and a supply plane): a stitching via cannot carry the return across; it needs a
     /// stitching capacitor between the two planes nearby. A warning.
     StitchingCapacitor,
+    /// A net loses more than its class's `loss_budget_db` at the budget frequency. A
+    /// warning.
+    LossBudget,
 }
 
 /// One rule violation.
@@ -142,6 +145,7 @@ pub fn check(board: &Board) -> DrcReport {
     warnings.extend(via_currents(board));
     warnings.extend(edge_margins(board));
     warnings.extend(stitching_capacitors(board));
+    warnings.extend(loss_budgets(board));
     DrcReport { violations, items_checked: occurrences.len(), pairs_checked, warnings }
 }
 
@@ -209,6 +213,48 @@ pub fn stitching_capacitors(board: &Board) -> Vec<Violation> {
                 to_mm(v.position.x),
                 to_mm(v.position.y),
                 names.join(" and ")
+            ),
+        });
+    }
+    out
+}
+
+/// Nets over their class's loss budget: the insertion loss of the net's tracks at the
+/// class's `loss_frequency_ghz` (`crate::loss`: conductor and dielectric estimates per
+/// layer, at each track's width and the class's impedance target, else 50 Ω; half the
+/// differential target for pairs). Vias and connectors are not counted.
+pub fn loss_budgets(board: &Board) -> Vec<Violation> {
+    let st = board.stackup();
+    let mut out = Vec::new();
+    for (net_id, net) in board.nets() {
+        let class = board.rules.class(net.class);
+        let (Some(budget), Some(f)) = (class.loss_budget_db, class.loss_frequency_ghz) else { continue };
+        let z0 = class.impedance.or(class.diff_impedance.map(|z| z / 2.0)).unwrap_or(crate::loss::DEFAULT_Z0);
+        let (mut db, mut mm) = (0.0, 0.0);
+        let mut first = None;
+        for (id, t) in board.tracks().filter(|(_, t)| t.net == net_id) {
+            let len = (t.seg.b - t.seg.a).length() / 1e6;
+            db += len * crate::loss::db_per_mm(st, t.layer, t.width, z0, f);
+            mm += len;
+            first.get_or_insert((id, t.seg.a));
+        }
+        let Some((id, at)) = first.filter(|_| db > budget) else { continue };
+        out.push(Violation {
+            kind: ViolationKind::LossBudget,
+            layer: None,
+            a: ItemRef::Track(id),
+            b: None,
+            location: at,
+            required: 0,
+            actual: db,
+            message: format!(
+                "loss budget: {} loses {:.2} dB at {} GHz over {:.1} mm of track (budget {:.2} dB, about {:.0} mm)",
+                net.name,
+                db,
+                f,
+                mm,
+                budget,
+                mm * budget / db
             ),
         });
     }
@@ -1385,5 +1431,42 @@ mod tests {
         assert_eq!(w.len(), 1, "{w:#?}");
         assert_eq!(w[0].location, Point::new(5 * MM, 12 * MM));
         assert!(w[0].message.contains("GND and VCC"), "{}", w[0].message);
+    }
+
+    #[test]
+    fn nets_over_their_loss_budget_are_warnings() {
+        let mut b = board();
+        let d = b.rules.default_class();
+        // 6 dB at 4 GHz. A 100 µm, 50 Ω trace on FR4 (default Dk_eff, Df 0.02) loses about
+        // 0.03 dB/mm there, so about 200 mm fit.
+        b.rules.class_mut(d).loss_budget_db = Some(6.0);
+        b.rules.class_mut(d).loss_frequency_ghz = Some(4.0);
+        let per_mm = crate::loss::db_per_mm(b.stackup(), LayerId(0), 100 * UM, 50.0, 4.0);
+        assert!((0.025..0.035).contains(&per_mm), "{per_mm}");
+        let (short, long) = (b.add_net("SHORT", None).unwrap(), b.add_net("LONG", None).unwrap());
+        b.add_track(
+            short,
+            LayerId(0),
+            Point::new(2 * MM, 2 * MM),
+            Point::new(18 * MM, 2 * MM),
+            100 * UM,
+            FixedState::Unfixed,
+        )
+        .unwrap();
+        // 17 runs of 16 mm: 272 mm.
+        for k in 0..17 {
+            let y = 4 * MM + k * 500 * UM;
+            let (x0, x1) = if k % 2 == 0 { (2 * MM, 18 * MM) } else { (18 * MM, 2 * MM) };
+            b.add_track(long, LayerId(0), Point::new(x0, y), Point::new(x1, y), 100 * UM, FixedState::Unfixed).unwrap();
+        }
+        let w: Vec<Violation> =
+            check(&b).warnings.into_iter().filter(|w| w.kind == ViolationKind::LossBudget).collect();
+        assert_eq!(w.len(), 1, "{w:#?}");
+        assert!(w[0].message.starts_with("loss budget: LONG loses"), "{}", w[0].message);
+        assert!((w[0].actual - 272.0 * per_mm).abs() < 0.01, "{}", w[0].actual);
+        // A lower-loss laminate (Df 0.002) brings it within budget.
+        b.stackup_mut().layer_mut(LayerId(0)).dielectric_df = Some(0.002);
+        b.stackup_mut().layer_mut(LayerId(1)).dielectric_df = Some(0.002);
+        assert!(check(&b).warnings.iter().all(|w| w.kind != ViolationKind::LossBudget));
     }
 }
