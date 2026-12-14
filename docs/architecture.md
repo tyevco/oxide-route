@@ -261,6 +261,14 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
 
 ## Closed
 
+* Vias checked only against a minimum drill and pad diameter, and every one-dielectric via
+  taken for a laser microvia → per-layer annular rings, aspect ratios over the drilled
+  depth (laser microvias over their dielectric), and stacked-microvia depth in the DRC;
+  padstacks carry how their hole is drilled. The fanout used to stack laser microvias
+  through the whole board (3.75:1 through a 0.375 mm dielectric on the synthetic
+  fixture, which cannot be plated); a stack now drills deep dielectrics as one buried
+  via. The synthetic stackup takes the sidecar's 0.1 mm top prepreg.
+
 * `max_vias` read from the sidecar and never enforced → a hard per-connection limit in
   the search (single-ended, detours, pair legs). On the dense synthetic board it binds on a
   few nets and costs delay matching (8 → 19 ps outside tolerance); a pair leg whose crossed

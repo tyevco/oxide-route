@@ -140,12 +140,16 @@ pub struct Padstack {
     pub drill: Option<Coord>,
     /// Whether a via may be placed inside this pad (VIPPO).
     pub allow_via_in_pad: bool,
+    /// How the hole is drilled: `Some(true)` laser (a microvia), `Some(false)` mechanical
+    /// (a through, blind or buried via), `None` by span (see [`Board::is_microvia`]).
+    #[serde(default)]
+    pub laser: Option<bool>,
 }
 
 impl Padstack {
     /// SMD / single-layer padstack.
     pub fn smd(name: impl Into<String>, layer: LayerId, shape: Shape) -> Self {
-        Padstack { name: name.into(), shapes: vec![(layer, shape)], drill: None, allow_via_in_pad: false }
+        Padstack { name: name.into(), shapes: vec![(layer, shape)], drill: None, allow_via_in_pad: false, laser: None }
     }
 
     /// Through-hole padstack (same shape on every layer of `layers`).
@@ -155,6 +159,7 @@ impl Padstack {
             shapes: layers.iter().map(|l| (l, shape.clone())).collect(),
             drill: Some(drill),
             allow_via_in_pad: false,
+            laser: None,
         }
     }
 
@@ -647,6 +652,17 @@ impl Board {
 
     /// Padstack by id.
     #[inline]
+    /// `true` if `via` is a laser microvia: its padstack says so, or (unspecified) it spans
+    /// exactly one dielectric without being a through via (as it would be on a two-layer
+    /// board). Microvias get the microvia fab limits.
+    pub fn is_microvia(&self, via: &Via) -> bool {
+        let st = self.stackup();
+        let through = via.layers.first() == Some(st.top()) && via.layers.last() == Some(st.bottom());
+        let one =
+            via.layers.count() == 2 && via.layers.first().zip(via.layers.last()).is_some_and(|(a, b)| b.0 == a.0 + 1);
+        !through && self.padstack(via.padstack).laser.unwrap_or(one)
+    }
+
     pub fn padstack(&self, id: PadstackId) -> &Padstack {
         &self.padstacks[id]
     }

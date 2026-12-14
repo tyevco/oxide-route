@@ -833,7 +833,31 @@ pub fn choose_style(board: &Board, a: &BgaArray, room: Room) -> (FanoutStyle, Op
     }
 }
 
-/// Places stacked span-limited vias from `from` to `to` at `p` (one per adjacent layer pair).
+/// Finds or creates a mechanically drilled (buried) via padstack able to drill `depth` within
+/// the fab's aspect ratio: drill at least the fab minimum and `depth / max_aspect_ratio`,
+/// pad at least the fab minimum and the drill plus two annular rings.
+fn ensure_buried(board: &mut Board, depth: Coord) -> PadstackId {
+    let lim = board.rules.limits;
+    let step = 10 * UM;
+    let up = |v: Coord| (v + step - 1) / step * step;
+    let by_aspect = if lim.max_aspect_ratio > 0.0 { (depth as f64 / lim.max_aspect_ratio).ceil() as Coord } else { 0 };
+    let drill = up(lim.min_via_drill.max(by_aspect));
+    let ring = if lim.min_annular_ring > 0 { lim.min_annular_ring } else { 50 * UM };
+    let d = up(lim.min_via_pad.max(drill + 2 * ring));
+    let n = board.stackup().len();
+    let name = format!("BuriedVia[0-{}]_{}:{}_um", n - 1, d / UM, drill / UM);
+    if let Some(id) = board.padstack_by_name(&name) {
+        return id;
+    }
+    let all = board.stackup().all();
+    let mut ps = Padstack::through(name, all, Shape::circle(Point::ORIGIN, d / 2), drill);
+    ps.laser = Some(false);
+    board.add_padstack(ps)
+}
+
+/// Places stacked span-limited vias from `from` to `to` at `p`: a microvia (`ps`) per
+/// dielectric thin enough for its drill (`max_microvia_aspect_ratio`); consecutive
+/// dielectrics too deep for a laser (a core) are drilled as one buried via instead.
 fn add_stack(
     board: &mut Board,
     ps: PadstackId,
@@ -846,13 +870,40 @@ fn add_stack(
     if lo == hi {
         return Some(Vec::new());
     }
-    let spans: Vec<(LayerId, LayerId)> = (lo..hi).map(|l| (LayerId(l), LayerId(l + 1))).collect();
-    if !spans.iter().all(|&sp| via_clear(board, ps, Some(sp), p, net)) {
+    let st = board.stackup();
+    let lim = board.rules.limits;
+    let drill = board.padstack(ps).drill.unwrap_or(0);
+    let lasered = |l: u8| {
+        let depth = st.layer_z(LayerId(l + 1)) - st.layer_z(LayerId(l));
+        lim.max_microvia_aspect_ratio <= 0.0
+            || drill == 0
+            || depth as f64 <= drill as f64 * lim.max_microvia_aspect_ratio
+    };
+    // (span, padstack): runs of deep dielectrics merge into one buried via.
+    let mut plan: Vec<((LayerId, LayerId), Option<Coord>)> = Vec::new();
+    for l in lo..hi {
+        let span = (LayerId(l), LayerId(l + 1));
+        if lasered(l) {
+            plan.push((span, None));
+            continue;
+        }
+        let depth = st.layer_z(LayerId(l + 1)) - st.layer_z(LayerId(l));
+        match plan.last_mut() {
+            Some(((_, b), Some(d))) if b.0 == l => {
+                *b = LayerId(l + 1);
+                *d += depth;
+            }
+            _ => plan.push((span, Some(depth))),
+        }
+    }
+    let plan: Vec<((LayerId, LayerId), PadstackId)> =
+        plan.into_iter().map(|(sp, deep)| (sp, deep.map_or(ps, |d| ensure_buried(board, d)))).collect();
+    if !plan.iter().all(|&(sp, q)| via_clear(board, q, Some(sp), p, net)) {
         return None;
     }
     let mut vias = Vec::new();
-    for sp in spans {
-        vias.push(board.add_via(net, p, ps, Some(sp), LOCK).ok()?);
+    for (sp, q) in plan {
+        vias.push(board.add_via(net, p, q, Some(sp), LOCK).ok()?);
     }
     if from.0 > to.0 {
         vias.reverse();

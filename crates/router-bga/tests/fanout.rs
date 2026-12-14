@@ -161,15 +161,18 @@ fn via_in_pad_microvias_at_half_millimetre_pitch() {
         let ball = b.pad(e.pad).position;
         match &e.kind {
             EscapeKind::ViaInPad { vias, layer } => {
-                // Stacked span-limited microvias in the pad, one per dielectric, down to the layer.
-                assert_eq!(vias.len(), layer.0 as usize);
-                for (n, &v) in vias.iter().enumerate() {
-                    let via = b.via(v);
-                    assert_eq!(via.position, ball);
-                    assert_eq!(via.layers, LayerSet::span(LayerId(n as u8), LayerId(n as u8 + 1)));
+                // A stack in the pad: a laser microvia over the 0.1 mm top dielectric, then
+                // the dielectrics too deep for a laser drilled as one buried via.
+                let spans: Vec<LayerSet> = vias.iter().map(|&v| b.via(v).layers).collect();
+                assert!(vias.iter().all(|&v| b.via(v).position == ball));
+                assert_eq!(spans[0], LayerSet::span(LayerId(0), LayerId(1)));
+                assert!(b.is_microvia(b.via(vias[0])));
+                if layer.0 > 1 {
+                    assert_eq!(spans[1..], [LayerSet::span(LayerId(1), *layer)]);
+                    assert!(!b.is_microvia(b.via(vias[1])));
                 }
             }
-            EscapeKind::PlaneDrop { vias, plane: Some(p) } => assert_eq!(vias.len(), p.0 as usize),
+            EscapeKind::PlaneDrop { vias, plane: Some(p) } => assert_eq!(vias.len(), (p.0 as usize).min(2)),
             _ => {}
         }
     }

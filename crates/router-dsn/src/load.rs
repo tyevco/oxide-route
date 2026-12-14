@@ -292,7 +292,13 @@ pub(crate) fn padstack_from_spec(stackup: &Stackup, spec: &PadstackSpec, warning
     if shapes.is_empty() {
         warnings.push(Diagnostic::at(spec.loc, format!("padstack `{}` has no copper on any known layer", spec.name)));
     }
-    Padstack { name: spec.name.clone(), shapes, drill: kicad_via_drill(&spec.name), allow_via_in_pad: spec.attach }
+    Padstack {
+        name: spec.name.clone(),
+        shapes,
+        drill: kicad_via_drill(&spec.name),
+        allow_via_in_pad: spec.attach,
+        laser: None,
+    }
 }
 
 fn board_error(loc: Loc, e: BoardError) -> DsnError {
