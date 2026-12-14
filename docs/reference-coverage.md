@@ -528,7 +528,7 @@ capacitors.** — **Partial.**
   dog-bone needs a mask dam. The real boards tent their vias. Untented through the
   sidecar, the dial-me-spinner main board shows 64 thin dams at GND vias.
 
-**Flex bend areas: no vias, traces perpendicular and staggered, hatched planes.** — **Partial.**
+**Flex bend areas: no vias, traces perpendicular and staggered, hatched planes.** — **Done.**
 - Sources: SC 07 pp 11–20; Würth pp 15–18.
 - Have: sidecar `[[bend_areas]]` (outline in board mm, `axis_deg` the fold line) becomes
   `Board::bend_areas` and a via keepout 0.5 mm beyond the outline, so the router places no
@@ -540,8 +540,10 @@ capacitors.** — **Partial.**
 - The router prices moves inside a bend that do not cross its fold line square (within
   1°) like the edge margin (`astar::Env::bends`), so tracks cross it at right angles where
   there is room; a fold line no octilinear move crosses square is not priced.
-- Missing: conductors are not staggered between layers; bends come only from the sidecar
-  (KiCad has no bend-area object).
+- Conductors are staggered: DRC warns at tracks in a bend lying over a track on another
+  layer, and the router prices such moves like the edge margin (`astar::Env::stagger`,
+  against other nets' tentative tracks; SC 07 pp 15, 22).
+- Note: bends come only from the sidecar (KiCad has no bend-area object).
 
 **Test-point access and spacing.** — **Out.**
 - Source: SC 17 pp 15–22.

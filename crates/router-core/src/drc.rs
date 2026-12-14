@@ -1053,10 +1053,12 @@ pub fn flex_bends(board: &Board) -> Vec<Violation> {
                 holes.push((ItemRef::Pad(id), p.position));
             }
         }
+        let mut inside: Vec<(crate::ids::TrackId, Shape, LayerId, Point)> = Vec::new();
         for (id, t) in board.tracks() {
             if t.shape().dist_cmp(&region, 0) == Ordering::Greater {
                 continue;
             }
+            inside.push((id, t.shape(), t.layer, t.seg.a));
             // Along the fold line the copper bends with it; any slant puts it under
             // shear. Perpendicular within 1°.
             let d = t.seg.b - t.seg.a;
@@ -1092,6 +1094,20 @@ pub fn flex_bends(board: &Board) -> Vec<Violation> {
         };
         push("plated hole(s) within 0.5 mm of the bend", &holes, None);
         push("track(s) cross the bend not at right angles to its axis", &angled, None);
+        // Traces on different layers stacked over one another stiffen the bend and thin
+        // at its radius: they are staggered (SC 07 pp 15, 22).
+        let stacked: Vec<(ItemRef, Point)> = inside
+            .iter()
+            .enumerate()
+            .filter(|(i, (_, s, l, _))| {
+                inside[..*i]
+                    .iter()
+                    .chain(&inside[i + 1..])
+                    .any(|(_, o, ol, _)| ol != l && s.dist_cmp(o, 0) != Ordering::Greater)
+            })
+            .map(|(_, &(id, _, _, at))| (ItemRef::Track(id), at))
+            .collect();
+        push("track(s) stacked over a track on another layer; stagger them", &stacked, None);
         let solid_items: Vec<(ItemRef, Point)> = solid.iter().map(|&(i, p, _)| (i, p)).collect();
         push("solid pour(s) across the bend; cross-hatch them", &solid_items, solid.first().map(|s| s.2));
     }

@@ -476,6 +476,14 @@ fn parallel(board: &Board, job: &Job) -> Option<crate::astar::Coupling> {
     near.iter().any(|v| !v.is_empty()).then_some((own, near))
 }
 
+/// The nets a job routes (a single-ended job's net twice).
+fn job_nets(job: &Job) -> [NetId; 2] {
+    match job {
+        Job::Single(c) => [c.net, c.net],
+        Job::Pair(pj) => [pj.p.net, pj.n.net],
+    }
+}
+
 /// `true` if a job is a pair whose class bounds straight runs along the fibre weave
 /// (`max_weave_run`) on a board whose fab does not rotate the artwork.
 fn weave(board: &Board, job: &Job) -> bool {
@@ -542,6 +550,7 @@ impl Negotiation<'_> {
             env.sections = sections(board, &self.jobs[k]);
             env.parallel = parallel(board, &self.jobs[k]);
             env.weave = weave(board, &self.jobs[k]);
+            env.stagger = (!board.bend_areas.is_empty()).then(|| job_nets(&self.jobs[k]));
             env.breakouts = Some(&self.breakouts[k]);
             env.ribbon_boost = 3;
             let fresh = crate::pair::route_pair(&env, pj)
@@ -633,6 +642,7 @@ impl Negotiation<'_> {
                         env.sections = sections(board, &self.jobs[k]);
                         env.parallel = parallel(board, &self.jobs[k]);
                         env.weave = weave(board, &self.jobs[k]);
+                        env.stagger = (!board.bend_areas.is_empty()).then(|| job_nets(&self.jobs[k]));
                         // A job that failed twice (from both ends) is guided whatever its length.
                         if self.boost[k] >= 4 {
                             env.guide_span = 0;
