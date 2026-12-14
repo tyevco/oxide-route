@@ -162,6 +162,33 @@ pub(crate) fn to_shape(spec: &ShapeSpec) -> (Shape, Option<&'static str>) {
     }
 }
 
+/// The exact shape of a KiCad rounded-rectangle pad. KiCad writes one as a polygon whose
+/// corner points lie on a slightly larger radius, which leaves the whole pad a fraction of
+/// a micrometre fat (and its long sides a nanometre off axis): pads drawn at exactly the
+/// clearance from each other then read as violating it. The padstack's name carries the
+/// pad's real size (`RoundRect[T]Pad_1550x300_75.285_um…`: width, height, the enlarged
+/// radius), so when the polygon is that size but for the enlargement, the pad is rebuilt
+/// as a rounded rectangle of the named size around the polygon's centre.
+fn kicad_round_rect(name: &str, spec: &ShapeSpec) -> Option<Shape> {
+    let ShapeSpec::Polygon { aperture: 0, points } = spec else { return None };
+    let rest = name.strip_prefix("RoundRect[")?.split_once("]Pad_")?.1;
+    let mut parts = rest.split('_');
+    let (w, h) = parts.next()?.split_once('x')?;
+    let (radius, unit) = (parts.next()?, DsnUnit::parse(parts.next()?)?);
+    let nm = |s: &str| parse_scaled(s, unit.nm(), 1).filter(|&v| v > 0);
+    let (w, h, radius) = (nm(w)?, nm(h)?, nm(radius)?);
+    let (first, others) = points.split_first()?;
+    let bbox = others.iter().fold(Rect::new(*first, *first), |b, &p| b.union(&Rect::new(p, p)));
+    // The enlargement is the same all round and small: under 1 % of the pad, at most 2 um.
+    let grow = bbox.width() - w;
+    if grow < 0 || grow > (w.min(h) / 100).min(2 * UM) || (bbox.height() - h - grow).abs() > 2 {
+        return None;
+    }
+    let c = bbox.center();
+    let half = Point::new(w / 2, h / 2);
+    Some(Shape::rounded_rect(Rect::new(c - half, c + half), (radius - grow / 2).max(0)))
+}
+
 /// Drill diameter encoded in a KiCad via padstack name (`Via[0-5]_300:150_um` → 150 µm).
 pub fn kicad_via_drill(name: &str) -> Option<Coord> {
     let mut parts = name.rsplit('_');
@@ -275,7 +302,10 @@ pub(crate) fn padstack_from_spec(stackup: &Stackup, spec: &PadstackSpec, warning
                 .push(Diagnostic::at(s.loc, format!("padstack `{}`: unknown layer `{}` ignored", spec.name, s.layer)));
             continue;
         };
-        let (shape, note) = to_shape(&s.shape);
+        let (shape, note) = match kicad_round_rect(&spec.name, &s.shape) {
+            Some(exact) => (exact, None),
+            None => to_shape(&s.shape),
+        };
         if let Some(note) = note {
             warnings.push(Diagnostic::at(s.loc, format!("padstack `{}`: {note}", spec.name)));
         }
@@ -608,9 +638,24 @@ pub fn load_board(d: &Design, opts: &LoadOptions) -> Result<LoadedBoard, DsnErro
         let what = format!("keepout `{}`", k.name.as_deref().unwrap_or(""));
         if let Some((shape, layers)) = ld.shape_on_layers(&stackup, &k.shape, &what) {
             let holes = ld.windows(&stackup, &k.windows, &what);
-            board
-                .add_keepout(Keepout { name: k.name.clone(), shape, layers, kind: k.kind, holes, net: None })
-                .map_err(|e| board_error(k.shape.loc, e))?;
+            let keepout = Keepout { name: k.name.clone(), shape, layers, kind: k.kind, holes, net: None };
+            // A keepout for tracks cannot be meant to cover pins that have nets: nothing
+            // could reach them. KiCad writes a rule area that only keeps copper pours out
+            // (under a memory's pin rows, say) as a plain keepout, so one that covers
+            // connected pads is taken as that and not applied.
+            let covered = board
+                .pads()
+                .filter(|(_, p)| p.net.is_some() && p.layers.iter().any(|l| layers.contains(l)))
+                .filter(|(_, p)| keepout.blocks(&Shape::circle(p.position, 1)))
+                .count();
+            if covered > 0 && keepout.kind != router_core::board::KeepoutKind::Via {
+                ld.warn(
+                    Some(k.shape.loc),
+                    format!("{what} covers {covered} connected pads: taken as a pour keep-out, not applied to routing"),
+                );
+                continue;
+            }
+            board.add_keepout(keepout).map_err(|e| board_error(k.shape.loc, e))?;
         }
     }
 
@@ -847,6 +892,65 @@ mod tests {
         assert!(lb.warnings.iter().any(|w| w.message.contains("limits lowered")), "{:?}", lb.warnings);
         let vias = router_core::drc::check(&lb.board).count(router_core::drc::ViolationKind::ViaSize);
         assert_eq!(vias, 0, "the design's own via is not below the fab minimum");
+    }
+
+    /// KiCad's polygon for a rounded-rectangle pad is a fraction of a micrometre fat; the
+    /// pad is rebuilt at the size its padstack name gives.
+    #[test]
+    fn kicad_rounded_rectangle_pads_are_read_at_their_real_size() {
+        let name = "RoundRect[T]Pad_1550.000000x300.000000_75.285000_um_0.000000_0";
+        let polygon = "(polygon F.Cu 0  -0.775285 0.075  -0.769554 0.10381  -0.753235 0.128235  -0.72881 0.144554
+            -0.699999 0.150284  0.7 0.150285  0.72881 0.144554  0.753235 0.128235
+            0.769554 0.10381  0.775284 0.074999  0.775285 -0.075  0.769554 -0.10381
+            0.753235 -0.128235  0.72881 -0.144554  0.699999 -0.150284  -0.7 -0.150285
+            -0.72881 -0.144554  -0.753235 -0.128235  -0.769554 -0.10381  -0.775284 -0.074999
+            -0.775285 0.075)";
+        let src = MINI
+            .replace("(shape (rect F.Cu -0.25 -0.3 0.25 0.3))", &format!("(shape {polygon})"))
+            .replace("Rect[T]Pad_500x600_um", name);
+        let lb = read_dsn(&src, &LoadOptions::default()).unwrap();
+        let ps = lb.board.padstack(lb.board.padstack_by_name(name).unwrap());
+        let shape = &ps.shapes[0].1;
+        assert_eq!(shape.inflate, 75 * UM, "the corner radius, without KiCad's enlargement");
+        assert_eq!((shape.bbox().width(), shape.bbox().height()), (1550 * UM, 300 * UM));
+        // A polygon that is not the named size is kept as drawn.
+        let other = src.replace("1550.000000x300.000000", "1400.000000x300.000000");
+        let lb = read_dsn(&other, &LoadOptions::default()).unwrap();
+        let name = name.replace("1550", "1400");
+        let ps = lb.board.padstack(lb.board.padstack_by_name(&name).unwrap());
+        assert_eq!(ps.shapes[0].1.inflate, 0);
+    }
+
+    /// KiCad writes a rule area that only keeps pours out as a plain keepout. One that
+    /// covers connected pads cannot be meant for tracks: it is not applied.
+    #[test]
+    fn a_keepout_over_connected_pads_is_not_applied_to_routing() {
+        let lb = read_dsn(MINI, &LoadOptions::default()).unwrap();
+        let before = lb.board.keepouts().count();
+        let ko = "(via_keepout (rect F.Cu 5 -5 6 -6))";
+        // Over R1 (pads at 5 -4.5 and 5 -5.5, both on nets) ...
+        let over = MINI.replacen(
+            ko,
+            &format!(
+                "{ko}
+    (keepout \"\" (rect F.Cu 4 -4 6 -6))"
+            ),
+            1,
+        );
+        let lb = read_dsn(&over, &LoadOptions::default()).unwrap();
+        assert_eq!(lb.board.keepouts().count(), before);
+        assert!(lb.warnings.iter().any(|w| w.message.contains("covers 2 connected pads")), "{:?}", lb.warnings);
+        // ... and beside it.
+        let beside = MINI.replacen(
+            ko,
+            &format!(
+                "{ko}
+    (keepout \"\" (rect F.Cu 1 -7 3 -9))"
+            ),
+            1,
+        );
+        let lb = read_dsn(&beside, &LoadOptions::default()).unwrap();
+        assert_eq!(lb.board.keepouts().count(), before + 1);
     }
 
     /// A padstack defined twice: the same shape again is a warning; a different shape
