@@ -402,6 +402,15 @@ pub(crate) struct Negotiation<'b> {
     pub ref_jobs: Vec<bool>,
 }
 
+/// The edge margin of a job's class (0: none).
+fn edge_margin(board: &Board, job: &Job) -> Coord {
+    let class = match job {
+        Job::Single(c) => board.net(c.net).class,
+        Job::Pair(pj) => pj.class,
+    };
+    board.rules.class(class).edge_margin.unwrap_or(0)
+}
+
 /// `true` if a job's copper should stay over its reference plane: differential pairs,
 /// members of match groups and classes with an impedance target.
 fn needs_reference(board: &Board, job: &Job) -> bool {
@@ -451,6 +460,7 @@ impl Negotiation<'_> {
             let mut env = Env::new(board, &self.grid, &self.soft, &self.cong, tn);
             env.masks = Some(&self.masks);
             env.refmap = self.ref_jobs[k].then_some(&self.refmap);
+            env.edge_margin = edge_margin(board, &self.jobs[k]);
             env.breakouts = Some(&self.breakouts[k]);
             env.ribbon_boost = 3;
             let fresh = crate::pair::route_pair(&env, pj)
@@ -538,6 +548,7 @@ impl Negotiation<'_> {
                         env.ribbons = !self.uncoupled[k];
                         env.masks = Some(&self.masks);
                         env.refmap = self.ref_jobs[k].then_some(&self.refmap);
+                        env.edge_margin = edge_margin(board, &self.jobs[k]);
                         // A job that failed twice (from both ends) is guided whatever its length.
                         if self.boost[k] >= 4 {
                             env.guide_span = 0;

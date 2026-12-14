@@ -62,6 +62,12 @@ pub struct NetClass {
     /// past it (`drc::parallel_runs`). `None`: unchecked.
     #[serde(default)]
     pub max_parallel_length: Option<Coord>,
+    /// Distance (nm) from the board edge the class's copper keeps where it can: clocks and
+    /// fast nets near the edge radiate (fields fringe past the planes). A preference, not a
+    /// clearance: the router prices runs inside it and DRC warns (`drc::edge_margins`), so
+    /// nets that start at edge connectors stay routable. `None`: no preference.
+    #[serde(default)]
+    pub edge_margin: Option<Coord>,
     /// Edge-to-edge gap (nm) under which runs count for `max_parallel_length`.
     #[serde(default)]
     pub parallel_gap: Option<Coord>,
@@ -111,6 +117,7 @@ impl NetClass {
             max_uncoupled_length: None,
             max_via_stub: None,
             max_parallel_length: None,
+            edge_margin: None,
             parallel_gap: None,
             intra_pair_skew_tolerance_ps: None,
             require_stitching_via_radius: None,

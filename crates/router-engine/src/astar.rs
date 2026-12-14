@@ -269,6 +269,8 @@ pub(crate) struct Env<'a> {
     /// Gaps in the reference planes, for connections that need a continuous return path
     /// (pairs, match groups, impedance-controlled classes): moves over a gap cost more.
     pub refmap: Option<&'a router_core::reference::ReferenceMap>,
+    /// The class's `edge_margin` (0: none): moves ending closer to the board edge cost more.
+    pub edge_margin: Coord,
 }
 
 impl<'a> Env<'a> {
@@ -325,6 +327,7 @@ impl<'a> Env<'a> {
             ribbon_boost: 1,
             guide_span: GUIDE_MIN_SPAN,
             refmap: None,
+            edge_margin: 0,
         }
     }
 
@@ -359,6 +362,7 @@ impl<'a> Env<'a> {
             ribbon_boost: self.ribbon_boost,
             guide_span: self.guide_span,
             refmap: self.refmap,
+            edge_margin: self.edge_margin,
         }
     }
 
@@ -491,9 +495,13 @@ impl<'a> Env<'a> {
         // Over a gap in the reference plane the return current detours: priced per length.
         let gap = self.refmap.map_or(0.0, |m| m.gap_length(self.layers[li], a, b));
         let reference = if len > 0.0 { 1.0 + REF_GAP_COST * gap / len } else { 1.0 };
+        // Inside the class's edge margin: kept off where there is another way.
+        let edge =
+            if self.edge_margin > 0 && !edge_ok(self.board, b, self.edge_margin) { 1.0 + EDGE_COST } else { 1.0 };
         len * self.delay[li]
             * bias
             * reference
+            * edge
             * (1.0 + self.cong.hist(li, node.0, node.1))
             * (1.0 + self.cong.pf * self.tune.pf_scale * overlaps as f64)
     }
@@ -606,6 +614,8 @@ pub(crate) const GUIDE_MIN_SPAN: Coord = Coord::MAX;
 /// Extra cost per unit length of a move over a gap in its reference plane (a crossing
 /// costs as much as this many times its length elsewhere, plus one).
 pub(crate) const REF_GAP_COST: f64 = 10.0;
+/// Extra cost per unit length of a move ending inside its class's edge margin.
+pub(crate) const EDGE_COST: f64 = 4.0;
 
 /// Routes `net` from any of `src` to any of `dst`.
 pub(crate) fn route(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Access]) -> Option<Path> {

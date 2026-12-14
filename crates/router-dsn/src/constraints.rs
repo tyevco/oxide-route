@@ -239,6 +239,9 @@ pub struct NetClassSection {
     /// Longest total run beside any one other net within `parallel_gap_nm` (nm): crosstalk,
     /// warned by DRC.
     pub max_parallel_length_nm: Option<Coord>,
+    /// Distance from the board edge the class keeps where it can (nm): priced by the
+    /// router, warned by DRC; nets starting at edge connectors stay routable.
+    pub edge_margin_nm: Option<Coord>,
     /// Edge-to-edge gap under which runs count for `max_parallel_length_nm` (nm; default:
     /// the class clearance's double).
     pub parallel_gap_nm: Option<Coord>,
@@ -496,6 +499,7 @@ impl Constraints {
             positive(&format!("net_classes.{name}.max_via_stub_nm"), c.max_via_stub_nm)?;
             positive(&format!("net_classes.{name}.max_parallel_length_nm"), c.max_parallel_length_nm)?;
             positive(&format!("net_classes.{name}.parallel_gap_nm"), c.parallel_gap_nm)?;
+            positive(&format!("net_classes.{name}.edge_margin_nm"), c.edge_margin_nm)?;
             positive(
                 &format!("net_classes.{name}.require_stitching_via_radius_nm"),
                 c.require_stitching_via_radius_nm,
@@ -747,6 +751,7 @@ impl Constraints {
                 class.max_via_stub = spec.max_via_stub_nm.or(class.max_via_stub);
                 class.max_parallel_length = spec.max_parallel_length_nm.or(class.max_parallel_length);
                 class.parallel_gap = spec.parallel_gap_nm.or(class.parallel_gap);
+                class.edge_margin = spec.edge_margin_nm.or(class.edge_margin);
                 if class.max_parallel_length.is_some() && class.parallel_gap.is_none() {
                     class.parallel_gap = Some(2 * class.max_clearance());
                 }

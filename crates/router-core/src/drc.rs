@@ -55,6 +55,8 @@ pub enum ViolationKind {
     /// The vias at one place of a net whose class carries `current_a` cannot carry it
     /// (IPC-2221 on the plated barrel): it needs more vias there. A warning.
     ViaCurrent,
+    /// Copper of a net whose class keeps an `edge_margin` runs inside it. A warning.
+    EdgeMargin,
 }
 
 /// One rule violation.
@@ -134,7 +136,49 @@ pub fn check(board: &Board) -> DrcReport {
     let mut warnings = acute_angles(board);
     warnings.extend(parallel_runs(board));
     warnings.extend(via_currents(board));
+    warnings.extend(edge_margins(board));
     DrcReport { violations, items_checked: occurrences.len(), pairs_checked, warnings }
+}
+
+/// Nets whose class keeps an `edge_margin` with tracks inside it: one warning per net, with
+/// the length of its tracks that come closer to the board edge than the margin (Ott, *EMC
+/// Engineering* p 679; Russ, *Signal Integrity* p 167).
+pub fn edge_margins(board: &Board) -> Vec<Violation> {
+    let outline = board.outline();
+    let mut out = Vec::new();
+    for (net_id, net) in board.nets() {
+        let Some(margin) = board.rules.class(net.class).edge_margin else { continue };
+        let mut total = 0.0;
+        let mut first: Option<(crate::ids::TrackId, Point, LayerId, f64)> = None;
+        for (id, t) in board.tracks().filter(|(_, t)| t.net == net_id) {
+            let shape = t.shape();
+            let gap = outline.edges().map(|e| shape.gap(&Shape::track(e.a, e.b, 0))).fold(f64::INFINITY, f64::min);
+            if gap < margin as f64 {
+                total += (t.seg.b - t.seg.a).length();
+                if first.is_none_or(|f| gap < f.3) {
+                    first = Some((id, t.seg.a, t.layer, gap));
+                }
+            }
+        }
+        let Some((id, at, layer, gap)) = first else { continue };
+        out.push(Violation {
+            kind: ViolationKind::EdgeMargin,
+            layer: Some(layer),
+            a: ItemRef::Track(id),
+            b: None,
+            location: at,
+            required: margin,
+            actual: gap,
+            message: format!(
+                "edge margin: {} runs {:.2} mm within {:.2} mm of the board edge (closest {:.2} mm)",
+                net.name,
+                total / 1e6,
+                to_mm(margin),
+                gap / 1e6
+            ),
+        });
+    }
+    out
 }
 
 /// Vias of nets whose class carries `current_a` that cannot carry it between them: vias of
