@@ -81,6 +81,13 @@ pub struct NetClass {
     /// Frequency (GHz) the loss budget is measured at.
     #[serde(default)]
     pub loss_frequency_ghz: Option<f64>,
+    /// Loss (dB) of what the channel has besides board copper (connectors, packages),
+    /// counted into the budget.
+    #[serde(default)]
+    pub loss_fixed_db: Option<f64>,
+    /// Loss (dB) per via the net goes through, counted into the budget.
+    #[serde(default)]
+    pub loss_per_via_db: Option<f64>,
     /// Rise time (ps, 10–90 %) of the class's drivers: stubs off a net's main path longer
     /// than 20 % of it in delay are DRC warnings (`drc::topology_stubs`).
     #[serde(default)]
@@ -137,6 +144,8 @@ impl NetClass {
             edge_margin: None,
             reference_margin: None,
             loss_budget_db: None,
+            loss_fixed_db: None,
+            loss_per_via_db: None,
             loss_frequency_ghz: None,
             rise_time_ps: None,
             parallel_gap: None,

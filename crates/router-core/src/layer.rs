@@ -268,6 +268,9 @@ pub struct Stackup {
     /// Frequency the dielectrics' εr are quoted at (GHz; default 1 GHz).
     #[serde(default)]
     dk_frequency_ghz: Option<f64>,
+    /// RMS roughness of the copper foil (µm), for conductor loss; unset is smooth.
+    #[serde(default)]
+    copper_roughness_um: Option<f64>,
     /// Solder mask over the top layer.
     #[serde(default)]
     pub solder_mask_top: Option<SolderMask>,
@@ -291,6 +294,7 @@ impl Stackup {
             board_thickness: None,
             via_dk: None,
             dk_frequency_ghz: None,
+            copper_roughness_um: None,
             solder_mask_top: None,
             solder_mask_bottom: None,
         }
@@ -430,6 +434,16 @@ impl Stackup {
     /// Sets the frequency the dielectrics' εr are quoted at (GHz).
     pub fn set_dk_frequency_ghz(&mut self, f: Option<f64>) {
         self.dk_frequency_ghz = f;
+    }
+
+    /// Sets the copper foil's RMS roughness (µm).
+    pub fn set_copper_roughness_um(&mut self, r: Option<f64>) {
+        self.copper_roughness_um = r;
+    }
+
+    /// The copper foil's RMS roughness (µm), where given.
+    pub fn copper_roughness_um(&self) -> Option<f64> {
+        self.copper_roughness_um
     }
 
     /// Frequency the dielectrics' εr are quoted at (GHz).

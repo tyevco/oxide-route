@@ -461,6 +461,14 @@ fn sidecar_loss_budgets_and_loss_tangents() {
     let g = b.rules.class(b.rules.class_by_name("Ground").unwrap());
     assert_eq!((g.loss_budget_db, g.loss_frequency_ghz, g.rise_time_ps), (Some(8.0), Some(2.5), Some(150.0)));
     assert!(router_dsn::Constraints::from_toml("[net_classes.X]\nrise_time_ps = 0\n").is_err());
+    let toml =
+        "[stackup]\ncopper_roughness_um = 1.5\n[net_classes.Ground]\nloss_fixed_db = 2.0\nloss_per_via_db = 0.1\n";
+    router_dsn::Constraints::from_toml(toml).unwrap().apply(&mut kb.board);
+    let g = kb.board.rules.class(kb.board.rules.class_by_name("Ground").unwrap());
+    assert_eq!((g.loss_fixed_db, g.loss_per_via_db), (Some(2.0), Some(0.1)));
+    assert_eq!(kb.board.stackup().copper_roughness_um(), Some(1.5));
+    assert!(router_dsn::Constraints::from_toml("[net_classes.X]\nloss_per_via_db = -1.0\n").is_err());
+    let b = &kb.board;
     assert_eq!(b.stackup().loss_tangent(LayerId(0)), 0.004);
     // A budget needs its frequency, and the other way round.
     assert!(router_dsn::Constraints::from_toml("[net_classes.X]\nloss_budget_db = 8.0\n").is_err());

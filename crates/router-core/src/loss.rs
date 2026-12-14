@@ -5,8 +5,9 @@
 //! smooth copper), and dielectric loss about 2.3 · f · Df · √Dk dB per inch, independent of
 //! the geometry. Typical channels lose 0.1–0.2 dB/inch/GHz; about 10 dB at the Nyquist
 //! frequency is what an unequalised receiver tolerates (p 486). These are budget numbers,
-//! not a field solution: surface roughness can add about a third to the conductor loss, and
-//! microstrip loses a little less in the dielectric than the effective Dk suggests.
+//! not a field solution: microstrip loses a little less in the dielectric than the
+//! effective Dk suggests. Copper roughness, where the stackup gives it, scales the
+//! conductor loss ([`roughness_factor`], up to about a third more).
 
 use crate::layer::{LayerId, Stackup};
 use crate::units::Coord;
@@ -43,6 +44,30 @@ pub fn conductor_db_per_mm(width: Coord, z0: f64, f_ghz: f64) -> f64 {
     36.0 / (w_mil * z0) * f_ghz.max(0.0).sqrt() / 25.4
 }
 
+/// Skin depth of copper (µm) at `f_ghz`: 66 µm / √(f in MHz) (Bogatin, *SI/PI Simplified*
+/// eq. 6-29), about 2.1 µm at 1 GHz.
+pub fn skin_depth_um(f_ghz: f64) -> f64 {
+    66.0 / (f_ghz.max(1e-9) * 1000.0).sqrt()
+}
+
+/// Share of a trace's conductor loss on its rough side. Foil is rough on one side, and
+/// a fully rough side (twice the smooth resistance) adds about 35 % to the whole
+/// (Bogatin, *SI/PI Simplified* p 428).
+pub const ROUGH_SIDE_SHARE: f64 = 0.35;
+
+/// Factor on smooth-copper conductor loss for foil of RMS roughness `rms_um` at `f_ghz`.
+/// The rough side's resistance rises from 1× to 2× as the roughness passes the skin
+/// depth (Bogatin p 428: 2 µm doubles it above about 5 GHz), on the Hammerstad curve
+/// 1 + 2/π · atan(1.4 (Δ/δ)²); that side carries [`ROUGH_SIDE_SHARE`] of the loss.
+pub fn roughness_factor(rms_um: f64, f_ghz: f64) -> f64 {
+    if !(rms_um > 0.0 && f_ghz > 0.0) {
+        return 1.0;
+    }
+    let r = rms_um / skin_depth_um(f_ghz);
+    let side = 1.0 + 2.0 / std::f64::consts::PI * (1.4 * r * r).atan();
+    1.0 + ROUGH_SIDE_SHARE * (side - 1.0)
+}
+
 /// Dielectric loss (dB per mm) at `f_ghz` for loss tangent `df` and dielectric constant `dk`.
 pub fn dielectric_db_per_mm(df: f64, dk: f64, f_ghz: f64) -> f64 {
     2.3 * f_ghz.max(0.0) * df * dk.max(1.0).sqrt() / 25.4
@@ -51,12 +76,26 @@ pub fn dielectric_db_per_mm(df: f64, dk: f64, f_ghz: f64) -> f64 {
 /// Total loss (dB per mm) of a `width` trace of impedance `z0` on `layer` at `f_ghz`.
 pub fn db_per_mm(stackup: &Stackup, layer: LayerId, width: Coord, z0: f64, f_ghz: f64) -> f64 {
     let dk = stackup.layer(layer).effective_dk();
-    conductor_db_per_mm(width, z0, f_ghz) + dielectric_db_per_mm(stackup.loss_tangent(layer), dk, f_ghz)
+    let rough = roughness_factor(stackup.copper_roughness_um().unwrap_or(0.0), f_ghz);
+    conductor_db_per_mm(width, z0, f_ghz) * rough + dielectric_db_per_mm(stackup.loss_tangent(layer), dk, f_ghz)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roughness_adds_up_to_a_third_once_past_the_skin_depth() {
+        assert!((skin_depth_um(1.0) - 2.087).abs() < 0.01);
+        assert_eq!(roughness_factor(0.0, 10.0), 1.0);
+        // 2 µm foil: little at 100 MHz, the rough side near double past 5 GHz.
+        assert!(roughness_factor(2.0, 0.1) < 1.05);
+        let at5 = roughness_factor(2.0, 5.0);
+        assert!(at5 > 1.3 && at5 <= 1.35, "{at5}");
+        assert!(roughness_factor(2.0, 50.0) < 1.0 + ROUGH_SIDE_SHARE + 1e-9);
+        // Very-low-profile foil (0.5 µm) stays near smooth at 5 GHz.
+        assert!(roughness_factor(0.5, 5.0) < 1.15);
+    }
 
     #[test]
     fn dk_falls_with_the_log_of_frequency() {

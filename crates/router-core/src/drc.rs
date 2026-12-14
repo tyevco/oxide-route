@@ -1540,7 +1540,10 @@ pub fn topology_stubs(board: &Board) -> Vec<Violation> {
 /// Nets over their class's loss budget: the insertion loss of the net's tracks at the
 /// class's `loss_frequency_ghz` (`crate::loss`: conductor and dielectric estimates per
 /// layer, at each track's width and the class's impedance target, else 50 Ω; half the
-/// differential target for pairs). Vias and connectors are not counted.
+/// differential target for pairs; copper roughness where the stackup gives it), plus the
+/// class's `loss_fixed_db` (connectors, packages) and `loss_per_via_db` for each of the
+/// net's vias (escape vias included). The length that would fit is what the budget leaves
+/// after the fixed and via losses, at the net's own loss per mm.
 pub fn loss_budgets(board: &Board) -> Vec<Violation> {
     let st = board.stackup();
     let mut out = Vec::new();
@@ -1556,7 +1559,12 @@ pub fn loss_budgets(board: &Board) -> Vec<Violation> {
             mm += len;
             first.get_or_insert((id, t.seg.a));
         }
+        let vias = board.vias().filter(|(_, v)| v.net == net_id).count();
+        let fixed = class.loss_fixed_db.unwrap_or(0.0) + vias as f64 * class.loss_per_via_db.unwrap_or(0.0);
+        let copper = db;
+        db += fixed;
         let Some((id, at)) = first.filter(|_| db > budget) else { continue };
+        let fits = if copper > 0.0 { mm * (budget - fixed).max(0.0) / copper } else { 0.0 };
         out.push(Violation {
             kind: ViolationKind::LossBudget,
             layer: None,
@@ -1566,13 +1574,14 @@ pub fn loss_budgets(board: &Board) -> Vec<Violation> {
             required: 0,
             actual: db,
             message: format!(
-                "loss budget: {} loses {:.2} dB at {} GHz over {:.1} mm of track (budget {:.2} dB, about {:.0} mm)",
+                "loss budget: {} loses {:.2} dB at {} GHz over {:.1} mm of track{} (budget {:.2} dB, about {:.0} mm)",
                 net.name,
                 db,
                 f,
                 mm,
+                if fixed > 0.0 { format!(", {fixed:.2} dB of it fixed and in {vias} vias") } else { String::new() },
                 budget,
-                mm * budget / db
+                fits
             ),
         });
     }
@@ -3418,6 +3427,19 @@ mod tests {
         b.stackup_mut().layer_mut(LayerId(0)).dielectric_df = Some(0.002);
         b.stackup_mut().layer_mut(LayerId(1)).dielectric_df = Some(0.002);
         assert!(check(&b).warnings.iter().all(|w| w.kind != ViolationKind::LossBudget));
+        // Connectors and vias count in: 5 dB of fixed loss leaves too little again.
+        b.rules.class_mut(d).loss_fixed_db = Some(5.0);
+        let all = b.stackup().all();
+        let ps = b.add_padstack(Padstack::through("V", all, Shape::circle(Point::ORIGIN, 200 * UM), 200 * UM));
+        b.add_via(long, Point::new(2 * MM, 4 * MM), ps, None, FixedState::Unfixed).unwrap();
+        b.rules.class_mut(d).loss_per_via_db = Some(0.5);
+        let w = loss_budgets(&b);
+        assert_eq!(w.len(), 1, "{w:#?}");
+        assert!(w[0].message.contains("5.50 dB of it fixed and in 1 vias"), "{}", w[0].message);
+        // Rough foil raises the copper loss.
+        let smooth = w[0].actual;
+        b.stackup_mut().set_copper_roughness_um(Some(2.0));
+        assert!(loss_budgets(&b)[0].actual > smooth);
     }
 
     #[test]
