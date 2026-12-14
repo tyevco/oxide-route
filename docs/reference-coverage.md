@@ -73,12 +73,15 @@ centre-to-centre).** — **Partial.**
 - Sources: Bogatin SI/PI pp 527–528; Montrose pp 150–151.
 - Sierra states 3W as edge-to-edge (SC 03 p 16; SC 09 p 31), so the books disagree on what
   3W means.
-- Have: class clearances.
-- Missing: a multiple of the width per class, and class-to-class clearance.
+- Have: class clearances, and class-to-class clearance (`[[class_clearance]]`).
+- Missing: a spacing expressed as a multiple of the width.
 
-**Pairs ≥ 5W from other pairs; ≥ 30 mil from other signals; ≥ 50 mil from clocks.** — **Partial.**
+**Pairs ≥ 5W from other pairs; ≥ 30 mil from other signals; ≥ 50 mil from clocks.** — **Done.**
 - Sources: TI pp 9–10; SC 10 p 34.
-- Missing: a class-to-class clearance matrix.
+- Implementation: sidecar `[[class_clearance]]` (`classes = ["A", "B" | "*"]`, optional
+  layers), in `Rules::clearance`.
+- Inside neck-down courtyards it relaxes like any clearance; TI exempts the package
+  escape.
 
 **NEXT saturates at L = t_r·v/2; FEXT grows with coupled length on microstrip only.** — **Open.**
 - Sources: Bogatin SI/PI pp 516–518, 534–535; Russ p 139.

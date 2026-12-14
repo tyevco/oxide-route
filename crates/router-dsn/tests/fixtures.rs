@@ -154,3 +154,46 @@ fn quirk_misplaced_and_sparse_balls_load_verbatim() {
     assert_eq!(b.pad_count(), 36);
     assert_eq!(b.pad(b.pad_by_pin("U1", "R16").unwrap()).position, um(15_000 + 6_000, -10_000 - 6_000));
 }
+
+#[test]
+fn class_clearances_widen_spacing_between_named_classes_only() {
+    let mut lb = read_dsn_file(fixture("bga_ddr_fixture.dsn"), &LoadOptions::default()).unwrap();
+    let mut text = std::fs::read_to_string(fixture("constraints.toml")).unwrap();
+    text.push_str(
+        r#"
+[[class_clearance]]
+classes = ["DDR_DIFF_85OHM", "*"]
+clearance_nm = 400_000
+layers = ["F.Cu"]
+
+[[class_clearance]]
+classes = ["DDR_SE_50OHM", "kicad_default"]
+clearance_nm = 300_000
+
+[[class_clearance]]
+classes = ["NO_SUCH_CLASS", "*"]
+clearance_nm = 1
+"#,
+    );
+    let c = Constraints::from_toml(&text).unwrap();
+    let applied = c.apply(&mut lb.board);
+    assert!(applied.warnings.iter().any(|w| w.message.contains("NO_SUCH_CLASS")), "{:?}", applied.warnings);
+    let b = &lb.board;
+    let mut plain = b.clone();
+    plain.rules.class_clearances.clear();
+    let net = |n: &str| b.net_by_name(n);
+    let (f, in2) = (LayerId(0), LayerId(2));
+    let both =
+        |l, x: &str, y: &str| (b.required_clearance(l, net(x), net(y)), plain.required_clearance(l, net(x), net(y)));
+    // A DQS leg is 0.4 mm from everything on F.Cu, its partner excepted; inner layers keep
+    // the class clearances.
+    assert_eq!(both(f, "DDR_DQS0_P", "DDR_DQ0").0, 400 * UM);
+    let (with, without) = both(in2, "DDR_DQS0_P", "DDR_DQ0");
+    assert!(with == without && with < 400 * UM, "{with} {without}");
+    assert_eq!(both(f, "DDR_DQS0_P", "DDR_DQS0_N").0, both(f, "DDR_DQS0_P", "DDR_DQS0_N").1);
+    // Single-ended DDR to default-class nets: 0.3 mm on every layer; between DQs unchanged.
+    assert_eq!(both(in2, "DDR_DQ0", "GND").0, 300 * UM);
+    let (with, without) = both(in2, "DDR_DQ0", "DDR_DQ1");
+    assert!(with == without && with < 300 * UM, "{with} {without}");
+    assert_eq!(b.rules.max_clearance(), 400 * UM);
+}

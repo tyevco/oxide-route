@@ -17,7 +17,7 @@ use router_core::board::{MatchGroup, NetKind};
 use router_core::ids::{NetClassId, NetId, PadstackId};
 use router_core::impedance::{self, LayerGeometry, Targets};
 use router_core::layer::{LayerKind, SolderMask};
-use router_core::rules::{LayerRule, NeckDown, NetClass};
+use router_core::rules::{ClassClearance, LayerRule, NeckDown, NetClass};
 use router_core::units::{Coord, to_um};
 use router_core::{Board, LayerId};
 use serde::Deserialize;
@@ -50,6 +50,24 @@ pub struct Constraints {
     /// connectors and other parts that are not detected as area arrays).
     #[serde(default)]
     pub neckdown: Option<NeckdownSection>,
+    /// `[[class_clearance]]`: clearances between classes over their own.
+    #[serde(default)]
+    pub class_clearance: Vec<ClassClearanceSection>,
+}
+
+/// `[[class_clearance]]`: `classes = ["PCIE", "*"]` keeps nets of class `PCIE` this far
+/// from nets of every class; two names apply between those two classes. A name also covers
+/// the classes derived from it by KiCad rules (`<name>+rules[k]`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClassClearanceSection {
+    /// Two class names; the second may be `*` (every class).
+    pub classes: Vec<String>,
+    /// Clearance (nm).
+    pub clearance_nm: Coord,
+    /// Layers it applies on (default: all).
+    #[serde(default)]
+    pub layers: Vec<String>,
 }
 
 /// `[neckdown]`.
@@ -1000,6 +1018,53 @@ impl Constraints {
                     neckdown,
                 },
             );
+        }
+        // [[class_clearance]]
+        for (k, cc) in self.class_clearance.iter().enumerate() {
+            let named = |n: &str| -> Vec<router_core::ids::NetClassId> {
+                let prefix = format!("{n}+rules");
+                board
+                    .rules
+                    .classes()
+                    .filter(|(_, c)| c.name == n || c.name.starts_with(&prefix))
+                    .map(|(id, _)| id)
+                    .collect()
+            };
+            let [a, b] = cc.classes.as_slice() else {
+                warn(format!("class_clearance[{k}]: `classes` needs two names (the second may be `*`); ignored"));
+                continue;
+            };
+            let mut layers = router_core::LayerSet::EMPTY;
+            for l in &cc.layers {
+                match board.stackup().by_name(l) {
+                    Some(id) => layers.insert(id),
+                    None => warn(format!("class_clearance[{k}]: unknown layer `{l}`")),
+                }
+            }
+            let layers = (!cc.layers.is_empty()).then_some(layers);
+            let (xs, ys) = (named(a), if b == "*" { Vec::new() } else { named(b) });
+            if xs.is_empty() || (b != "*" && ys.is_empty()) {
+                warn(format!("class_clearance[{k}]: no class named `{}`; ignored", if xs.is_empty() { a } else { b }));
+                continue;
+            }
+            for &x in &xs {
+                if b == "*" {
+                    board.rules.class_clearances.push(ClassClearance {
+                        a: x,
+                        b: None,
+                        clearance: cc.clearance_nm,
+                        layers,
+                    });
+                }
+                for &y in &ys {
+                    board.rules.class_clearances.push(ClassClearance {
+                        a: x,
+                        b: Some(y),
+                        clearance: cc.clearance_nm,
+                        layers,
+                    });
+                }
+            }
         }
         // [neckdown]: after [bga.*], which may set the neck-down rule.
         if let Some(nd) = &self.neckdown {

@@ -269,6 +269,9 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   (`Stackup::via_stub` over `Board::via_layers_used`; DRC `ViaStub`). The search never
   takes a layer change that would exceed it, and a pair leg is checked whole
   (`Path::max_stub`).
+- Class-to-class clearances (`Rules::class_clearances`, sidecar `[[class_clearance]]`,
+  `*` for every class, optional layers) raise `Rules::clearance` between those classes'
+  nets; a name covers its `+rules` derived classes too.
 - Nets of classes at different `voltage`s (sidecar `voltage_v`) keep the IPC-2221B spacing
   for the difference (`router_core::voltage`: internal column inside the board, outer
   column by `[board] coating` / `above_3050_m`), inside `Board::required_clearance`, so
