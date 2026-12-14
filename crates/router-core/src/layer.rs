@@ -421,6 +421,75 @@ impl Stackup {
         a == b || ra.iter().any(|p| rb.contains(p))
     }
 
+    /// What the stackup misses of the usual objectives for signal integrity and EMC (Ott,
+    /// *EMC Engineering* pp 677–678; Sierra Circuits stack-up guide pp 20–26): every signal
+    /// layer next to a plane, no two signal layers next to each other (broadside coupling),
+    /// power planes next to a ground plane, a symmetric build (warp) and an even layer
+    /// count. Advice, never an error: many good boards trade some of these away.
+    pub fn advice(&self) -> Vec<String> {
+        let n = self.layers.len();
+        let mut out = Vec::new();
+        if n < 2 {
+            return out;
+        }
+        let plane = |i: usize| matches!(self.layers[i].kind, LayerKind::Plane | LayerKind::Mixed);
+        let name = |i: usize| self.layers[i].name.as_str();
+        if n % 2 == 1 {
+            out.push(format!(
+                "{n} copper layers: an odd count builds unbalanced (warp) and costs as much as {}",
+                n + 1
+            ));
+        }
+        if !(0..n).any(plane) {
+            out.push("no plane layers: traces have no defined reference (impedance and return paths)".into());
+            return out;
+        }
+        for i in 0..n {
+            if plane(i) {
+                continue;
+            }
+            let next_to = |j: Option<usize>| j.is_some_and(plane);
+            if !next_to(i.checked_sub(1)) && !next_to((i + 1 < n).then_some(i + 1)) {
+                out.push(format!("{} has no plane next to it: its return path is loose", name(i)));
+            }
+            if i + 1 < n && !plane(i + 1) {
+                out.push(format!(
+                    "{} and {} are adjacent signal layers: route them orthogonally (broadside coupling)",
+                    name(i),
+                    name(i + 1)
+                ));
+            }
+        }
+        let ground = |i: usize| {
+            self.layers[i].plane_net.as_deref().is_some_and(|p| {
+                let p = p.to_ascii_uppercase();
+                p.contains("GND") || p.contains("VSS") || p.contains("GROUND")
+            })
+        };
+        for (i, l) in self.layers.iter().enumerate() {
+            if l.kind == LayerKind::Plane && l.plane_net.is_some() && !ground(i) {
+                let beside = [i.checked_sub(1), (i + 1 < n).then_some(i + 1)].into_iter().flatten().any(ground);
+                if !beside {
+                    out.push(format!(
+                        "power plane {} has no ground plane next to it: little plane capacitance",
+                        name(i)
+                    ));
+                }
+            }
+        }
+        let mirrored_kinds = (0..n / 2).all(|i| plane(i) == plane(n - 1 - i));
+        let mirrored_gaps = (0..n.saturating_sub(1) / 2).all(|i| {
+            match (self.layers[i].thickness_below, self.layers[n - 2 - i].thickness_below) {
+                (Some(a), Some(b)) => (a - b).abs() * 10 <= a.max(b),
+                _ => true,
+            }
+        });
+        if !mirrored_kinds || !mirrored_gaps {
+            out.push("the stackup is not symmetric about its centre: it may warp".into());
+        }
+        out
+    }
+
     /// Length of via barrel left unused (nm): the barrel spans `span`, the signal enters and
     /// leaves it on `used`; the longer of the two ends beyond the outermost used layers is
     /// the stub. `0` when nothing uses the via.
@@ -456,6 +525,31 @@ impl Stackup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stackup_advice_names_what_a_build_misses() {
+        // A good six-layer build: S / GND / S / S / PWR / S with mirrored kinds.
+        let six = Stackup::new(vec![
+            Layer::signal("F.Cu"),
+            Layer::plane("In1.Cu", Some("GND")),
+            Layer::signal("In2.Cu"),
+            Layer::signal("In3.Cu"),
+            Layer::plane("In4.Cu", Some("VDD")),
+            Layer::signal("B.Cu"),
+        ]);
+        let a = six.advice();
+        assert!(a.iter().any(|m| m.contains("In2.Cu and In3.Cu are adjacent")), "{a:?}");
+        assert!(a.iter().any(|m| m.contains("power plane In4.Cu has no ground plane")), "{a:?}");
+        assert!(!a.iter().any(|m| m.contains("symmetric") || m.contains("no plane next")), "{a:?}");
+        // Four signal layers, no planes.
+        assert_eq!(Stackup::kicad_signal(4).advice().len(), 1);
+        // S / S / GND: odd, a signal layer with no plane beside it, lopsided.
+        let three = Stackup::new(vec![Layer::signal("A"), Layer::signal("B"), Layer::plane("C", Some("GND"))]);
+        let a = three.advice();
+        assert!(a.iter().any(|m| m.starts_with("3 copper layers")), "{a:?}");
+        assert!(a.iter().any(|m| m.starts_with("A has no plane")), "{a:?}");
+        assert!(a.iter().any(|m| m.contains("not symmetric")), "{a:?}");
+    }
 
     #[test]
     fn via_stubs_are_the_unused_barrel_beyond_the_used_layers() {

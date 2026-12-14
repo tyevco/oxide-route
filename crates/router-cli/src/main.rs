@@ -846,6 +846,10 @@ fn load(a: &LoadArgs) -> Result<RunSummary> {
     if !a.no_infer_pairs {
         input.inferred_pairs = lb.board.infer_diff_pairs().len();
     }
+    input.stackup_advice = lb.board.stackup().advice();
+    for m in &input.stackup_advice {
+        info!(phase = "stackup", "{m}");
+    }
     if a.impedance {
         let t = Instant::now();
         let rows = router_core::impedance::class_report(&lb.board);
