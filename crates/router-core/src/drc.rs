@@ -105,6 +105,8 @@ pub enum ViolationKind {
     SharedDecouplingVia,
     /// A plane's clearance hole around another net's drill smaller than drill + 16 mil.
     AntipadSize,
+    /// A differential pair running straight along a glass-weave axis for too long.
+    WeaveRun,
 }
 
 /// One rule violation.
@@ -202,6 +204,7 @@ pub fn check(board: &Board) -> DrcReport {
     warnings.extend(open_vias_in_pads(board));
     warnings.extend(shared_decoupling_vias(board));
     warnings.extend(antipad_sizes(board));
+    warnings.extend(weave_runs(board));
     DrcReport { violations, items_checked: occurrences.len(), pairs_checked, warnings }
 }
 
@@ -743,6 +746,89 @@ pub fn guard_traces(board: &Board) -> Vec<Violation> {
                 st.layer(l).name,
                 to_mm(q.x),
                 to_mm(q.y),
+            ),
+        });
+    }
+    out
+}
+
+/// Longest straight run of a net's tracks along a glass-weave axis (horizontal or
+/// vertical) on one layer: collinear axis-aligned tracks that touch or overlap are one
+/// run. Returns (length, layer, start).
+pub fn longest_weave_run(board: &Board, net: crate::ids::NetId) -> Option<(Coord, LayerId, Point)> {
+    // (layer, vertical, line coordinate) → intervals along the line.
+    let mut lines: std::collections::BTreeMap<(u8, bool, Coord), Vec<(Coord, Coord)>> = Default::default();
+    for (_, t) in board.tracks().filter(|(_, t)| t.net == net) {
+        let (a, b) = (t.seg.a, t.seg.b);
+        if a.y == b.y && a.x != b.x {
+            lines.entry((t.layer.0, false, a.y)).or_default().push((a.x.min(b.x), a.x.max(b.x)));
+        } else if a.x == b.x && a.y != b.y {
+            lines.entry((t.layer.0, true, a.x)).or_default().push((a.y.min(b.y), a.y.max(b.y)));
+        }
+    }
+    let mut best: Option<(Coord, LayerId, Point)> = None;
+    for ((layer, vertical, c), mut iv) in lines {
+        iv.sort_unstable();
+        let mut run = iv[0];
+        let mut close = |r: (Coord, Coord)| {
+            if best.is_none_or(|b| r.1 - r.0 > b.0) {
+                let at = if vertical { Point::new(c, r.0) } else { Point::new(r.0, c) };
+                best = Some((r.1 - r.0, LayerId(layer), at));
+            }
+        };
+        for &(lo, hi) in &iv[1..] {
+            if lo <= run.1 {
+                run.1 = run.1.max(hi);
+            } else {
+                close(run);
+                run = (lo, hi);
+            }
+        }
+        close(run);
+    }
+    best
+}
+
+/// Differential pairs whose class sets `max_weave_run` and that run straight along a
+/// glass-weave axis (0° or 90°) for longer: one leg may then lie over glass bundles and
+/// the other over resin (εr about 6 against 3), so the legs' velocities and the pair's
+/// skew differ from board to board. Long pairs should run at 10–35° to the weave, zig-zag,
+/// or the artwork be rotated on the panel (TI, *High-Speed Interface Layout Guidelines*
+/// pp 3–5; Sierra Circuits, *High-Speed Material Design Guide* pp 6–7). Off with
+/// `limits.weave_rotated`; 45° runs cross warp and fill alike and do not count. One warning
+/// per pair, at its longest run.
+pub fn weave_runs(board: &Board) -> Vec<Violation> {
+    let mut out = Vec::new();
+    if board.rules.limits.weave_rotated {
+        return out;
+    }
+    for (_, pair) in board.diff_pairs() {
+        let class = board.rules.class(pair.class.unwrap_or(board.net(pair.p).class));
+        let Some(max) = class.max_weave_run else { continue };
+        let worst = [pair.p, pair.n].into_iter().filter_map(|n| longest_weave_run(board, n)).max_by_key(|r| r.0);
+        let Some((len, layer, at)) = worst.filter(|r| r.0 > max) else { continue };
+        // A run is made of tracks, so the pair has one on that layer.
+        let Some((track, _)) = board.tracks().find(|(_, t)| (t.net == pair.p || t.net == pair.n) && t.layer == layer)
+        else {
+            continue;
+        };
+        let a = ItemRef::Track(track);
+        out.push(Violation {
+            kind: ViolationKind::WeaveRun,
+            layer: Some(layer),
+            a,
+            b: None,
+            location: at,
+            required: max,
+            actual: len as f64,
+            message: format!(
+                "fibre weave: pair {} runs {:.1} mm straight along the weave on {} from ({:.3}, {:.3}) mm (limit {:.1} mm); angle it, zig-zag it, or have the panel rotated",
+                pair.name,
+                to_mm(len),
+                board.stackup().layer(layer).name,
+                to_mm(at.x),
+                to_mm(at.y),
+                to_mm(max),
             ),
         });
     }
@@ -3005,6 +3091,34 @@ mod tests {
         assert_eq!(w.len(), 1, "{w:#?}");
         assert!((w[0].actual - 100_000.0).abs() < 1.0, "{}", w[0].actual);
         assert!(w[0].message.contains("0.400 mm for a 0.200 mm drill"), "{}", w[0].message);
+    }
+
+    #[test]
+    fn long_pairs_along_the_weave_are_reported() {
+        let mut b = board();
+        let (p, n) = (b.add_net("USB_P", None).unwrap(), b.add_net("USB_N", None).unwrap());
+        b.add_diff_pair("USB", p, n, None).unwrap();
+        let w = 100 * UM;
+        let t = |b: &mut Board, net, a: Point, c: Point| {
+            b.add_track(net, LayerId(0), a, c, w, FixedState::Unfixed).unwrap()
+        };
+        // P: 6 mm + 6 mm collinear (one 12 mm run), then a 45° step; N alongside, 12 mm.
+        t(&mut b, p, Point::new(2 * MM, 5 * MM), Point::new(8 * MM, 5 * MM));
+        t(&mut b, p, Point::new(8 * MM, 5 * MM), Point::new(14 * MM, 5 * MM));
+        t(&mut b, p, Point::new(14 * MM, 5 * MM), Point::new(17 * MM, 8 * MM));
+        t(&mut b, n, Point::new(2 * MM, 5_200 * UM), Point::new(14 * MM, 5_200 * UM));
+        assert_eq!(longest_weave_run(&b, p).unwrap().0, 12 * MM);
+        assert!(weave_runs(&b).is_empty(), "no limit set");
+        let d = b.rules.default_class();
+        b.rules.class_mut(d).max_weave_run = Some(10 * MM);
+        let r = weave_runs(&b);
+        assert_eq!(r.len(), 1, "{r:#?}");
+        assert!(r[0].message.contains("pair USB runs 12.0 mm"), "{}", r[0].message);
+        b.rules.class_mut(d).max_weave_run = Some(15 * MM);
+        assert!(weave_runs(&b).is_empty());
+        b.rules.class_mut(d).max_weave_run = Some(10 * MM);
+        b.rules.limits.weave_rotated = true;
+        assert!(weave_runs(&b).is_empty(), "the panel is rotated");
     }
 
     #[test]

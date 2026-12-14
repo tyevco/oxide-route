@@ -167,9 +167,15 @@ centre-to-centre).** — **Done.**
   (`drc::between_pair_legs`, `BetweenPairLegs`) where another net's copper lies in the strip
   between parallel P and N tracks (up to two pair pitches apart).
 
-**Fibre-weave skew: route long pairs off-axis (10–35°) or in zig-zag.** — **Open.**
+**Fibre-weave skew: route long pairs off-axis (10–35°) or in zig-zag.** — **Partial.**
 - Sources: TI pp 3–5; SC 03 p 25; SC 15 pp 6–7.
-- Needs an exception to octilinear routing.
+- Have: a class's `max_weave_run` (sidecar `max_weave_run_nm`). DRC warns (`WeaveRun`,
+  `drc::weave_runs`) at a differential pair whose legs run straight along a weave axis
+  (0° or 90°, collinear tracks merged, `drc::longest_weave_run`) for longer. 45° runs cross
+  warp and fill alike and do not count. `[board] weave_rotated` (the fab rotates the
+  artwork 10–35° on the panel, TI's first option) turns the check off.
+- Missing: the router does not angle or zig-zag pairs (it is octilinear); a long pair is
+  only reported.
 
 ## 4. Length, delay and meanders
 
