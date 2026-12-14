@@ -241,20 +241,18 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
    `diff_pair_gap`, `diff_pair_uncoupled`, `skew` (within pairs, or across nets as a match
    group), `length`, `track_width` and `clearance` (on pads: a clearance ring only other
    nets must keep out of). Still not read: conditions about `B` (class-to-class
-   clearance), area / courtyard conditions (`intersectsArea`, `intersectsCourtyard`;
-   mark such parts with the sidecar's `[neckdown]` instead), `A.Parent == B.Parent`,
+   clearance), area conditions (`intersectsArea`; courtyard conditions are read as
+   neck-down courtyards), `A.Parent == B.Parent`,
    `hole_clearance` / `hole_to_hole` / `courtyard_clearance` constraints. A clearance rule
    that is not understood and asks for more than any class gives is reported as
    `UNENFORCED CLEARANCE`. Hole-to-hole is checked (`Board::hole_conflicts`, DRC
    `HoleToHole`, the router's via probe) with `.kicad_pro`'s `min_hole_to_hole`; plain
    holes keep `min_hole_clearance`. Tentative same-net vias of different connections
-   are negotiated apart (`SoftIndex::hole_clashes`); two vias of *one* connection can
-   still end up too close. `AB.isCoupledDiffPair()` clearance
-   is the leg-to-leg clearance of the pair (`NetClass::diff_pair_clearance`). Pin access
-   starts at the pad centre, so a pad inside another pad's clearance ring (e.g. a
-   connector's shield pad within a 2 mm isolation ring) cannot be reached although a
-   track ending at its far edge would be legal; a `track_width` `opt` is taken as the width, so
-   a 3.6 mm power `opt` can leave the net unroutable. Diff-pair *width* (separate from track width in
+   are negotiated apart (`SoftIndex::hole_clashes`), and a connection's own vias are
+   checked against each other. `AB.isCoupledDiffPair()` clearance
+   is the leg-to-leg clearance of the pair (`NetClass::diff_pair_clearance`). A
+   `track_width` `opt` is the width and its `min` the narrow fallback; a min-only rule is
+   not a fallback. Diff-pair *width* (separate from track width in
    KiCad) is not used, and intra-pair skew is matched as delay, not KiCad's length.
 8. **Return paths on imported boards.** KiCad has no stitching-via requirement per net
    class, so none are added, and stitching fences or via shields are not generated.
@@ -262,6 +260,12 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
    segments) and leaves zone fills stale. Refill in KiCad after opening.
 
 ## Closed
+
+* `max_vias` read from the sidecar and never enforced → a hard per-connection limit in
+  the search (single-ended, detours, pair legs). On the dense synthetic board it binds on a
+  few nets and costs delay matching (8 → 19 ps outside tolerance); a pair leg whose crossed
+  ends hop a layer needs up to six vias, so pair via counts are the next thing to bring
+  down (equal via counts per leg are not enforced either).
 
 * Connector pins and big pads that could not be left: every route started at the pad
   centre, so a shield pad beside a high-voltage clearance ring was unreachable → pads are

@@ -1180,6 +1180,17 @@ fn finish(
     if p_path.hole_clash(board) || n_path.hole_clash(board) {
         return Err("vias of one leg too close (hole to hole)".to_owned());
     }
+    // Breakout searches each keep the class's via limit; the whole leg must too.
+    let max_vias = board
+        .rules
+        .class(board.net(pn).class)
+        .max_vias
+        .into_iter()
+        .chain(board.rules.class(board.net(nn).class).max_vias)
+        .min();
+    if max_vias.is_some_and(|m| p_path.vias.len().max(n_path.vias.len()) > m as usize) {
+        return Err(format!("a leg needs more than max_vias ({}) vias", max_vias.unwrap_or(0)));
+    }
     Ok(PairRoute {
         p_net: pn,
         n_net: nn,

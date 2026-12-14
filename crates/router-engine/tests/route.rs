@@ -353,3 +353,39 @@ fn a_big_pad_whose_centre_is_blocked_is_reached_from_its_free_side() {
     assert_clean_and_connected(&b);
     assert!(b.tracks().all(|(_, t)| t.seg.a.x < mm(4.5, 0.0).x && t.seg.b.x < mm(4.5, 0.0).x));
 }
+
+#[test]
+fn a_class_via_limit_is_kept_even_when_vias_would_be_cheaper() {
+    // A wall on F.Cu only: under it costs two vias, round it about 14 mm more.
+    let run = |max_vias: Option<u32>| {
+        let mut b = board(2, true);
+        let d = b.rules.default_class();
+        b.rules.class_mut(d).max_vias = max_vias;
+        let a = b.add_net("A", None).unwrap();
+        tp(&mut b, "T1", mm(2.0, 3.0), 300 * UM, a);
+        tp(&mut b, "T2", mm(18.0, 3.0), 300 * UM, a);
+        b.add_keepout(Keepout {
+            name: None,
+            shape: Shape::rect(Rect::new(mm(9.0, 0.0), mm(11.0, 17.0))),
+            layers: LayerSet::single(LayerId(0)),
+            kind: KeepoutKind::All,
+            holes: Vec::new(),
+            net: None,
+        })
+        .unwrap();
+        let rep = route_board(&mut b, &RouteOptions::default());
+        assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
+        assert_clean_and_connected(&b);
+        rep
+    };
+    let free = run(None);
+    assert_eq!(free.connections[0].vias, 2, "{free:#?}");
+    // One via cannot come back to F.Cu: a limit of 0 or 1 both go round the wall.
+    for limit in [0, 1] {
+        let rep = run(Some(limit));
+        assert_eq!(rep.connections[0].vias, 0, "{rep:#?}");
+        assert!(rep.connections[0].length_mm > free.connections[0].length_mm + 10.0, "{rep:#?}");
+    }
+    // A limit the route meets changes nothing.
+    assert_eq!(run(Some(2)).connections[0].length_mm, free.connections[0].length_mm);
+}

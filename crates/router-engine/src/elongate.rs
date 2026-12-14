@@ -610,6 +610,7 @@ fn detour(neg: &Negotiation<'_>, plan: &Plan, wps: &[Point], strict: bool) -> Op
         tn.budget = (neg.tune.budget / 16).max(1);
         tn.pf_scale = plan.pf_scale;
         let mut env = Env::new(board, &neg.grid, &neg.soft, &neg.cong, tn);
+        env.vias_spent = legs.iter().map(|l| l.vias.len() as u32).sum();
         if i > 0 {
             env.avoid = avoid_list(&legs, wps[i - 1], plan.r0);
             env.avoid_gap = plan.gap;
@@ -625,6 +626,11 @@ fn detour(neg: &Negotiation<'_>, plan: &Plan, wps: &[Point], strict: bool) -> Op
             from = vec![Access::at(p, LayerSet::single(last.layer), false)];
         }
         legs.push(leg);
+    }
+    // Each leg keeps the class's via limit; the detour as a whole must too.
+    let max_vias = board.rules.class(board.net(net).class).max_vias;
+    if max_vias.is_some_and(|m| legs.iter().map(|l| l.vias.len()).sum::<usize>() > m as usize) {
+        return None;
     }
     // No sharp turns where legs meet.
     for pair in legs.windows(2) {
