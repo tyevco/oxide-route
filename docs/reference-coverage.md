@@ -152,9 +152,10 @@ centre-to-centre).** — **Done.**
 - Sources: TI p 12; SC 10 p 92.
 - Have: the route report gives each pair's vias per leg (`leg_vias`). DRC warns
   (`PairViaCount`, `drc::pair_via_counts`) at a pair whose legs' nets have different via
-  counts, escapes included. The routed synthetic board has one (DQS0, 4 against 2:
-  crossed ends); as designed, the dial-me-spinner main board has one, an inferred
-  buzzer pair.
+  counts, escapes included. Only point-to-point pairs (at most two pads a leg) are
+  compared, as only they are routed coupled: the dial-me-spinner main board's buzzer
+  drive, named `BZ_P` / `BZ_N` but four pads a net, is not. The routed synthetic board
+  has one (DQS0, 4 against 2: crossed ends).
 - Missing: enforcement in the router. Rejecting uneven legs left the crossed DQS pairs skewed (0 → 6.7 ps).
   Pricing uneven breakouts changed no leg counts on the synthetic board: the asymmetry
   comes from crossed ends, where one leg must hop a layer.
@@ -169,8 +170,9 @@ centre-to-centre).** — **Done.**
 - Sources: SC 10 pp 36–37, 93; TI p 6.
 - Have: phase bumps at the escape. DRC (`drc::layer_skews`, `LayerSkew`) warns at a pair
   whose legs differ in delay on one layer by more than its skew tolerance (at least
-  1 ps), whatever the total. The routed synthetic board has three (DQS0, DQS1, CLK0:
-  crossed ends, skew made up on another layer).
+  1 ps), whatever the total (point-to-point pairs only, as for via counts). The routed
+  synthetic board has three (DQS0, DQS1, CLK0: crossed ends, skew made up on another
+  layer).
 - Missing: the tuner corrects the pin-to-pin total, not each layer segment.
 
 **Phase-bump height ≤ 2 × gap.** — **Done.**
