@@ -1290,5 +1290,9 @@ fn fanout_array(board: &mut Board, a: &BgaArray, opts: &FanoutOptions) -> ArrayF
 
 /// Fans out every array in `arrays` (in order), mutating the board.
 pub fn fanout(board: &mut Board, arrays: &[BgaArray], opts: &FanoutOptions) -> Vec<ArrayFanout> {
-    arrays.iter().map(|a| fanout_array(board, a, opts)).collect()
+    let before: std::collections::HashSet<_> = board.vias().map(|(id, _)| id).collect();
+    let out = arrays.iter().map(|a| fanout_array(board, a, opts)).collect();
+    // A plane drop under a decoupling capacitor on the far side is via-in-pad.
+    router_core::drc::seal_vias_in_pads(board, |id, _| !before.contains(&id));
+    out
 }

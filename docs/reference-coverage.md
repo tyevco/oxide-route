@@ -235,9 +235,20 @@ cheese).** — **Partial.**
 - Missing: the antipad size is the pour clearance, not a padstack's own antipad (no
   drill + 16 mil rule); the router does not price merging voids when it places vias.
 
-**Remove non-functional pads.** — **Open.**
-- Sources: SC 08 p 46; Bogatin PG p 44.
-- The books disagree: Würth asks to keep them on flex.
+**Remove non-functional pads.** — **Done.**
+- Sources: SC 08 p 46; Bogatin PG p 44; Bogatin SI/PI p 403; Ritchey vol. 1 pp 513, 587.
+- The books disagree: Würth asks to keep them on flex, so removal is opt-in.
+- Implementation: `router_core::nfp`. A via's inner pad where no track, pad or copper area
+  of its net touches is non-functional (`unused_via_layers`). The end layers of the span
+  are kept. `remove_unused_pads` (`--remove-unused-pads`, sidecar `[board]
+  remove_unused_pads`, run after the other stages) cuts each such pad to the plated hole
+  wall (`Board::remove_via_pad`, `Via::pads_removed`). DRC judges annular rings and via
+  sizes on the kept pads only.
+- KiCad: a via's `remove_unused_layers` is read the same way, and written back for KiCad
+  9 files.
+- On the routed synthetic board, 1211 pads go and the plane antipad-web warnings fall
+  from 171 to 76.
+- Missing: through-hole pins' pads are kept.
 
 **Annular ring per layer (IPC-6012 class 2/3).** — **Done.**
 - Sources: SC 04 pp 45–47; SC 21 pp 48–50; SC 11 pp 8–10.

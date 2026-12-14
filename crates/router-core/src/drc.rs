@@ -987,28 +987,10 @@ pub fn open_vias_in_pads(board: &Board) -> Vec<Violation> {
     let st = board.stackup();
     let mut out = Vec::new();
     for (id, v) in board.vias() {
-        let Some(drill) = v.drill.filter(|&d| d > 0) else { continue };
         if board.via_filled_and_capped(v) {
             continue;
         }
-        let hole = Shape::circle(v.position, drill / 2);
-        let hit = [st.top(), st.bottom()].into_iter().filter(|&l| v.layers.contains(l)).find_map(|l| {
-            board.query_rect(l, hole.bbox()).find_map(|it| match it {
-                ItemRef::Pad(p) => {
-                    let pad = board.pad(p);
-                    // Only a soldered pad loses solder down the hole: one with paste on
-                    // that side (not one under mask, nor a bare sensing electrode). Pads
-                    // without mask data are taken as soldered.
-                    let soldered = pad.mask.is_none_or(|m| if l == st.top() { m.paste_top } else { m.paste_bottom });
-                    let overlaps = pad.drill.is_none()
-                        && soldered
-                        && pad.shape_on(l).is_some_and(|s| s.dist_cmp(&hole, 0) == Ordering::Less);
-                    overlaps.then_some((p, l))
-                }
-                _ => None,
-            })
-        });
-        let Some((pad, layer)) = hit else { continue };
+        let Some((pad, layer)) = soldered_pad_drilled(board, v) else { continue };
         out.push(Violation {
             kind: ViolationKind::OpenViaInPad,
             layer: Some(layer),
@@ -1028,6 +1010,46 @@ pub fn open_vias_in_pads(board: &Board) -> Vec<Violation> {
         });
     }
     out
+}
+
+/// The soldered surface-mount pad (paste on that side; pads without mask data count) whose
+/// copper the via's drill overlaps on an outer layer, with that layer.
+pub fn soldered_pad_drilled(board: &Board, v: &crate::board::Via) -> Option<(crate::ids::PadId, LayerId)> {
+    let st = board.stackup();
+    let drill = v.drill.filter(|&d| d > 0)?;
+    let hole = Shape::circle(v.position, drill / 2);
+    [st.top(), st.bottom()].into_iter().filter(|&l| v.layers.contains(l)).find_map(|l| {
+        board.query_rect(l, hole.bbox()).find_map(|it| match it {
+            ItemRef::Pad(p) => {
+                let pad = board.pad(p);
+                // Only a soldered pad loses solder down the hole: one with paste on that
+                // side (not one under mask, nor a bare sensing electrode).
+                let soldered = pad.mask.is_none_or(|m| if l == st.top() { m.paste_top } else { m.paste_bottom });
+                let overlaps = pad.drill.is_none()
+                    && soldered
+                    && pad.shape_on(l).is_some_and(|s| s.dist_cmp(&hole, 0) == Ordering::Less);
+                overlaps.then_some((p, l))
+            }
+            _ => None,
+        })
+    })
+}
+
+/// Specifies as filled and capped (IPC-4761 type VII) every via `pick` selects that is
+/// drilled into a soldered pad and is not already: a stage that places via-in-pad says so,
+/// as via-in-pad must be (Sierra Circuits, *PCB Via Design Guide* p 56). Returns how many.
+pub fn seal_vias_in_pads(board: &mut Board, pick: impl Fn(crate::ids::ViaId, &crate::board::Via) -> bool) -> usize {
+    let seal: Vec<_> = board
+        .vias()
+        .filter(|&(id, v)| pick(id, v) && !board.via_filled_and_capped(v))
+        .filter(|(_, v)| soldered_pad_drilled(board, v).is_some())
+        .map(|(id, _)| id)
+        .collect();
+    for &id in &seal {
+        let finish = board.via(id).finish;
+        board.set_via_finish(id, crate::board::ViaFinish { filled: Some(true), capped: Some(true), ..finish });
+    }
+    seal.len()
 }
 
 /// Thickness of 1 oz/ft² copper (nm).
@@ -2128,7 +2150,7 @@ fn check_items(board: &Board) -> Vec<Violation> {
         }
     }
     for (id, v) in board.vias() {
-        let pad = v.shapes.iter().map(|(_, s)| s.bbox().width().min(s.bbox().height())).min().unwrap_or(0);
+        let pad = v.pad_shapes().map(|(_, s)| s.bbox().width().min(s.bbox().height())).min().unwrap_or(0);
         // A via spanning exactly one dielectric (two adjacent layers) that is not a through
         // via (as it would be on a 2-layer board) is a laser microvia.
         let micro = board.is_microvia(v);
@@ -2195,7 +2217,8 @@ fn check_holes(board: &Board) -> Vec<Violation> {
         ring(ItemRef::Pad(id), &p.shapes, p.position, p.drill, lim.min_pad_annular_ring);
     }
     for (id, v) in board.vias() {
-        ring(ItemRef::Via(id), &v.shapes, v.position, v.drill, lim.min_annular_ring);
+        let pads: Vec<(LayerId, Shape)> = v.pad_shapes().cloned().collect();
+        ring(ItemRef::Via(id), &pads, v.position, v.drill, lim.min_annular_ring);
     }
     for (id, v) in board.vias() {
         let (Some(d), Some(a), Some(b)) = (v.drill.filter(|&d| d > 0), v.layers.first(), v.layers.last()) else {

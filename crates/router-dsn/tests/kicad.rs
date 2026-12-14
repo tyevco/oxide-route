@@ -612,3 +612,21 @@ fn via_fill_and_capping_are_read() {
     assert_eq!((v.finish.tented_top, v.finish.tented_bottom), (Some(false), Some(true)));
     assert!(b.via_mask_open(v, true) && !b.via_mask_open(v, false));
 }
+
+#[test]
+fn vias_drop_unused_inner_pads_when_asked() {
+    let text = std::fs::read_to_string(fixture("mini.kicad_pcb")).unwrap().replace("\r\n", "\n");
+    let text = text.replace(
+        "(layers \"F.Cu\" \"B.Cu\") (net \"SIG\"))",
+        "(layers \"F.Cu\" \"B.Cu\") (net \"SIG\") (remove_unused_layers yes) (keep_end_layers yes))",
+    );
+    let kb = router_dsn::kicad::read_kicad(&text, None, &KicadOptions::default()).unwrap();
+    let b = &kb.board;
+    let n = b.stackup().len();
+    let (_, v) = b.vias().find(|(_, v)| b.net(v.net).name == "SIG").unwrap();
+    // Nothing of SIG on the inner layers: every inner pad goes, the end layers stay.
+    assert_eq!(v.pads_removed.iter().count(), n - 2);
+    assert!(!v.pads_removed.contains(LayerId(0)) && !v.pads_removed.contains(LayerId(n as u8 - 1)));
+    let out = router_dsn::kicad::write_kicad(b, &kb.context, &text).unwrap();
+    assert!(out.text.contains("(remove_unused_layers yes)"), "written back");
+}

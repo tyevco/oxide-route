@@ -222,6 +222,10 @@ struct RouteArgs {
     /// Never shove other nets' tracks to make room for meanders.
     #[arg(long)]
     no_shove: bool,
+    /// Remove vias' non-functional inner-layer pads after the other stages (also set by
+    /// the sidecar's `[board] remove_unused_pads`).
+    #[arg(long)]
+    remove_unused_pads: bool,
 }
 
 #[derive(Args, Debug)]
@@ -747,6 +751,10 @@ fn run_post(
     } else {
         None
     };
+    if args.remove_unused_pads || board.rules.limits.remove_unused_pads {
+        let n = router_core::nfp::remove_unused_pads(board);
+        info!(phase = "nfp", pads_removed = n, "non-functional via pads removed");
+    }
     Ok((optimize, tune))
 }
 

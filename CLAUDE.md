@@ -311,6 +311,10 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   negotiation passes may only remember outcomes congestion cannot change (e.g. a search
   that ran out of states, never one that ran out of budget), so speed-ups keep results
   identical; check with `bench` that every board's numbers are unchanged.
+- Vias the fanout or router drill into a soldered SMD pad are specified filled and capped
+  (`drc::seal_vias_in_pads`); DRC `OpenViaInPad` flags any other open via in a pasted pad.
+  Non-functional inner via pads are removed only on request (`router_core::nfp`,
+  `--remove-unused-pads`): the copper left there is the drill circle (`Via::pads_removed`).
 - The tuner fills free room with variable-height (skyline) bumps first, uniform accordions
   (with shove) only as a fallback; members are tuned largest need first, and a member left
   short by under half the lowest bump's gain is not bumped (it would overshoot more).

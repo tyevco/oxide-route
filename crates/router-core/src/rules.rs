@@ -342,6 +342,10 @@ pub struct ManufacturingLimits {
     /// Vias are left bare through the bottom solder mask by default.
     #[serde(default)]
     pub vias_open_bottom: bool,
+    /// Remove vias' non-functional inner pads after routing (`crate::nfp`; sidecar
+    /// `[board] remove_unused_pads`).
+    #[serde(default)]
+    pub remove_unused_pads: bool,
 }
 
 /// Copper to board edge fabs recommend on inner layers, where delamination starts: 15 mil
@@ -396,6 +400,7 @@ impl Default for ManufacturingLimits {
             vias_capped: false,
             vias_open_top: false,
             vias_open_bottom: false,
+            remove_unused_pads: false,
         }
     }
 }

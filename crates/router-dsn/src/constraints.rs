@@ -140,6 +140,8 @@ pub struct BoardSection {
     pub vias_capped: Option<bool>,
     /// Vias are covered by solder mask on both sides (`false`: bare on both).
     pub vias_tented: Option<bool>,
+    /// Remove vias' non-functional inner pads after routing.
+    pub remove_unused_pads: Option<bool>,
     /// Copper plated on via barrels (nm, default 25 µm), for via current capacity.
     pub via_plating_nm: Option<Coord>,
     /// How much narrower than drawn a trace may etch (fraction, e.g. 0.2): current widths
@@ -660,6 +662,7 @@ impl Constraints {
         lim.min_outer_edge_clearance = b.min_outer_edge_clearance_nm.unwrap_or(lim.min_outer_edge_clearance);
         lim.vias_filled = b.vias_filled.unwrap_or(lim.vias_filled);
         lim.vias_capped = b.vias_capped.unwrap_or(lim.vias_capped);
+        lim.remove_unused_pads = b.remove_unused_pads.unwrap_or(lim.remove_unused_pads);
         if let Some(t) = b.vias_tented {
             lim.vias_open_top = !t;
             lim.vias_open_bottom = !t;
