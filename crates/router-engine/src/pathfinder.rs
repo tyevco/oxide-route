@@ -193,6 +193,11 @@ pub struct RouteReport {
     pub stitching_vias: usize,
     /// Signal vias still without a GND via in reach.
     pub stitching_missing: usize,
+    /// Vias added beside router vias of `current_a` nets so each layer change carries the
+    /// current (`via_array`).
+    pub current_vias: usize,
+    /// Via groups of `current_a` nets still short of the current.
+    pub current_vias_short: usize,
     /// Nets that need a continuous return path (pairs, match groups, impedance classes)
     /// with track over a gap in their reference plane: (net, mm over the gap).
     pub reference_gaps: Vec<(String, f64)>,
@@ -1118,6 +1123,7 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
             }
         }
     }
+    (report.current_vias, report.current_vias_short) = crate::via_array::reinforce(board, opts.snap.max(1));
     if opts.stitching_vias {
         let (added, missing) = crate::stitch::stitch(board, &grid, &nets);
         report.stitching_vias = added;

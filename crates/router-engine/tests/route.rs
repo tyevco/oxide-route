@@ -758,3 +758,18 @@ fn split_grounds_are_flagged() {
     assert_eq!(w.len(), 1);
     assert!(w[0].message.starts_with("split ground: 2 ground nets (AGND, GND)"), "{}", w[0].message);
 }
+
+#[test]
+fn high_current_layer_changes_get_via_arrays() {
+    let mut b = board(2, true);
+    let d = b.rules.default_class();
+    b.rules.class_mut(d).current_a = Some(3.0);
+    let net = b.add_net("VBUS", None).unwrap();
+    smd_on(&mut b, "TOP", mm(3.0, 10.0), 400 * UM, LayerId(0), net);
+    smd_on(&mut b, "BOT", mm(17.0, 10.0), 400 * UM, LayerId(1), net);
+    let report = route_board(&mut b, &RouteOptions::default());
+    assert_clean_and_connected(&b);
+    assert!(report.current_vias > 0, "{report:#?}");
+    let w = drc::via_currents(&b);
+    assert!(w.is_empty(), "{w:#?}");
+}
