@@ -45,6 +45,18 @@ pub fn current_for_width(width: Coord, copper: Coord, rise_c: f64, external: boo
     k(external) * rise_c.max(0.0).powf(0.44) * area_mil2.powf(0.725)
 }
 
+/// Current (A) a via barrel of `drill` (nm) plated `plating` (nm) thick carries at a rise
+/// of `rise_c` °C: the barrel is a copper tube of cross-section π·t·(d + t), rated with the
+/// inner-layer constant (it runs through the board; Sierra Circuits via guide p 40).
+pub fn via_current(drill: Coord, plating: Coord, rise_c: f64) -> f64 {
+    if drill <= 0 || plating <= 0 {
+        return 0.0;
+    }
+    let (d, t) = (drill as f64 / NM_PER_MIL, plating as f64 / NM_PER_MIL);
+    let area_mil2 = std::f64::consts::PI * t * (d + t);
+    k(false) * rise_c.max(0.0).powf(0.44) * area_mil2.powf(0.725)
+}
+
 /// Width (nm) for `amps` on `layer` of `stackup` (its copper thickness, 35 µm when not
 /// given; outer for the first and last layer).
 pub fn layer_width_for_current(stackup: &Stackup, layer: LayerId, amps: f64, rise_c: f64) -> Coord {
@@ -56,6 +68,16 @@ pub fn layer_width_for_current(stackup: &Stackup, layer: LayerId, amps: f64, ris
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_small_via_carries_about_an_ampere() {
+        // 0.3 mm drill, 25 µm plating, 10 °C: about 0.95 A (the usual "1 A per via").
+        let i = via_current(300_000, 25_000, 10.0);
+        assert!((i - 0.95).abs() < 0.03, "{i}");
+        // A thicker barrel carries more; no plating, nothing.
+        assert!(via_current(300_000, 35_000, 10.0) > i);
+        assert_eq!(via_current(300_000, 0, 10.0), 0.0);
+    }
 
     #[test]
     fn ipc2221_widths() {

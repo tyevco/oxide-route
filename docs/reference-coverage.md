@@ -58,9 +58,13 @@ approximations are 10–25 % off. — **Done.**
 - Sources: SC 04 p 77; EMA Hitchhiker p 89.
 - Would fit: divide the IPC width by (1 − tolerance).
 
-**Via current capacity: several vias for high current.** — **Open.**
+**Via current capacity: several vias for high current.** — **Partial.**
 - Source: SC 20 p 40.
-- Would fit: ⌈I / I_via⌉ vias at each layer change of a `current_a` class.
+- Have: `current::via_current` rates a barrel by IPC-2221 (inner constant, plating from
+  `[board] via_plating_nm`, default 25 µm). DRC warns (`drc::via_currents`) where the vias of
+  a `current_a` net without copper areas, grouped within 1 mm, carry less than the class
+  current, and says how many are needed.
+- Missing: the router places one via per layer change; it does not build via arrays.
 
 **Every signal layer next to a plane; tightly coupled planes; symmetric stackup.** — **Done.**
 - Sources: Ott pp 677–678; SC 18 pp 20–26.

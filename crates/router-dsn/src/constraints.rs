@@ -117,6 +117,8 @@ pub struct BoardSection {
     pub max_microvia_aspect_ratio: Option<f64>,
     /// Most microvias stacked on one another (default: unlimited).
     pub max_stacked_microvias: Option<u32>,
+    /// Copper plated on via barrels (nm, default 25 µm), for via current capacity.
+    pub via_plating_nm: Option<Coord>,
     /// Outer-layer coating for voltage spacing: `none` (default), `polymer`, `conformal`.
     pub coating: Option<router_core::voltage::Coating>,
     /// Operated above 3050 m: bare outer conductors need more voltage spacing.
@@ -429,6 +431,9 @@ impl Constraints {
                 return bad(format!("board.{name} must be in (0, 100]"));
             }
         }
+        if b.via_plating_nm.is_some_and(|t| t <= 0 || t > 200_000) {
+            return bad("board.via_plating_nm must be above 0 and at most 200 µm".into());
+        }
         if b.max_stacked_microvias == Some(0) {
             return bad("board.max_stacked_microvias must be at least 1".into());
         }
@@ -536,6 +541,7 @@ impl Constraints {
         lim.max_aspect_ratio = b.max_aspect_ratio.unwrap_or(lim.max_aspect_ratio);
         lim.max_microvia_aspect_ratio = b.max_microvia_aspect_ratio.unwrap_or(lim.max_microvia_aspect_ratio);
         lim.max_stacked_microvias = b.max_stacked_microvias.unwrap_or(lim.max_stacked_microvias);
+        lim.via_plating = b.via_plating_nm.unwrap_or(lim.via_plating);
         let env = &mut board.rules.voltage_env;
         env.coating = b.coating.unwrap_or(env.coating);
         env.above_3050_m = b.above_3050_m.unwrap_or(env.above_3050_m);
