@@ -280,14 +280,18 @@ reference the same plane.** — **Done.**
 - Sources: Ott pp 654–656; TI p 8; Bogatin SI/PI pp 316–324.
 - Implementation: `require_stitching_via_radius`; `Stackup::shares_return_plane`.
 
-**A plane change between different nets needs a stitching capacitor.** — **Partial.**
-- Sources: Ott pp 654–655; Bogatin SI/PI p 321.
-- Have: DRC warns (`drc::stitching_capacitors`, `StitchingCapacitor`) at each via of a
-  return-sensitive net (`Board::return_sensitive`: pairs, match groups, impedance classes)
-  whose used layers' nearest return planes share no net at the via (plane-layer nets and
-  covering zones).
-- Missing: the router does not prefer layer changes that keep the same plane net, and does
-  not check that a capacitor is actually placed nearby.
+**A plane change between different nets needs a stitching capacitor.** — **Done.**
+- Sources: Ott pp 654–655; Bogatin SI/PI pp 287, 321.
+- Implementation: DRC warns (`drc::stitching_capacitors`, `StitchingCapacitor`) at each
+  via of a return-sensitive net (`Board::return_sensitive`: pairs, match groups,
+  impedance classes) whose used layers' nearest return planes share no net at the via
+  (plane-layer nets and covering zones). It stays quiet when a two-terminal part across
+  two of those nets sits within `STITCH_CAP_REACH` (half an inch: vias within about 0.6
+  inch share one return impedance, Bogatin p 287).
+- The router prices every layer change alike rather than preferring plane-keeping ones:
+  pricing only plane changes made hops cheap and the delay stage worse (`astar`).
+- The synthetic board's 82 warnings are real: its two capacitors join VDD_CORE, not the
+  VDD_DDR plane its DDR vias change to.
 
 **No fast trace over splits, slots or voids in its reference plane.** — **Done.**
 - Sources: Ott pp 650–652; TI pp 6–8; SC 10 pp 37–41; SC 26 pp 30, 44.
