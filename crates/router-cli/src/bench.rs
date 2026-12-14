@@ -9,6 +9,7 @@
 //!
 //! Quality metrics are deterministic; times depend on the machine and its load.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -48,6 +49,9 @@ pub enum Source {
         path: PathBuf,
         /// Take zone-covered inner layers as planes (`KicadOptions::infer_planes`).
         infer_planes: bool,
+        /// Strip locked copper too (`KicadOptions::strip_locked`): real boards are routed
+        /// whole; the mini fixture keeps its locked arc, which it exercises.
+        strip_locked: bool,
     },
 }
 
@@ -102,6 +106,11 @@ pub struct Metrics {
     /// Of those, nets routed outside their window.
     #[serde(default)]
     pub window_misses: usize,
+    /// DRC warnings on the finished board, by kind (layout advice from the references:
+    /// shared decoupling vias, antipad webs, acute angles, …). `None` in baselines recorded
+    /// before warnings were counted; such a baseline is not compared on them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warnings: Option<BTreeMap<String, usize>>,
     /// Router vias on the finished board.
     pub vias: usize,
     /// Router track length on the finished board (mm).
@@ -193,25 +202,31 @@ pub fn default_cases(fixtures: &Path, boards: &[PathBuf]) -> Vec<Case> {
     }
     let mini = fixtures.join("kicad/mini.kicad_pcb");
     if mini.exists() {
-        cases.push(Case { name: "kicad-mini".into(), source: Source::Kicad { path: mini, infer_planes: false } });
+        cases.push(Case {
+            name: "kicad-mini".into(),
+            source: Source::Kicad { path: mini, infer_planes: false, strip_locked: false },
+        });
     }
     for b in boards {
         let name = b.file_stem().map_or_else(|| b.display().to_string(), |s| s.to_string_lossy().into_owned());
         // A board whose zone-covered inner layers would be taken as planes is also routed
         // that way (fewer routing layers: the harder, more faithful problem).
         let planes = |infer_planes| {
-            let opts = router_dsn::KicadOptions { strip_routing: true, infer_planes };
+            let opts = router_dsn::KicadOptions { strip_routing: true, strip_locked: true, infer_planes };
             router_dsn::read_kicad_file(b, &opts).ok().map(|kb| {
                 let st = kb.board.stackup();
                 st.ids().filter(|&l| st.layer(l).kind == router_core::layer::LayerKind::Plane).count()
             })
         };
         let inferred = planes(true) != planes(false);
-        cases.push(Case { name: name.clone(), source: Source::Kicad { path: b.clone(), infer_planes: false } });
+        cases.push(Case {
+            name: name.clone(),
+            source: Source::Kicad { path: b.clone(), infer_planes: false, strip_locked: true },
+        });
         if inferred {
             cases.push(Case {
                 name: format!("{name}+planes"),
-                source: Source::Kicad { path: b.clone(), infer_planes: true },
+                source: Source::Kicad { path: b.clone(), infer_planes: true, strip_locked: true },
             });
         }
     }
@@ -296,10 +311,14 @@ fn prepare(source: &Source) -> anyhow::Result<Prepared> {
             fanout_board(&mut lb.board, &cfg, snap);
             (lb.board, snap, None, None)
         }
-        Source::Kicad { path, infer_planes } => {
+        Source::Kicad { path, infer_planes, strip_locked } => {
             let mut kb = router_dsn::read_kicad_file(
                 path,
-                &router_dsn::KicadOptions { strip_routing: true, infer_planes: *infer_planes },
+                &router_dsn::KicadOptions {
+                    strip_routing: true,
+                    strip_locked: *strip_locked,
+                    infer_planes: *infer_planes,
+                },
             )
             .with_context(|| format!("loading {}", path.display()))?;
             kb.board.infer_diff_pairs();
@@ -353,7 +372,12 @@ fn measure(
     };
     let ours =
         |it: ItemRef| matches!(it, ItemRef::Track(_) | ItemRef::Via(_)) && board.item_fixed(it) == FixedState::Unfixed;
-    let router_drc = drc::check(board).violations.iter().filter(|v| ours(v.a) || v.b.is_some_and(ours)).count();
+    let report = drc::check(board);
+    let router_drc = report.violations.iter().filter(|v| ours(v.a) || v.b.is_some_and(ours)).count();
+    let warnings = report.warnings.iter().fold(BTreeMap::new(), |mut m, w| {
+        *m.entry(format!("{:?}", w.kind)).or_insert(0) += 1;
+        m
+    });
     let (mut groups_out, mut outside) = (Vec::new(), 0.0);
     for g in tune.iter().flat_map(|t| &t.groups) {
         groups_out.push(GroupMetric { name: g.name.clone(), spread_ps: g.spread_after_ps, within: g.within });
@@ -372,6 +396,7 @@ fn measure(
         outside_ps: outside,
         window_nets: windows.iter().map(|w| w.nets.len()).sum(),
         window_misses: windows.iter().flat_map(|w| &w.nets).filter(|n| n.off_mm != 0.0).count(),
+        warnings: Some(warnings),
         vias: board.vias().filter(|(_, v)| v.fixed == FixedState::Unfixed).count(),
         length_mm: board
             .tracks()
@@ -418,6 +443,18 @@ pub fn compare(new: &Metrics, old: &Metrics) -> (Vec<String>, Vec<String>) {
             better.push(format!("{name} {} → {}{unit}", show(o), show(n)));
         }
     }
+    // Warnings: any kind that grows is a regression (they are counts of the same board).
+    if let (Some(o), Some(n)) = (&old.warnings, &new.warnings) {
+        let kinds: std::collections::BTreeSet<&String> = o.keys().chain(n.keys()).collect();
+        for k in kinds {
+            let (a, b) = (o.get(k).copied().unwrap_or(0), n.get(k).copied().unwrap_or(0));
+            if b > a {
+                worse.push(format!("{k} warnings {a} → {b}"));
+            } else if b < a {
+                better.push(format!("{k} warnings {a} → {b}"));
+            }
+        }
+    }
     match (old.converged, new.converged) {
         (true, false) => worse.push("no longer converges".into()),
         (false, true) => better.push("converges".into()),
@@ -446,13 +483,13 @@ const OUTSIDE_SLACK_PS: f64 = 5.0;
 pub fn table(results: &[Metrics], baseline: Option<&[Metrics]>) -> String {
     let find = |name: &str| baseline.and_then(|b| b.iter().find(|m| m.name == name));
     let mut s = String::from(
-        "| Board | Connections | Open nets | Router DRC | Pairs coupled | Worst skew (ps) | Outside tol (ps) | Vias | Length (mm) | Route (s) |",
+        "| Board | Connections | Open nets | Router DRC | Pairs coupled | Worst skew (ps) | Outside tol (ps) | Warnings | Vias | Length (mm) | Route (s) |",
     );
     if baseline.is_some() {
         s.push_str(" Verdict |");
     }
     s.push('\n');
-    s.push_str("|---|---|---|---|---|---|---|---|---|---|");
+    s.push_str("|---|---|---|---|---|---|---|---|---|---|---|");
     if baseline.is_some() {
         s.push_str("---|");
     }
@@ -460,7 +497,7 @@ pub fn table(results: &[Metrics], baseline: Option<&[Metrics]>) -> String {
     for m in results {
         let old = find(&m.name);
         if let Some(e) = &m.error {
-            s.push_str(&format!("| {} | error: {e} |||||||||{}\n", m.name, if baseline.is_some() { "|" } else { "" }));
+            s.push_str(&format!("| {} | error: {e} ||||||||||{}\n", m.name, if baseline.is_some() { "|" } else { "" }));
             continue;
         }
         // One metric's cell: a value that changed since the baseline shows the old one first.
@@ -475,7 +512,7 @@ pub fn table(results: &[Metrics], baseline: Option<&[Metrics]>) -> String {
         let skew = |x: &Metrics| if x.pairs == 0 { "–".into() } else { format!("{:.2}", x.worst_skew_ps) };
         let outside = |x: &Metrics| if x.groups.is_empty() { "–".into() } else { format!("{:.0}", x.outside_ps) };
         s.push_str(&format!(
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             m.name,
             cell(&|x| format!("{}/{}", x.routed, x.connections)),
             cell(&|x| format!("{}/{}", x.open_nets, x.routable_nets)),
@@ -483,6 +520,7 @@ pub fn table(results: &[Metrics], baseline: Option<&[Metrics]>) -> String {
             cell(&pairs),
             cell(&skew),
             cell(&outside),
+            cell(&|x| x.warnings.as_ref().map_or("–".into(), |w| w.values().sum::<usize>().to_string())),
             cell(&|x| x.vias.to_string()),
             cell(&|x| format!("{:.0}", x.length_mm)),
             match old.filter(|o| o.error.is_none() && time_changed(o.route_s, m.route_s)) {
@@ -543,6 +581,20 @@ mod tests {
     }
 
     #[test]
+    fn warning_counts_are_compared_per_kind() {
+        let kinds = |a: usize, b: usize| Some(BTreeMap::from([("AcuteAngle".to_string(), a), ("ViaStub".into(), b)]));
+        let old = Metrics { warnings: kinds(2, 3), ..metrics("a", 10, 0.0) };
+        let new = Metrics { warnings: kinds(1, 4), ..metrics("a", 10, 0.0) };
+        let (worse, better) = compare(&new, &old);
+        assert_eq!(worse, ["ViaStub warnings 3 → 4"]);
+        assert_eq!(better, ["AcuteAngle warnings 2 → 1"]);
+        // A baseline without warning counts is not compared on them.
+        assert!(regressions(&new, &Metrics { warnings: None, ..old }).is_empty());
+        let t = table(std::slice::from_ref(&new), None);
+        assert!(t.contains("| 5 |"), "{t}");
+    }
+
+    #[test]
     fn cases_cover_the_fixtures() {
         let cases = default_cases(&repo_fixtures(), &[PathBuf::from("x/board.kicad_pcb")]);
         let names: Vec<&str> = cases.iter().map(|c| c.name.as_str()).collect();
@@ -565,7 +617,11 @@ mod tests {
     fn kicad_mini_case_runs() {
         let case = Case {
             name: "kicad-mini".into(),
-            source: Source::Kicad { path: repo_fixtures().join("kicad/mini.kicad_pcb"), infer_planes: false },
+            source: Source::Kicad {
+                path: repo_fixtures().join("kicad/mini.kicad_pcb"),
+                infer_planes: false,
+                strip_locked: false,
+            },
         };
         let m = run_case(&case);
         assert!(m.error.is_none(), "{m:?}");

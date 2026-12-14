@@ -140,12 +140,16 @@ pub struct Padstack {
     pub drill: Option<Coord>,
     /// Whether a via may be placed inside this pad (VIPPO).
     pub allow_via_in_pad: bool,
+    /// How the hole is drilled: `Some(true)` laser (a microvia), `Some(false)` mechanical
+    /// (a through, blind or buried via), `None` by span (see [`Board::is_microvia`]).
+    #[serde(default)]
+    pub laser: Option<bool>,
 }
 
 impl Padstack {
     /// SMD / single-layer padstack.
     pub fn smd(name: impl Into<String>, layer: LayerId, shape: Shape) -> Self {
-        Padstack { name: name.into(), shapes: vec![(layer, shape)], drill: None, allow_via_in_pad: false }
+        Padstack { name: name.into(), shapes: vec![(layer, shape)], drill: None, allow_via_in_pad: false, laser: None }
     }
 
     /// Through-hole padstack (same shape on every layer of `layers`).
@@ -155,6 +159,7 @@ impl Padstack {
             shapes: layers.iter().map(|l| (l, shape.clone())).collect(),
             drill: Some(drill),
             allow_via_in_pad: false,
+            laser: None,
         }
     }
 
@@ -245,6 +250,10 @@ pub struct Component {
     pub courtyard: Option<Polygon>,
     /// Neck-down rules apply inside this component's courtyard.
     pub neckdown: bool,
+    /// Power the part dissipates (W), when given (sidecar `[components.<REFDES>]`):
+    /// sizes the thermal via array under its exposed pad (`drc::thermal_vias`).
+    #[serde(default)]
+    pub power_w: Option<f64>,
     /// Optional part number.
     pub part_number: Option<String>,
 }
@@ -268,6 +277,12 @@ pub struct Pad {
     pub shapes: Vec<(LayerId, Shape)>,
     /// Plated drill diameter (through-hole pads).
     pub drill: Option<Coord>,
+    /// The pad's own thermal-relief settings (KiCad `zone_connect`, `thermal_bridge_width`).
+    #[serde(default)]
+    pub thermal: PadThermal,
+    /// Solder-mask openings; `None`: open wherever it has copper on an outer layer.
+    #[serde(default)]
+    pub mask: Option<PadMask>,
 }
 
 impl Pad {
@@ -323,12 +338,40 @@ pub struct Via {
     pub drill: Option<Coord>,
     /// Lock state.
     pub fixed: FixedState,
+    /// Hole fill and capping (IPC-4761) where the via says (KiCad 9 `filling` /
+    /// `capping`); unset, the board's (`limits.vias_filled` / `vias_capped`).
+    #[serde(default)]
+    pub finish: ViaFinish,
+    /// Layers whose non-functional pad was removed: there the copper is the plated hole
+    /// wall only (`crate::nfp`).
+    #[serde(default)]
+    pub pads_removed: LayerSet,
+}
+
+/// How a via's hole is finished, where the design says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViaFinish {
+    /// Filled (conductive or not).
+    pub filled: Option<bool>,
+    /// Plated over (capped).
+    pub capped: Option<bool>,
+    /// Covered by solder mask on the top side (KiCad 9 `tenting`).
+    #[serde(default)]
+    pub tented_top: Option<bool>,
+    /// Covered by solder mask on the bottom side.
+    #[serde(default)]
+    pub tented_bottom: Option<bool>,
 }
 
 impl Via {
     /// Shape on a layer.
     pub fn shape_on(&self, layer: LayerId) -> Option<&Shape> {
         self.shapes.iter().find(|(l, _)| *l == layer).map(|(_, s)| s)
+    }
+
+    /// Shapes on the layers that keep a pad (not removed as non-functional).
+    pub fn pad_shapes(&self) -> impl Iterator<Item = &(LayerId, Shape)> {
+        self.shapes.iter().filter(|(l, _)| !self.pads_removed.contains(*l))
     }
 }
 
@@ -363,6 +406,101 @@ pub struct Zone {
     /// Cut-outs: no copper of the zone inside them.
     #[serde(default)]
     pub holes: Vec<Polygon>,
+    /// Thermal-relief settings, when the source gives them.
+    #[serde(default)]
+    pub thermal: Option<ThermalRelief>,
+    /// Poured as a cross-hatch rather than solid (KiCad `(fill (mode hatch))`).
+    #[serde(default)]
+    pub hatched: bool,
+}
+
+/// A section of a mixed-signal board (sidecar `[[partitions]]`): the signals of its
+/// classes are routed only inside it, and other signals stay out (`drc::partitions`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Partition {
+    /// Name (`ANALOG`).
+    pub name: String,
+    /// Outline.
+    pub outline: Polygon,
+    /// Classes whose signals belong here.
+    pub classes: Vec<crate::ids::NetClassId>,
+}
+
+/// Where a flex circuit bends (sidecar `[[bend_areas]]`): no holes, conductors across it
+/// at right angles to the bend axis, planes cross-hatched (`drc::flex_bends`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BendArea {
+    /// Name, for reports.
+    pub name: String,
+    /// Outline.
+    pub outline: Polygon,
+    /// Direction of the bend axis (the fold line), in millidegrees from +x.
+    pub axis_mdeg: i64,
+}
+
+/// A named region that forbids nothing (a KiCad rule area with every keepout
+/// allowed): custom rules select copper in it (`A.intersectsArea('NAME')`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RuleArea {
+    /// The area's name.
+    pub name: String,
+    /// Outline.
+    pub outline: Polygon,
+}
+
+/// How a pour joins the pads of its net.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ZoneConnection {
+    /// Through thermal-relief spokes.
+    Thermal,
+    /// Solid (the pour runs into the pad).
+    Solid,
+    /// Not at all.
+    None,
+    /// Spokes on drilled pads, solid on surface pads.
+    ThroughHoleThermal,
+}
+
+/// A pour's thermal-relief settings (vias always join solid).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThermalRelief {
+    /// How pads join.
+    pub connection: ZoneConnection,
+    /// Width of each spoke (nm).
+    pub spoke_width: Coord,
+    /// Gap between pad and pour around the spokes (nm).
+    pub gap: Coord,
+}
+
+/// Spokes a thermal relief has (KiCad and most tools draw four; fewer survive where
+/// other copper blocks them).
+pub const THERMAL_SPOKES: i64 = 4;
+
+/// A pad's solder-mask openings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PadMask {
+    /// Opening on the top side.
+    pub top: bool,
+    /// Opening on the bottom side.
+    pub bottom: bool,
+    /// The pad's own expansion (nm, may be negative), over `limits.mask_expansion`.
+    pub margin: Option<Coord>,
+    /// Solder paste on the top side (the pad is soldered there): its own paste layer or
+    /// a paste-only pad of the same number in its footprint.
+    #[serde(default)]
+    pub paste_top: bool,
+    /// Solder paste on the bottom side.
+    #[serde(default)]
+    pub paste_bottom: bool,
+}
+
+/// A pad's own thermal settings, over its pours'.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PadThermal {
+    /// Connection, when the pad sets one.
+    pub connection: Option<ZoneConnection>,
+    /// Spoke width (nm), when the pad sets one.
+    pub spoke_width: Option<Coord>,
 }
 
 /// A copper area of one net on one layer: an explicit [`Zone`], or the whole-board fill of
@@ -422,6 +560,20 @@ pub struct Keepout {
     /// as a ring).
     #[serde(default)]
     pub holes: Vec<Polygon>,
+    /// Copper of this net may enter: the keepout is a clearance ring around that net's
+    /// copper (a pad-scoped clearance rule), not a ban on everything.
+    #[serde(default)]
+    pub net: Option<NetId>,
+}
+
+/// `true` if holes spanning copper layers `a` and `b` drill a common dielectric: a stacked
+/// microvia (L1–L2 over L2–L3) shares a copper layer but no dielectric, so it is not a
+/// hole-to-hole clash.
+fn drills_overlap(a: LayerSet, b: LayerSet) -> bool {
+    match (a.first(), a.last(), b.first(), b.last()) {
+        (Some(a0), Some(a1), Some(b0), Some(b1)) => a0.max(b0) < a1.min(b1),
+        _ => false,
+    }
 }
 
 impl Keepout {
@@ -429,6 +581,11 @@ impl Keepout {
     /// not lie wholly inside a cut-out.
     pub fn blocks(&self, shape: &Shape) -> bool {
         self.shape.intersects(shape) && !self.holes.iter().any(|h| shape.within(h, 0))
+    }
+
+    /// `true` if copper of `net` is exempt (the keepout's own net).
+    pub fn exempts(&self, net: Option<NetId>) -> bool {
+        self.net.is_some() && self.net == net
     }
 }
 
@@ -526,6 +683,14 @@ pub struct Board {
     pub match_groups: Vec<MatchGroup>,
     /// Absolute length windows.
     pub length_windows: Vec<LengthWindow>,
+    /// Flex bend areas.
+    pub bend_areas: Vec<BendArea>,
+    /// Mixed-signal sections.
+    pub partitions: Vec<Partition>,
+    /// Named regions custom rules refer to (they constrain nothing by themselves).
+    pub rule_areas: Vec<RuleArea>,
+    /// Regions where the neck-down rules apply, besides neck-down courtyards.
+    pub neckdown_areas: Vec<Polygon>,
     stackup: Stackup,
     outline: Polygon,
     /// Edge index of the outline (shared by clones: the outline never changes).
@@ -561,6 +726,10 @@ impl Board {
             rules,
             match_groups: Vec::new(),
             length_windows: Vec::new(),
+            bend_areas: Vec::new(),
+            rule_areas: Vec::new(),
+            neckdown_areas: Vec::new(),
+            partitions: Vec::new(),
             stackup,
             outline_index: std::sync::Arc::new(crate::geom::EdgeIndex::new(&outline)),
             outline,
@@ -601,6 +770,25 @@ impl Board {
         &self.outline
     }
 
+    /// Copper-to-edge clearance on `layer`: the design's `edge_clearance`, raised to the
+    /// fab's required minimum for an outer or inner layer where one is given
+    /// (`limits.min_outer_edge_clearance` / `min_inner_edge_clearance`).
+    pub fn edge_clearance(&self, layer: LayerId) -> Coord {
+        let st = &self.stackup;
+        let lim = &self.rules.limits;
+        let fab = if layer == st.top() || layer == st.bottom() {
+            lim.min_outer_edge_clearance
+        } else {
+            lim.min_inner_edge_clearance
+        };
+        self.rules.edge_clearance.max(fab)
+    }
+
+    /// The largest [`Board::edge_clearance`] over `layers` (a via's span).
+    pub fn edge_clearance_over(&self, layers: LayerSet) -> Coord {
+        layers.iter().map(|l| self.edge_clearance(l)).max().unwrap_or(self.rules.edge_clearance)
+    }
+
     /// `true` if `p` is inside the outline and at least `clear` from every outline edge
     /// (exact; indexed, so cheap enough for every lattice node of a search).
     pub fn edge_ok(&self, p: Point, clear: Coord) -> bool {
@@ -624,6 +812,100 @@ impl Board {
     /// Adds a padstack definition.
     pub fn add_padstack(&mut self, ps: Padstack) -> PadstackId {
         self.padstacks.insert(ps)
+    }
+
+    /// `true` if `net` needs a continuous return path: a differential-pair net, a member or
+    /// reference of a match group, or a net of a class with an impedance target.
+    pub fn return_sensitive(&self, net: NetId) -> bool {
+        let class = self.rules.class(self.net(net).class);
+        class.impedance.is_some()
+            || class.diff_impedance.is_some()
+            || self.diff_pairs().any(|(_, p)| p.p == net || p.n == net)
+            || self.match_groups.iter().any(|g| g.nets.contains(&net) || g.reference == Some(net))
+    }
+
+    /// Layers on which copper of a pad's net meets the pad: track ends on its copper and
+    /// copper areas of the net at its centre.
+    pub fn pad_layers_used(&self, id: PadId) -> LayerSet {
+        let pad = self.pad(id);
+        let Some(net) = pad.net else { return LayerSet::EMPTY };
+        let mut used = LayerSet::EMPTY;
+        for (l, s) in &pad.shapes {
+            let hit = self.query_rect(*l, s.bbox()).any(|it| match it {
+                ItemRef::Track(t) => {
+                    let t = self.track(t);
+                    t.net == net && (s.contains_point(t.seg.a) || s.contains_point(t.seg.b))
+                }
+                _ => false,
+            });
+            if hit {
+                used.insert(*l);
+            }
+        }
+        for a in self.areas_of(net) {
+            if pad.layers.contains(a.layer) && a.contains(pad.position) {
+                used.insert(a.layer);
+            }
+        }
+        used
+    }
+
+    /// Unused barrel (nm) of a through-hole pad's pin when its net uses `used` layers
+    /// there: the signal enters the pin on the component's side, so that layer counts as
+    /// used too, and a trace leaving on the far side uses the whole barrel. 0 for
+    /// surface-mount pads.
+    pub fn pin_stub(&self, id: PadId, used: LayerSet) -> Coord {
+        let pad = self.pad(id);
+        if pad.drill.is_none() || pad.layers.count() < 2 {
+            return 0;
+        }
+        let st = self.stackup();
+        let mount = match self.component(pad.component).placement.side {
+            Side::Front => st.top(),
+            Side::Back => st.bottom(),
+        };
+        let mut used = used;
+        used.insert(mount);
+        st.via_stub(pad.layers, used)
+    }
+
+    /// Layers on which copper of the via's own net meets the via: track ends at its centre,
+    /// pads under it, and copper areas (zones, plane layers) of the net at its centre.
+    pub fn via_layers_used(&self, via: &Via) -> LayerSet {
+        let mut used = LayerSet::EMPTY;
+        for (l, s) in &via.shapes {
+            let hit = self.query_rect(*l, s.bbox()).any(|it| match it {
+                ItemRef::Track(t) => {
+                    let t = self.track(t);
+                    t.net == via.net && (t.seg.a == via.position || t.seg.b == via.position)
+                }
+                ItemRef::Pad(p) => {
+                    let p = self.pad(p);
+                    p.net == Some(via.net) && p.shape_on(*l).is_some_and(|ps| ps.intersects(s))
+                }
+                _ => false,
+            });
+            if hit {
+                used.insert(*l);
+            }
+        }
+        for a in self.areas_of(via.net) {
+            if via.layers.contains(a.layer) && a.contains(via.position) {
+                used.insert(a.layer);
+            }
+        }
+        used
+    }
+
+    /// `true` if `via` is a laser microvia: its padstack says so, or (unspecified) it spans
+    /// exactly one dielectric without being a through via (as it would be on a two-layer
+    /// board). Microvias get the microvia fab limits.
+    pub fn is_microvia(&self, via: &Via) -> bool {
+        let st = self.stackup();
+        let through = via.layers.first() == Some(st.top()) && via.layers.last() == Some(st.bottom());
+        let one =
+            via.layers.count() == 2 && via.layers.first().zip(via.layers.last()).is_some_and(|(a, b)| b.0 == a.0 + 1);
+        !through && self.padstack(via.padstack).laser.unwrap_or(one)
     }
 
     /// Padstack by id.
@@ -723,14 +1005,31 @@ impl Board {
     /// (`LayerRule::diff_pair_gap` of the pair's class), never less than the fabrication
     /// minimum: the coupled legs run closer than the class clearance by design.
     pub fn required_clearance(&self, layer: LayerId, a: Option<NetId>, b: Option<NetId>) -> Coord {
+        self.signal_clearance(layer, a, b).max(self.voltage_clearance(layer, a, b))
+    }
+
+    /// Spacing for the voltage between the nets of `a` and `b` (IPC-2221B, by the classes'
+    /// `voltage`; internal or external column by layer). Neck-down never relaxes it.
+    pub fn voltage_clearance(&self, layer: LayerId, a: Option<NetId>, b: Option<NetId>) -> Coord {
+        if a.is_some() && a == b {
+            return 0;
+        }
+        let st = self.stackup();
+        let external = layer == st.top() || layer == st.bottom();
+        self.rules.voltage_spacing(self.class_of(a), self.class_of(b), external)
+    }
+
+    /// [`Board::required_clearance`] without the voltage term.
+    fn signal_clearance(&self, layer: LayerId, a: Option<NetId>, b: Option<NetId>) -> Coord {
         let base = self.rules.clearance(layer, self.class_of(a), self.class_of(b));
         if let (Some(a), Some(b)) = (a, b) {
             if a != b {
                 if let Some(pid) = self.diff_pair_of(a).filter(|&p| self.diff_pair_of(b) == Some(p)) {
                     let pair = &self.diff_pairs[pid];
                     let class = pair.class.unwrap_or(self.nets[a].class);
-                    if let Some(gap) = self.rules.class(class).rule(layer).diff_pair_gap {
-                        return base.min(gap.max(self.rules.limits.min_clearance));
+                    let class = self.rules.class(class);
+                    if let Some(legs) = class.diff_pair_clearance.or(class.rule(layer).diff_pair_gap) {
+                        return base.min(legs.max(self.rules.limits.min_clearance));
                     }
                 }
             }
@@ -779,6 +1078,8 @@ impl Board {
                 layers: shapes.iter().map(|(l, _)| *l).collect(),
                 shapes,
                 drill: ps.drill,
+                thermal: PadThermal::default(),
+                mask: None,
             });
         }
         let cid = self.components.insert(Component {
@@ -788,6 +1089,7 @@ impl Board {
             pads: Vec::new(),
             courtyard,
             neckdown: false,
+            power_w: None,
             part_number: None,
         });
         let mut ids = Vec::with_capacity(new_pads.len());
@@ -823,6 +1125,42 @@ impl Board {
     /// Enables / disables neck-down rules inside a component's courtyard.
     pub fn set_component_neckdown(&mut self, id: ComponentId, enabled: bool) {
         self.components[id].neckdown = enabled;
+    }
+
+    /// Sets a pad's solder-mask openings.
+    pub fn set_pad_mask(&mut self, id: PadId, mask: Option<PadMask>) {
+        self.pads[id].mask = mask;
+    }
+
+    /// Sets how a via's hole is finished (fill, capping).
+    pub fn set_via_finish(&mut self, id: ViaId, finish: ViaFinish) {
+        self.vias[id].finish = finish;
+    }
+
+    /// Whether a via is filled and capped: its own finish, else the board's, and a via of
+    /// a via-in-pad padstack (VIPPO) is unless it says otherwise.
+    pub fn via_filled_and_capped(&self, v: &Via) -> bool {
+        let vippo = self.padstack(v.padstack).allow_via_in_pad;
+        let lim = &self.rules.limits;
+        v.finish.filled.unwrap_or(vippo || lim.vias_filled) && v.finish.capped.unwrap_or(vippo || lim.vias_capped)
+    }
+
+    /// Whether a via is bare through the solder mask on one side (`top`, else bottom): its
+    /// own tenting, else the board's (`limits.vias_open_top` / `vias_open_bottom`).
+    pub fn via_mask_open(&self, v: &Via, top: bool) -> bool {
+        let lim = &self.rules.limits;
+        let tented = if top { v.finish.tented_top } else { v.finish.tented_bottom };
+        tented.map_or(if top { lim.vias_open_top } else { lim.vias_open_bottom }, |t| !t)
+    }
+
+    /// Sets a pad's own thermal-relief settings.
+    pub fn set_pad_thermal(&mut self, id: PadId, thermal: PadThermal) {
+        self.pads[id].thermal = thermal;
+    }
+
+    /// Sets the power a component dissipates (W).
+    pub fn set_component_power(&mut self, id: ComponentId, watts: Option<f64>) {
+        self.components[id].power_w = watts;
     }
 
     /// Sets a component's part number.
@@ -961,6 +1299,8 @@ impl Board {
             drill: ps.drill,
             shapes,
             fixed,
+            finish: ViaFinish::default(),
+            pads_removed: LayerSet::default(),
         };
         let entries: Vec<(LayerId, Rect)> = via.shapes.iter().map(|(l, s)| (*l, s.bbox())).collect();
         let id = self.vias.insert(via);
@@ -968,6 +1308,23 @@ impl Board {
             self.index.insert(l, bbox, ItemRef::Via(id));
         }
         Ok(id)
+    }
+
+    /// Removes a via's pad on `layer` (a non-functional pad): its copper there becomes the
+    /// plated hole wall, a circle of the drill. Ignored for a layer the via does not span,
+    /// or a via without a drill.
+    pub fn remove_via_pad(&mut self, id: ViaId, layer: LayerId) {
+        let v = &self.vias[id];
+        let Some(drill) = v.drill.filter(|&d| d > 0) else { return };
+        let Some(k) = v.shapes.iter().position(|(l, _)| *l == layer) else { return };
+        let old = v.shapes[k].1.bbox();
+        let wall = Shape::circle(v.position, drill / 2);
+        let removed = self.index.remove(layer, old, ItemRef::Via(id));
+        debug_assert!(removed, "spatial index out of sync");
+        self.index.insert(layer, wall.bbox(), ItemRef::Via(id));
+        let v = &mut self.vias[id];
+        v.shapes[k].1 = wall;
+        v.pads_removed.insert(layer);
     }
 
     /// Removes a via.
@@ -1255,9 +1612,11 @@ impl Board {
         self.index.query(layer, rect)
     }
 
-    /// `true` if `p` is inside the courtyard of a component with neck-down enabled.
+    /// `true` if `p` is inside the courtyard of a component with neck-down enabled, or in
+    /// a neck-down area.
     pub fn in_neckdown_region(&self, p: Point) -> bool {
         self.components.values().any(|c| c.neckdown && c.courtyard.as_ref().is_some_and(|cy| cy.contains(p)))
+            || self.neckdown_areas.iter().any(|a| a.contains(p))
     }
 
     /// Clearance required between copper of nets `a` and `b` on `layer` whose anchors are
@@ -1275,10 +1634,46 @@ impl Board {
         let required = self.required_clearance(layer, a, b);
         match self.rules.neckdown {
             Some(nd) if self.in_neckdown_region(pa) && self.in_neckdown_region(pb) => {
-                required.min(nd.clearance.max(self.rules.limits.min_clearance))
+                required.min(nd.clearance.max(self.rules.limits.min_clearance)).max(self.voltage_clearance(layer, a, b))
             }
             _ => required,
         }
+    }
+
+    /// Drilled items (vias, drilled pads) whose hole is too close to a hole of
+    /// diameter `drill` at `p` spanning `layers`: the walls closer than
+    /// `limits.min_hole_to_hole`, or overlapping. Any net counts (drilling does not care);
+    /// `skip` is left out. Sorted for determinism.
+    pub fn hole_conflicts(&self, p: Point, drill: Coord, layers: LayerSet, skip: Option<ItemRef>) -> Vec<ItemRef> {
+        let gap = self.rules.limits.min_hole_to_hole;
+        if drill <= 0 {
+            return Vec::new();
+        }
+        let max_other = self.padstacks.values().filter_map(|ps| ps.drill).fold(drill, Coord::max);
+        let reach = drill / 2 + gap + max_other / 2;
+        let mut out: Vec<ItemRef> = Vec::new();
+        for l in layers.iter() {
+            for it in self.index.query(l, Rect::from_center(p, reach, reach)) {
+                if Some(it) == skip || out.contains(&it) {
+                    continue;
+                }
+                let (q, d, span) = match it {
+                    ItemRef::Via(v) => (self.vias[v].position, self.vias[v].drill, self.vias[v].layers),
+                    ItemRef::Pad(id) => (self.pads[id].position, self.pads[id].drill, self.pads[id].layers),
+                    _ => continue,
+                };
+                let Some(d) = d.filter(|&d| d > 0) else { continue };
+                if !drills_overlap(layers, span) {
+                    continue;
+                }
+                let need = (drill / 2 + d / 2 + gap) as i128;
+                if (q - p).norm2() < need * need {
+                    out.push(it);
+                }
+            }
+        }
+        out.sort();
+        out
     }
 
     /// Items that a new piece of copper (`shape` on `layer`, belonging to `net`) would
@@ -1338,7 +1733,7 @@ impl Board {
                     KeepoutKind::Track => kind == ProbeKind::Track,
                     KeepoutKind::Via => kind == ProbeKind::Via,
                 };
-                return applies && self.keepouts[k].blocks(shape);
+                return applies && !self.keepouts[k].exempts(net) && self.keepouts[k].blocks(shape);
             }
             let other_net = self.item_net(item);
             if net.is_some() && other_net == net {
@@ -1545,6 +1940,7 @@ mod tests {
             layers: LayerSet::single(LayerId(0)),
             kind: KeepoutKind::Via,
             holes: Vec::new(),
+            net: None,
         })
         .unwrap();
         // Parallel track of net C, 150 µm centerline distance => 50 µm gap < 100 µm.

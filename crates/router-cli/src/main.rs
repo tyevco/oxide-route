@@ -97,6 +97,9 @@ struct LoadArgs {
     /// Remove existing unlocked tracks and vias before anything else (route from scratch).
     #[arg(long)]
     strip_routing: bool,
+    /// With `--strip-routing`, remove locked tracks and vias too (route the whole board).
+    #[arg(long, requires = "strip_routing")]
+    strip_locked: bool,
     /// KiCad boards: take inner layers the design keeps as reference planes (one zone over
     /// the whole layer, no tracks on it) as planes, and do not route on them. By default
     /// every `signal` layer is routable.
@@ -121,6 +124,11 @@ struct LoadArgs {
     /// Do not infer differential pairs from net names (`_P`/`_N`, `+`/`-`, …).
     #[arg(long)]
     no_infer_pairs: bool,
+    /// Report each net class's impedance on every routable layer (2D field solution from
+    /// the stackup): single-ended Z0, εeff and delay of its width, differential impedance
+    /// at its pair gap, and misses of the class's targets.
+    #[arg(long)]
+    impedance: bool,
     /// Also render a zoomed view of these components (`<name>_<REFDES>.svg`).
     #[arg(long, value_delimiter = ',')]
     zoom: Vec<String>,
@@ -214,6 +222,10 @@ struct RouteArgs {
     /// Never shove other nets' tracks to make room for meanders.
     #[arg(long)]
     no_shove: bool,
+    /// Remove vias' non-functional inner-layer pads after the other stages (also set by
+    /// the sidecar's `[board] remove_unused_pads`).
+    #[arg(long)]
+    remove_unused_pads: bool,
 }
 
 #[derive(Args, Debug)]
@@ -651,6 +663,7 @@ fn run_route(board: &mut Board, args: &RouteArgs, snap: router_core::units::Coor
         tracks = s.tracks,
         vias = s.vias,
         stitching_vias = s.stitching_vias,
+        narrowed = s.narrowed.len(),
         elapsed_ms = s.elapsed_ms,
         "routing complete"
     );
@@ -672,6 +685,7 @@ fn run_post(
             corners_mitred = s.corners_mitred,
             corners_kept = s.corners_kept,
             vias_removed = s.vias_removed,
+            acute_fixed = s.acute_fixed,
             elapsed_ms = s.elapsed_ms,
             "post-route optimisation complete"
         );
@@ -737,6 +751,10 @@ fn run_post(
     } else {
         None
     };
+    if args.remove_unused_pads || board.rules.limits.remove_unused_pads {
+        let n = router_core::nfp::remove_unused_pads(board);
+        info!(phase = "nfp", pads_removed = n, "non-functional via pads removed");
+    }
     Ok((optimize, tune))
 }
 
@@ -745,10 +763,14 @@ fn run_post(
 fn read_kicad_as_loaded(
     path: &std::path::Path,
     strip: bool,
+    strip_locked: bool,
     infer_planes: bool,
 ) -> Result<(router_dsn::LoadedBoard, router_dsn::KicadContext)> {
-    let kb = router_dsn::read_kicad_file(path, &router_dsn::KicadOptions { strip_routing: strip, infer_planes })
-        .with_context(|| format!("loading {}", path.display()))?;
+    let kb = router_dsn::read_kicad_file(
+        path,
+        &router_dsn::KicadOptions { strip_routing: strip, strip_locked, infer_planes },
+    )
+    .with_context(|| format!("loading {}", path.display()))?;
     info!(
         phase = "kicad",
         version = kb.context.version,
@@ -776,7 +798,7 @@ fn load(a: &LoadArgs) -> Result<RunSummary> {
     let kicad = a.dsn.extension().is_some_and(|e| e == "kicad_pcb");
     let mut kicad_ctx = None;
     let mut lb = if kicad {
-        let (lb, ctx) = read_kicad_as_loaded(&a.dsn, a.strip_routing, a.infer_planes)?;
+        let (lb, ctx) = read_kicad_as_loaded(&a.dsn, a.strip_routing, a.strip_locked, a.infer_planes)?;
         kicad_ctx = Some(ctx);
         lb
     } else {
@@ -839,6 +861,26 @@ fn load(a: &LoadArgs) -> Result<RunSummary> {
     }
     if !a.no_infer_pairs {
         input.inferred_pairs = lb.board.infer_diff_pairs().len();
+    }
+    input.stackup_advice = lb.board.stackup().advice();
+    for m in &input.stackup_advice {
+        info!(phase = "stackup", "{m}");
+    }
+    if a.impedance {
+        let t = Instant::now();
+        let rows = router_core::impedance::class_report(&lb.board);
+        if rows.is_empty() {
+            warn!(phase = "impedance", "the stackup gives no dielectric εr / thickness: nothing to solve");
+        }
+        eprintln!("{}", router_cli::report::impedance_table(&rows));
+        info!(
+            phase = "impedance",
+            rows = rows.len(),
+            off_target = rows.iter().filter(|r| r.off_target).count(),
+            elapsed_ms = t.elapsed().as_secs_f64() * 1e3,
+            "impedance solved"
+        );
+        input.impedance = rows;
     }
     if let Some(path) = &a.import_ses {
         let session = router_dsn::read_ses_file(path).with_context(|| format!("reading {}", path.display()))?;

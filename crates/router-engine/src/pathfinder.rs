@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use router_core::connectivity::items_by_net;
-use router_core::ids::{DiffPairId, NetId};
+use router_core::ids::{DiffPairId, ItemRef, NetId};
 use router_core::units::{Coord, MM, UM};
 use router_core::{Board, FixedState, LayerId, LayerSet, Point, Rect, Shape};
 
@@ -130,6 +130,8 @@ pub struct ConnReport {
     pub delay_ps: f64,
     /// Vias.
     pub vias: usize,
+    /// Routed at its class's narrow width: the class width did not fit.
+    pub narrowed: bool,
 }
 
 /// One differential pair.
@@ -153,6 +155,8 @@ pub struct PairReport {
     pub skew_ps: f64,
     /// Phase-matching bumps inserted (serpentine cycles for a pair routed uncoupled).
     pub bumps: usize,
+    /// Router vias on the P and N legs (unequal counts convert modes).
+    pub leg_vias: [usize; 2],
     /// Why the pair was not coupled, if it was not.
     pub note: Option<String>,
 }
@@ -189,6 +193,14 @@ pub struct RouteReport {
     pub stitching_vias: usize,
     /// Signal vias still without a GND via in reach.
     pub stitching_missing: usize,
+    /// Vias added beside router vias of `current_a` nets so each layer change carries the
+    /// current (`via_array`).
+    pub current_vias: usize,
+    /// Via groups of `current_a` nets still short of the current.
+    pub current_vias_short: usize,
+    /// Nets that need a continuous return path (pairs, match groups, impedance classes)
+    /// with track over a gap in their reference plane: (net, mm over the gap).
+    pub reference_gaps: Vec<(String, f64)>,
     /// Tracks committed.
     pub tracks: usize,
     /// Vias committed.
@@ -201,6 +213,8 @@ pub struct RouteReport {
 
 /// Present-overlap scale for differential-pair jobs.
 const PAIR_PRIORITY: f64 = 0.3;
+/// Via cost scale of a single-ended net re-routed under its length ceiling.
+const BOUNDED_VIA_SCALE: f64 = 0.1;
 
 /// A unit of routing work.
 pub(crate) enum Job {
@@ -243,11 +257,12 @@ pub(crate) fn tune(opts: &RouteOptions) -> Tune {
 /// Adds a path to the soft index.
 pub(crate) fn register(board: &Board, soft: &mut SoftIndex, conn: usize, net: NetId, path: &Path) {
     for s in &path.segs {
-        soft.insert(SoftItem { net, conn, layer: s.layer, shape: Shape::track(s.a, s.b, s.width) });
+        soft.insert(SoftItem { net, conn, layer: s.layer, shape: Shape::track(s.a, s.b, s.width), drill: None });
     }
     for v in &path.vias {
         for (l, sh) in &board.padstack(v.padstack).shapes {
-            soft.insert(SoftItem { net, conn, layer: *l, shape: sh.translated(v.at) });
+            let drill = board.padstack(v.padstack).drill;
+            soft.insert(SoftItem { net, conn, layer: *l, shape: sh.translated(v.at), drill });
         }
     }
 }
@@ -364,6 +379,11 @@ pub(crate) struct Negotiation<'b> {
     pub frozen: Vec<bool>,
     /// Pair jobs that fell back to uncoupled routing (ribbons are not retried).
     pub uncoupled: Vec<bool>,
+    /// Single-ended jobs that did not fit at their class width and route at its narrow
+    /// width (`NetClass::narrow_width`) from then on.
+    pub narrow: Vec<bool>,
+    /// Single-ended jobs whose class has a narrower width to fall back to.
+    narrowable: Vec<bool>,
     /// Pair jobs: ribbon ends whose breakouts failed in earlier passes.
     breakouts: Vec<crate::pair::BreakoutCache>,
     /// Per job: routes a differential pair.
@@ -379,13 +399,148 @@ pub(crate) struct Negotiation<'b> {
     /// `run` stops (not converged) once more jobs than this have been given up: a
     /// transactional stage that may not lose a connection has then failed.
     max_lost: Option<usize>,
+    /// Multiplies every pair's ribbon search budget (the renegotiated recouple raises it).
+    ribbon_scale: usize,
     /// Search-guide masks (fixed copper only, so valid for the whole run).
     pub masks: crate::guide::Masks,
     /// Pair jobs: last coupled layer, layers whose ribbon failed (see `Env::ribbon_memory`).
     pub ribbon_memory: Vec<(Option<LayerId>, LayerSet)>,
+    /// Gaps in the reference planes (fixed for the run).
+    pub refmap: router_core::reference::ReferenceMap,
+    /// Per job: whether it needs a continuous return path (see [`needs_reference`]).
+    pub ref_jobs: Vec<bool>,
+}
+
+/// The edge margin of a job's class (0: none).
+fn edge_margin(board: &Board, job: &Job) -> Coord {
+    let class = match job {
+        Job::Single(c) => board.net(c.net).class,
+        Job::Pair(pj) => pj.class,
+    };
+    board.rules.class(class).edge_margin.unwrap_or(0)
+}
+
+/// A job's mixed-signal sections (`drc::partitions`): signal nets of a partition's class
+/// belong inside it; other signal nets stay out of every partition. Nets with copper
+/// areas and power or ground nets go anywhere.
+fn sections<'a>(board: &'a Board, job: &Job) -> crate::astar::Sections<'a> {
+    let mut out = crate::astar::Sections::default();
+    if board.partitions.is_empty() {
+        return out;
+    }
+    let class = match job {
+        Job::Single(c) => {
+            let net = board.net(c.net);
+            if net.kind != router_core::board::NetKind::Signal || crate::access::is_plane_net(board, c.net) {
+                return out;
+            }
+            net.class
+        }
+        Job::Pair(pj) => pj.class,
+    };
+    for p in &board.partitions {
+        if p.classes.contains(&class) {
+            out.home.push(&p.outline);
+        }
+    }
+    if out.home.is_empty() {
+        out.away = board.partitions.iter().map(|p| &p.outline).collect();
+    }
+    out
+}
+
+/// A job's crosstalk rule (`drc::parallel_rule`) per routable layer, with its nets: the
+/// layers a move couples to and the lateral gap on each (an adjacent routable layer, with
+/// no plane between, at what the layers' separation leaves of the gap, as
+/// `drc::parallel_runs` measures it). `None` when no layer has a rule.
+fn parallel(board: &Board, job: &Job) -> Option<crate::astar::Coupling> {
+    let own = match job {
+        Job::Single(c) => [c.net, c.net],
+        Job::Pair(pj) => [pj.p.net, pj.n.net],
+    };
+    let st = board.stackup();
+    let routable = st.routable();
+    let near: Vec<Vec<(LayerId, router_core::Coord)>> = routable
+        .iter()
+        .map(|l| {
+            let Some((_, gap)) = router_core::drc::parallel_rule(board, own[0], l) else { return Vec::new() };
+            let mut v = vec![(l, gap)];
+            for k in [l.0.checked_sub(1), l.0.checked_add(1)].into_iter().flatten() {
+                let m = LayerId(k);
+                if (k as usize) < st.len() && routable.contains(m) {
+                    let rise = (st.layer_z(m) - st.layer_z(l)).abs() as f64;
+                    if rise < gap as f64 {
+                        v.push((m, ((gap as f64).powi(2) - rise * rise).sqrt() as router_core::Coord));
+                    }
+                }
+            }
+            v
+        })
+        .collect();
+    near.iter().any(|v| !v.is_empty()).then_some((own, near))
+}
+
+/// A single-ended job from a decoupling capacitor's pad to a copper area: the pad's
+/// centre and the capacitor's axis pointing out of it (`Env::decap`).
+fn decap(board: &Board, job: &Job) -> Option<(router_core::Point, router_core::Point)> {
+    let Job::Single(c) = job else { return None };
+    if !c.dst.iter().any(|a| a.area.is_some()) {
+        return None;
+    }
+    let src = c.src.first()?;
+    let layer = src.layers.iter().next()?;
+    let probe = router_core::Rect::from_center(src.point, 1, 1);
+    board.query_rect(layer, probe).find_map(|it| {
+        let router_core::ItemRef::Pad(id) = it else { return None };
+        let pad = board.pad(id);
+        if pad.net != Some(c.net) || !router_core::drc::is_capacitor(board, pad.component) {
+            return None;
+        }
+        let comp = board.component(pad.component);
+        let other = comp.pads.iter().find(|&&q| q != id).map(|&q| board.pad(q).position)?;
+        (other != pad.position).then(|| (pad.position, pad.position - other))
+    })
+}
+
+/// The nets a job routes (a single-ended job's net twice).
+fn job_nets(job: &Job) -> [NetId; 2] {
+    match job {
+        Job::Single(c) => [c.net, c.net],
+        Job::Pair(pj) => [pj.p.net, pj.n.net],
+    }
+}
+
+/// `true` if a job is a pair whose class bounds straight runs along the fibre weave
+/// (`max_weave_run`) on a board whose fab does not rotate the artwork.
+fn weave(board: &Board, job: &Job) -> bool {
+    match job {
+        Job::Pair(pj) => !board.rules.limits.weave_rotated && board.rules.class(pj.class).max_weave_run.is_some(),
+        Job::Single(_) => false,
+    }
+}
+
+/// `true` if a job's copper should stay over its reference plane: differential pairs,
+/// members of match groups and classes with an impedance target.
+fn needs_reference(board: &Board, job: &Job) -> bool {
+    match job {
+        Job::Pair(_) => true,
+        Job::Single(c) => {
+            let class = board.rules.class(board.net(c.net).class);
+            class.impedance.is_some()
+                || class.diff_impedance.is_some()
+                || board.match_groups.iter().any(|g| g.nets.contains(&c.net) || g.reference == Some(c.net))
+        }
+    }
 }
 
 const MAX_BOOST: usize = 16;
+/// Most the retry ladder multiplies a pair's ribbon search budget by.
+const RIBBON_RETRY_MAX: usize = 4;
+/// Ribbon budget multiplier (on top of the retry ladder's) for pairs still uncoupled
+/// after the board settled.
+const RECOUPLE_RIBBON_SCALE: usize = 2;
+/// Negotiation passes of the second chance given to jobs lost before the board settled.
+const SECOND_CHANCE_PASSES: usize = 20;
 /// Rounds of the length repair (each bounds the pairs still over their window) and the
 /// negotiation passes one round may take.
 /// Present factor bounded pairs pay, per round. On the KVM boards with planes kept: 16
@@ -419,6 +574,13 @@ impl Negotiation<'_> {
             tn.pf_scale = PAIR_PRIORITY;
             let mut env = Env::new(board, &self.grid, &self.soft, &self.cong, tn);
             env.masks = Some(&self.masks);
+            env.refmap = self.ref_jobs[k].then_some(&self.refmap);
+            env.edge_margin = edge_margin(board, &self.jobs[k]);
+            env.sections = sections(board, &self.jobs[k]);
+            env.parallel = parallel(board, &self.jobs[k]);
+            env.weave = weave(board, &self.jobs[k]);
+            env.decap = decap(board, &self.jobs[k]);
+            env.stagger = (!board.bend_areas.is_empty()).then(|| job_nets(&self.jobs[k]));
             env.breakouts = Some(&self.breakouts[k]);
             env.ribbon_boost = 3;
             let fresh = crate::pair::route_pair(&env, pj)
@@ -469,6 +631,7 @@ impl Negotiation<'_> {
                 }
                 let mut shape = None;
                 let mut escalate = false;
+                let mut narrowed = self.narrow[k];
                 let mut result = if let (Some(plan), Job::Single(c)) = (&self.goals[k], &self.jobs[k]) {
                     // A member with a delay goal: plain route or detour, whichever is cheaper
                     // with the shortfall priced in; a full shape search every fourth pass.
@@ -480,7 +643,7 @@ impl Negotiation<'_> {
                         })
                         .ok_or_else(|| "no path".to_owned())
                 } else {
-                    let attempt = |capped: bool| {
+                    let attempt = |capped: bool, narrow: bool| {
                         let mut tn = self.tune;
                         tn.budget = self.tune.budget.saturating_mul(self.boost[k]);
                         // Differential pairs suffer most from detours: they pay less for
@@ -493,8 +656,14 @@ impl Negotiation<'_> {
                         }
                         if self.bounded[k] {
                             tn.pf_scale = tn.pf_scale.min(self.bound_pf / self.cong.pf);
+                            // A single-ended net over its length ceiling: vias come cheap,
+                            // so the search trades layer changes for length.
+                            if matches!(self.jobs[k], Job::Single(_)) {
+                                tn.via_cost *= BOUNDED_VIA_SCALE;
+                            }
                         }
                         let mut env = Env::new(board, &self.grid, &self.soft, &self.cong, tn);
+                        env.narrow = narrow;
                         if let Job::Single(c) = &self.jobs[k] {
                             let ends: Vec<&crate::access::Access> = c.src.iter().chain(&c.dst).collect();
                             env.pin_necks = crate::access::pin_necks(board, c.net, &ends);
@@ -503,11 +672,22 @@ impl Negotiation<'_> {
                         // ribbon search every pass.
                         env.ribbons = !self.uncoupled[k];
                         env.masks = Some(&self.masks);
+                        env.refmap = self.ref_jobs[k].then_some(&self.refmap);
+                        env.edge_margin = edge_margin(board, &self.jobs[k]);
+                        env.sections = sections(board, &self.jobs[k]);
+                        env.parallel = parallel(board, &self.jobs[k]);
+                        env.weave = weave(board, &self.jobs[k]);
+                        env.decap = decap(board, &self.jobs[k]);
+                        env.stagger = (!board.bend_areas.is_empty()).then(|| job_nets(&self.jobs[k]));
                         // A job that failed twice (from both ends) is guided whatever its length.
                         if self.boost[k] >= 4 {
                             env.guide_span = 0;
                         }
                         env.ribbon_memory = self.ribbon_memory[k];
+                        // The ribbon search grows with the retry ladder too (its budget is
+                        // capped below the single-ended one): a pair that keeps failing gets
+                        // the room to go the long way round.
+                        env.ribbon_boost = self.boost[k].min(RIBBON_RETRY_MAX) * self.ribbon_scale;
                         env.breakouts = Some(&self.breakouts[k]);
                         env.pair_jobs = Some(&self.pair_jobs);
                         env.length_cap = self.bounded[k];
@@ -528,14 +708,24 @@ impl Negotiation<'_> {
                     // is searched again at once at a capped present factor, crosses what
                     // blocks it, and the conflict is negotiated like any other. It still
                     // counts as a failure for the retry ladder (other end, more budget).
-                    let first = attempt(false);
+                    // A connection that does not fit at its class width (a wide power
+                    // net through a pin field) falls back to the class's narrow width at
+                    // once, and keeps it.
+                    let mut narrow = self.narrow[k];
+                    let mut first = attempt(false, narrow);
+                    if first.is_err() && !narrow && self.narrowable[k] {
+                        narrow = true;
+                        first = attempt(false, true);
+                    }
+                    narrowed = narrow;
                     if first.is_err() && self.boost[k] >= FALLBACK_BOOST {
                         escalate = true;
-                        attempt(true)
+                        attempt(true, narrow)
                     } else {
                         first
                     }
                 };
+                self.narrow[k] |= narrowed;
                 if self.goals[k].is_some() {
                     self.shapes[k] = shape;
                 }
@@ -588,10 +778,23 @@ impl Negotiation<'_> {
                 conflict_items: items.len(),
                 ms: t.elapsed().as_secs_f64() * 1e3,
             });
+            let lost = (0..n).filter(|&k| self.routes[k].is_none() && self.boost[k] > MAX_BOOST).count();
+            // One line per pass so long runs can be followed (`--log-format json` too).
+            tracing::info!(
+                phase = "route",
+                pass = report.iterations.len(),
+                rerouted = todo.len(),
+                conflicts = conflicts.len(),
+                conflict_items = items.len(),
+                unrouted = (0..n).filter(|&k| self.routes[k].is_none()).count(),
+                lost,
+                jobs = n,
+                pass_s = format_args!("{:.1}", t.elapsed().as_secs_f64()),
+                "negotiation pass"
+            );
             if conflicts.is_empty() && retry.is_empty() {
                 return true;
             }
-            let lost = (0..n).filter(|&k| self.routes[k].is_none() && self.boost[k] > MAX_BOOST).count();
             if self.max_lost.is_some_and(|m| lost > m) {
                 return false;
             }
@@ -615,6 +818,26 @@ impl Negotiation<'_> {
     }
 }
 
+/// A connection end for messages: the pad of `net` under the first access point, a zone,
+/// or the point (mm, board coordinates as in DRC messages).
+fn where_is(board: &Board, net: NetId, ends: &[crate::access::Access]) -> String {
+    let Some(a) = ends.first() else { return "?".to_owned() };
+    if let Some(area) = &a.area {
+        return format!("zone on {}", board.stackup().layer(area.layer).name);
+    }
+    let pad = a.layers.iter().find_map(|l| {
+        board.query_rect(l, Rect::from_points([a.point, a.point]).expect("a point")).find_map(|it| match it {
+            ItemRef::Pad(id) if board.pad(id).net == Some(net) => Some(id),
+            _ => None,
+        })
+    });
+    let at = format!("({:.3}, {:.3}) mm", a.point.x as f64 / 1e6, a.point.y as f64 / 1e6);
+    match pad {
+        Some(id) => format!("pad {} {at}", board.pad_label(id)),
+        None => at,
+    }
+}
+
 /// Adds every route to the board as `Unfixed` copper. Returns (tracks, vias) added.
 fn commit(board: &mut Board, routes: &[Option<JobRoute>]) -> (usize, usize) {
     let (mut tracks, mut vias) = (0, 0);
@@ -635,7 +858,23 @@ fn commit(board: &mut Board, routes: &[Option<JobRoute>]) -> (usize, usize) {
                 }
             }
             for v in &p.vias {
-                vias += usize::from(board.add_via(net, v.at, v.padstack, None, FixedState::Unfixed).is_ok());
+                // A via exactly on one the net already has there (two connections changing
+                // layer at one spot) adds nothing but a co-located hole.
+                let span = board.padstack(v.padstack).shapes.iter().fold(LayerSet::EMPTY, |mut s, (l, _)| {
+                    s.insert(*l);
+                    s
+                });
+                let twin = span.first().is_some_and(|l| {
+                    board.query_rect(l, Rect::from_center(v.at, 0, 0)).any(|it| {
+                        matches!(it, router_core::ids::ItemRef::Via(o) if {
+                            let o = board.via(o);
+                            o.net == net && o.position == v.at && o.layers.union(span) == o.layers
+                        })
+                    })
+                });
+                if !twin {
+                    vias += usize::from(board.add_via(net, v.at, v.padstack, None, FixedState::Unfixed).is_ok());
+                }
             }
         }
     }
@@ -670,6 +909,15 @@ fn shed_conflicts(board: &Board, soft: &mut SoftIndex, jobs: &[Job]) -> Vec<usiz
 /// Routes the board: negotiated congestion over all connections (or `opts.nets`), coupled
 /// differential pairs, then stitching vias and phase matching.
 pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
+    let before: std::collections::HashSet<_> = board.vias().map(|(id, _)| id).collect();
+    let report = route_board_unsealed(board, opts);
+    // Vias the router drilled into soldered pads (plane drops at decoupling capacitors)
+    // are specified filled and capped.
+    router_core::drc::seal_vias_in_pads(board, |id, _| !before.contains(&id));
+    report
+}
+
+fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     let mut report = RouteReport::default();
     let nets: Vec<NetId> = match &opts.nets {
         Some(n) => n.clone(),
@@ -733,11 +981,57 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         bounded: vec![false; jobs.len()],
         bound_pf: f64::INFINITY,
         max_lost: None,
+        ribbon_scale: 1,
         uncoupled: vec![false; jobs.len()],
+        narrow: vec![false; jobs.len()],
+        narrowable: jobs
+            .iter()
+            .map(|j| match j {
+                Job::Single(c) => {
+                    let class = board.rules.class(board.net(c.net).class);
+                    let lim = board.rules.limits;
+                    board.stackup().routable().iter().any(|l| {
+                        class.narrow_width(board.stackup(), l, &lim)
+                            < class.rule(l).trace_width.max(lim.min_trace_width)
+                    })
+                }
+                Job::Pair(_) => false,
+            })
+            .collect(),
         masks: crate::guide::Masks::new(board),
         ribbon_memory: vec![(None, LayerSet::EMPTY); jobs.len()],
+        refmap: router_core::reference::ReferenceMap::new(board),
+        ref_jobs: jobs.iter().map(|j| needs_reference(board, j)).collect(),
     };
     report.converged = neg.run((0..jobs.len()).collect(), opts.max_iterations.max(1), opts, &mut report);
+    // Second chance. A job given up while the board was still in flux (out of retries) may
+    // fit now that the rest has settled: its retry ladder restarts and the board negotiates
+    // again, transactionally, kept only if it converges with more connections and no fewer
+    // coupled pairs.
+    if report.converged {
+        let lost: Vec<usize> = (0..jobs.len()).filter(|&k| neg.routes[k].is_none()).collect();
+        if !lost.is_empty() {
+            let score = |neg: &Negotiation<'_>| {
+                (neg.routes.iter().filter(|r| r.is_some()).count(), neg.uncoupled.iter().filter(|u| !**u).count())
+            };
+            let before = score(&neg);
+            let settled = (neg.routes.clone(), neg.errors.clone(), neg.uncoupled.clone(), neg.cong.clone());
+            let retries = (neg.boost.clone(), neg.reverse.clone(), neg.ribbon_memory.clone());
+            let passes = report.iterations.len();
+            for &k in &lost {
+                neg.boost[k] = 1;
+                neg.reverse[k] = false;
+            }
+            let ok = neg.run(lost, SECOND_CHANCE_PASSES, opts, &mut report);
+            let after = score(&neg);
+            if !ok || after.0 <= before.0 || after.1 < before.1 {
+                (neg.routes, neg.errors, neg.uncoupled, neg.cong) = settled;
+                (neg.boost, neg.reverse, neg.ribbon_memory) = retries;
+                neg.reregister();
+                report.iterations.truncate(passes);
+            }
+        }
+    }
     // Length repair. A pair that came out over its length window's maximum cannot be
     // fixed afterwards (the tuner only adds length). Bounding every pair's search from the
     // start packs them onto the same short corridors and someone loses (on the KVM bridge:
@@ -748,12 +1042,36 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     // cannot afford to cross anything), in rounds of falling price: a gentle round often
     // helps a little and converges, a cheap one helps more where it converges at all. A
     // round stops as soon as it gives a connection up.
-    if report.converged && !board.length_windows.is_empty() {
+    let ceilings = !board.length_windows.is_empty() || board.rules.classes().any(|(_, c)| c.loss_budget_db.is_some());
+    if report.converged && ceilings {
+        // Single-ended nets: their connections' routes together against the net's room.
+        let rooms: BTreeMap<NetId, f64> = jobs
+            .iter()
+            .filter_map(|j| match j {
+                Job::Single(c) => Some(c.net),
+                Job::Pair(_) => None,
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter_map(|n| crate::pair::single_room(board, n).map(|r| (n, r)))
+            .collect();
         let over = |neg: &Negotiation<'_>| -> Vec<(usize, f64)> {
+            let mut used: BTreeMap<NetId, f64> = BTreeMap::new();
+            for (k, j) in jobs.iter().enumerate() {
+                if let (Job::Single(c), Some(JobRoute::Single(_, p))) = (j, &neg.routes[k]) {
+                    if rooms.contains_key(&c.net) {
+                        *used.entry(c.net).or_default() += crate::pair::path_nm(board, p);
+                    }
+                }
+            }
             (0..jobs.len())
                 .filter_map(|k| match (&jobs[k], &neg.routes[k]) {
                     (Job::Pair(pj), Some(JobRoute::Pair(r))) => {
                         Some((k, crate::pair::over_window(board, pj, r))).filter(|x| x.1 > 0.0)
+                    }
+                    (Job::Single(c), Some(JobRoute::Single(..))) => {
+                        let o = used.get(&c.net).zip(rooms.get(&c.net)).map_or(0.0, |(u, r)| u - r);
+                        Some((k, o)).filter(|x| x.1 > 0.0)
                     }
                     _ => None,
                 })
@@ -796,6 +1114,41 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     if report.converged {
         neg.recouple();
     }
+    // Pairs still uncoupled: a coupled route that overlaps something was refused above.
+    // Here they search again with a larger ribbon budget and the board negotiates around
+    // them, transactionally: kept only if it converges with no connection lost and more
+    // pairs coupled.
+    if report.converged {
+        let todo: Vec<usize> = (0..jobs.len())
+            .filter(|&k| matches!(jobs[k], Job::Pair(_)) && neg.uncoupled[k] && neg.routes[k].is_some())
+            .collect();
+        if !todo.is_empty() {
+            let score = |neg: &Negotiation<'_>| {
+                (neg.routes.iter().filter(|r| r.is_some()).count(), neg.uncoupled.iter().filter(|u| !**u).count())
+            };
+            let before = score(&neg);
+            let settled = (neg.routes.clone(), neg.errors.clone(), neg.uncoupled.clone(), neg.cong.clone());
+            let retries = (neg.boost.clone(), neg.reverse.clone(), neg.ribbon_memory.clone());
+            let passes = report.iterations.len();
+            for &k in &todo {
+                neg.uncoupled[k] = false;
+                neg.boost[k] = RIBBON_RETRY_MAX;
+                neg.ribbon_memory[k] = (None, LayerSet::EMPTY);
+            }
+            neg.ribbon_scale = RECOUPLE_RIBBON_SCALE;
+            neg.max_lost = Some(jobs.len() - before.0);
+            let ok = neg.run(todo, SECOND_CHANCE_PASSES, opts, &mut report);
+            neg.ribbon_scale = 1;
+            neg.max_lost = None;
+            let after = score(&neg);
+            if !ok || after.0 < before.0 || after.1 <= before.1 {
+                (neg.routes, neg.errors, neg.uncoupled, neg.cong) = settled;
+                (neg.boost, neg.reverse, neg.ribbon_memory) = retries;
+                neg.reregister();
+                report.iterations.truncate(passes);
+            }
+        }
+    }
 
     // Short match-group members detour towards their group's target: first negotiated
     // (detours priced against congestion, so the corridor can reorganise), then greedy,
@@ -830,7 +1183,7 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         }
     }
 
-    let Negotiation { mut routes, mut errors, grid, mut soft, .. } = neg;
+    let Negotiation { mut routes, mut errors, grid, mut soft, narrow, .. } = neg;
 
     // Commit. Residual conflicts after the last pass are shoved apart; whatever the shove
     // cannot fix is never committed: the board is restored and the most conflicted
@@ -872,10 +1225,16 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
                 length_mm,
                 delay_ps,
                 vias: path.as_ref().map_or(0, |p| p.vias.len()),
+                narrowed: path.is_some() && narrow[k],
             });
             if path.is_none() {
+                // Where: the two ends of a single-ended connection, so a failure can be found.
+                let ends = match job {
+                    Job::Single(c) => format!(" ({} → {})", where_is(board, net, &c.src), where_is(board, net, &c.dst)),
+                    Job::Pair(_) => String::new(),
+                };
                 report.failed.push(format!(
-                    "{}: {}",
+                    "{}: {}{ends}",
                     board.net(net).name,
                     errors[k].clone().unwrap_or_else(|| "not routed".into())
                 ));
@@ -887,6 +1246,34 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         let rep = crate::pair::finish_pair(board, pj, routes[k].as_ref(), errors[k].as_deref(), opts);
         report.pairs.push(rep);
     }
+    // Track of return-sensitive nets left over reference-plane gaps.
+    let refmap = router_core::reference::ReferenceMap::new(board);
+    if !refmap.is_empty() {
+        let mut sensitive: Vec<NetId> = Vec::new();
+        for job in jobs.iter().filter(|j| needs_reference(board, j)) {
+            match job {
+                Job::Single(c) => sensitive.push(c.net),
+                Job::Pair(pj) => {
+                    let p = board.diff_pair(pj.pair);
+                    sensitive.extend([p.p, p.n]);
+                }
+            }
+        }
+        sensitive.sort();
+        sensitive.dedup();
+        for net in sensitive {
+            let mm: f64 = board
+                .tracks()
+                .filter(|(_, t)| t.net == net)
+                .map(|(_, t)| refmap.gap_length(t.layer, t.seg.a, t.seg.b))
+                .sum::<f64>()
+                / 1e6;
+            if mm >= 0.01 {
+                report.reference_gaps.push((board.net(net).name.clone(), mm));
+            }
+        }
+    }
+    (report.current_vias, report.current_vias_short) = crate::via_array::reinforce(board, opts.snap.max(1));
     if opts.stitching_vias {
         let (added, missing) = crate::stitch::stitch(board, &grid, &nets);
         report.stitching_vias = added;

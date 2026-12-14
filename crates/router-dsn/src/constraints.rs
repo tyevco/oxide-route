@@ -15,10 +15,11 @@ use std::path::Path;
 
 use router_core::board::{MatchGroup, NetKind};
 use router_core::ids::{NetClassId, NetId, PadstackId};
-use router_core::layer::LayerKind;
-use router_core::rules::{LayerRule, NeckDown, NetClass};
+use router_core::impedance::{self, LayerGeometry, Targets};
+use router_core::layer::{LayerKind, SolderMask};
+use router_core::rules::{ClassClearance, LayerRule, NeckDown, NetClass};
 use router_core::units::{Coord, to_um};
-use router_core::{Board, LayerId};
+use router_core::{Board, LayerId, Point, Polygon, Shape};
 use serde::Deserialize;
 
 use crate::error::{Diagnostic, DsnError};
@@ -45,10 +46,91 @@ pub struct Constraints {
     /// `[[match_groups]]`.
     #[serde(default)]
     pub match_groups: Vec<MatchGroupSection>,
+    /// `[neckdown]`: components whose courtyards are neck-down regions (fine-pitch
+    /// connectors and other parts that are not detected as area arrays).
+    #[serde(default)]
+    pub neckdown: Option<NeckdownSection>,
+    /// `[[class_clearance]]`: clearances between classes over their own.
+    #[serde(default)]
+    pub class_clearance: Vec<ClassClearanceSection>,
+    /// `[components.<REFDES>]` (globs: `U*`): per-part settings.
+    #[serde(default)]
+    pub components: BTreeMap<String, ComponentSection>,
+    /// `[[bend_areas]]`: where a flex circuit bends.
+    #[serde(default)]
+    pub bend_areas: Vec<BendAreaSection>,
+    /// `[[partitions]]`: sections of a mixed-signal board.
+    #[serde(default)]
+    pub partitions: Vec<PartitionSection>,
+}
+
+/// `[[partitions]]`: `name`, `points_mm = [[x, y], …]` (board coordinates, as for bend
+/// areas) and `classes`, whose signals are routed only inside it; signals of classes no
+/// partition names stay out of every partition. A name covers its `+rules` classes.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PartitionSection {
+    /// Name, for reports.
+    pub name: String,
+    /// Outline vertices (mm).
+    pub points_mm: Vec<[f64; 2]>,
+    /// Classes routed in this section.
+    pub classes: Vec<String>,
+}
+
+/// `[[bend_areas]]`: `points_mm = [[x, y], …]` in board coordinates (y up, as the reports
+/// print them; KiCad's y negated) and `axis_deg`, the direction of the fold line. Vias
+/// keep 0.5 mm from it; DRC checks holes, track angles and solid pours across it.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BendAreaSection {
+    /// Name, for reports.
+    pub name: Option<String>,
+    /// Outline vertices (mm).
+    pub points_mm: Vec<[f64; 2]>,
+    /// Direction of the bend axis (degrees from +x).
+    #[serde(default)]
+    pub axis_deg: f64,
+}
+
+/// `[components.<REFDES>]`.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComponentSection {
+    /// Power the part dissipates (W): sizes the thermal via array under its exposed pad.
+    pub power_w: Option<f64>,
+}
+
+/// `[[class_clearance]]`: `classes = ["PCIE", "*"]` keeps nets of class `PCIE` this far
+/// from nets of every class; two names apply between those two classes. A name also covers
+/// the classes derived from it by KiCad rules (`<name>+rules[k]`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClassClearanceSection {
+    /// Two class names; the second may be `*` (every class).
+    pub classes: Vec<String>,
+    /// Clearance (nm).
+    pub clearance_nm: Coord,
+    /// Layers it applies on (default: all).
+    #[serde(default)]
+    pub layers: Vec<String>,
+}
+
+/// `[neckdown]`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NeckdownSection {
+    /// Reference designators (globs: `J4`, `J1?`, `J*`).
+    #[serde(default)]
+    pub components: Vec<String>,
+    /// Neck-down trace width (nm); else `[bga.default]`'s, else the fabrication minimum.
+    pub trace_width_nm: Option<Coord>,
+    /// Neck-down clearance (nm); else `[bga.default]`'s, else the fabrication minimum.
+    pub clearance_nm: Option<Coord>,
 }
 
 /// `[board]`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BoardSection {
     /// Minimum trace width (nm).
@@ -69,6 +151,52 @@ pub struct BoardSection {
     pub edge_clearance_nm: Option<Coord>,
     /// Allow vias inside SMD pads (VIPPO).
     pub allow_via_in_pad: Option<bool>,
+    /// Minimum gap between hole walls, any nets (nm).
+    pub min_hole_to_hole_nm: Option<Coord>,
+    /// Minimum via annular ring, every layer (nm).
+    pub min_annular_ring_nm: Option<Coord>,
+    /// Minimum annular ring of plated through-hole pads (nm).
+    pub min_pad_annular_ring_nm: Option<Coord>,
+    /// Largest depth / drill of a mechanically drilled via (default 12; standard fabs 10).
+    pub max_aspect_ratio: Option<f64>,
+    /// Largest dielectric depth / drill of a laser microvia (default 1).
+    pub max_microvia_aspect_ratio: Option<f64>,
+    /// Most microvias stacked on one another (default: unlimited).
+    pub max_stacked_microvias: Option<u32>,
+    /// Most sequential laminations the build may need (default 3).
+    pub max_sequential_laminations: Option<u32>,
+    /// Copper to edge the fab requires on inner layers (nm): the router and DRC keep it.
+    pub min_inner_edge_clearance_nm: Option<Coord>,
+    /// The same on outer layers (nm).
+    pub min_outer_edge_clearance_nm: Option<Coord>,
+    /// Vias are filled (IPC-4761); KiCad 9 boards say so per via.
+    pub vias_filled: Option<bool>,
+    /// Vias are plated over (capped).
+    pub vias_capped: Option<bool>,
+    /// Vias are covered by solder mask on both sides (`false`: bare on both).
+    pub vias_tented: Option<bool>,
+    /// Remove vias' non-functional inner pads after routing.
+    pub remove_unused_pads: Option<bool>,
+    /// The fabricator rotates the artwork 10–35° on the panel: no fibre-weave checks.
+    pub weave_rotated: Option<bool>,
+    /// Copper plated on via barrels (nm, default 25 µm), for via current capacity.
+    pub via_plating_nm: Option<Coord>,
+    /// How much narrower than drawn a trace may etch (fraction, e.g. 0.2): current widths
+    /// are sized for the least-material width. Default 0.
+    pub etch_tolerance: Option<f64>,
+    /// Highest frequency of EMC concern (GHz), for the perimeter via-fence spacing.
+    pub emc_frequency_ghz: Option<f64>,
+    /// Solder-mask expansion past pads (nm, may be negative).
+    pub mask_expansion_nm: Option<Coord>,
+    /// Narrowest solder-mask web the fab holds (nm; 4 mil green, 5 mil other colours).
+    pub min_mask_web_nm: Option<Coord>,
+    /// Smallest drilled-hole-wall to copper distance on inner layers (nm; default from the
+    /// core count).
+    pub min_drill_to_copper_nm: Option<Coord>,
+    /// Outer-layer coating for voltage spacing: `none` (default), `polymer`, `conformal`.
+    pub coating: Option<router_core::voltage::Coating>,
+    /// Operated above 3050 m: bare outer conductors need more voltage spacing.
+    pub above_3050_m: Option<bool>,
 }
 
 /// `[stackup]`.
@@ -82,6 +210,16 @@ pub struct StackupSection {
     pub board_thickness_nm: Option<Coord>,
     /// Dielectric constant around via barrels (for via delay).
     pub via_dk: Option<f64>,
+    /// Frequency the layers' `dielectric_er` are quoted at (GHz, default 1). Classes with
+    /// a `rise_time_ps` are sized for impedance at their knee frequency (0.35 / t_r).
+    pub dk_frequency_ghz: Option<f64>,
+    /// RMS roughness of the copper foil (µm) for conductor loss (about 2 for standard
+    /// foil, under 1 for very-low-profile); unset is smooth.
+    pub copper_roughness_um: Option<f64>,
+    /// Solder-mask thickness over both outer layers (nm), for impedance.
+    pub solder_mask_thickness_nm: Option<Coord>,
+    /// Solder-mask εr (default 3.5 when only the thickness is given).
+    pub solder_mask_er: Option<f64>,
 }
 
 /// Layer type in the sidecar.
@@ -113,6 +251,15 @@ pub struct StackupLayer {
     pub net: Option<String>,
     /// Dielectric thickness between this layer and the next one down (nm).
     pub thickness_nm: Option<Coord>,
+    /// Copper thickness of this layer (nm), for impedance.
+    pub copper_thickness_nm: Option<Coord>,
+    /// The dielectric alone between this layer and the next (nm), when `thickness_nm` is
+    /// copper centre to centre.
+    pub dielectric_thickness_nm: Option<Coord>,
+    /// εr of the dielectric between this layer and the next one down.
+    pub dielectric_er: Option<f64>,
+    /// Loss tangent (Df) of that dielectric, for loss budgets.
+    pub dielectric_df: Option<f64>,
 }
 
 /// BGA fanout style.
@@ -166,12 +313,56 @@ pub struct NetClassSection {
     pub max_vias: Option<u32>,
     /// Maximum uncoupled length of a pair (nm).
     pub max_uncoupled_length_nm: Option<Coord>,
+    /// Longest via stub allowed (nm).
+    pub max_via_stub_nm: Option<Coord>,
+    /// Longest total run beside any one other net within `parallel_gap_nm` (nm): crosstalk,
+    /// warned by DRC.
+    pub max_parallel_length_nm: Option<Coord>,
+    /// Longest straight run of a differential pair along a glass-weave axis (0°/90°, nm):
+    /// longer runs are DRC warnings (fibre-weave skew).
+    pub max_weave_run_nm: Option<Coord>,
+    /// Distance from the board edge the class keeps where it can (nm): priced by the
+    /// router, warned by DRC; nets starting at edge connectors stay routable.
+    pub edge_margin_nm: Option<Coord>,
+    /// Distance from the edge of the reference plane the class keeps where it can (nm).
+    pub reference_margin_nm: Option<Coord>,
+    /// Most insertion loss (dB) the class's nets may have at `loss_frequency_ghz`
+    /// (DRC warning). Needs `loss_frequency_ghz`.
+    pub loss_budget_db: Option<f64>,
+    /// Frequency (GHz, usually the Nyquist frequency) the loss budget is measured at.
+    pub loss_frequency_ghz: Option<f64>,
+    /// Loss (dB) of the channel besides board copper (connectors, packages), counted in.
+    pub loss_fixed_db: Option<f64>,
+    /// Loss (dB) per via, counted in.
+    pub loss_per_via_db: Option<f64>,
+    /// Driver rise time (ps): stubs off a net's path over 20 % of it are DRC warnings.
+    pub rise_time_ps: Option<f64>,
+    /// Edge-to-edge gap under which runs count for `max_parallel_length_nm` (nm; default:
+    /// the class clearance's double).
+    pub parallel_gap_nm: Option<Coord>,
     /// Allowed intra-pair skew (ps).
     pub intra_pair_skew_tolerance_ps: Option<f64>,
     /// GND stitching via required within this radius of a layer change (nm).
     pub require_stitching_via_radius_nm: Option<Coord>,
     /// Via padstack for the class.
     pub via_padstack: Option<String>,
+    /// Single-ended impedance target (Ω): widths are solved per layer from the stackup.
+    pub impedance_ohm: Option<f64>,
+    /// Differential impedance target (Ω): pair gaps (or widths) solved per layer.
+    pub diff_impedance_ohm: Option<f64>,
+    /// Narrowest width the router may fall back to where the class width does not fit
+    /// (nm); DRC enforces it.
+    pub min_trace_width_nm: Option<Coord>,
+    /// Current the class's nets carry (A): widths are raised to what IPC-2221 needs.
+    pub current_a: Option<f64>,
+    /// Allowed temperature rise for `current_a` (°C, default 10).
+    pub temperature_rise_c: Option<f64>,
+    /// Working voltage (V, DC or AC peak): IPC-2221B spacing to nets at other voltages.
+    pub voltage_v: Option<f64>,
+    /// Crosstalk spacing as a multiple of the trace width (edge to edge): the class
+    /// clearance on each layer is raised to this many of its widths there (2 for Bogatin's
+    /// 2W, 3 for the common "3W" taken edge to edge).
+    pub clearance_widths: Option<f64>,
     /// Member nets (exact names).
     #[serde(default)]
     pub nets: Vec<String>,
@@ -253,6 +444,25 @@ pub struct AppliedConstraints {
     pub class_members: BTreeMap<String, usize>,
     /// References the board could not satisfy, suspicious values, …
     pub warnings: Vec<Diagnostic>,
+    /// Rules sized for impedance targets, per class and layer.
+    pub impedance: Vec<ImpedanceRow>,
+}
+
+/// A class rule sized for its impedance targets on one layer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImpedanceRow {
+    /// Class name.
+    pub class: String,
+    /// Layer name.
+    pub layer: String,
+    /// Solved trace width (nm).
+    pub trace_width: Coord,
+    /// Solved pair gap (nm), for a differential target.
+    pub diff_pair_gap: Option<Coord>,
+    /// Single-ended impedance at that width (Ω).
+    pub z0: f64,
+    /// Differential impedance at that width and gap (Ω).
+    pub z_diff: Option<f64>,
 }
 
 /// Default largest BGA pitch (1.27 mm).
@@ -313,10 +523,54 @@ impl Constraints {
         positive("board.min_via_pad_nm", b.min_via_pad_nm)?;
         positive("board.min_microvia_drill_nm", b.min_microvia_drill_nm)?;
         positive("board.min_microvia_pad_nm", b.min_microvia_pad_nm)?;
+        positive("board.min_annular_ring_nm", b.min_annular_ring_nm)?;
+        positive("board.min_pad_annular_ring_nm", b.min_pad_annular_ring_nm)?;
+        for (name, v) in
+            [("max_aspect_ratio", b.max_aspect_ratio), ("max_microvia_aspect_ratio", b.max_microvia_aspect_ratio)]
+        {
+            if v.is_some_and(|v| !(v > 0.0 && v <= 100.0)) {
+                return bad(format!("board.{name} must be in (0, 100]"));
+            }
+        }
+        if b.etch_tolerance.is_some_and(|t| t.is_nan() || !(0.0..=0.5).contains(&t)) {
+            return bad("board.etch_tolerance must be between 0 and 0.5".into());
+        }
+        if b.emc_frequency_ghz.is_some_and(|f| !(f > 0.0 && f <= 1000.0)) {
+            return bad("board.emc_frequency_ghz must be above 0 and at most 1000".into());
+        }
+        for (k, v) in [
+            ("min_inner_edge_clearance_nm", b.min_inner_edge_clearance_nm),
+            ("min_outer_edge_clearance_nm", b.min_outer_edge_clearance_nm),
+        ] {
+            if v.is_some_and(|t| !(0..=10_000_000).contains(&t)) {
+                return bad(format!("board.{k} must be between 0 and 10 mm"));
+            }
+        }
+        if b.min_drill_to_copper_nm.is_some_and(|t| t <= 0 || t > 1_000_000) {
+            return bad("board.min_drill_to_copper_nm must be above 0 and at most 1 mm".into());
+        }
+        if b.min_mask_web_nm.is_some_and(|t| t <= 0 || t > 1_000_000) {
+            return bad("board.min_mask_web_nm must be above 0 and at most 1 mm".into());
+        }
+        if b.mask_expansion_nm.is_some_and(|t| t.abs() > 1_000_000) {
+            return bad("board.mask_expansion_nm must be within ±1 mm".into());
+        }
+        if b.via_plating_nm.is_some_and(|t| t <= 0 || t > 200_000) {
+            return bad("board.via_plating_nm must be above 0 and at most 200 µm".into());
+        }
+        if b.max_stacked_microvias == Some(0) {
+            return bad("board.max_stacked_microvias must be at least 1".into());
+        }
         if b.edge_clearance_nm.is_some_and(|v| v < 0) {
             return bad("board.edge_clearance_nm must not be negative".into());
         }
         positive("stackup.board_thickness_nm", self.stackup.board_thickness_nm)?;
+        if self.stackup.copper_roughness_um.is_some_and(|r| !(0.0..=20.0).contains(&r)) {
+            return bad("stackup.copper_roughness_um must be 0 to 20".into());
+        }
+        if self.stackup.dk_frequency_ghz.is_some_and(|f| !(f > 0.0 && f <= 1000.0)) {
+            return bad("stackup.dk_frequency_ghz must be above 0 and at most 1000".into());
+        }
         if self.stackup.via_dk.is_some_and(|dk| !(1.0..=100.0).contains(&dk)) {
             return bad("stackup.via_dk must be between 1 and 100".into());
         }
@@ -325,17 +579,73 @@ impl Constraints {
             if l.dk_eff.is_some_and(|dk| !(1.0..=100.0).contains(&dk)) {
                 return bad(format!("stackup layer {}: dk_eff must be between 1 and 100", l.name));
             }
+            if l.dielectric_df.is_some_and(|df| df.is_nan() || !(0.0..1.0).contains(&df)) {
+                return bad(format!("stackup layer {}: dielectric_df must be at least 0 and below 1", l.name));
+            }
+            if l.dielectric_er.is_some_and(|er| !(1.0..=100.0).contains(&er)) {
+                return bad(format!("stackup layer {}: dielectric_er must be between 1 and 100", l.name));
+            }
+            positive(&format!("stackup layer {}: copper_thickness_nm", l.name), l.copper_thickness_nm)?;
+            positive(&format!("stackup layer {}: dielectric_thickness_nm", l.name), l.dielectric_thickness_nm)?;
+        }
+        positive("stackup.solder_mask_thickness_nm", self.stackup.solder_mask_thickness_nm)?;
+        if self.stackup.solder_mask_er.is_some_and(|er| !(1.0..=100.0).contains(&er)) {
+            return bad("stackup.solder_mask_er must be between 1 and 100".into());
         }
         for (name, s) in &self.bga {
             positive(&format!("bga.{name}.max_pitch_nm"), s.max_pitch_nm)?;
             positive(&format!("bga.{name}.neckdown_clearance_nm"), s.neckdown_clearance_nm)?;
             positive(&format!("bga.{name}.neckdown_trace_width_nm"), s.neckdown_trace_width_nm)?;
         }
+        for (name, c) in &self.components {
+            if c.power_w.is_some_and(|w| !(w > 0.0 && w <= 1e4)) {
+                return bad(format!("components.{name}.power_w must be above 0 and at most 10000 W"));
+            }
+        }
         for (name, c) in &self.net_classes {
+            for (k, v) in [("impedance_ohm", c.impedance_ohm), ("diff_impedance_ohm", c.diff_impedance_ohm)] {
+                if v.is_some_and(|z| !(1.0..=1000.0).contains(&z)) {
+                    return bad(format!("net_classes.{name}.{k} must be between 1 and 1000 Ω"));
+                }
+            }
             positive(&format!("net_classes.{name}.trace_width_nm"), c.trace_width_nm)?;
+            positive(&format!("net_classes.{name}.min_trace_width_nm"), c.min_trace_width_nm)?;
+            if c.current_a.is_some_and(|a| !(a > 0.0 && a <= 100.0)) {
+                return bad(format!("net_classes.{name}.current_a must be above 0 and at most 100 A"));
+            }
+            if c.clearance_widths.is_some_and(|k| !(k > 0.0 && k <= 20.0)) {
+                return bad(format!("net_classes.{name}.clearance_widths must be above 0 and at most 20"));
+            }
+            if c.voltage_v.is_some_and(|v| v.is_nan() || v.abs() > 100_000.0) {
+                return bad(format!("net_classes.{name}.voltage_v must be within ±100 kV"));
+            }
+            if c.temperature_rise_c.is_some_and(|t| !(t > 0.0 && t <= 200.0)) {
+                return bad(format!("net_classes.{name}.temperature_rise_c must be above 0 and at most 200 °C"));
+            }
             positive(&format!("net_classes.{name}.clearance_nm"), c.clearance_nm)?;
             positive(&format!("net_classes.{name}.diff_pair_gap_nm"), c.diff_pair_gap_nm)?;
             positive(&format!("net_classes.{name}.max_uncoupled_length_nm"), c.max_uncoupled_length_nm)?;
+            positive(&format!("net_classes.{name}.max_via_stub_nm"), c.max_via_stub_nm)?;
+            positive(&format!("net_classes.{name}.max_parallel_length_nm"), c.max_parallel_length_nm)?;
+            positive(&format!("net_classes.{name}.max_weave_run_nm"), c.max_weave_run_nm)?;
+            positive(&format!("net_classes.{name}.parallel_gap_nm"), c.parallel_gap_nm)?;
+            positive(&format!("net_classes.{name}.edge_margin_nm"), c.edge_margin_nm)?;
+            positive(&format!("net_classes.{name}.reference_margin_nm"), c.reference_margin_nm)?;
+            if [c.loss_fixed_db, c.loss_per_via_db].iter().flatten().any(|d| !(d.is_finite() && *d >= 0.0)) {
+                return bad(format!("net_classes.{name}: loss_fixed_db and loss_per_via_db must be at least 0"));
+            }
+            if c.loss_budget_db.is_some_and(|d| d.is_nan() || d <= 0.0) {
+                return bad(format!("net_classes.{name}.loss_budget_db must be positive"));
+            }
+            if c.loss_frequency_ghz.is_some_and(|f| f.is_nan() || f <= 0.0 || f > 200.0) {
+                return bad(format!("net_classes.{name}.loss_frequency_ghz must be above 0 and at most 200"));
+            }
+            if c.rise_time_ps.is_some_and(|t| t.is_nan() || t <= 0.0 || t > 1e6) {
+                return bad(format!("net_classes.{name}.rise_time_ps must be above 0 and at most 1e6"));
+            }
+            if c.loss_budget_db.is_some() != c.loss_frequency_ghz.is_some() {
+                return bad(format!("net_classes.{name}: loss_budget_db and loss_frequency_ghz go together"));
+            }
             positive(
                 &format!("net_classes.{name}.require_stitching_via_radius_nm"),
                 c.require_stitching_via_radius_nm,
@@ -379,7 +689,34 @@ impl Constraints {
         lim.min_microvia_pad = b.min_microvia_pad_nm.unwrap_or(lim.min_microvia_pad);
         lim.enforce_obtuse_pad_exit = b.enforce_obtuse_pad_exit.unwrap_or(lim.enforce_obtuse_pad_exit);
         board.rules.edge_clearance = b.edge_clearance_nm.unwrap_or(board.rules.edge_clearance);
+        board.rules.emc_frequency_ghz = b.emc_frequency_ghz.or(board.rules.emc_frequency_ghz);
         board.rules.allow_via_in_pad = b.allow_via_in_pad.unwrap_or(board.rules.allow_via_in_pad);
+        board.rules.limits.min_hole_to_hole = b.min_hole_to_hole_nm.unwrap_or(board.rules.limits.min_hole_to_hole);
+        let lim = &mut board.rules.limits;
+        lim.min_annular_ring = b.min_annular_ring_nm.unwrap_or(lim.min_annular_ring);
+        lim.min_pad_annular_ring = b.min_pad_annular_ring_nm.unwrap_or(lim.min_pad_annular_ring);
+        lim.max_aspect_ratio = b.max_aspect_ratio.unwrap_or(lim.max_aspect_ratio);
+        lim.max_microvia_aspect_ratio = b.max_microvia_aspect_ratio.unwrap_or(lim.max_microvia_aspect_ratio);
+        lim.max_stacked_microvias = b.max_stacked_microvias.unwrap_or(lim.max_stacked_microvias);
+        lim.max_sequential_laminations = b.max_sequential_laminations.unwrap_or(lim.max_sequential_laminations);
+        lim.min_inner_edge_clearance = b.min_inner_edge_clearance_nm.unwrap_or(lim.min_inner_edge_clearance);
+        lim.min_outer_edge_clearance = b.min_outer_edge_clearance_nm.unwrap_or(lim.min_outer_edge_clearance);
+        lim.vias_filled = b.vias_filled.unwrap_or(lim.vias_filled);
+        lim.vias_capped = b.vias_capped.unwrap_or(lim.vias_capped);
+        lim.remove_unused_pads = b.remove_unused_pads.unwrap_or(lim.remove_unused_pads);
+        lim.weave_rotated = b.weave_rotated.unwrap_or(lim.weave_rotated);
+        if let Some(t) = b.vias_tented {
+            lim.vias_open_top = !t;
+            lim.vias_open_bottom = !t;
+        }
+        lim.via_plating = b.via_plating_nm.unwrap_or(lim.via_plating);
+        lim.mask_expansion = b.mask_expansion_nm.unwrap_or(lim.mask_expansion);
+        lim.min_mask_web = b.min_mask_web_nm.unwrap_or(lim.min_mask_web);
+        lim.min_drill_to_copper = b.min_drill_to_copper_nm.unwrap_or(lim.min_drill_to_copper);
+        lim.etch_tolerance = b.etch_tolerance.unwrap_or(lim.etch_tolerance);
+        let env = &mut board.rules.voltage_env;
+        env.coating = b.coating.unwrap_or(env.coating);
+        env.above_3050_m = b.above_3050_m.unwrap_or(env.above_3050_m);
         let limits = board.rules.limits;
 
         // [[stackup.layers]]
@@ -429,12 +766,48 @@ impl Constraints {
             if l.thickness_nm.is_some() {
                 layer.thickness_below = l.thickness_nm;
             }
+            layer.copper_thickness = l.copper_thickness_nm.or(layer.copper_thickness);
+            layer.dielectric_thickness = l.dielectric_thickness_nm.or(layer.dielectric_thickness);
+            layer.dielectric_er = l.dielectric_er.or(layer.dielectric_er);
+            layer.dielectric_df = l.dielectric_df.or(layer.dielectric_df);
+        }
+        if let Some(t) = self.stackup.solder_mask_thickness_nm {
+            let mask = Some(SolderMask { thickness: t, er: self.stackup.solder_mask_er.unwrap_or(3.5) });
+            board.stackup_mut().solder_mask_top = mask;
+            board.stackup_mut().solder_mask_bottom = mask;
+        }
+        // Dk_eff from a field solution where the sidecar described the dielectrics and gave
+        // no `dk_eff` of its own.
+        let physical = self.stackup.solder_mask_thickness_nm.is_some()
+            || self.stackup.layers.iter().any(|l| l.dielectric_er.is_some() || l.copper_thickness_nm.is_some());
+        if physical {
+            let explicit: Vec<LayerId> = self
+                .stackup
+                .layers
+                .iter()
+                .filter(|l| l.dk_eff.is_some())
+                .filter_map(|l| board.stackup().by_name(&l.name))
+                .collect();
+            let width = board.rules.class(board.rules.default_class()).default_rule.trace_width;
+            let mut st = board.stackup().clone();
+            impedance::derive_dk_eff(&mut st, width);
+            for id in st.ids() {
+                if !explicit.contains(&id) {
+                    board.stackup_mut().layer_mut(id).dk_eff = st.layer(id).dk_eff;
+                }
+            }
         }
         if self.stackup.board_thickness_nm.is_some() {
             board.stackup_mut().set_board_thickness(self.stackup.board_thickness_nm);
         }
         if self.stackup.via_dk.is_some() {
             board.stackup_mut().set_via_dk(self.stackup.via_dk);
+        }
+        if self.stackup.copper_roughness_um.is_some() {
+            board.stackup_mut().set_copper_roughness_um(self.stackup.copper_roughness_um);
+        }
+        if self.stackup.dk_frequency_ghz.is_some() {
+            board.stackup_mut().set_dk_frequency_ghz(self.stackup.dk_frequency_ghz);
         }
         if !self.stackup.layers.is_empty() {
             let missing: Vec<String> = board
@@ -450,6 +823,9 @@ impl Constraints {
 
         // [net_classes.*]
         let mut class_ids: BTreeMap<&str, NetClassId> = BTreeMap::new();
+        let layer_names: Vec<String> = board.stackup().ids().map(|l| board.stackup().layer(l).name.clone()).collect();
+        #[allow(clippy::type_complexity)]
+        let mut solved_cache: Vec<((LayerId, LayerRule, (bool, bool)), Option<impedance::SolvedRule>)> = Vec::new();
         for (name, spec) in &self.net_classes {
             let existing = board
                 .rules
@@ -499,32 +875,179 @@ impl Constraints {
                     None => warn(format!("net class `{name}`: layer `{lname}` is not in the design; ignored")),
                 }
             }
-            let class = board.rules.class_mut(id);
-            if let Some(w) = spec.trace_width_nm {
-                class.default_rule.trace_width = w;
-            }
-            if let Some(c) = spec.clearance_nm {
-                class.default_rule.clearance = c;
-            }
-            if let Some(g) = spec.diff_pair_gap_nm {
-                class.default_rule.diff_pair_gap = Some(g);
-            }
-            for (l, r) in layer_rules {
-                let cur = class.rule(l);
-                let rule = LayerRule {
-                    trace_width: r.trace_width_nm.unwrap_or(cur.trace_width),
-                    clearance: r.clearance_nm.unwrap_or(cur.clearance),
-                    diff_pair_gap: r.diff_pair_gap_nm.or(cur.diff_pair_gap),
+            // Classes a `.kicad_dru` derived from this one (`NAME+rules`, `NAME+rules2`, …) take
+            // the sidecar's settings too: the sidecar is applied last and wins.
+            let stem = format!("{name}+rules");
+            let derived: Vec<NetClassId> = board
+                .rules
+                .classes()
+                .filter(|(_, c)| c.name.strip_prefix(&stem).is_some_and(|k| k.chars().all(|ch| ch.is_ascii_digit())))
+                .map(|(cid, _)| cid)
+                .collect();
+            let targets = Targets { z0: spec.impedance_ohm, z_diff: spec.diff_impedance_ohm };
+            let geoms: Vec<(LayerId, Option<LayerGeometry>)> = if targets.z0.is_some() || targets.z_diff.is_some() {
+                // A class with a rise time is sized where its edges live: the dielectrics'
+                // εr at its knee frequency rather than where they were quoted.
+                let rise = spec.rise_time_ps.or(board.rules.class(id).rise_time_ps);
+                let st = match rise {
+                    Some(t) => std::borrow::Cow::Owned(board.stackup().at_frequency(router_core::loss::knee_ghz(t))),
+                    None => std::borrow::Cow::Borrowed(board.stackup()),
                 };
-                class.set_layer_rule(l, rule);
+                let st = st.as_ref();
+                st.routable().iter().map(|l| (l, LayerGeometry::of(st, l))).collect()
+            } else {
+                Vec::new()
+            };
+            let mut unsolved: Vec<String> = Vec::new();
+            let stackup = board.stackup().clone();
+            let routable: Vec<LayerId> = stackup.routable().iter().collect();
+            for cid in std::iter::once(id).chain(derived) {
+                let class = board.rules.class_mut(cid);
+                if let Some(w) = spec.trace_width_nm {
+                    class.default_rule.trace_width = w;
+                }
+                if let Some(c) = spec.clearance_nm {
+                    class.default_rule.clearance = c;
+                }
+                if let Some(g) = spec.diff_pair_gap_nm {
+                    class.default_rule.diff_pair_gap = Some(g);
+                }
+                for &(l, r) in &layer_rules {
+                    let cur = class.rule(l);
+                    let rule = LayerRule {
+                        trace_width: r.trace_width_nm.unwrap_or(cur.trace_width),
+                        clearance: r.clearance_nm.unwrap_or(cur.clearance),
+                        diff_pair_gap: r.diff_pair_gap_nm.or(cur.diff_pair_gap),
+                    };
+                    class.set_layer_rule(l, rule);
+                }
+                class.max_vias = spec.max_vias.or(class.max_vias);
+                class.max_uncoupled_length = spec.max_uncoupled_length_nm.or(class.max_uncoupled_length);
+                class.max_via_stub = spec.max_via_stub_nm.or(class.max_via_stub);
+                class.max_parallel_length = spec.max_parallel_length_nm.or(class.max_parallel_length);
+                class.max_weave_run = spec.max_weave_run_nm.or(class.max_weave_run);
+                class.parallel_gap = spec.parallel_gap_nm.or(class.parallel_gap);
+                class.edge_margin = spec.edge_margin_nm.or(class.edge_margin);
+                class.reference_margin = spec.reference_margin_nm.or(class.reference_margin);
+                class.loss_budget_db = spec.loss_budget_db.or(class.loss_budget_db);
+                class.loss_frequency_ghz = spec.loss_frequency_ghz.or(class.loss_frequency_ghz);
+                class.loss_fixed_db = spec.loss_fixed_db.or(class.loss_fixed_db);
+                class.loss_per_via_db = spec.loss_per_via_db.or(class.loss_per_via_db);
+                class.rise_time_ps = spec.rise_time_ps.or(class.rise_time_ps);
+                if class.max_parallel_length.is_some() && class.parallel_gap.is_none() {
+                    class.parallel_gap = Some(2 * class.max_clearance());
+                }
+                class.intra_pair_skew_tolerance_ps =
+                    spec.intra_pair_skew_tolerance_ps.or(class.intra_pair_skew_tolerance_ps);
+                class.require_stitching_via_radius =
+                    spec.require_stitching_via_radius_nm.or(class.require_stitching_via_radius);
+                class.via_padstack = via.or(class.via_padstack);
+                if targets.z0.is_some() || targets.z_diff.is_some() {
+                    class.impedance = targets.z0;
+                    class.diff_impedance = targets.z_diff;
+                }
+                // Impedance targets: width / gap per routable layer from the stackup (values
+                // given for that layer in the sidecar are kept).
+                for (l, g) in &geoms {
+                    let Some(g) = g else {
+                        let lname = &layer_names[l.idx()];
+                        if !unsolved.contains(lname) {
+                            unsolved.push(lname.clone());
+                        }
+                        continue;
+                    };
+                    let given = layer_rules.iter().find(|(k, _)| k == l).map(|(_, r)| *r).unwrap_or_default();
+                    let cur = class.rule(*l);
+                    let keep = (given.trace_width_nm.is_some(), given.diff_pair_gap_nm.is_some());
+                    let key = (*l, cur, keep);
+                    let solved = match solved_cache.iter().find(|(k, _)| *k == key) {
+                        Some((_, v)) => v.clone(),
+                        None => {
+                            let v = impedance::solve_rule(
+                                g,
+                                cur,
+                                targets,
+                                (limits.min_trace_width, limits.min_clearance),
+                                keep,
+                                1_000,
+                            );
+                            solved_cache.push((key, v.clone()));
+                            v
+                        }
+                    };
+                    let Some(solved) = solved else { continue };
+                    class.set_layer_rule(*l, solved.rule);
+                    if cid == id {
+                        let lname = &layer_names[l.idx()];
+                        out.impedance.push(ImpedanceRow {
+                            class: name.clone(),
+                            layer: lname.clone(),
+                            trace_width: solved.rule.trace_width,
+                            diff_pair_gap: solved.rule.diff_pair_gap.filter(|_| targets.z_diff.is_some()),
+                            z0: solved.z0,
+                            z_diff: solved.z_diff,
+                        });
+                        for note in &solved.notes {
+                            warn(format!("net class `{name}` on {lname}: {note}"));
+                        }
+                    }
+                }
             }
-            class.max_vias = spec.max_vias.or(class.max_vias);
-            class.max_uncoupled_length = spec.max_uncoupled_length_nm.or(class.max_uncoupled_length);
-            class.intra_pair_skew_tolerance_ps =
-                spec.intra_pair_skew_tolerance_ps.or(class.intra_pair_skew_tolerance_ps);
-            class.require_stitching_via_radius =
-                spec.require_stitching_via_radius_nm.or(class.require_stitching_via_radius);
-            class.via_padstack = via.or(class.via_padstack);
+            for cid in std::iter::once(id).chain(
+                board
+                    .rules
+                    .classes()
+                    .filter(|(_, c)| {
+                        c.name.strip_prefix(&stem).is_some_and(|k| k.chars().all(|ch| ch.is_ascii_digit()))
+                    })
+                    .map(|(cid, _)| cid)
+                    .collect::<Vec<_>>(),
+            ) {
+                let lims = board.rules.limits;
+                let class = board.rules.class_mut(cid);
+                class.min_trace_width = spec.min_trace_width_nm.or(class.min_trace_width);
+                class.current_a = spec.current_a.or(class.current_a);
+                class.temperature_rise_c = spec.temperature_rise_c.or(class.temperature_rise_c);
+                class.voltage = spec.voltage_v.or(class.voltage);
+                // Current: no layer narrower than IPC-2221 asks for (it wins over impedance).
+                let current = class.current_a.is_some();
+                for &l in routable.iter().filter(|_| current) {
+                    let need = class.current_width(&stackup, l, &lims);
+                    let mut r = class.rule(l);
+                    if r.trace_width < need {
+                        if cid == id {
+                            let um = |v: Coord| v as f64 / 1000.0;
+                            warn(format!(
+                                "net class `{name}` on {}: widened from {} µm to {} µm for {} A",
+                                layer_names[l.idx()],
+                                um(r.trace_width),
+                                um(need),
+                                class.current_a.unwrap_or(0.0)
+                            ));
+                        }
+                        r.trace_width = need;
+                        class.set_layer_rule(l, r);
+                    }
+                }
+                // Crosstalk spacing: k widths edge to edge, on the final widths.
+                if let Some(k) = spec.clearance_widths {
+                    for &l in &routable {
+                        let mut r = class.rule(l);
+                        let need = (r.trace_width as f64 * k).round() as Coord;
+                        if r.clearance < need {
+                            r.clearance = need;
+                            class.set_layer_rule(l, r);
+                        }
+                    }
+                }
+            }
+            if !unsolved.is_empty() {
+                warn(format!(
+                    "net class `{name}`: impedance targets not solved on {} (the stackup gives no dielectric \
+                     εr / thickness there); widths and gaps kept",
+                    unsolved.join(", ")
+                ));
+            }
 
             // Sanity: rules below the fabrication minimums.
             let class = board.rules.class(id);
@@ -725,6 +1248,160 @@ impl Constraints {
                     neckdown,
                 },
             );
+        }
+        // [[class_clearance]]
+        for (k, cc) in self.class_clearance.iter().enumerate() {
+            let named = |n: &str| -> Vec<router_core::ids::NetClassId> {
+                let prefix = format!("{n}+rules");
+                board
+                    .rules
+                    .classes()
+                    .filter(|(_, c)| c.name == n || c.name.starts_with(&prefix))
+                    .map(|(id, _)| id)
+                    .collect()
+            };
+            let [a, b] = cc.classes.as_slice() else {
+                warn(format!("class_clearance[{k}]: `classes` needs two names (the second may be `*`); ignored"));
+                continue;
+            };
+            let mut layers = router_core::LayerSet::EMPTY;
+            for l in &cc.layers {
+                match board.stackup().by_name(l) {
+                    Some(id) => layers.insert(id),
+                    None => warn(format!("class_clearance[{k}]: unknown layer `{l}`")),
+                }
+            }
+            let layers = (!cc.layers.is_empty()).then_some(layers);
+            let (xs, ys) = (named(a), if b == "*" { Vec::new() } else { named(b) });
+            if xs.is_empty() || (b != "*" && ys.is_empty()) {
+                warn(format!("class_clearance[{k}]: no class named `{}`; ignored", if xs.is_empty() { a } else { b }));
+                continue;
+            }
+            for &x in &xs {
+                if b == "*" {
+                    board.rules.class_clearances.push(ClassClearance {
+                        a: x,
+                        b: None,
+                        clearance: cc.clearance_nm,
+                        layers,
+                    });
+                }
+                for &y in &ys {
+                    board.rules.class_clearances.push(ClassClearance {
+                        a: x,
+                        b: Some(y),
+                        clearance: cc.clearance_nm,
+                        layers,
+                    });
+                }
+            }
+        }
+        // [[bend_areas]]: flex bends, with a via keepout 0.5 mm beyond them.
+        for (k, ba) in self.bend_areas.iter().enumerate() {
+            let pts: Vec<Point> = ba
+                .points_mm
+                .iter()
+                .map(|&[x, y]| Point::new((x * 1e6).round() as Coord, (y * 1e6).round() as Coord))
+                .collect();
+            let Some(outline) = Polygon::try_new(pts) else {
+                warn(format!("bend_areas[{k}]: needs three or more points enclosing an area; ignored"));
+                continue;
+            };
+            let name = ba.name.clone().unwrap_or_else(|| format!("bend {}", k + 1));
+            let all = board.stackup().all();
+            let keepout = router_core::board::Keepout {
+                name: Some(name.clone()),
+                shape: Shape {
+                    core: router_core::geom::Core::Polygon(outline.clone()),
+                    inflate: router_core::drc::BEND_HOLE_MARGIN,
+                },
+                layers: all,
+                kind: router_core::board::KeepoutKind::Via,
+                holes: Vec::new(),
+                net: None,
+            };
+            if let Err(e) = board.add_keepout(keepout) {
+                warn(format!("bend_areas[{k}]: {e}"));
+                continue;
+            }
+            board.bend_areas.push(router_core::board::BendArea {
+                name,
+                outline,
+                axis_mdeg: (ba.axis_deg * 1000.0).round() as i64,
+            });
+        }
+        // [[partitions]]
+        for (k, pt) in self.partitions.iter().enumerate() {
+            let pts: Vec<Point> = pt
+                .points_mm
+                .iter()
+                .map(|&[x, y]| Point::new((x * 1e6).round() as Coord, (y * 1e6).round() as Coord))
+                .collect();
+            let Some(outline) = Polygon::try_new(pts) else {
+                warn(format!("partitions[{k}]: needs three or more points enclosing an area; ignored"));
+                continue;
+            };
+            let mut classes = Vec::new();
+            for n in &pt.classes {
+                let prefix = format!("{n}+rules");
+                let ids: Vec<_> = board
+                    .rules
+                    .classes()
+                    .filter(|(_, c)| &c.name == n || c.name.starts_with(&prefix))
+                    .map(|(id, _)| id)
+                    .collect();
+                if ids.is_empty() {
+                    warn(format!("partitions[{k}]: no class named `{n}`"));
+                }
+                classes.extend(ids);
+            }
+            board.partitions.push(router_core::board::Partition { name: pt.name.clone(), outline, classes });
+        }
+        // [neckdown]: after [bga.*], which may set the neck-down rule.
+        if let Some(nd) = &self.neckdown {
+            let base = board.rules.neckdown;
+            let rule = NeckDown {
+                trace_width: nd.trace_width_nm.or(base.map(|b| b.trace_width)).unwrap_or(limits.min_trace_width),
+                clearance: nd.clearance_nm.or(base.map(|b| b.clearance)).unwrap_or(limits.min_clearance),
+            };
+            if base.is_some_and(|b| b != rule) {
+                warn(format!(
+                    "neckdown: {} µm width / {} µm clearance replace [bga.default]'s (one neck-down rule per board)",
+                    to_um(rule.trace_width),
+                    to_um(rule.clearance)
+                ));
+            }
+            board.rules.neckdown = Some(rule);
+            let comps: Vec<(router_core::ids::ComponentId, String, bool)> =
+                board.components().map(|(id, c)| (id, c.refdes.clone(), c.courtyard.is_some())).collect();
+            for pat in &nd.components {
+                let hits: Vec<_> = comps.iter().filter(|(_, r, _)| glob_match(pat, r)).collect();
+                if hits.is_empty() {
+                    warn(format!("neckdown: no component matches `{pat}`"));
+                }
+                for (id, refdes, has_courtyard) in hits {
+                    if *has_courtyard {
+                        board.set_component_neckdown(*id, true);
+                    } else {
+                        warn(format!("neckdown: {refdes} has no courtyard; not a neck-down region"));
+                    }
+                }
+            }
+        }
+        if !self.components.is_empty() {
+            let comps: Vec<(router_core::ids::ComponentId, String)> =
+                board.components().map(|(id, c)| (id, c.refdes.clone())).collect();
+            for (pat, spec) in &self.components {
+                let hits: Vec<_> = comps.iter().filter(|(_, r)| glob_match(pat, r)).collect();
+                if hits.is_empty() {
+                    warn(format!("components: no component matches `{pat}`"));
+                }
+                for (id, _) in hits {
+                    if spec.power_w.is_some() {
+                        board.set_component_power(*id, spec.power_w);
+                    }
+                }
+            }
         }
         out.warnings = warnings;
         out

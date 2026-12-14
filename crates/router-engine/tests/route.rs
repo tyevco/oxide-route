@@ -49,6 +49,7 @@ fn keepout(b: &mut Board, a: Point, c: Point) {
         layers,
         kind: KeepoutKind::All,
         holes: Vec::new(),
+        net: None,
     })
     .unwrap();
 }
@@ -173,6 +174,7 @@ fn coupled_pair_changes_layer_mid_route() {
             layers: LayerSet::single(LayerId(1)),
             kind: KeepoutKind::All,
             holes: Vec::new(),
+            net: None,
         })
         .unwrap();
     }
@@ -282,4 +284,714 @@ fn a_net_boxed_in_by_other_nets_is_not_given_up() {
     assert_clean_and_connected(&b);
     // It fails from both ends first; the fallback route then shows up as conflicts.
     assert!(rep.iterations.len() >= 4 && rep.iterations.iter().any(|i| i.conflicts > 0), "{:#?}", rep.iterations);
+}
+
+/// A 1 mm class whose only way through is a 0.6 mm slot (keepouts from wall to wall).
+fn slot_board(min_width: Option<i64>, current_a: Option<f64>) -> (Board, router_engine::RouteReport) {
+    let mut b = board(1, false);
+    let d = b.rules.default_class();
+    let class = b.rules.class_mut(d);
+    class.default_rule.trace_width = MM;
+    class.min_trace_width = min_width;
+    class.current_a = current_a;
+    b.rules.class_width_is_minimum = false;
+    let a = b.add_net("PWR", None).unwrap();
+    tp(&mut b, "T1", mm(2.0, 10.0), 600 * UM, a);
+    tp(&mut b, "T2", mm(18.0, 10.0), 600 * UM, a);
+    keepout(&mut b, mm(9.0, 0.0), mm(11.0, 9.7));
+    keepout(&mut b, mm(9.0, 10.3), mm(11.0, 20.0));
+    let rep = route_board(&mut b, &RouteOptions::default());
+    (b, rep)
+}
+
+#[test]
+fn a_wide_class_falls_back_to_its_minimum_width_where_it_does_not_fit() {
+    let (b, rep) = slot_board(Some(150 * UM), None);
+    assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
+    assert_clean_and_connected(&b);
+    assert!(rep.connections[0].narrowed);
+    assert!(b.tracks().all(|(_, t)| t.width == 150 * UM), "the whole connection at the minimum");
+    // Without a declared minimum there is nothing narrower to fall back to.
+    let (_, rep) = slot_board(None, None);
+    assert!(!rep.failed.is_empty(), "{rep:#?}");
+    // The class's current needs ≈0.78 mm (2 A, 10 °C rise, outer 35 µm): not below that.
+    let (_, rep) = slot_board(Some(150 * UM), Some(2.0));
+    assert!(!rep.failed.is_empty(), "{rep:#?}");
+    // A connection that fits keeps its full width.
+    let mut b = board(1, false);
+    let d = b.rules.default_class();
+    b.rules.class_mut(d).default_rule.trace_width = MM;
+    b.rules.class_mut(d).min_trace_width = Some(150 * UM);
+    let a = b.add_net("PWR", None).unwrap();
+    tp(&mut b, "T1", mm(2.0, 10.0), 600 * UM, a);
+    tp(&mut b, "T2", mm(18.0, 10.0), 600 * UM, a);
+    let rep = route_board(&mut b, &RouteOptions::default());
+    assert!(rep.failed.is_empty() && !rep.connections[0].narrowed, "{rep:#?}");
+    assert!(b.tracks().all(|(_, t)| t.width == MM));
+}
+
+#[test]
+fn a_big_pad_whose_centre_is_blocked_is_reached_from_its_free_side() {
+    // T1's centre is under a track keepout that leaves its left edge free (a 2.4 mm shield
+    // pad beside a high-voltage pin's clearance ring, in miniature).
+    let mut b = board(1, false);
+    let a = b.add_net("SH", None).unwrap();
+    tp(&mut b, "T1", mm(5.0, 10.0), 1_200 * UM, a);
+    tp(&mut b, "T2", mm(1.0, 10.0), 300 * UM, a);
+    let layers = b.stackup().all();
+    b.add_keepout(Keepout {
+        name: None,
+        shape: Shape::rect(Rect::new(mm(4.5, 0.0), mm(20.0, 20.0))),
+        layers,
+        kind: KeepoutKind::Track,
+        holes: Vec::new(),
+        net: None,
+    })
+    .unwrap();
+    let rep = route_board(&mut b, &RouteOptions::default());
+    assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
+    assert_clean_and_connected(&b);
+    assert!(b.tracks().all(|(_, t)| t.seg.a.x < mm(4.5, 0.0).x && t.seg.b.x < mm(4.5, 0.0).x));
+}
+
+#[test]
+fn a_class_via_limit_is_kept_even_when_vias_would_be_cheaper() {
+    // A wall on F.Cu only: under it costs two vias, round it about 14 mm more.
+    let run = |max_vias: Option<u32>| {
+        let mut b = board(2, true);
+        let d = b.rules.default_class();
+        b.rules.class_mut(d).max_vias = max_vias;
+        let a = b.add_net("A", None).unwrap();
+        tp(&mut b, "T1", mm(2.0, 3.0), 300 * UM, a);
+        tp(&mut b, "T2", mm(18.0, 3.0), 300 * UM, a);
+        b.add_keepout(Keepout {
+            name: None,
+            shape: Shape::rect(Rect::new(mm(9.0, 0.0), mm(11.0, 17.0))),
+            layers: LayerSet::single(LayerId(0)),
+            kind: KeepoutKind::All,
+            holes: Vec::new(),
+            net: None,
+        })
+        .unwrap();
+        let rep = route_board(&mut b, &RouteOptions::default());
+        assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
+        assert_clean_and_connected(&b);
+        rep
+    };
+    let free = run(None);
+    assert_eq!(free.connections[0].vias, 2, "{free:#?}");
+    // One via cannot come back to F.Cu: a limit of 0 or 1 both go round the wall.
+    for limit in [0, 1] {
+        let rep = run(Some(limit));
+        assert_eq!(rep.connections[0].vias, 0, "{rep:#?}");
+        assert!(rep.connections[0].length_mm > free.connections[0].length_mm + 10.0, "{rep:#?}");
+    }
+    // A limit the route meets changes nothing.
+    assert_eq!(run(Some(2)).connections[0].length_mm, free.connections[0].length_mm);
+}
+
+#[test]
+fn a_class_stub_limit_hops_on_a_layer_that_uses_the_whole_barrel() {
+    // A wall on F.Cu only; through vias. Hopping on an inner layer leaves the barrel below it
+    // as a stub; hopping on B.Cu uses all of it.
+    let mut b = board(4, true);
+    let d = b.rules.default_class();
+    b.rules.class_mut(d).max_via_stub = Some(UM);
+    let a = b.add_net("A", None).unwrap();
+    tp(&mut b, "T1", mm(2.0, 3.0), 300 * UM, a);
+    tp(&mut b, "T2", mm(18.0, 3.0), 300 * UM, a);
+    b.add_keepout(Keepout {
+        name: None,
+        shape: Shape::rect(Rect::new(mm(9.0, 0.0), mm(11.0, 17.0))),
+        layers: LayerSet::single(LayerId(0)),
+        kind: KeepoutKind::All,
+        holes: Vec::new(),
+        net: None,
+    })
+    .unwrap();
+    let rep = route_board(&mut b, &RouteOptions::default());
+    assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
+    assert_clean_and_connected(&b); // DRC checks the stubs too
+    assert_eq!(rep.connections[0].vias, 2, "{rep:#?}");
+    assert!(b.tracks().all(|(_, t)| t.layer == LayerId(0) || t.layer == LayerId(3)));
+}
+
+/// F.Cu over a GND plane (In1, drawn as a zone) with a 1 mm slot from the bottom edge up to
+/// y = 8 mm at x = 10 mm; one net from (3, 3) to (17, 3) across it.
+fn slotted_plane(impedance: Option<f64>) -> (Board, router_engine::RouteReport) {
+    use router_core::board::Zone;
+    use router_core::layer::Layer;
+    let st = Stackup::new(vec![
+        Layer::signal("F.Cu").with_thickness_below(100 * UM),
+        Layer::plane("In1.Cu", None),
+        Layer::signal("B.Cu"),
+    ]);
+    let rules = Rules::new(NetClass::new("default", LayerRule::new(150 * UM, 150 * UM)));
+    let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, mm(20.0, 20.0)));
+    let mut b = Board::new("slot", st, rules, outline.clone());
+    let d = b.rules.default_class();
+    b.rules.class_mut(d).impedance = impedance;
+    let gnd = b.add_net("GND", None).unwrap();
+    b.add_zone(Zone {
+        name: None,
+        net: gnd,
+        layer: LayerId(1),
+        outline,
+        priority: 0,
+        holes: vec![Polygon::from_rect(&Rect::new(mm(9.5, 0.0), mm(10.5, 8.0)))],
+        thermal: None,
+        hatched: false,
+    })
+    .unwrap();
+    let a = b.add_net("A", None).unwrap();
+    tp(&mut b, "T1", mm(3.0, 3.0), 300 * UM, a);
+    tp(&mut b, "T2", mm(17.0, 3.0), 300 * UM, a);
+    let rep = route_board(&mut b, &RouteOptions::default());
+    assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
+    assert_clean_and_connected(&b);
+    (b, rep)
+}
+
+#[test]
+fn impedance_controlled_nets_go_around_a_slot_in_their_reference_plane() {
+    let crosses = |b: &Board| {
+        b.tracks().any(|(_, t)| {
+            let (lo, hi) = (t.seg.a.x.min(t.seg.b.x), t.seg.a.x.max(t.seg.b.x));
+            lo < 10 * MM && hi > 10 * MM && t.seg.a.y.min(t.seg.b.y) < 8 * MM
+        })
+    };
+    // A plain net takes the straight line over the slot.
+    let (b, rep) = slotted_plane(None);
+    assert!(crosses(&b));
+    assert!(rep.reference_gaps.is_empty(), "only return-sensitive nets are reported");
+    // An impedance-controlled one goes around its end.
+    let (b, rep) = slotted_plane(Some(50.0));
+    assert!(!crosses(&b), "{:?}", b.tracks().map(|(_, t)| t.seg).collect::<Vec<_>>());
+    assert!(rep.reference_gaps.is_empty(), "{:?}", rep.reference_gaps);
+}
+
+#[test]
+fn the_optimiser_reshapes_acute_junctions() {
+    let mut b = board(2, false);
+    let a = b.add_net("A", None).unwrap();
+    let c = b.add_net("C", None).unwrap();
+    let l = LayerId(0);
+    let w = 150 * UM;
+    // A: a corner doubling back at 45° at (5, 5) between pads at (2, 5) and (2, 8).
+    tp(&mut b, "A1", mm(2.0, 5.0), 300 * UM, a);
+    tp(&mut b, "A2", mm(2.0, 8.0), 300 * UM, a);
+    b.add_track(a, l, mm(2.0, 5.0), mm(5.0, 5.0), w, FixedState::Unfixed).unwrap();
+    b.add_track(a, l, mm(5.0, 5.0), mm(2.0, 8.0), w, FixedState::Unfixed).unwrap();
+    // C: a track from (14, 16) ending at 45° on the middle of (10, 12)–(18, 12).
+    tp(&mut b, "C1", mm(10.0, 12.0), 300 * UM, c);
+    tp(&mut b, "C2", mm(18.0, 12.0), 300 * UM, c);
+    tp(&mut b, "C3", mm(18.0, 16.0), 300 * UM, c);
+    b.add_track(c, l, mm(10.0, 12.0), mm(18.0, 12.0), w, FixedState::Unfixed).unwrap();
+    b.add_track(c, l, mm(18.0, 16.0), mm(17.0, 16.0), w, FixedState::Unfixed).unwrap();
+    b.add_track(c, l, mm(17.0, 16.0), mm(13.0, 12.0), w, FixedState::Unfixed).unwrap();
+    assert_eq!(drc::check(&b).warnings.len(), 2);
+    let r = router_engine::optimize(&mut b, None, 10 * UM);
+    assert_eq!(r.acute_fixed, 2, "{r:?}");
+    let rep = drc::check(&b);
+    assert!(rep.warnings.is_empty(), "{:#?}", rep.warnings);
+    assert_clean_and_connected(&b);
+}
+
+/// A through-hole pin at (4, 10) and an SMD test point at (16, 10), one net, through vias.
+fn pin_board(max_stub: Option<i64>) -> (Board, router_engine::RouteReport) {
+    let mut b = board(4, true);
+    let d = b.rules.default_class();
+    b.rules.class_mut(d).max_via_stub = max_stub;
+    let a = b.add_net("A", None).unwrap();
+    let all = b.stackup().all();
+    let ps = b.add_padstack(Padstack::through("pin", all, Shape::circle(Point::ORIGIN, 400 * UM), 500 * UM));
+    let fp = b.add_footprint(Footprint {
+        name: "J".into(),
+        pins: vec![FootprintPin { name: "1".into(), padstack: ps, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+        courtyard: None,
+    });
+    let c = b.place_component("J1", fp, Placement::front(mm(4.0, 10.0), 0)).unwrap();
+    let pad = b.component(c).pads[0];
+    b.connect_pad(pad, a).unwrap();
+    tp(&mut b, "T1", mm(16.0, 10.0), 300 * UM, a);
+    let rep = route_board(&mut b, &RouteOptions::default());
+    assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
+    assert_clean_and_connected(&b);
+    (b, rep)
+}
+
+#[test]
+fn a_stub_limited_through_hole_pin_is_left_from_the_far_layer() {
+    let at_pin = |b: &Board| -> Vec<LayerId> {
+        b.tracks()
+            .filter(|(_, t)| {
+                (t.seg.a - mm(4.0, 10.0)).norm2() < (400 * UM as i128).pow(2)
+                    || (t.seg.b - mm(4.0, 10.0)).norm2() < (400 * UM as i128).pow(2)
+            })
+            .map(|(_, t)| t.layer)
+            .collect()
+    };
+    // Unlimited: straight across F.Cu, no via.
+    let (mut b, _) = pin_board(None);
+    assert_eq!(at_pin(&b), [LayerId(0)]);
+    // DRC flags that pin once the class limits stubs: all of the barrel below F.Cu is stub.
+    let d = b.rules.default_class();
+    b.rules.class_mut(d).max_via_stub = Some(UM);
+    let r = drc::check(&b);
+    assert_eq!(r.violations.len(), 1, "{:#?}", r.violations);
+    assert!(r.violations[0].message.starts_with("pin stub"), "{}", r.violations[0].message);
+    // Limited: the pin is left on B.Cu, the far side from the component; DRC (which checks
+    // pin stubs too) stays clean.
+    let (b, _) = pin_board(Some(UM));
+    assert_eq!(at_pin(&b), [LayerId(3)], "{:?}", b.tracks().map(|(_, t)| (t.layer, t.seg)).collect::<Vec<_>>());
+}
+
+#[test]
+fn an_edge_margin_keeps_a_net_off_the_edge_but_lets_it_reach_edge_pads() {
+    let run = |margin: Option<i64>| {
+        let mut b = board(2, false);
+        let d = b.rules.default_class();
+        b.rules.class_mut(d).edge_margin = margin;
+        let a = b.add_net("A", None).unwrap();
+        tp(&mut b, "T1", mm(3.0, 2.0), 300 * UM, a);
+        tp(&mut b, "T2", mm(17.0, 2.0), 300 * UM, a);
+        let rep = route_board(&mut b, &RouteOptions::default());
+        assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
+        assert_clean_and_connected(&b);
+        // Track length with both ends within 3 mm of the bottom edge (mm).
+        let near: f64 = b
+            .tracks()
+            .filter(|(_, t)| t.seg.a.y < 3 * MM && t.seg.b.y < 3 * MM)
+            .map(|(_, t)| (t.seg.b - t.seg.a).length())
+            .sum::<f64>()
+            / 1e6;
+        let warned = drc::check(&b).warnings.iter().any(|w| w.kind == drc::ViolationKind::EdgeMargin);
+        (near, warned)
+    };
+    let (near, warned) = run(None);
+    assert!(near > 13.0 && !warned, "{near}");
+    // With a 3 mm margin the run climbs away from the edge; only the ends near the pads,
+    // which sit inside the margin, stay there (and DRC still mentions them).
+    let (near, warned) = run(Some(3 * MM));
+    assert!(near < 4.0 && warned, "{near}");
+}
+
+#[test]
+fn phase_bumps_rise_at_most_twice_the_pair_gap() {
+    let (w, gap) = (100 * UM, 100 * UM);
+    let mut b = board(2, false);
+    let diff = b.rules.add_class(NetClass::new("DIFF", LayerRule::diff(w, gap, 120 * UM)));
+    b.rules.class_mut(diff).intra_pair_skew_tolerance_ps = Some(0.5);
+    b.rules.class_mut(diff).max_uncoupled_length = Some(MM);
+    let (p, n) = (b.add_net("CLK_P", Some(diff)).unwrap(), b.add_net("CLK_N", Some(diff)).unwrap());
+    b.add_diff_pair("CLK", p, n, Some(diff)).unwrap();
+    tp(&mut b, "P1", mm(2.0, 6.2), 125 * UM, p);
+    tp(&mut b, "N1", mm(2.0, 5.8), 125 * UM, n);
+    tp(&mut b, "P2", mm(13.8, 18.0), 125 * UM, p);
+    tp(&mut b, "N2", mm(14.2, 18.0), 125 * UM, n);
+    let rep = route_board(&mut b, &RouteOptions::default());
+    assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
+    assert_clean_and_connected(&b);
+    let pr = &rep.pairs[0];
+    assert!(pr.coupled && pr.bumps >= 1 && pr.skew_ps.abs() <= 0.5, "{pr:#?}");
+    // The bumped leg (P, inside the bends) never strays more than 2 gaps beyond the coupled
+    // spacing from N, outside the breakouts.
+    let n_segs: Vec<router_core::Segment> = b.tracks().filter(|(_, t)| t.net == n).map(|(_, t)| t.seg).collect();
+    let to_n = |q: Point| n_segs.iter().map(|s| s.dist_to_point(q)).fold(f64::INFINITY, f64::min);
+    // The coupled offset, from the middle of P's longest run (on a diagonal the grid makes
+    // it a little more than w + gap).
+    let run = b.tracks().filter(|(_, t)| t.net == p).map(|(_, t)| t.seg).max_by_key(|s| (s.b - s.a).norm2()).unwrap();
+    let pitch = to_n(Point::new((run.a.x + run.b.x) / 2, (run.a.y + run.b.y) / 2));
+    assert!(pitch < (w + gap) as f64 * 1.5, "{pitch}");
+    for (_, t) in b.tracks().filter(|(_, t)| t.net == p) {
+        for q in [t.seg.a, t.seg.b] {
+            if (q - mm(2.0, 6.2)).length() < 1.5e6 || (q - mm(13.8, 18.0)).length() < 1.5e6 {
+                continue;
+            }
+            let d = to_n(q);
+            assert!(d <= pitch + 2.0 * gap as f64 + 15_000.0, "P vertex {q:?} is {d} nm from N");
+        }
+    }
+}
+
+/// A one-pin SMD pad of radius `r` on `layer`, connected to `net`.
+fn smd_on(b: &mut Board, name: &str, at: Point, r: i64, layer: LayerId, net: NetId) {
+    let ps = b.add_padstack(Padstack::smd(format!("{name}_ps"), layer, Shape::circle(Point::ORIGIN, r)));
+    let fp = b.add_footprint(Footprint {
+        name: name.into(),
+        pins: vec![FootprintPin { name: "1".into(), padstack: ps, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+        courtyard: None,
+    });
+    let c = b.place_component(name, fp, Placement::front(at, 0)).unwrap();
+    let pad = b.component(c).pads[0];
+    b.connect_pad(pad, net).unwrap();
+}
+
+#[test]
+fn a_pair_changing_reference_plane_gets_one_symmetric_stitching_via() {
+    use router_core::layer::Layer;
+    // F.Cu over a GND plane, B.Cu over another GND plane: changing between them moves the
+    // return current from one plane to the other.
+    let st = Stackup::new(vec![
+        Layer::signal("F.Cu").with_thickness_below(200 * UM),
+        Layer::plane("In1.Cu", Some("GND")).with_thickness_below(1_000 * UM),
+        Layer::plane("In2.Cu", Some("GND")).with_thickness_below(200 * UM),
+        Layer::signal("B.Cu"),
+    ]);
+    let rules = Rules::new(NetClass::new("default", LayerRule::new(150 * UM, 150 * UM)));
+    let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, mm(20.0, 20.0)));
+    let mut b = Board::new("t", st, rules, outline);
+    let all = b.stackup().all();
+    let via = b.add_padstack(Padstack::through("Via", all, Shape::circle(Point::ORIGIN, 250 * UM), 250 * UM));
+    let d = b.rules.default_class();
+    b.rules.class_mut(d).via_padstack = Some(via);
+    b.add_net("GND", None).unwrap();
+    let diff = b.rules.add_class(NetClass::new("DIFF", LayerRule::diff(150 * UM, 200 * UM, 200 * UM)));
+    b.rules.class_mut(diff).via_padstack = Some(via);
+    b.rules.class_mut(diff).require_stitching_via_radius = Some(1_500 * UM);
+    b.rules.class_mut(diff).max_uncoupled_length = Some(2 * MM);
+    let (p, n) = (b.add_net("D_P", Some(diff)).unwrap(), b.add_net("D_N", Some(diff)).unwrap());
+    b.add_diff_pair("D", p, n, Some(diff)).unwrap();
+    smd_on(&mut b, "P1", mm(3.0, 10.25), 150 * UM, LayerId(0), p);
+    smd_on(&mut b, "N1", mm(3.0, 9.75), 150 * UM, LayerId(0), n);
+    smd_on(&mut b, "P2", mm(17.0, 10.25), 150 * UM, LayerId(3), p);
+    smd_on(&mut b, "N2", mm(17.0, 9.75), 150 * UM, LayerId(3), n);
+    let rep = route_board(&mut b, &RouteOptions::default());
+    assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
+    assert_clean_and_connected(&b);
+    assert!(rep.stitching_vias >= 1 && rep.stitching_missing == 0, "{rep:#?}");
+    let gnd = b.net_by_name("GND").unwrap();
+    let vias = |net: NetId| -> Vec<Point> { b.vias().filter(|(_, v)| v.net == net).map(|(_, v)| v.position).collect() };
+    let (pv, nv, gv) = (vias(p), vias(n), vias(gnd));
+    assert!(!pv.is_empty() && !nv.is_empty(), "the pair changes layer");
+    // One GND via per P/N via pair, each about as far from the P via as from the N via.
+    assert_eq!(gv.len(), pv.len().min(nv.len()), "P {pv:?} N {nv:?} GND {gv:?}");
+    for &g in &gv {
+        let near = |vs: &[Point]| vs.iter().map(|&v| (v - g).length()).fold(f64::INFINITY, f64::min);
+        let (dp, dn) = (near(&pv), near(&nv));
+        assert!((dp - dn).abs() <= 120_000.0, "GND via {g:?}: {dp} from P, {dn} from N");
+    }
+}
+
+/// A row of long pads at a pitch the routing lattice does not share (a QFP side: 0.5 mm
+/// pitch, 0.3 mm pads, 0.2 mm lattice) leaves no dogleg from a pad's centre to a lattice
+/// node that clears the next pad. Each pin is left straight along its pad to just past
+/// the row, and joins the lattice from there.
+#[test]
+fn pins_of_a_fine_pitch_row_off_the_lattice_are_reached_through_their_pad_exits() {
+    const PINS: usize = 8;
+    let rules = Rules::new(NetClass::new("default", LayerRule::new(250 * UM, 200 * UM)));
+    let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, mm(20.0, 14.0)));
+    let mut b = Board::new("qfp-side", Stackup::kicad_signal(2), rules, outline);
+    let lead =
+        b.add_padstack(Padstack::smd("lead", LayerId(0), Shape::rect(Rect::new(mm(-0.15, -0.75), mm(0.15, 0.75)))));
+    let pin = |k: usize| FootprintPin {
+        name: k.to_string(),
+        padstack: lead,
+        offset: mm(0.5 * k as f64, 0.0),
+        rotation_mdeg: 0,
+    };
+    let row = b.add_footprint(Footprint { name: "row".into(), pins: (0..PINS).map(pin).collect(), courtyard: None });
+    // Pad centres at x = 8.05 + 0.5 k: never within 0.025 mm of a 0.2 mm lattice column,
+    // which is all the room a 0.25 mm track has between 0.3 mm pads at 0.2 mm clearance.
+    let u = b.place_component("U1", row, Placement::front(mm(8.05, 4.0), 0)).unwrap();
+    let leads = b.component(u).pads.clone();
+    for (k, &pad) in leads.iter().enumerate() {
+        let net = b.add_net(format!("N{k}"), None).unwrap();
+        b.connect_pad(pad, net).unwrap();
+        tp(&mut b, &format!("T{k}"), mm(3.0 + 2.0 * k as f64, 11.0), 400 * UM, net);
+    }
+    let rep = route_board(&mut b, &RouteOptions::default());
+    assert!(rep.converged && rep.failed.is_empty(), "{:?}", rep.failed);
+    assert_eq!(rep.connections.len(), PINS);
+    assert_clean_and_connected(&b);
+    // Every lead with a neighbour on both sides is left along its own axis, to past the
+    // end of the row (the two end leads may also leave sideways).
+    for &pad in &leads[1..PINS - 1] {
+        let at = b.pad(pad).position;
+        let stub = b.tracks().map(|(_, t)| t).find(|t| t.seg.a == at || t.seg.b == at).expect("a track at the lead");
+        assert_eq!(stub.seg.a.x, stub.seg.b.x, "lead {} is left sideways", b.pad(pad).pin);
+        assert!((stub.seg.a.y - stub.seg.b.y).abs() >= (750 + 200 + 125) * UM);
+    }
+}
+
+#[test]
+fn digital_nets_go_around_the_analog_section() {
+    let mut b = board(2, true);
+    let clk = b.add_net("CLK", None).unwrap();
+    tp(&mut b, "TP1", mm(2.0, 10.0), 300 * UM, clk);
+    tp(&mut b, "TP2", mm(18.0, 10.0), 300 * UM, clk);
+    let analog = b.rules.add_class(NetClass::new("ANALOG", LayerRule::new(150 * UM, 150 * UM)));
+    let section = Polygon::from_rect(&Rect::new(mm(6.0, 6.0), mm(14.0, 14.0)));
+    b.partitions.push(router_core::board::Partition { name: "ANALOG".into(), outline: section, classes: vec![analog] });
+    route_board(&mut b, &RouteOptions::default());
+    assert_clean_and_connected(&b);
+    let w: Vec<_> = drc::partitions(&b);
+    assert!(w.is_empty(), "the clock crosses the analog section: {w:#?}");
+}
+
+#[test]
+fn pins_sit_in_their_section() {
+    let mut b = board(2, true);
+    let analog = b.rules.add_class(NetClass::new("ANALOG", LayerRule::new(150 * UM, 150 * UM)));
+    let section = Polygon::from_rect(&Rect::new(mm(6.0, 6.0), mm(14.0, 14.0)));
+    b.partitions.push(router_core::board::Partition { name: "ANALOG".into(), outline: section, classes: vec![analog] });
+    let (ain, clk) = (b.add_net("AIN", Some(analog)).unwrap(), b.add_net("CLK", None).unwrap());
+    tp(&mut b, "TP1", mm(10.0, 10.0), 300 * UM, ain);
+    tp(&mut b, "TP2", mm(2.0, 10.0), 300 * UM, clk);
+    assert!(drc::partition_placements(&b).is_empty());
+    tp(&mut b, "TP3", mm(12.0, 12.0), 300 * UM, clk);
+    tp(&mut b, "TP4", mm(18.0, 18.0), 300 * UM, ain);
+    let w = drc::partition_placements(&b);
+    assert_eq!(w.len(), 2, "{w:#?}");
+    assert!(w[0].message.starts_with("partition placement: TP3 has 1 signal pin(s)"), "{}", w[0].message);
+}
+
+#[test]
+fn split_grounds_are_flagged() {
+    let mut b = board(2, true);
+    let (gnd, agnd) = (b.add_net("GND", None).unwrap(), b.add_net("AGND", None).unwrap());
+    tp(&mut b, "TP1", mm(5.0, 10.0), 300 * UM, gnd);
+    assert!(drc::split_grounds(&b).is_empty());
+    tp(&mut b, "TP2", mm(15.0, 10.0), 300 * UM, agnd);
+    let w = drc::split_grounds(&b);
+    assert_eq!(w.len(), 1);
+    assert!(w[0].message.starts_with("split ground: 2 ground nets (AGND, GND)"), "{}", w[0].message);
+}
+
+#[test]
+fn high_current_layer_changes_get_via_arrays() {
+    let mut b = board(2, true);
+    let d = b.rules.default_class();
+    b.rules.class_mut(d).current_a = Some(3.0);
+    let net = b.add_net("VBUS", None).unwrap();
+    smd_on(&mut b, "TOP", mm(3.0, 10.0), 400 * UM, LayerId(0), net);
+    smd_on(&mut b, "BOT", mm(17.0, 10.0), 400 * UM, LayerId(1), net);
+    let report = route_board(&mut b, &RouteOptions::default());
+    assert_clean_and_connected(&b);
+    assert!(report.current_vias > 0, "{report:#?}");
+    let w = drc::via_currents(&b);
+    assert!(w.is_empty(), "{w:#?}");
+}
+
+#[test]
+fn tracks_cross_flex_bends_square() {
+    let mut b = board(2, true);
+    let net = b.add_net("S", None).unwrap();
+    tp(&mut b, "TP1", mm(3.0, 4.0), 300 * UM, net);
+    tp(&mut b, "TP2", mm(17.0, 16.0), 300 * UM, net);
+    let outline = Polygon::from_rect(&Rect::new(mm(8.0, 0.5), mm(12.0, 19.5)));
+    b.bend_areas.push(router_core::board::BendArea { name: "FOLD".into(), outline, axis_mdeg: 90_000 });
+    route_board(&mut b, &RouteOptions::default());
+    assert_clean_and_connected(&b);
+    let w = drc::flex_bends(&b);
+    assert!(w.is_empty(), "{w:#?}");
+}
+
+#[test]
+fn fast_multi_pin_nets_are_daisy_chained() {
+    let mut b = board(2, true);
+    let d = b.rules.default_class();
+    b.rules.class_mut(d).rise_time_ps = Some(100.0);
+    let net = b.add_net("CLK", None).unwrap();
+    for (k, at) in [mm(2.0, 10.0), mm(10.0, 10.0), mm(18.0, 10.0), mm(10.0, 17.0)].into_iter().enumerate() {
+        tp(&mut b, &format!("TP{k}"), at, 300 * UM, net);
+    }
+    route_board(&mut b, &RouteOptions::default());
+    assert_clean_and_connected(&b);
+    let w = drc::topology_stubs(&b);
+    assert!(w.is_empty(), "{w:#?}");
+}
+
+#[test]
+fn crosstalk_rule_keeps_neighbours_apart() {
+    let mut b = board(2, true);
+    let d = b.rules.default_class();
+    b.rules.class_mut(d).max_parallel_length = Some(3 * MM);
+    b.rules.class_mut(d).parallel_gap = Some(MM);
+    let (x, y) = (b.add_net("X", None).unwrap(), b.add_net("Y", None).unwrap());
+    tp(&mut b, "TP1", mm(2.0, 10.0), 300 * UM, x);
+    tp(&mut b, "TP2", mm(18.0, 10.0), 300 * UM, x);
+    tp(&mut b, "TP3", mm(2.0, 11.0), 300 * UM, y);
+    tp(&mut b, "TP4", mm(18.0, 11.0), 300 * UM, y);
+    route_board(&mut b, &RouteOptions::default());
+    assert_clean_and_connected(&b);
+    let w = drc::parallel_runs(&b);
+    assert!(w.is_empty(), "{w:#?}");
+}
+
+#[test]
+fn crosstalk_rule_keeps_adjacent_layers_apart() {
+    let mut b = board(4, true);
+    let d = b.rules.default_class();
+    b.rules.class_mut(d).max_parallel_length = Some(3 * MM);
+    b.rules.class_mut(d).parallel_gap = Some(MM);
+    let (x, y) = (b.add_net("X", None).unwrap(), b.add_net("Y", None).unwrap());
+    let st = b.stackup();
+    let rise = (st.layer_z(LayerId(1)) - st.layer_z(LayerId(0))).abs();
+    assert!(rise < MM, "layers closer than the gap: {rise} nm");
+    smd_on(&mut b, "X1", mm(2.0, 10.0), 300 * UM, LayerId(0), x);
+    smd_on(&mut b, "X2", mm(18.0, 10.0), 300 * UM, LayerId(0), x);
+    smd_on(&mut b, "Y1", mm(2.0, 10.3), 300 * UM, LayerId(1), y);
+    smd_on(&mut b, "Y2", mm(18.0, 10.3), 300 * UM, LayerId(1), y);
+    route_board(&mut b, &RouteOptions::default());
+    assert_clean_and_connected(&b);
+    let w = drc::parallel_runs(&b);
+    assert!(w.is_empty(), "{w:#?}");
+}
+
+#[test]
+fn weave_bounded_pairs_zig_zag() {
+    let mut b = board(2, false);
+    let diff = b.rules.add_class(NetClass::new("DIFF", LayerRule::diff(100 * UM, 120 * UM, 200 * UM)));
+    b.rules.class_mut(diff).max_uncoupled_length = Some(MM);
+    b.rules.class_mut(diff).max_weave_run = Some(5 * MM);
+    let (p, n) = (b.add_net("D_P", Some(diff)).unwrap(), b.add_net("D_N", Some(diff)).unwrap());
+    b.add_diff_pair("D", p, n, Some(diff)).unwrap();
+    tp(&mut b, "P1", mm(2.0, 10.2), 125 * UM, p);
+    tp(&mut b, "N1", mm(2.0, 9.8), 125 * UM, n);
+    tp(&mut b, "P2", mm(18.0, 10.2), 125 * UM, p);
+    tp(&mut b, "N2", mm(18.0, 9.8), 125 * UM, n);
+    let rep = route_board(&mut b, &RouteOptions::default());
+    assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
+    assert_clean_and_connected(&b);
+    assert!(rep.pairs[0].coupled, "{:#?}", rep.pairs[0]);
+    let w = drc::weave_runs(&b);
+    assert!(w.is_empty(), "{w:#?}");
+}
+
+#[test]
+fn conductors_are_staggered_through_flex_bends() {
+    let mut b = board(2, false);
+    let (x, y) = (b.add_net("X", None).unwrap(), b.add_net("Y", None).unwrap());
+    smd_on(&mut b, "X1", mm(2.0, 10.0), 300 * UM, LayerId(0), x);
+    smd_on(&mut b, "X2", mm(18.0, 10.0), 300 * UM, LayerId(0), x);
+    smd_on(&mut b, "Y1", mm(2.0, 10.0), 300 * UM, LayerId(1), y);
+    smd_on(&mut b, "Y2", mm(18.0, 10.0), 300 * UM, LayerId(1), y);
+    let outline = Polygon::from_rect(&Rect::new(mm(8.0, 0.5), mm(12.0, 19.5)));
+    b.bend_areas.push(router_core::board::BendArea { name: "FOLD".into(), outline, axis_mdeg: 90_000 });
+    route_board(&mut b, &RouteOptions::default());
+    assert_clean_and_connected(&b);
+    let w = drc::flex_bends(&b);
+    assert!(w.is_empty(), "{w:#?}");
+}
+
+#[test]
+fn crosstalk_rule_keeps_clear_of_fixed_tracks() {
+    let mut b = board(2, false);
+    let d = b.rules.default_class();
+    b.rules.class_mut(d).max_parallel_length = Some(3 * MM);
+    b.rules.class_mut(d).parallel_gap = Some(MM);
+    let (x, y) = (b.add_net("X", None).unwrap(), b.add_net("Y", None).unwrap());
+    tp(&mut b, "TP1", mm(2.0, 10.0), 300 * UM, x);
+    tp(&mut b, "TP2", mm(18.0, 10.0), 300 * UM, x);
+    b.add_track(x, LayerId(0), mm(2.0, 10.0), mm(18.0, 10.0), 150 * UM, FixedState::UserFixed).unwrap();
+    tp(&mut b, "TP3", mm(2.0, 11.0), 300 * UM, y);
+    tp(&mut b, "TP4", mm(18.0, 11.0), 300 * UM, y);
+    route_board(&mut b, &RouteOptions::default());
+    assert_clean_and_connected(&b);
+    let w = drc::parallel_runs(&b);
+    assert!(w.is_empty(), "{w:#?}");
+}
+
+#[test]
+fn decoupling_drops_land_beside_the_pads() {
+    use router_core::board::Zone;
+    use router_core::layer::Layer;
+    let st = Stackup::new(vec![
+        Layer::signal("F.Cu").with_thickness_below(100 * UM),
+        Layer::plane("In1.Cu", None),
+        Layer::signal("B.Cu"),
+    ]);
+    let rules = Rules::new(NetClass::new("default", LayerRule::new(150 * UM, 150 * UM)));
+    let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, mm(20.0, 20.0)));
+    let mut b = Board::new("decap", st, rules, outline.clone());
+    let all = b.stackup().all();
+    let via = b.add_padstack(Padstack::through("Via", all, Shape::circle(Point::ORIGIN, 250 * UM), 250 * UM));
+    let d = b.rules.default_class();
+    b.rules.class_mut(d).via_padstack = Some(via);
+    let gnd = b.add_net("GND", None).unwrap();
+    let vcc = b.add_net("VCC", None).unwrap();
+    b.add_zone(Zone {
+        name: None,
+        net: gnd,
+        layer: LayerId(1),
+        outline,
+        priority: 0,
+        holes: vec![],
+        thermal: None,
+        hatched: false,
+    })
+    .unwrap();
+    let ps = b.add_padstack(Padstack::smd(
+        "cap",
+        LayerId(0),
+        Shape::rect(Rect::from_center(Point::ORIGIN, 250 * UM, 300 * UM)),
+    ));
+    let fp = b.add_footprint(Footprint {
+        name: "C0402".into(),
+        pins: vec![
+            FootprintPin { name: "1".into(), padstack: ps, offset: Point::new(-500 * UM, 0), rotation_mdeg: 0 },
+            FootprintPin { name: "2".into(), padstack: ps, offset: Point::new(500 * UM, 0), rotation_mdeg: 0 },
+        ],
+        courtyard: None,
+    });
+    let c = b.place_component("C1", fp, Placement::front(mm(10.0, 10.0), 0)).unwrap();
+    let (p1, p2) = (b.component(c).pads[0], b.component(c).pads[1]);
+    b.connect_pad(p1, vcc).unwrap();
+    b.connect_pad(p2, gnd).unwrap();
+    tp(&mut b, "TP1", mm(3.0, 3.0), 300 * UM, gnd);
+    route_board(&mut b, &RouteOptions::default());
+    assert_clean_and_connected(&b);
+    assert!(b.vias().any(|(_, v)| v.net == gnd), "the GND pad drops to the plane");
+    let w = drc::decoupling_via_ends(&b);
+    assert!(w.is_empty(), "{w:#?}");
+}
+
+#[test]
+fn the_optimiser_breaks_sliver_loops_in_a_net() {
+    let mut b = board(2, false);
+    let a = b.add_net("A", None).unwrap();
+    tp(&mut b, "T1", mm(2.0, 5.0), 300 * UM, a);
+    tp(&mut b, "T2", mm(8.0, 5.0), 300 * UM, a);
+    let w = 200 * UM;
+    // Two routes of one connection, 0.1 mm apart, rejoining at (6, 5): a sliver loop
+    // whose junction is an acid trap.
+    b.add_track(a, LayerId(0), mm(2.0, 5.0), mm(6.0, 5.0), w, FixedState::Unfixed).unwrap();
+    b.add_track(a, LayerId(0), mm(6.0, 5.0), mm(8.0, 5.0), w, FixedState::Unfixed).unwrap();
+    b.add_track(a, LayerId(0), mm(2.0, 5.1), mm(5.9, 5.1), w, FixedState::Unfixed).unwrap();
+    b.add_track(a, LayerId(0), mm(5.9, 5.1), mm(6.0, 5.0), w, FixedState::Unfixed).unwrap();
+    assert!(!drc::acute_angles(&b).is_empty());
+    let rep = router_engine::optimize(&mut b, None, 1000);
+    assert_eq!(rep.loop_tracks_removed, 2, "{rep:?}");
+    assert_eq!(b.tracks().count(), 2);
+    assert!(drc::acute_angles(&b).is_empty());
+    assert_eq!(ratsnest(&b).incomplete_nets, 0);
+}
+
+/// A single-ended net over its length window's maximum is re-routed under it by the
+/// length repair, as a pair is: the wall leaves a way round its end on F.Cu, the window a
+/// crossing under it.
+#[test]
+fn a_single_net_over_its_length_window_is_rerouted_under_it() {
+    use router_core::board::LengthWindow;
+    let build = |window: bool| {
+        let mut b = board(4, true);
+        let a = b.add_net("SIG", None).unwrap();
+        tp(&mut b, "A1", mm(2.0, 10.0), 125 * UM, a);
+        tp(&mut b, "A2", mm(18.0, 10.0), 125 * UM, a);
+        let wall = b.add_net("WALL", None).unwrap();
+        b.add_track(wall, LayerId(0), mm(10.0, 2.0), mm(10.0, 19.5), 300 * UM, FixedState::UserFixed).unwrap();
+        if window {
+            b.length_windows.push(LengthWindow { name: "w".into(), nets: vec![a], min: None, max: Some(20_000 * UM) });
+        }
+        let rep = route_board(&mut b, &RouteOptions { via_cost_mm: 20.0, ..RouteOptions::default() });
+        assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
+        assert_clean_and_connected(&b);
+        router_engine::net_delay(&b, a).routed_mm()
+    };
+    let free = build(false);
+    assert!(free > 22.0, "round the wall: {free} mm");
+    let bounded = build(true);
+    assert!(bounded <= 20.0, "{bounded} mm");
 }

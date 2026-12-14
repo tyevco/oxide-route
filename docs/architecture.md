@@ -105,8 +105,8 @@ uncoupled limit and a 0.05 mm skew limit, and a length window per HDMI lane grou
 (13.2 mm wide). They are applied (gap 7 lists what is read): pairs are phase-matched to
 the rule's skew (0.05 mm is 0.30 ps on the fastest layer), and the 16 lane nets are
 measured against their windows after the length repair and the tuner. On six layers
-every net is inside its window on both boards. With the planes kept, 10 nets (bridge)
-and 6 (bridge-hop) end outside (gap 1).
+bridge-hop has every net inside its window and the bridge 2. With the planes kept, 4
+nets (bridge) and 12 (bridge-hop) end outside (gap 1).
 
 **Pours.** A zone is poured before connectivity is judged (`router_core::fill`): rastered
 at 0.1 mm around every other net's copper, with its cut-outs, and split into the pieces
@@ -164,14 +164,37 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
      the fanout), so the coupled run stays free for an accordion.
    * Delay detours are single long loops (often with a layer change) where a designer
      would use serpentines, and cost vias. *Plan:* nested bump planning per bundle.
+   * The KVM boards' `+planes` variants (one routing layer fewer) route every connection
+     again: bridge+planes couples 11/11 pairs, bridge-hop+planes 10/11. Two changes did
+     it: a pair's ribbon search budget now grows with its retry ladder (it was capped
+     below the single-ended budget, so retries never gave the ribbon more room), and
+     jobs given up before the board settled get a transactional second chance once it
+     has. What is left: one uncoupled pair on bridge-hop+planes, and its length windows.
+   * Delay matching on the synthetic board is sensitive to negotiation order. Coupling its
+     name-found USB pair (at the class clearance, `NetClass::pair_gap`) first left DQ4 on
+     the direct F.Cu run between U1 and U2, 61 ps short; detour legs searched with a
+     quarter of the budget (was a sixteenth) and lower partial bumps found it room again
+     (11 → 1 ps outside tolerance, 4/4 pairs coupled, route time 20 → 35 s), but the
+     result still moves with that budget. *Plan:* let a short member leave a congested
+     layer for its detour.
+   * Pair legs can carry unequal via counts (reported as `leg_vias`): where a pair's ends
+     are crossed, one breakout hops a layer (DQS0 on the synthetic board: 3 and 1).
+     Rejecting such candidates or pricing them did not help (see
+     `docs/reference-coverage.md` §3). *Plan:* uncross ends with a pair via on both legs.
    * Pair vias carry no return vias of their own: stitching is per class
-     (`require_stitching_via_radius`), as for any router via. Changes are taken on
+     (`require_stitching_via_radius`), as for any router via. Stitching vias are placed
+     only where a via changes return plane (`Stackup::shares_return_plane`), but the
+     search still prices every change as if it did: pricing only plane changes made layer
+     hops cheap and the synthetic board's delay stage worse (2 → 71 ps outside
+     tolerance). A change between planes of different nets (GND to power) needs a
+     stitching capacitor, which is neither placed nor reported. Changes are taken on
      axis-aligned headings only, and a ribbon still starts and ends on one chosen layer.
    * Length windows (KiCad `length` rules) are met from below by the tuner and from above
      by the length repair (`docs/algorithms.md` §B): a pair that comes out over its
-     maximum is re-routed with a bounded search once the board has settled. Both KVM
-     boards meet every window on six layers. With the planes kept the bridge has 10 of 16
-     lane nets outside and bridge-hop 6 (three layers force long climbs, the ground vias
+     maximum is re-routed with a bounded search once the board has settled. On six
+     layers bridge-hop meets every window and the bridge has 2 of 16 lane nets outside;
+     the bound counts pair-via barrels as the window does. With the planes kept the bridge has 4 of 16
+     lane nets outside and bridge-hop 12 (three layers force long climbs, the ground vias
      every finger now needs take room, and the repair rounds that would shorten the
      routes lose a connection and are rolled back). Single-ended nets over their maximum
      are not repaired.
@@ -180,7 +203,12 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
      and two coupled pairs); bounding every pair's search from the start (pairs pack onto
      the same short corridors: more nets outside on the bridge and two pairs uncoupled
      with planes kept, though bridge-hop with planes kept met every window); restarting
-     the present factor for the repair (both planes-kept boards got worse). *Plan:* give
+     the present factor for the repair (both planes-kept boards got worse); cheaper
+     repair rounds (present factor 2 and 1 after 16, 8, 4) on bridge-hop with planes kept:
+     at 1 the four H1 pairs fit to within 1.4 mm, but two connections are lost, and
+     settling the round with more passes (lost jobs included) loses seven and uncouples
+     five pairs. The short corridors the H1 lanes need are the room the other nets use.
+     *Plan:* give
      a bus its corridors up front (the coarse global pass of gap 2), so that length is
      decided before the detailed search.
    * Inner layers a design keeps as solid reference planes are often declared `signal`
@@ -211,16 +239,19 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
    through, the fanout continues that escape into open ground (see "Closed"). One pair on
    the full 0.65 mm board keeps 14 ps of skew. *Plan:* a finer lattice
    only around fine-pitch parts (or gridless detail routing near pins), and a cheaper
-   delay stage. Pins off the lattice (QFNs, parts not on the aligned grid) are reached with
-   doglegs, which works down to 0.4 mm-pitch QFNs on the KiCad boards; 0.35 mm BGAs and
-   0.3 mm WLCSP are untested.
+   delay stage. Pins off the lattice (QFNs, QFPs, parts not on the aligned grid) are
+   reached with doglegs and, where the next pad is too close for any dogleg, through the
+   pad's own exit: straight along its long axis to just past the row (`Access::exits`).
+   That works down to 0.4 mm-pitch QFNs on the KiCad boards; 0.35 mm BGAs and 0.3 mm
+   WLCSP are untested.
 4. **Holes are per area, not per shape.** Zones, copper areas and keepouts carry a list
    of cut-outs (`Zone::holes`, `Keepout::holes`): a pad inside a zone's cut-out is not
    connected by the zone, a route cannot end there, and copper wholly inside a rule area's
    cut-out is allowed (`Shape::within`, exact). `Shape` cores themselves are still simple
    polygons, which is all copper needs. A cut-out that is not a simple polygon is ignored
-   with a warning, and a Specctra `(keepout … (window …))` is not read. A rule-area ring
-   hugging the board edge is still applied as an edge clearance (indexed, exact).
+   with a warning, as is a Specctra `(window …)` that is not a polygon or rectangle. In
+   a KiCad file a rule-area ring hugging the board edge is still applied as an edge
+   clearance (indexed, exact).
 5. **Pours are rastered, and only for connectivity.** A zone's fill is a 0.1 mm raster
    (`router_core::fill`): fine for deciding which pads a pour joins, not a geometry. No
    thermal reliefs or spokes, no minimum island size, no zone priorities where zones of
@@ -234,19 +265,78 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
    (price a track that severs one) instead of not counting on it.
 6. **Arcs.** Imported arcs become polylines and are written back as segments. The router
    is octilinear only.
-7. **Rules coverage.** Of KiCad's custom rules (`.kicad_dru`) only net-selecting
-   conditions (`A.inDiffPair`, `A.NetName ==`, `A.NetClass ==`, joined by `||`) with
-   `diff_pair_gap`, `diff_pair_uncoupled`, `skew … within_diff_pairs` and `length` are
-   applied; every other rule is named in a warning and left alone (clearance and width
-   rules between classes, layer conditions, group skew). Hole-to-hole and hole-to-copper
-   clearances and courtyard overlaps are not read or checked. Diff-pair *width* (separate
-   from track width in KiCad) is not used.
+7. **Rules coverage.** KiCad custom rules (`.kicad_dru`) are read for conditions over
+   item `A` (`A.inDiffPair`, `AB.isCoupledDiffPair()`, `A.NetName ==`, `A.NetClass ==`,
+   `A.hasNetclass`, `A.memberOfFootprint`, `A.Type == 'Pad'`, `A.Pad_Number ==`, under
+   `&&` / `||` / parentheses) and `(layer outer|inner|"X.Cu")` scopes, with
+   `diff_pair_gap`, `diff_pair_uncoupled`, `skew` (within pairs, or across nets as a match
+   group), `length`, `track_width` and `clearance` (on pads: a clearance ring only other
+   nets must keep out of). Still not read: conditions about `B` (class-to-class
+   clearance), area conditions (`intersectsArea`; courtyard conditions are read as
+   neck-down courtyards), `A.Parent == B.Parent`,
+   `hole_clearance` / `hole_to_hole` / `courtyard_clearance` constraints. A clearance rule
+   that is not understood and asks for more than any class gives is reported as
+   `UNENFORCED CLEARANCE`. Hole-to-hole is checked (`Board::hole_conflicts`, DRC
+   `HoleToHole`, the router's via probe) with `.kicad_pro`'s `min_hole_to_hole`; plain
+   holes keep `min_hole_clearance`. Tentative same-net vias of different connections
+   are negotiated apart (`SoftIndex::hole_clashes`), and a connection's own vias are
+   checked against each other. `AB.isCoupledDiffPair()` clearance
+   is the leg-to-leg clearance of the pair (`NetClass::diff_pair_clearance`). A
+   `track_width` `opt` is the width and its `min` the narrow fallback; a min-only rule is
+   not a fallback. Diff-pair *width* (separate from track width in
+   KiCad) is not used, and intra-pair skew is matched as delay, not KiCad's length.
 8. **Return paths on imported boards.** KiCad has no stitching-via requirement per net
    class, so none are added, and stitching fences or via shields are not generated.
 9. **Writer scope.** The KiCad writer replaces all routing (imported arcs come back as
    segments) and leaves zone fills stale. Refill in KiCad after opening.
 
 ## Closed
+
+* No voltage-dependent spacing (a 48 V rail could run 0.1 mm from logic on an outer
+  layer) → classes carry a working voltage and the IPC-2221B table (B1 inside, B2/B3/B4/A5
+  outside by coating and altitude) sets a floor on the clearance between nets, for the
+  router and DRC alike. Component-lead columns (A6/A7) and creepage (IEC 62368-1) are not
+  modelled, and KiCad has no voltage field, so it comes from the sidecar.
+
+* No notion of via stubs (a through via used F.Cu → In1.Cu leaves the rest of the barrel
+  as a resonant stub) → a per-class `max_via_stub` (sidecar `max_via_stub_nm`), measured
+  from the layers the net actually uses at each via, enforced by DRC and by the search
+  (it hops on layers that use the barrel, or picks a via that ends there). Backdrilling is
+  not modelled: a stub over the limit is reported, not drilled out.
+
+* Vias checked only against a minimum drill and pad diameter, and every one-dielectric via
+  taken for a laser microvia → per-layer annular rings, aspect ratios over the drilled
+  depth (laser microvias over their dielectric), and stacked-microvia depth in the DRC;
+  padstacks carry how their hole is drilled. The fanout used to stack laser microvias
+  through the whole board (3.75:1 through a 0.375 mm dielectric on the synthetic
+  fixture, which cannot be plated); a stack now drills deep dielectrics as one buried
+  via. The synthetic stackup takes the sidecar's 0.1 mm top prepreg.
+
+* `max_vias` read from the sidecar and never enforced → a hard per-connection limit in
+  the search (single-ended, detours, pair legs). On the dense synthetic board it binds on a
+  few nets and costs delay matching (8 → 19 ps outside tolerance); a pair leg whose crossed
+  ends hop a layer needs up to six vias, so pair via counts are the next thing to bring
+  down (equal via counts per leg are not enforced either).
+
+* Connector pins and big pads that could not be left: every route started at the pad
+  centre, so a shield pad beside a high-voltage clearance ring was unreachable → pads are
+  entered at free points of their own copper when the centre is blocked
+  (`access::pad_points`). Courtyard-scoped KiCad width / clearance rules are read as
+  neck-down courtyards, DRC no longer asks more of a class inside a neck-down courtyard
+  than outside it, and a connection's own vias keep hole-to-hole. Failed connections name
+  their two ends.
+
+* Wide classes (power nets with a KiCad `opt` of several mm) failing wherever the full width
+  did not fit, KiCad's `min` discarded, and no notion of current → declared minimum widths
+  (KiCad `min`, sidecar `min_trace_width_nm`) enforced by DRC, an IPC-2221 width floor from
+  a class's `current_a`, and a per-connection narrow fallback in the negotiation
+  (`docs/algorithms.md` §I).
+
+* Dk_eff guessed in closed form (outer microstrip about 7 % fast, no solder mask, no way to
+  check a class's width or gap against an impedance) → a 2D field solver
+  (`router_core::impedance`, `docs/algorithms.md` §H): Dk_eff from the stackup, class
+  widths and gaps solved for sidecar impedance targets, and `load --impedance` for a
+  per-class, per-layer report.
 
 * Fanout style picked by hand, failing silently at fine pitch → automatic style per array
   (dog-bones where a via and an escape channel fit, via-in-pad below), blocked surface
@@ -270,6 +360,37 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
   pair's span: 11/11 on both boards. The explanation given here before ("topologically
   tight": eleven interleaved intervals that no ribbon can leave) described the
   single-layer router, not the board.
+* Fine-pitch rows off the lattice (found by the external harness on an LQFP-64: 0.5 mm
+  pitch, 0.3 mm pads, 0.2 mm clearance, 0.25 mm tracks): a track fits between two pads
+  only within 0.025 mm of the pad's own axis, the 0.2 mm lattice has a line there for
+  every other pin of two sides and for no pin of the other two, and a dogleg from the
+  pad's centre reaches 0.4 mm while the pad is 1.5 mm long. Half the MCU's pins had no
+  path; the board stopped at 188 of 232 connections and each negotiation pass took longer
+  than the last, hunting for ways that did not exist → a long pad that no lattice node
+  reaches directly is left through its exits (231 of 231, 2 s).
+* Found by the external KiCad harness (`benchmarks/`), all in the readers:
+  * a KiCad string containing `\"` ended at the escaped quote, and the reader silently
+    dropped every footprint up to the next place the quotes lined up again (18 of 28
+    loaded on one board, which was then routed through the missing parts' pads) or
+    failed to parse → KiCad files are tokenized with escapes (`sexpr::parse_kicad`);
+  * a Specctra keepout's `(window …)` was ignored, so the board-sized ring KiCad exports
+    for an edge rule area blocked the whole board → windows are holes;
+  * every Specctra `(plane …)` became a whole-layer plane, the last one on a layer
+    winning → on a signal layer a plane is a zone with its outline and windows;
+  * text on a copper layer was not an obstacle → its box is kept clear;
+  * a custom pad was always the convex hull of its primitives, so the interlocking
+    halves of an open solder jumper overlapped: a short between its two nets, and no way
+    in for either → a custom pad drawn as one polygon keeps its shape (several
+    primitives are still a hull, with a warning);
+  * a Specctra file whose only vias are below the default fabrication limits (the
+    format carries none) had every routed via reported as below the fab minimum → the
+    limits give way to the vias the design declares;
+  * a padstack defined twice failed the load even leniently → the same shape again is a
+    warning, a different one an error unless lenient (the first stands);
+  * the router's own DRC reported a mounting hole's ring of same-numbered pads as shorts
+    → pads of one part sharing a pin name are one pin;
+  * every `.kicad_pcb` board was named `kicad`, so outputs of different boards overwrote
+    each other → boards are named after their file.
 * Zones trusted as outlines (a pad anywhere inside counted as connected, while the
   router's own tracks cut the pour: every KiCad board came out with its ground net open,
   unnoticed) → poured zones (`router_core::fill`), connections planned without counting
@@ -288,6 +409,18 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
   through the via row on the array's own grid; that board now routes 185/185, converged.
 * A pair that fell back to uncoupled routing reported only "coupled routing failed in an
   earlier pass" → the report keeps the per-layer reasons of the pass in which it fell back.
+* `--strip-routing` dropped locked KiCad copper too → only unlocked tracks and vias are
+  stripped. Multi-ply dielectrics (`addsublayer`) read as their first ply → plies summed,
+  εr thickness-weighted, per-layer Dk from the dielectrics around the layer, copper
+  thickness in the layer pitch. `.kicad_dru` `(layer outer)` pair gaps applied on every
+  layer (stripline pairs at the microstrip gap) → layer scopes. `hasNetclass(..) &&
+  inDiffPair('*')` rules dropped → `&&` / `||` / parentheses; cross-net skew → match
+  groups; width / clearance rules → derived net classes; sidecar class rules did not reach
+  the classes a `.kicad_dru` derived → they do (`X+rules…`). Pad isolation rules dropped
+  silently → pad clearance rings, and `UNENFORCED CLEARANCE` for what is still not
+  understood. Co-located and too-close same-net vias → hole-to-hole in DRC, the via probe,
+  negotiation, stitching and commit. No neck-down for connectors → sidecar `[neckdown]
+  components`. Silent routing → a `negotiation pass` log line per pass.
 * KiCad pair rules ignored (pairs routed to our defaults) → `.kicad_dru` reader
   (`router_dsn::kicad_dru`): a pair's gap range, uncoupled limit and skew limit go into a
   class derived from its own (`DiffPair::class`), `length` rules become

@@ -80,7 +80,7 @@ max_vias = 4
 # Differential-pair nets get their class from [[diff_pairs]] below.
 nets = ["DDR_CAS_N", "DDR_RAS_N", "DDR_WE_N", "DDR_CS0_N"]
 net_patterns = ["DDR_DQ?", "DDR_DM?", "DDR_A?", "DDR_BA?"]
-max_vias = 2
+max_vias = 4                                 # router vias per connection (escapes not counted)
 require_stitching_via_radius_nm = 1_500_000  # Require GND stitching via within 1.5 mm of layer change
   [net_classes.DDR_SE_50OHM.layers."F.Cu"]
   trace_width_nm = 135_000        # 50 ohm microstrip width
@@ -96,7 +96,7 @@ require_stitching_via_radius_nm = 1_500_000  # Require GND stitching via within 
   clearance_nm = 150_000
 
 [net_classes.DDR_DIFF_85OHM]
-max_vias = 2
+max_vias = 6                                 # per leg (router vias); see fixtures::ddr_rules
 max_uncoupled_length_nm = 1_200_000          # Max breakout distance before P/N must couple
 intra_pair_skew_tolerance_ps = 0.5           # Phase-match P and N within 0.5 ps
   [net_classes.DDR_DIFF_85OHM.layers."F.Cu"]

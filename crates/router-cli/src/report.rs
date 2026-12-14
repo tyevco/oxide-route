@@ -11,6 +11,9 @@ use router_core::connectivity::Ratsnest;
 use router_core::drc::DrcReport;
 use router_core::fixtures::{BallRole, BgaFixture};
 
+/// Warning messages kept per kind in a summary.
+const WARNING_SAMPLES_PER_KIND: usize = 3;
+
 /// DRC section of a summary.
 #[derive(Clone, Debug, Serialize)]
 pub struct DrcSummary {
@@ -22,6 +25,14 @@ pub struct DrcSummary {
     pub by_kind: BTreeMap<String, usize>,
     /// First few violation messages.
     pub samples: Vec<String>,
+    /// Warnings (acute angles, parallel runs), which do not make the board unclean.
+    pub warnings: usize,
+    /// Warnings per kind.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub warnings_by_kind: BTreeMap<String, usize>,
+    /// The first few warning messages of each kind.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warning_samples: Vec<String>,
     /// (item, layer) occurrences visited.
     pub items_checked: usize,
     /// Exact pair tests.
@@ -42,6 +53,23 @@ impl DrcSummary {
             violations: r.violations.len(),
             by_kind,
             samples: r.violations.iter().take(10).map(|v| v.message.clone()).collect(),
+            warnings: r.warnings.len(),
+            warnings_by_kind: r.warnings.iter().fold(BTreeMap::new(), |mut m, w| {
+                *m.entry(format!("{:?}", w.kind)).or_insert(0) += 1;
+                m
+            }),
+            warning_samples: {
+                let mut per: BTreeMap<String, usize> = BTreeMap::new();
+                r.warnings
+                    .iter()
+                    .filter(|w| {
+                        let n = per.entry(format!("{:?}", w.kind)).or_insert(0);
+                        *n += 1;
+                        *n <= WARNING_SAMPLES_PER_KIND
+                    })
+                    .map(|v| v.message.clone())
+                    .collect()
+            },
             items_checked: r.items_checked,
             pairs_checked: r.pairs_checked,
             elapsed_ms,
@@ -235,6 +263,47 @@ pub struct InputSummary {
     /// Session imported with `--import-ses`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub imported_ses: Option<String>,
+    /// What the stackup misses of the usual SI / EMC objectives (`Stackup::advice`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stackup_advice: Vec<String>,
+    /// Per class and layer impedance (`--impedance`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub impedance: Vec<router_core::impedance::ReportRow>,
+}
+
+/// The `--impedance` rows as a text table (misses of a class target marked `!`).
+pub fn impedance_table(rows: &[router_core::impedance::ReportRow]) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{:<24} {:<8} {:>5} {:>5} {:>8} {:>7} {:>6} {:>7} {:>8} {:>8}  targets",
+        "class", "layer", "nets", "pairs", "w µm", "Z0 Ω", "εeff", "ps/mm", "gap µm", "Zdiff Ω"
+    );
+    for r in rows {
+        let opt = |v: Option<f64>, p: usize| v.map_or_else(|| "-".to_owned(), |v| format!("{v:.p$}"));
+        let targets = match (r.target_z0, r.target_z_diff) {
+            (None, None) => String::new(),
+            (a, b) => format!("{} / {} Ω", opt(a, 0), opt(b, 0)),
+        };
+        let _ = writeln!(
+            out,
+            "{:<24} {:<8} {:>5} {:>5} {:>8.1} {:>7.1} {:>6.2} {:>7.2} {:>8} {:>8}  {}{}",
+            r.class,
+            r.layer,
+            r.nets,
+            r.pairs,
+            r.trace_width_um,
+            r.z0,
+            r.er_eff,
+            r.ps_per_mm,
+            opt(r.diff_pair_gap_um, 1),
+            opt(r.z_diff, 1),
+            targets,
+            if r.off_target { "  ! off target" } else { "" }
+        );
+    }
+    out
 }
 
 /// A written `.ses` file.
@@ -371,8 +440,17 @@ pub struct RouteSummary {
     pub stitching_vias: usize,
     /// Signal vias still without a GND via in reach.
     pub stitching_missing: usize,
+    /// Vias added beside router vias of high-current nets.
+    pub current_vias: usize,
+    /// Via groups of high-current nets still short of the current.
+    pub current_vias_short: usize,
+    /// Return-sensitive nets with track over reference-plane gaps: (net, mm).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reference_gaps: Vec<(String, f64)>,
     /// Residual conflicts resolved by push-and-shove instead of rip-up.
     pub shoves: usize,
+    /// Connections routed at their class's narrow width (the class width did not fit).
+    pub narrowed: Vec<String>,
     /// Match-group members re-routed through delay detours.
     pub detours: Vec<DetourSummary>,
     /// Tracks committed.
@@ -417,6 +495,8 @@ pub struct PairSummary {
     pub skew_ps: f64,
     /// Phase-matching bumps.
     pub bumps: usize,
+    /// Router vias on the P and N legs.
+    pub leg_vias: [usize; 2],
     /// Notes (uncoupled reason, breakout over limit).
     pub note: Option<String>,
 }
@@ -441,12 +521,17 @@ impl RouteSummary {
                     skew_ps_before: p.skew_ps_before,
                     skew_ps: p.skew_ps,
                     bumps: p.bumps,
+                    leg_vias: p.leg_vias,
                     note: p.note.clone(),
                 })
                 .collect(),
             stitching_vias: r.stitching_vias,
             stitching_missing: r.stitching_missing,
+            current_vias: r.current_vias,
+            current_vias_short: r.current_vias_short,
+            reference_gaps: r.reference_gaps.clone(),
             shoves: r.shoves,
+            narrowed: r.connections.iter().filter(|c| c.narrowed).map(|c| c.net.clone()).collect(),
             detours: r
                 .detours
                 .iter()
@@ -474,6 +559,8 @@ pub struct OptimizeSummary {
     pub corners_kept: usize,
     /// Redundant vias removed.
     pub vias_removed: usize,
+    /// Acute junctions (acid traps) reshaped.
+    pub acute_fixed: usize,
     /// Wall time (ms).
     pub elapsed_ms: f64,
 }
@@ -485,6 +572,7 @@ impl OptimizeSummary {
             corners_mitred: r.corners_mitred,
             corners_kept: r.corners_kept,
             vias_removed: r.vias_removed,
+            acute_fixed: r.acute_fixed,
             elapsed_ms,
         }
     }

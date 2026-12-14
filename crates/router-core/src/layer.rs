@@ -154,10 +154,32 @@ pub struct Layer {
     pub reference_plane: Option<LayerId>,
     /// For planes: the net the plane is tied to (e.g. `GND`).
     pub plane_net: Option<String>,
-    /// Dielectric thickness between this layer and the next one down (nm); unknown gaps
-    /// share the rest of the board thickness equally.
+    /// Distance from this layer to the next one down (nm): the dielectric between them,
+    /// plus half of each copper layer when the stackup gives copper thickness. Unknown
+    /// gaps share the rest of the board thickness equally.
     #[serde(default)]
     pub thickness_below: Option<Coord>,
+    /// Copper thickness of this layer (nm), when the stackup gives it.
+    #[serde(default)]
+    pub copper_thickness: Option<Coord>,
+    /// Thickness of the dielectric alone between this layer and the next one down (nm).
+    #[serde(default)]
+    pub dielectric_thickness: Option<Coord>,
+    /// Relative permittivity of that dielectric (thickness-weighted over its plies).
+    #[serde(default)]
+    pub dielectric_er: Option<f64>,
+    /// Loss tangent (Df) of that dielectric (thickness-weighted over its plies).
+    #[serde(default)]
+    pub dielectric_df: Option<f64>,
+}
+
+/// A solder-mask coating over an outer layer.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SolderMask {
+    /// Thickness (nm).
+    pub thickness: Coord,
+    /// Relative permittivity.
+    pub er: f64,
 }
 
 impl Layer {
@@ -170,6 +192,10 @@ impl Layer {
             reference_plane: None,
             plane_net: None,
             thickness_below: None,
+            copper_thickness: None,
+            dielectric_thickness: None,
+            dielectric_er: None,
+            dielectric_df: None,
         }
     }
 
@@ -182,12 +208,22 @@ impl Layer {
             reference_plane: None,
             plane_net: net.map(str::to_owned),
             thickness_below: None,
+            copper_thickness: None,
+            dielectric_thickness: None,
+            dielectric_er: None,
+            dielectric_df: None,
         }
     }
 
     /// Builder: sets the effective dielectric constant.
     pub fn with_dk(mut self, dk_eff: f64) -> Self {
         self.dk_eff = Some(dk_eff);
+        self
+    }
+
+    /// Builder: sets the thickness of the dielectric below this layer (to the next copper).
+    pub fn with_thickness_below(mut self, t: Coord) -> Self {
+        self.thickness_below = Some(t);
         self
     }
 
@@ -229,6 +265,18 @@ pub struct Stackup {
     /// Dielectric constant seen by a via barrel (defaults to the largest layer Dk_eff).
     #[serde(default)]
     via_dk: Option<f64>,
+    /// Frequency the dielectrics' εr are quoted at (GHz; default 1 GHz).
+    #[serde(default)]
+    dk_frequency_ghz: Option<f64>,
+    /// RMS roughness of the copper foil (µm), for conductor loss; unset is smooth.
+    #[serde(default)]
+    copper_roughness_um: Option<f64>,
+    /// Solder mask over the top layer.
+    #[serde(default)]
+    pub solder_mask_top: Option<SolderMask>,
+    /// Solder mask over the bottom layer.
+    #[serde(default)]
+    pub solder_mask_bottom: Option<SolderMask>,
 }
 
 impl Stackup {
@@ -241,7 +289,15 @@ impl Stackup {
         for (i, l) in layers.iter().enumerate() {
             assert!(layers[..i].iter().all(|o| o.name != l.name), "duplicate layer name {}", l.name);
         }
-        Stackup { layers, board_thickness: None, via_dk: None }
+        Stackup {
+            layers,
+            board_thickness: None,
+            via_dk: None,
+            dk_frequency_ghz: None,
+            copper_roughness_um: None,
+            solder_mask_top: None,
+            solder_mask_bottom: None,
+        }
     }
 
     /// A plain all-signal stackup with the KiCad naming convention (`F.Cu`, `In1.Cu`, …, `B.Cu`).
@@ -352,6 +408,19 @@ impl Stackup {
         self.board_thickness = t;
     }
 
+    /// Loss tangent of the dielectric a trace on `l` runs in: the mean of the dielectrics
+    /// next to it that the stackup describes (below, and above for inner layers), else
+    /// `loss::DEFAULT_DF` (FR4).
+    pub fn loss_tangent(&self, l: LayerId) -> f64 {
+        let below = self.layer(l).dielectric_df.filter(|_| l != self.bottom());
+        let above = (l.0 > 0).then(|| self.layer(LayerId(l.0 - 1)).dielectric_df).flatten();
+        match (below, above) {
+            (Some(a), Some(b)) if l != self.top() && l != self.bottom() => (a + b) / 2.0,
+            (Some(a), _) | (_, Some(a)) => a,
+            _ => crate::loss::DEFAULT_DF,
+        }
+    }
+
     /// Dielectric constant of a via barrel's surroundings.
     pub fn via_dk(&self) -> f64 {
         self.via_dk.unwrap_or_else(|| self.layers.iter().map(Layer::effective_dk).fold(DEFAULT_DK_EFF, f64::max))
@@ -360,6 +429,143 @@ impl Stackup {
     /// Sets the via barrel Dk.
     pub fn set_via_dk(&mut self, dk: Option<f64>) {
         self.via_dk = dk;
+    }
+
+    /// Sets the frequency the dielectrics' εr are quoted at (GHz).
+    pub fn set_dk_frequency_ghz(&mut self, f: Option<f64>) {
+        self.dk_frequency_ghz = f;
+    }
+
+    /// Sets the copper foil's RMS roughness (µm).
+    pub fn set_copper_roughness_um(&mut self, r: Option<f64>) {
+        self.copper_roughness_um = r;
+    }
+
+    /// The copper foil's RMS roughness (µm), where given.
+    pub fn copper_roughness_um(&self) -> Option<f64> {
+        self.copper_roughness_um
+    }
+
+    /// Frequency the dielectrics' εr are quoted at (GHz).
+    pub fn dk_frequency_ghz(&self) -> f64 {
+        self.dk_frequency_ghz.unwrap_or(crate::loss::DEFAULT_DK_FREQUENCY_GHZ)
+    }
+
+    /// This stackup with every dielectric's εr moved to `f_ghz` (`loss::dk_at`, with the
+    /// dielectric's own loss tangent, else `loss::DEFAULT_DF`). Effective Dk given
+    /// outright (`dk_eff`) and solder mask are left as they are.
+    pub fn at_frequency(&self, f_ghz: f64) -> Stackup {
+        let f0 = self.dk_frequency_ghz();
+        let mut out = self.clone();
+        for l in &mut out.layers {
+            if let Some(er) = l.dielectric_er {
+                l.dielectric_er =
+                    Some(crate::loss::dk_at(er, l.dielectric_df.unwrap_or(crate::loss::DEFAULT_DF), f0, f_ghz));
+            }
+        }
+        out.dk_frequency_ghz = Some(f_ghz);
+        out
+    }
+
+    /// The planes carrying the return current of a trace on `l`: its own `reference_plane`
+    /// when declared, else the nearest `Plane` / `Mixed` layer above and below (one for a
+    /// microstrip, two for a stripline). Empty when the stackup declares no planes.
+    pub fn return_planes(&self, l: LayerId) -> Vec<LayerId> {
+        if let Some(r) = self.layer(l).reference_plane {
+            return vec![r];
+        }
+        let plane = |i: usize| matches!(self.layers[i].kind, LayerKind::Plane | LayerKind::Mixed);
+        let i = l.idx();
+        let above = (0..i).rev().find(|&k| plane(k));
+        let below = (i + 1..self.layers.len()).find(|&k| plane(k));
+        above.into_iter().chain(below).map(|k| LayerId(k as u8)).collect()
+    }
+
+    /// `true` if a signal changing from layer `a` to `b` keeps a return plane: the return
+    /// current then flows on through the antipad wall and needs no stitching via. With no
+    /// planes declared nothing is known, and every change counts as a change of reference.
+    pub fn shares_return_plane(&self, a: LayerId, b: LayerId) -> bool {
+        let (ra, rb) = (self.return_planes(a), self.return_planes(b));
+        a == b || ra.iter().any(|p| rb.contains(p))
+    }
+
+    /// What the stackup misses of the usual objectives for signal integrity and EMC (Ott,
+    /// *EMC Engineering* pp 677–678; Sierra Circuits stack-up guide pp 20–26): every signal
+    /// layer next to a plane, no two signal layers next to each other (broadside coupling),
+    /// power planes next to a ground plane, a symmetric build (warp) and an even layer
+    /// count. Advice, never an error: many good boards trade some of these away.
+    pub fn advice(&self) -> Vec<String> {
+        let n = self.layers.len();
+        let mut out = Vec::new();
+        if n < 2 {
+            return out;
+        }
+        let plane = |i: usize| matches!(self.layers[i].kind, LayerKind::Plane | LayerKind::Mixed);
+        let name = |i: usize| self.layers[i].name.as_str();
+        if n % 2 == 1 {
+            out.push(format!(
+                "{n} copper layers: an odd count builds unbalanced (warp) and costs as much as {}",
+                n + 1
+            ));
+        }
+        if !(0..n).any(plane) {
+            out.push("no plane layers: traces have no defined reference (impedance and return paths)".into());
+            return out;
+        }
+        for i in 0..n {
+            if plane(i) {
+                continue;
+            }
+            let next_to = |j: Option<usize>| j.is_some_and(plane);
+            if !next_to(i.checked_sub(1)) && !next_to((i + 1 < n).then_some(i + 1)) {
+                out.push(format!("{} has no plane next to it: its return path is loose", name(i)));
+            }
+            if i + 1 < n && !plane(i + 1) {
+                out.push(format!(
+                    "{} and {} are adjacent signal layers: route them orthogonally (broadside coupling)",
+                    name(i),
+                    name(i + 1)
+                ));
+            }
+        }
+        let ground = |i: usize| {
+            self.layers[i].plane_net.as_deref().is_some_and(|p| {
+                let p = p.to_ascii_uppercase();
+                p.contains("GND") || p.contains("VSS") || p.contains("GROUND")
+            })
+        };
+        for (i, l) in self.layers.iter().enumerate() {
+            if l.kind == LayerKind::Plane && l.plane_net.is_some() && !ground(i) {
+                let beside = [i.checked_sub(1), (i + 1 < n).then_some(i + 1)].into_iter().flatten().any(ground);
+                if !beside {
+                    out.push(format!(
+                        "power plane {} has no ground plane next to it: little plane capacitance",
+                        name(i)
+                    ));
+                }
+            }
+        }
+        let mirrored_kinds = (0..n / 2).all(|i| plane(i) == plane(n - 1 - i));
+        let mirrored_gaps = (0..n.saturating_sub(1) / 2).all(|i| {
+            match (self.layers[i].thickness_below, self.layers[n - 2 - i].thickness_below) {
+                (Some(a), Some(b)) => (a - b).abs() * 10 <= a.max(b),
+                _ => true,
+            }
+        });
+        if !mirrored_kinds || !mirrored_gaps {
+            out.push("the stackup is not symmetric about its centre: it may warp".into());
+        }
+        out
+    }
+
+    /// Length of via barrel left unused (nm): the barrel spans `span`, the signal enters and
+    /// leaves it on `used`; the longer of the two ends beyond the outermost used layers is
+    /// the stub. `0` when nothing uses the via.
+    pub fn via_stub(&self, span: LayerSet, used: LayerSet) -> Coord {
+        let (Some(s0), Some(s1), Some(u0), Some(u1)) = (span.first(), span.last(), used.first(), used.last()) else {
+            return 0;
+        };
+        (self.layer_z(s1) - self.layer_z(u1.min(s1))).max(self.layer_z(u0.max(s0)) - self.layer_z(s0)).max(0)
     }
 
     /// Depth of a layer below the top copper (nm). Gaps without a known
@@ -387,6 +593,79 @@ impl Stackup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stackup_advice_names_what_a_build_misses() {
+        // A good six-layer build: S / GND / S / S / PWR / S with mirrored kinds.
+        let six = Stackup::new(vec![
+            Layer::signal("F.Cu"),
+            Layer::plane("In1.Cu", Some("GND")),
+            Layer::signal("In2.Cu"),
+            Layer::signal("In3.Cu"),
+            Layer::plane("In4.Cu", Some("VDD")),
+            Layer::signal("B.Cu"),
+        ]);
+        let a = six.advice();
+        assert!(a.iter().any(|m| m.contains("In2.Cu and In3.Cu are adjacent")), "{a:?}");
+        assert!(a.iter().any(|m| m.contains("power plane In4.Cu has no ground plane")), "{a:?}");
+        assert!(!a.iter().any(|m| m.contains("symmetric") || m.contains("no plane next")), "{a:?}");
+        // Four signal layers, no planes.
+        assert_eq!(Stackup::kicad_signal(4).advice().len(), 1);
+        // S / S / GND: odd, a signal layer with no plane beside it, lopsided.
+        let three = Stackup::new(vec![Layer::signal("A"), Layer::signal("B"), Layer::plane("C", Some("GND"))]);
+        let a = three.advice();
+        assert!(a.iter().any(|m| m.starts_with("3 copper layers")), "{a:?}");
+        assert!(a.iter().any(|m| m.starts_with("A has no plane")), "{a:?}");
+        assert!(a.iter().any(|m| m.contains("not symmetric")), "{a:?}");
+    }
+
+    #[test]
+    fn via_stubs_are_the_unused_barrel_beyond_the_used_layers() {
+        // Four layers, 1.6 mm, dielectrics 0.2 / 1.2 / 0.2 mm.
+        let mut st = Stackup::kicad_signal(4);
+        st.layer_mut(LayerId(0)).thickness_below = Some(200_000);
+        st.layer_mut(LayerId(1)).thickness_below = Some(1_200_000);
+        st.layer_mut(LayerId(2)).thickness_below = Some(200_000);
+        let all = st.all();
+        let set = |ls: &[u8]| ls.iter().map(|&l| LayerId(l)).collect::<LayerSet>();
+        assert_eq!(st.via_stub(all, set(&[0, 3])), 0);
+        // F.Cu → In1.Cu on a through via: 1.4 mm of barrel below In1.
+        assert_eq!(st.via_stub(all, set(&[0, 1])), 1_400_000);
+        // In1 → In2: 0.2 mm above and below; the longer end counts.
+        assert_eq!(st.via_stub(all, set(&[1, 2])), 200_000);
+        // A blind via F.Cu–In1.Cu used on both: no stub.
+        assert_eq!(st.via_stub(set(&[0, 1]), set(&[0, 1])), 0);
+        assert_eq!(st.via_stub(all, LayerSet::EMPTY), 0);
+    }
+
+    #[test]
+    fn layer_changes_that_keep_a_return_plane() {
+        // F / GND / In2 / In3 / PWR / B: microstrips over one plane, striplines between two.
+        let st = Stackup::new(vec![
+            Layer::signal("F.Cu"),
+            Layer::plane("GND", Some("GND")),
+            Layer::signal("In2.Cu"),
+            Layer::signal("In3.Cu"),
+            Layer::plane("PWR", Some("VDD")),
+            Layer::signal("B.Cu"),
+        ]);
+        let l = LayerId;
+        assert_eq!(st.return_planes(l(0)), [l(1)]);
+        assert_eq!(st.return_planes(l(2)), [l(1), l(4)]);
+        // Over and under one plane: the return current goes through the antipad wall.
+        assert!(st.shares_return_plane(l(0), l(2)));
+        assert!(st.shares_return_plane(l(3), l(5)));
+        // Top to bottom changes plane (GND to PWR): a stitching via (or capacitor) is due.
+        assert!(!st.shares_return_plane(l(0), l(5)));
+        // A declared reference wins: In2 over GND only, In3 over PWR only.
+        let mut st = st;
+        st.layer_mut(l(2)).reference_plane = Some(l(1));
+        st.layer_mut(l(3)).reference_plane = Some(l(4));
+        assert!(!st.shares_return_plane(l(2), l(3)));
+        // No planes declared: nothing is known, so every change counts.
+        let bare = Stackup::kicad_signal(4);
+        assert!(!bare.shares_return_plane(l(0), l(1)));
+    }
 
     #[test]
     fn via_barrel_delay() {

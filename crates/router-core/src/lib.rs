@@ -19,15 +19,21 @@
 
 pub mod board;
 pub mod connectivity;
+pub mod current;
 pub mod drc;
 pub mod fill;
 pub mod fixtures;
 pub mod geom;
 pub mod ids;
+pub mod impedance;
 pub mod layer;
+pub mod loss;
+pub mod nfp;
+pub mod reference;
 pub mod rules;
 pub mod spatial;
 pub mod units;
+pub mod voltage;
 
 pub use board::{Board, BoardError, FixedState, NetKind};
 pub use geom::{Point, Polygon, Rect, Segment, Shape};

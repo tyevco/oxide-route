@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
-use router_core::board::{Footprint, FootprintPin, Keepout, Padstack, Placement};
+use router_core::board::{Footprint, FootprintPin, Keepout, Padstack, Placement, Zone};
 use router_core::geom::{Core, Point, Polygon, Rect, Segment, Shape, Transform, orient};
 use router_core::ids::{NetId, PadId, PadstackId};
 use router_core::layer::{Layer, LayerKind, LayerSet, MAX_LAYERS, Stackup};
@@ -162,6 +162,33 @@ pub(crate) fn to_shape(spec: &ShapeSpec) -> (Shape, Option<&'static str>) {
     }
 }
 
+/// The exact shape of a KiCad rounded-rectangle pad. KiCad writes one as a polygon whose
+/// corner points lie on a slightly larger radius, which leaves the whole pad a fraction of
+/// a micrometre fat (and its long sides a nanometre off axis): pads drawn at exactly the
+/// clearance from each other then read as violating it. The padstack's name carries the
+/// pad's real size (`RoundRect[T]Pad_1550x300_75.285_um…`: width, height, the enlarged
+/// radius), so when the polygon is that size but for the enlargement, the pad is rebuilt
+/// as a rounded rectangle of the named size around the polygon's centre.
+fn kicad_round_rect(name: &str, spec: &ShapeSpec) -> Option<Shape> {
+    let ShapeSpec::Polygon { aperture: 0, points } = spec else { return None };
+    let rest = name.strip_prefix("RoundRect[")?.split_once("]Pad_")?.1;
+    let mut parts = rest.split('_');
+    let (w, h) = parts.next()?.split_once('x')?;
+    let (radius, unit) = (parts.next()?, DsnUnit::parse(parts.next()?)?);
+    let nm = |s: &str| parse_scaled(s, unit.nm(), 1).filter(|&v| v > 0);
+    let (w, h, radius) = (nm(w)?, nm(h)?, nm(radius)?);
+    let (first, others) = points.split_first()?;
+    let bbox = others.iter().fold(Rect::new(*first, *first), |b, &p| b.union(&Rect::new(p, p)));
+    // The enlargement is the same all round and small: under 1 % of the pad, at most 2 um.
+    let grow = bbox.width() - w;
+    if grow < 0 || grow > (w.min(h) / 100).min(2 * UM) || (bbox.height() - h - grow).abs() > 2 {
+        return None;
+    }
+    let c = bbox.center();
+    let half = Point::new(w / 2, h / 2);
+    Some(Shape::rounded_rect(Rect::new(c - half, c + half), (radius - grow / 2).max(0)))
+}
+
 /// Drill diameter encoded in a KiCad via padstack name (`Via[0-5]_300:150_um` → 150 µm).
 pub fn kicad_via_drill(name: &str) -> Option<Coord> {
     let mut parts = name.rsplit('_');
@@ -250,6 +277,20 @@ impl Loader<'_> {
         }
         Some((shape, layers))
     }
+
+    /// The `(window …)` cut-outs of a keepout or plane as polygons. A window that is not a
+    /// polygon or rectangle is ignored with a warning (the region is then solid there).
+    fn windows(&mut self, stackup: &Stackup, windows: &[LayerShape], what: &str) -> Vec<Polygon> {
+        let mut out = Vec::new();
+        for w in windows {
+            match self.shape_on_layers(stackup, w, what).map(|(s, _)| s.core) {
+                Some(Core::Polygon(p)) => out.push(p),
+                Some(_) => self.warn(Some(w.loc), format!("{what}: only polygon windows are supported; ignored")),
+                None => {}
+            }
+        }
+        out
+    }
 }
 
 /// Converts a padstack definition, resolving layer names against `stackup`.
@@ -261,7 +302,10 @@ pub(crate) fn padstack_from_spec(stackup: &Stackup, spec: &PadstackSpec, warning
                 .push(Diagnostic::at(s.loc, format!("padstack `{}`: unknown layer `{}` ignored", spec.name, s.layer)));
             continue;
         };
-        let (shape, note) = to_shape(&s.shape);
+        let (shape, note) = match kicad_round_rect(&spec.name, &s.shape) {
+            Some(exact) => (exact, None),
+            None => to_shape(&s.shape),
+        };
         if let Some(note) = note {
             warnings.push(Diagnostic::at(s.loc, format!("padstack `{}`: {note}", spec.name)));
         }
@@ -292,7 +336,13 @@ pub(crate) fn padstack_from_spec(stackup: &Stackup, spec: &PadstackSpec, warning
     if shapes.is_empty() {
         warnings.push(Diagnostic::at(spec.loc, format!("padstack `{}` has no copper on any known layer", spec.name)));
     }
-    Padstack { name: spec.name.clone(), shapes, drill: kicad_via_drill(&spec.name), allow_via_in_pad: spec.attach }
+    Padstack {
+        name: spec.name.clone(),
+        shapes,
+        drill: kicad_via_drill(&spec.name),
+        allow_via_in_pad: spec.attach,
+        laser: None,
+    }
 }
 
 fn board_error(loc: Loc, e: BoardError) -> DsnError {
@@ -344,9 +394,25 @@ pub fn load_board(d: &Design, opts: &LoadOptions) -> Result<LoadedBoard, DsnErro
 
     // Padstacks.
     let mut padstacks: HashMap<&str, PadstackId> = HashMap::new();
-    for spec in &d.padstacks {
+    for (k, spec) in d.padstacks.iter().enumerate() {
         if padstacks.contains_key(spec.name.as_str()) {
-            return Err(DsnError::invalid(spec.loc, format!("duplicate padstack `{}`", spec.name)));
+            // The first definition stands. A repeat of it is harmless; a different shape
+            // under the same name (KiCad names a custom pad by its size, so the two
+            // halves of a solder jumper collide) puts the first one's copper on the
+            // pins that meant the second: an error unless lenient.
+            let first = d.padstacks[..k].iter().find(|p| p.name == spec.name);
+            let same = |a: &[LayerShape], b: &[LayerShape]| {
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.layer == y.layer && x.shape == y.shape)
+            };
+            if first.is_some_and(|f| same(&f.shapes, &spec.shapes) && f.attach == spec.attach) {
+                ld.warn(Some(spec.loc), format!("padstack `{}` is defined twice", spec.name));
+            } else {
+                ld.strict(
+                    spec.loc,
+                    format!("duplicate padstack `{}` with a different shape (the first one is used)", spec.name),
+                )?;
+            }
+            continue;
         }
         let ps = ld.padstack(&stackup, spec);
         padstacks.insert(&spec.name, board.add_padstack(ps));
@@ -374,6 +440,34 @@ pub fn load_board(d: &Design, opts: &LoadOptions) -> Result<LoadedBoard, DsnErro
     for v in &d.vias {
         if !padstacks.contains_key(v.as_str()) {
             ld.warn(None, format!("structure `(via …)` names unknown padstack `{v}`"));
+        }
+    }
+    // A Specctra file carries no fabrication limits, and the vias it declares are the ones
+    // its designer allows: the default limits give way to them (a sidecar can still set
+    // its own), so the router's vias are not reported as below the fab minimum.
+    let declared: Vec<PadstackId> = d
+        .vias
+        .iter()
+        .filter_map(|v| padstacks.get(v.as_str()).copied())
+        .chain(board.rules.classes().filter_map(|(_, c)| c.via_padstack))
+        .collect();
+    for ps in declared {
+        let p = board.padstack(ps);
+        let layers: Vec<LayerId> = p.shapes.iter().map(|(l, _)| *l).collect();
+        let micro = layers.len() == 2 && layers[0].0.abs_diff(layers[1].0) == 1 && stackup.ids().count() > 2;
+        let pad = p.shapes.iter().map(|(_, s)| s.bbox().width().min(s.bbox().height())).min();
+        let (name, drill) = (p.name.clone(), p.drill);
+        let limits = &mut board.rules.limits;
+        let (min_drill, min_pad) = if micro {
+            (&mut limits.min_microvia_drill, &mut limits.min_microvia_pad)
+        } else {
+            (&mut limits.min_via_drill, &mut limits.min_via_pad)
+        };
+        let before = (*min_drill, *min_pad);
+        *min_drill = drill.map_or(*min_drill, |d| d.min(*min_drill));
+        *min_pad = pad.map_or(*min_pad, |d| d.min(*min_pad));
+        if (*min_drill, *min_pad) != before {
+            ld.warn(None, format!("via `{name}` is below the default fabrication limits: limits lowered to it"));
         }
     }
 
@@ -439,6 +533,7 @@ pub fn load_board(d: &Design, opts: &LoadOptions) -> Result<LoadedBoard, DsnErro
                     layers,
                     kind: k.kind,
                     holes: Vec::new(),
+                    net: None,
                 };
                 board.add_keepout(k).map_err(|e| board_error(p.loc, e))?;
             }
@@ -504,19 +599,38 @@ pub fn load_board(d: &Design, opts: &LoadOptions) -> Result<LoadedBoard, DsnErro
         }
     }
 
-    // Planes.
+    // Planes. On a `power` layer a plane is the layer's net. On a signal layer it is a
+    // zone with its own outline (KiCad exports every zone as a plane, pours on routing
+    // layers included, several to a layer): taking those as whole-layer planes made the
+    // last one on a layer stand for all of them, over the whole board.
     for p in &d.planes {
         let Some(l) = stackup.by_name(&p.shape.layer) else {
             ld.warn(Some(p.shape.loc), format!("plane `{}`: unknown layer `{}`", p.net, p.shape.layer));
             continue;
         };
-        if board.net_by_name(&p.net).is_none() {
+        let net = board.net_by_name(&p.net);
+        if net.is_none() {
             ld.warn(Some(p.shape.loc), format!("plane on {}: unknown net `{}`", p.shape.layer, p.net));
         }
-        let layer = board.stackup_mut().layer_mut(l);
-        layer.plane_net = Some(p.net.clone());
-        if layer.kind == LayerKind::Signal {
-            layer.kind = LayerKind::Mixed;
+        let what = format!("plane `{}`", p.net);
+        let outline = match ld.shape_on_layers(&stackup, &p.shape, &what).map(|(s, _)| s.core) {
+            Some(Core::Polygon(poly)) => Some(poly),
+            _ => None,
+        };
+        match (board.stackup().layer(l).kind, net, outline) {
+            (LayerKind::Signal | LayerKind::Mixed, Some(net), Some(outline)) => {
+                let holes = ld.windows(&stackup, &p.windows, &what);
+                let zone =
+                    Zone { name: None, net, layer: l, outline, priority: 0, holes, thermal: None, hatched: false };
+                board.add_zone(zone).map_err(|e| board_error(p.shape.loc, e))?;
+            }
+            _ => {
+                let layer = board.stackup_mut().layer_mut(l);
+                layer.plane_net = Some(p.net.clone());
+                if layer.kind == LayerKind::Signal {
+                    layer.kind = LayerKind::Mixed;
+                }
+            }
         }
     }
 
@@ -524,9 +638,25 @@ pub fn load_board(d: &Design, opts: &LoadOptions) -> Result<LoadedBoard, DsnErro
     for k in &d.keepouts {
         let what = format!("keepout `{}`", k.name.as_deref().unwrap_or(""));
         if let Some((shape, layers)) = ld.shape_on_layers(&stackup, &k.shape, &what) {
-            board
-                .add_keepout(Keepout { name: k.name.clone(), shape, layers, kind: k.kind, holes: Vec::new() })
-                .map_err(|e| board_error(k.shape.loc, e))?;
+            let holes = ld.windows(&stackup, &k.windows, &what);
+            let keepout = Keepout { name: k.name.clone(), shape, layers, kind: k.kind, holes, net: None };
+            // A keepout for tracks cannot be meant to cover pins that have nets: nothing
+            // could reach them. KiCad writes a rule area that only keeps copper pours out
+            // (under a memory's pin rows, say) as a plain keepout, so one that covers
+            // connected pads is taken as that and not applied.
+            let covered = board
+                .pads()
+                .filter(|(_, p)| p.net.is_some() && p.layers.iter().any(|l| layers.contains(l)))
+                .filter(|(_, p)| keepout.blocks(&Shape::circle(p.position, 1)))
+                .count();
+            if covered > 0 && keepout.kind != router_core::board::KeepoutKind::Via {
+                ld.warn(
+                    Some(k.shape.loc),
+                    format!("{what} covers {covered} connected pads: taken as a pour keep-out, not applied to routing"),
+                );
+                continue;
+            }
+            board.add_keepout(keepout).map_err(|e| board_error(k.shape.loc, e))?;
         }
     }
 
@@ -576,6 +706,44 @@ mod tests {
     use super::*;
     use router_core::FixedState;
     use router_core::board::{KeepoutKind, Side};
+
+    /// KiCad exports every zone as a `(plane …)` and an edge rule area as a board-sized
+    /// keepout with a `(window …)`. On a signal layer a plane is a zone with its own
+    /// outline and cut-outs (several to a layer); on a power layer it is the layer's net.
+    /// A keepout's window is a hole in it, not ignored (which blocked the whole board).
+    #[test]
+    fn windows_are_holes_and_signal_layer_planes_are_zones() {
+        let src = MINI
+            .replace(
+                "(via_keepout (rect F.Cu 5 -5 6 -6))",
+                "(via_keepout (rect F.Cu 5 -5 6 -6))\n    (keepout \"\" (polygon F.Cu 0  -1 1  21 1  21 -11  -1 -11)\n      \
+                 (window (polygon F.Cu 0  0.5 -0.5  19.5 -0.5  19.5 -9.5  0.5 -9.5)))",
+            )
+            .replace(
+                "(plane GND (polygon In1.Cu 0  0 0  20 0  20 -10  0 -10))",
+                "(plane GND (polygon In1.Cu 0  0 0  20 0  20 -10  0 -10))\n    \
+                 (plane GND (polygon F.Cu 0  1 -6  8 -6  8 -9  1 -9) (window (polygon F.Cu 0  2 -7  3 -7  3 -8  2 -8)))\n    \
+                 (plane Lone (polygon F.Cu 0  12 -6  19 -6  19 -9  12 -9))",
+            );
+        let lb = read_dsn(&src, &LoadOptions::default()).unwrap();
+        let b = &lb.board;
+        let mm = |x: f64, y: f64| Point::new((x * 1e6) as i64, (y * 1e6) as i64);
+        // The power layer is still a whole-layer plane; F.Cu stays a routable signal layer
+        // with two zones, the first with its window as a hole.
+        let st = b.stackup();
+        assert_eq!(st.layer(st.by_name("In1.Cu").unwrap()).plane_net.as_deref(), Some("GND"));
+        let f = st.by_name("F.Cu").unwrap();
+        assert_eq!((st.layer(f).kind, st.layer(f).plane_net.clone()), (LayerKind::Signal, None));
+        let zones: Vec<_> = b.zones().map(|(_, z)| (b.net(z.net).name.clone(), z.layer, z.holes.len())).collect();
+        assert_eq!(zones, [("GND".to_owned(), f, 1), ("Lone".to_owned(), f, 0)]);
+        let gnd = b.copper_areas().into_iter().find(|a| a.zone.is_some() && b.net(a.net).name == "GND").unwrap();
+        assert!(gnd.contains(mm(5.0, -8.0)) && !gnd.contains(mm(2.5, -7.5)) && !gnd.contains(mm(15.0, -8.0)));
+        // The ring keepout blocks its rim and leaves the board inside its window free.
+        let ring = b.keepouts().map(|(_, k)| k).find(|k| k.holes.len() == 1).expect("keepout with a window");
+        let track = |a: Point, c: Point| Shape::track(a, c, 100 * UM);
+        assert!(ring.blocks(&track(mm(-0.5, 0.5), mm(5.0, 0.5))));
+        assert!(!ring.blocks(&track(mm(12.0, -3.0), mm(18.0, -3.0))));
+    }
 
     const MINI: &str = r#"
 (pcb "/home/me/mini.dsn"
@@ -709,6 +877,114 @@ mod tests {
     (net SIG (pins R1-2
                R1-1 R9-1))
   ))"#;
+
+    /// The vias a Specctra design declares are the ones its designer allows: fabrication
+    /// limits, which the format does not carry, give way to them.
+    #[test]
+    fn declared_vias_lower_the_default_fab_limits() {
+        let lb = read_dsn(MINI, &LoadOptions::default()).unwrap();
+        let defaults = router_core::rules::ManufacturingLimits::default();
+        assert_eq!(lb.board.rules.limits, defaults, "a 0.6 / 0.3 mm via is within the defaults");
+        let small = MINI.replace("600:300_um", "250:100_um").replace("(circle signal 0.6)", "(circle signal 0.25)");
+        let lb = read_dsn(&small, &LoadOptions::default()).unwrap();
+        let limits = lb.board.rules.limits;
+        assert_eq!((limits.min_via_drill, limits.min_via_pad), (100 * UM, 250 * UM));
+        assert_eq!(limits.min_trace_width, defaults.min_trace_width);
+        assert!(lb.warnings.iter().any(|w| w.message.contains("limits lowered")), "{:?}", lb.warnings);
+        let vias = router_core::drc::check(&lb.board).count(router_core::drc::ViolationKind::ViaSize);
+        assert_eq!(vias, 0, "the design's own via is not below the fab minimum");
+    }
+
+    /// KiCad's polygon for a rounded-rectangle pad is a fraction of a micrometre fat; the
+    /// pad is rebuilt at the size its padstack name gives.
+    #[test]
+    fn kicad_rounded_rectangle_pads_are_read_at_their_real_size() {
+        let name = "RoundRect[T]Pad_1550.000000x300.000000_75.285000_um_0.000000_0";
+        let polygon = "(polygon F.Cu 0  -0.775285 0.075  -0.769554 0.10381  -0.753235 0.128235  -0.72881 0.144554
+            -0.699999 0.150284  0.7 0.150285  0.72881 0.144554  0.753235 0.128235
+            0.769554 0.10381  0.775284 0.074999  0.775285 -0.075  0.769554 -0.10381
+            0.753235 -0.128235  0.72881 -0.144554  0.699999 -0.150284  -0.7 -0.150285
+            -0.72881 -0.144554  -0.753235 -0.128235  -0.769554 -0.10381  -0.775284 -0.074999
+            -0.775285 0.075)";
+        let src = MINI
+            .replace("(shape (rect F.Cu -0.25 -0.3 0.25 0.3))", &format!("(shape {polygon})"))
+            .replace("Rect[T]Pad_500x600_um", name);
+        let lb = read_dsn(&src, &LoadOptions::default()).unwrap();
+        let ps = lb.board.padstack(lb.board.padstack_by_name(name).unwrap());
+        let shape = &ps.shapes[0].1;
+        assert_eq!(shape.inflate, 75 * UM, "the corner radius, without KiCad's enlargement");
+        assert_eq!((shape.bbox().width(), shape.bbox().height()), (1550 * UM, 300 * UM));
+        // A polygon that is not the named size is kept as drawn.
+        let other = src.replace("1550.000000x300.000000", "1400.000000x300.000000");
+        let lb = read_dsn(&other, &LoadOptions::default()).unwrap();
+        let name = name.replace("1550", "1400");
+        let ps = lb.board.padstack(lb.board.padstack_by_name(&name).unwrap());
+        assert_eq!(ps.shapes[0].1.inflate, 0);
+    }
+
+    /// KiCad writes a rule area that only keeps pours out as a plain keepout. One that
+    /// covers connected pads cannot be meant for tracks: it is not applied.
+    #[test]
+    fn a_keepout_over_connected_pads_is_not_applied_to_routing() {
+        let lb = read_dsn(MINI, &LoadOptions::default()).unwrap();
+        let before = lb.board.keepouts().count();
+        let ko = "(via_keepout (rect F.Cu 5 -5 6 -6))";
+        // Over R1 (pads at 5 -4.5 and 5 -5.5, both on nets) ...
+        let over = MINI.replacen(
+            ko,
+            &format!(
+                "{ko}
+    (keepout \"\" (rect F.Cu 4 -4 6 -6))"
+            ),
+            1,
+        );
+        let lb = read_dsn(&over, &LoadOptions::default()).unwrap();
+        assert_eq!(lb.board.keepouts().count(), before);
+        assert!(lb.warnings.iter().any(|w| w.message.contains("covers 2 connected pads")), "{:?}", lb.warnings);
+        // ... and beside it.
+        let beside = MINI.replacen(
+            ko,
+            &format!(
+                "{ko}
+    (keepout \"\" (rect F.Cu 1 -7 3 -9))"
+            ),
+            1,
+        );
+        let lb = read_dsn(&beside, &LoadOptions::default()).unwrap();
+        assert_eq!(lb.board.keepouts().count(), before + 1);
+    }
+
+    /// A padstack defined twice: the same shape again is a warning; a different shape
+    /// under one name is an error unless lenient, and the first definition is used.
+    #[test]
+    fn duplicate_padstacks() {
+        let twice = "(padstack Oval (shape (path F.Cu 1 -0.25 0 0.25 0)) (shape (path B.Cu 1 -0.25 0 0.25 0)))";
+        let again = MINI.replacen(
+            twice,
+            &format!(
+                "{twice}
+    {twice}"
+            ),
+            1,
+        );
+        assert_ne!(again, MINI);
+        let lb = read_dsn(&again, &LoadOptions::default()).unwrap();
+        assert!(lb.warnings.iter().any(|w| w.message.contains("`Oval` is defined twice")), "{:?}", lb.warnings);
+        let other = MINI.replacen(
+            twice,
+            &format!(
+                "{twice}
+    (padstack Oval (shape (circle F.Cu 0.4)))"
+            ),
+            1,
+        );
+        let e = read_dsn(&other, &LoadOptions::default()).unwrap_err();
+        assert!(e.to_string().contains("duplicate padstack `Oval`"), "{e}");
+        let lb = read_dsn(&other, &LoadOptions { lenient: true }).unwrap();
+        assert!(lb.warnings.iter().any(|w| w.message.contains("duplicate padstack `Oval`")));
+        let oval = lb.board.padstack_by_name("Oval").unwrap();
+        assert_eq!(lb.board.padstack(oval).shapes.len(), 2, "the first definition stands");
+    }
 
     #[test]
     fn netlist_short_is_an_error_unless_lenient() {

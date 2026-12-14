@@ -89,6 +89,108 @@ pub(crate) struct Path {
     pub vias: Vec<ViaAt>,
 }
 
+impl Path {
+    /// Longest via stub along the path (nm): each via's barrel beyond the layers the path's
+    /// own segments use at it (`Stackup::via_stub`).
+    pub fn max_stub(&self, board: &Board) -> Coord {
+        self.vias
+            .iter()
+            .map(|v| {
+                let used: LayerSet = self.segs.iter().filter(|s| s.a == v.at || s.b == v.at).map(|s| s.layer).collect();
+                board.stackup().via_stub(board.padstack(v.padstack).layers(), used)
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// `true` if two of the path's vias (not at one point: a via reused) drill overlapping
+    /// dielectrics closer than `min_hole_to_hole` between walls, the rule DRC applies
+    /// (`Board::hole_conflicts`). One connection is not negotiated against itself, so its
+    /// own vias are checked here.
+    pub fn hole_clash(&self, board: &Board) -> bool {
+        self.clashing_vias(board).is_some()
+    }
+
+    /// The first two vias (indices, in path order) that clash as [`Path::hole_clash`] says.
+    fn clashing_vias(&self, board: &Board) -> Option<(usize, usize)> {
+        let gap = board.rules.limits.min_hole_to_hole;
+        let info = |v: &ViaAt| {
+            let ps = board.padstack(v.padstack);
+            (v.at, ps.drill.unwrap_or(0), ps.layers())
+        };
+        let vias: Vec<_> = self.vias.iter().map(info).collect();
+        for (i, &(p, dp, lp)) in vias.iter().enumerate() {
+            for (j, &(q, dq, lq)) in vias.iter().enumerate().skip(i + 1) {
+                let (a0, a1, b0, b1) = (lp.first(), lp.last(), lq.first(), lq.last());
+                let overlap =
+                    matches!((a0, a1, b0, b1), (Some(a0), Some(a1), Some(b0), Some(b1)) if a0.max(b0) < a1.min(b1));
+                let need = (dp / 2 + dq / 2 + gap) as i128;
+                if dp > 0 && dq > 0 && p != q && overlap && (q - p).norm2() < need * need {
+                    return Some((i, j));
+                }
+            }
+        }
+        None
+    }
+
+    /// Merges vias of the path that clash hole-to-hole where one via can do both jobs: two
+    /// vias of one padstack linked by the path's own copper on one layer (a breakout that
+    /// drops to a layer, then a ribbon that hops straight on). The second via goes and the
+    /// link moves to the layer the second via led to. `None` if a clash remains that cannot
+    /// be merged so (other padstacks, no single link, the moved link would not clear).
+    pub fn merge_clashing_vias(mut self, env: &Env<'_>, net: NetId) -> Option<Path> {
+        let board = env.board;
+        while let Some((i, j)) = self.clashing_vias(board) {
+            let (a, b) = (self.vias[i], self.vias[j]);
+            if a.padstack != b.padstack {
+                return None;
+            }
+            let span = board.padstack(a.padstack).layers();
+            let layers_at = |segs: &[Seg], p: Point| -> LayerSet {
+                segs.iter().filter(|s| s.a == p || s.b == p).map(|s| s.layer).collect()
+            };
+            let (la, lb) = (layers_at(&self.segs, a.at), layers_at(&self.segs, b.at));
+            // The link: the path's segments on one layer joining the two vias.
+            let link = la.iter().filter(|m| lb.contains(*m)).find_map(|m| {
+                let mut reached = vec![a.at];
+                let mut used: Vec<usize> = Vec::new();
+                let mut grew = true;
+                while grew && !reached.contains(&b.at) {
+                    grew = false;
+                    for (k, s) in self.segs.iter().enumerate() {
+                        if s.layer != m || used.contains(&k) {
+                            continue;
+                        }
+                        let (ra, rb) = (reached.contains(&s.a), reached.contains(&s.b));
+                        if ra != rb {
+                            reached.push(if ra { s.b } else { s.a });
+                            used.push(k);
+                            grew = true;
+                        }
+                    }
+                }
+                reached.contains(&b.at).then_some((m, used))
+            });
+            let (m, used) = link?;
+            // The layer the second via leads on to.
+            let mut after = lb.iter().filter(|&l| l != m);
+            let (Some(t), None) = (after.next(), after.next()) else {
+                return None;
+            };
+            if !span.contains(t) {
+                return None;
+            }
+            for &k in &used {
+                let s = self.segs[k];
+                let (w, _) = env.seg_eval(net, t, s.a, s.b, 0)?;
+                self.segs[k] = Seg { layer: t, width: w, ..s };
+            }
+            self.vias.remove(j);
+        }
+        Some(self)
+    }
+}
+
 /// Search tunables (copied from the router options).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Tune {
@@ -108,6 +210,11 @@ pub(crate) struct Tune {
     /// Scale of the present-overlap term for this job (< 1 gives it priority).
     pub pf_scale: f64,
 }
+
+/// Price of each other-net hole a via's plane void would merge with, in vias.
+const ANTIPAD_COST: f64 = 1.0;
+/// Largest pad half-width looked for around a via (nm) by the antipad price.
+const MAX_ANTIPAD_PAD: Coord = 1_500_000;
 
 /// Everything a search needs, shared across searches.
 pub(crate) struct Env<'a> {
@@ -151,11 +258,79 @@ pub(crate) struct Env<'a> {
     pub pair_jobs: Option<&'a [bool]>,
     /// The pair being routed searches under its length window's maximum first.
     pub length_cap: bool,
+    /// Route at the class's narrow width (`NetClass::narrow_width`): the connection did not
+    /// fit at its full width.
+    pub narrow: bool,
+    /// Vias this connection already has before this search (earlier legs of a detour):
+    /// they count against the class's `max_vias`.
+    pub vias_spent: u32,
+    /// Ignore the class's `max_vias` (a connection that cannot be routed within it).
+    pub via_limit_off: bool,
     /// Multiplier of the ribbon search budget (the coupling recovery pass searches longer).
     pub ribbon_boost: usize,
     /// Connections at least this long (straight line) use a guide heuristic when `masks`
     /// is set (0: every connection, e.g. a retry after an exhausted search).
     pub guide_span: Coord,
+    /// Gaps in the reference planes, for connections that need a continuous return path
+    /// (pairs, match groups, impedance-controlled classes): moves over a gap cost more.
+    pub refmap: Option<&'a router_core::reference::ReferenceMap>,
+    /// The class's `edge_margin` (0: none): moves ending closer to the board edge cost more.
+    pub edge_margin: Coord,
+    /// Per routable layer: the distance from the edge (to a track's centre) inside which
+    /// a track keeps the design's edge clearance but not the fab's recommended one
+    /// (`drc::fab_edge_clearances`); 0 where the design's already holds it. Priced like
+    /// the edge margin, a preference. Vias are not priced: on a crowded board that cost
+    /// connections. All 0 on boards with match groups or length windows, like `planes`
+    /// (a USB board lost a connection and a coupled pair).
+    pub fab_edge: Vec<Coord>,
+    /// Mixed-signal sections (`Board::partitions`): moves ending outside every `home`
+    /// section (when there are any) or inside an `away` one cost more.
+    pub sections: Sections<'a>,
+    /// Flex bend areas whose fold line an octilinear move can cross square: (outline,
+    /// angle of the crossing direction in radians, modulo π). Moves inside one in any
+    /// other direction cost more (Sierra Circuits, *Flex Design Guide* pp 14–15).
+    pub bends: Vec<(&'a router_core::Polygon, f64)>,
+    /// Crosstalk: the job's nets and, per routable layer, the layers a move there couples
+    /// to with the lateral gap (nm, edge to edge) within which another net's parallel
+    /// track makes it cost more: its own layer at the rule's gap, and adjacent routable
+    /// layers with no plane between (broadside) at what the separation leaves of it
+    /// (`drc::parallel_rule`; Bogatin, *SI/PI Simplified* pp 516–518).
+    pub parallel: Option<Coupling>,
+    /// Fibre weave: the job is a pair whose class bounds straight runs along the glass
+    /// weave (`max_weave_run`, unless the fab rotates the artwork): moves along an axis
+    /// cost more, so long runs zig-zag at 45° across warp and fill alike (TI, *High-Speed
+    /// Interface Layout Guidelines* pp 3–5).
+    pub weave: bool,
+    /// The job's nets when the board has flex bends: inside one, a move over another
+    /// net's tentative track on any other layer costs more, so conductors are staggered
+    /// rather than stacked (Sierra Circuits, *Flex Design Guide* pp 15, 22).
+    pub stagger: Option<[NetId; 2]>,
+    /// A decoupling capacitor pad's plane drop: the pad's centre and the capacitor's axis
+    /// outward from it. Moves ending off the pad's end (within 45° of the axis, inside
+    /// `drc::DECAP_REACH`) cost more, so the drop via lands beside the pad (Ott, *EMC
+    /// Engineering* pp 480–481).
+    pub decap: Option<(Point, Point)>,
+    /// Plane layers (`Plane` / `Mixed`) and their nets, for the antipad price of vias;
+    /// empty on boards with match groups or length windows.
+    planes: Vec<(LayerId, Option<NetId>)>,
+}
+
+/// A job's nets and, per routable layer, the layers a move there couples to with their
+/// lateral crosstalk gaps (`Env::parallel`).
+pub(crate) type Coupling = ([NetId; 2], Vec<Vec<(LayerId, Coord)>>);
+
+/// The job's mixed-signal sections: where its signals belong, and where they do not.
+#[derive(Clone, Default)]
+pub(crate) struct Sections<'a> {
+    pub home: Vec<&'a router_core::Polygon>,
+    pub away: Vec<&'a router_core::Polygon>,
+}
+
+impl Sections<'_> {
+    /// `true` if `p` is where the job's signals should not be.
+    fn stray(&self, p: Point) -> bool {
+        (!self.home.is_empty() && !self.home.iter().any(|h| h.contains(p))) || self.away.iter().any(|a| a.contains(p))
+    }
 }
 
 impl<'a> Env<'a> {
@@ -179,10 +354,40 @@ impl<'a> Env<'a> {
             })
             .collect();
         let neck = if board.rules.neckdown.is_some() {
-            board.components().filter(|(_, c)| c.neckdown).filter_map(|(_, c)| c.courtyard.clone()).collect()
+            board
+                .components()
+                .filter(|(_, c)| c.neckdown)
+                .filter_map(|(_, c)| c.courtyard.clone())
+                .chain(board.neckdown_areas.iter().cloned())
+                .collect()
         } else {
             Vec::new()
         };
+        // Off on boards with match groups or length windows: moving vias off crowded
+        // antipads reshuffles the routes the delay stage, tuner and length repair balance
+        // (a DDR address group lost its window, a USB board two connections).
+        // Preferences that reshuffle routes stay off where the delay stage, tuner and
+        // length repair balance them.
+        let quiet = board.match_groups.is_empty() && board.length_windows.is_empty();
+        let fab_edge = layers
+            .iter()
+            .map(|&l| {
+                let design = board.edge_clearance(l);
+                let fab = if l == st.top() || l == st.bottom() {
+                    router_core::rules::FAB_OUTER_EDGE_CLEARANCE
+                } else {
+                    router_core::rules::FAB_INNER_EDGE_CLEARANCE
+                };
+                let half = board.rules.class(board.rules.default_class()).rule(l).trace_width / 2;
+                if fab > design && quiet { fab + half } else { 0 }
+            })
+            .collect();
+        let planes = st
+            .ids()
+            .filter(|_| quiet)
+            .filter(|&l| st.layer(l).kind != router_core::layer::LayerKind::Signal)
+            .map(|l| (l, st.layer(l).plane_net.as_deref().and_then(|n| board.net_by_name(n))))
+            .collect();
         Env {
             board,
             grid,
@@ -206,8 +411,29 @@ impl<'a> Env<'a> {
             breakouts: None,
             pair_jobs: None,
             length_cap: false,
+            narrow: false,
+            vias_spent: 0,
+            via_limit_off: false,
             ribbon_boost: 1,
             guide_span: GUIDE_MIN_SPAN,
+            refmap: None,
+            edge_margin: 0,
+            fab_edge,
+            sections: Sections::default(),
+            bends: board
+                .bend_areas
+                .iter()
+                .filter_map(|b| {
+                    let perp = ((b.axis_mdeg as f64 / 1000.0 + 90.0).rem_euclid(180.0)).to_radians();
+                    let step = std::f64::consts::FRAC_PI_4;
+                    ((perp / step).round() * step - perp).abs().le(&BEND_SQUARE).then_some((&b.outline, perp))
+                })
+                .collect(),
+            parallel: None,
+            weave: false,
+            stagger: None,
+            decap: None,
+            planes,
         }
     }
 
@@ -236,8 +462,21 @@ impl<'a> Env<'a> {
             breakouts: self.breakouts,
             pair_jobs: self.pair_jobs,
             length_cap: self.length_cap,
+            narrow: self.narrow,
+            vias_spent: self.vias_spent,
+            via_limit_off: self.via_limit_off,
             ribbon_boost: self.ribbon_boost,
             guide_span: self.guide_span,
+            refmap: self.refmap,
+            edge_margin: self.edge_margin,
+            fab_edge: self.fab_edge.clone(),
+            sections: self.sections.clone(),
+            bends: self.bends.clone(),
+            parallel: self.parallel.clone(),
+            weave: self.weave,
+            stagger: self.stagger,
+            decap: self.decap,
+            planes: self.planes.clone(),
         }
     }
 
@@ -274,7 +513,12 @@ impl<'a> Env<'a> {
     pub fn width(&self, net: NetId, layer: LayerId, a: Point, b: Point) -> Coord {
         let rules = &self.board.rules;
         let lim = rules.limits;
-        let class = rules.class(self.board.net(net).class).rule(layer).trace_width.max(lim.min_trace_width);
+        let nc = rules.class(self.board.net(net).class);
+        let class = if self.narrow {
+            nc.narrow_width(self.board.stackup(), layer, &lim)
+        } else {
+            nc.rule(layer).trace_width.max(lim.min_trace_width)
+        };
         let near = |p: Point, c: Point, r: Coord| (p - c).norm2() <= r as i128 * r as i128;
         let pin = self.pin_necks.iter().filter(|&&(c, r, _)| near(a, c, r) && near(b, c, r)).map(|n| n.2).min();
         let class = pin.map_or(class, |w| w.min(class));
@@ -284,8 +528,8 @@ impl<'a> Env<'a> {
         }
     }
 
-    fn edge_ok(&self, p: Point, half: Coord) -> bool {
-        let clear = self.board.rules.edge_clearance + half;
+    fn edge_ok(&self, p: Point, half: Coord, edge: Coord) -> bool {
+        let clear = edge + half;
         edge_ok(self.board, p, clear)
     }
 
@@ -293,7 +537,8 @@ impl<'a> Env<'a> {
     pub fn seg_eval(&self, net: NetId, layer: LayerId, a: Point, b: Point, extra: Coord) -> Option<(Coord, usize)> {
         let w = self.width(net, layer, a, b);
         let probe = w + extra;
-        if !self.edge_ok(a, probe / 2) || !self.edge_ok(b, probe / 2) {
+        let edge = self.board.edge_clearance(layer);
+        if !self.edge_ok(a, probe / 2, edge) || !self.edge_ok(b, probe / 2, edge) {
             return None;
         }
         let shape = Shape::track(a, b, probe);
@@ -313,8 +558,19 @@ impl<'a> Env<'a> {
     pub fn via_eval(&self, net: NetId, ps: PadstackId, p: Point) -> Option<usize> {
         let pad = self.board.padstack(ps);
         let r = pad.shapes.iter().map(|(_, s)| s.bbox().width() / 2).max().unwrap_or(0);
-        if !self.edge_ok(p, r) {
+        if !self.edge_ok(p, r, self.board.edge_clearance_over(pad.layers())) {
             return None;
+        }
+        // Holes of any net (own-net vias included) keep their distance: a via on top of
+        // or beside another one is a hole-to-hole violation, not free copper.
+        if let Some(drill) = pad.drill {
+            let span = pad.shapes.iter().fold(LayerSet::EMPTY, |mut s, (l, _)| {
+                s.insert(*l);
+                s
+            });
+            if !self.board.hole_conflicts(p, drill, span, None).is_empty() {
+                return None;
+            }
         }
         let mut soft = 0;
         for (l, s) in &pad.shapes {
@@ -323,8 +579,102 @@ impl<'a> Env<'a> {
                 return None;
             }
             soft += self.overlaps(&shape, *l, net);
+            if let Some(d) = pad.drill {
+                soft += self.soft.hole_clashes(self.board, p, d, *l, net).count();
+            }
         }
         Some(soft)
+    }
+
+    /// `true` if a track already on the board (escapes, locked wiring) of a net other than
+    /// `own` runs parallel to `a→b` on `layer`, overlapping it along its length, within
+    /// `gap` edge to edge (`half`: half the new track's width).
+    fn fixed_beside(&self, layer: LayerId, a: Point, b: Point, half: Coord, gap: Coord, own: [NetId; 2]) -> bool {
+        // Board tracks are at most a few mm wide: half of one is within a millimetre.
+        let reach = gap + half + router_core::units::MM;
+        let area =
+            Rect::new(Point::new(a.x.min(b.x), a.y.min(b.y)), Point::new(a.x.max(b.x), a.y.max(b.y))).inflate(reach);
+        self.board.query_rect(layer, area).any(|it| match it {
+            router_core::ItemRef::Track(t) => {
+                let t = self.board.track(t);
+                !own.contains(&t.net) && crate::soft::beside(a, b, t.seg.a, t.seg.b, half + t.width / 2 + gap)
+            }
+            _ => false,
+        })
+    }
+
+    /// `true` if `net` has no delay or impedance to keep: not a pair leg, match-group
+    /// member or reference, nor of a class with an impedance target.
+    pub fn delay_free(&self, net: NetId) -> bool {
+        let b = self.board;
+        let class = b.rules.class(b.net(net).class);
+        b.diff_pair_of(net).is_none()
+            && class.impedance.is_none()
+            && class.diff_impedance.is_none()
+            && !b.match_groups.iter().any(|g| g.nets.contains(&net) || g.reference == Some(net))
+    }
+
+    /// Holes of other nets whose clearance voids in a plane the via `ps` at `p` crosses
+    /// would merge with its own or leave less than `min_trace_width` of plane between them
+    /// (the rule `drc::antipad_webs` warns about): fixed copper and tentative vias. Nets
+    /// the plane carries make no void.
+    pub fn antipad_crowding(&self, net: NetId, ps: PadstackId, p: Point) -> usize {
+        let b = self.board;
+        let pad = b.padstack(ps);
+        let web = b.rules.limits.min_trace_width;
+        let mut n = 0;
+        for &(l, plane) in &self.planes {
+            if plane == Some(net) {
+                continue;
+            }
+            let Some(own) = pad
+                .shapes
+                .iter()
+                .find(|(pl, _)| *pl == l)
+                .map(|(_, s)| s.bbox().width() / 2)
+                .or(pad.drill.map(|d| d / 2))
+            else {
+                continue;
+            };
+            let void = own + b.required_clearance(l, plane, Some(net));
+            let reach = void + web + b.rules.max_clearance() + MAX_ANTIPAD_PAD;
+            let crowds = |q: Point, other: NetId, r: Coord| {
+                if other == net || Some(other) == plane {
+                    return false;
+                }
+                let need = (void + web + r + b.required_clearance(l, plane, Some(other))) as i128;
+                (q - p).norm2() < need * need
+            };
+            for it in b.query_rect(l, Rect::from_center(p, reach, reach)) {
+                let (q, other, r) = match it {
+                    router_core::ItemRef::Via(v) => {
+                        let v = b.via(v);
+                        (
+                            v.position,
+                            Some(v.net),
+                            v.shape_on(l).map(|s| s.bbox().width() / 2).or(v.drill.map(|d| d / 2)),
+                        )
+                    }
+                    router_core::ItemRef::Pad(id) => {
+                        let pd = b.pad(id);
+                        if pd.drill.is_none_or(|d| d == 0) {
+                            continue;
+                        }
+                        (pd.position, pd.net, pd.shape_on(l).map(|s| s.bbox().width() / 2).or(pd.drill.map(|d| d / 2)))
+                    }
+                    _ => continue,
+                };
+                if let (Some(other), Some(r)) = (other, r) {
+                    n += usize::from(crowds(q, other, r));
+                }
+            }
+            n += self
+                .soft
+                .holes_near(l, p, reach)
+                .filter(|it| crowds(it.anchor(), it.net, it.shape.bbox().width() / 2))
+                .count();
+        }
+        n
     }
 
     /// `true` if a GND via lies within `radius` of `p`.
@@ -348,8 +698,74 @@ impl<'a> Env<'a> {
             (_, Some(1 | 3 | 5 | 7)) => 1.15,
             _ => 1.5,
         };
+        // Over a gap in the reference plane the return current detours: priced per length.
+        let gap = self.refmap.map_or(0.0, |m| m.gap_length(self.layers[li], a, b));
+        let reference = if len > 0.0 { 1.0 + REF_GAP_COST * gap / len } else { 1.0 };
+        // Inside the class's edge margin: kept off where there is another way.
+        let fab = self.fab_edge[li];
+        let edge = if self.edge_margin > 0 && !edge_ok(self.board, b, self.edge_margin)
+            || fab > 0 && !edge_ok(self.board, b, fab)
+        {
+            1.0 + EDGE_COST
+        } else {
+            1.0
+        };
+        // Outside its mixed-signal section: priced like the edge margin, a preference.
+        let edge = if self.sections.stray(b) { edge * (1.0 + EDGE_COST) } else { edge };
+        // Stacked over another net's track on another layer inside a flex bend.
+        let edge = match self.stagger {
+            Some(own) if self.bends.iter().any(|&(o, _)| o.contains(a) || o.contains(b)) => {
+                let half = self.board.rules.limits.min_trace_width / 2;
+                let stacked = self
+                    .layers
+                    .iter()
+                    .enumerate()
+                    .any(|(k, &l)| k != li && self.soft.runs_beside(l, a, b, half, 0, own));
+                if stacked { edge * (1.0 + EDGE_COST) } else { edge }
+            }
+            _ => edge,
+        };
+        // Off the end of a decoupling capacitor's pad, on the way to its plane drop.
+        let edge = match self.decap {
+            Some((c, out)) => {
+                let d = b - c;
+                let (dot, cross) = (out.dot(d) as f64, out.cross(d) as f64);
+                let near = d.norm2() <= (router_core::drc::DECAP_REACH as i128).pow(2);
+                if near && dot > 0.0 && cross.abs() < dot { edge * (1.0 + EDGE_COST) } else { edge }
+            }
+            None => edge,
+        };
+        // Across a flex bend: square to the fold line, else priced like the edge margin.
+        let edge = if self.bends.iter().any(|&(o, perp)| {
+            (o.contains(a) || o.contains(b)) && {
+                let d = b - a;
+                let ang = (d.y as f64).atan2(d.x as f64).rem_euclid(std::f64::consts::PI);
+                let off = (ang - perp).abs();
+                off.min(std::f64::consts::PI - off) > BEND_SQUARE
+            }
+        }) {
+            edge * (1.0 + EDGE_COST)
+        } else {
+            edge
+        };
+        // Beside another net's track within the class's crosstalk gap: priced, a preference.
+        let edge = match &self.parallel {
+            Some((own, near))
+                if near[li].iter().any(|&(l, g)| {
+                    let half = self.board.rules.limits.min_trace_width / 2;
+                    self.soft.runs_beside(l, a, b, half, g, *own) || self.fixed_beside(l, a, b, half, g, *own)
+                }) =>
+            {
+                edge * (1.0 + PARALLEL_COST)
+            }
+            _ => edge,
+        };
+        let d = b - a;
+        let edge = if self.weave && (d.x == 0 || d.y == 0) { edge * (1.0 + WEAVE_COST) } else { edge };
         len * self.delay[li]
             * bias
+            * reference
+            * edge
             * (1.0 + self.cong.hist(li, node.0, node.1))
             * (1.0 + self.cong.pf * self.tune.pf_scale * overlaps as f64)
     }
@@ -377,6 +793,44 @@ impl<'a> Env<'a> {
         }
         best
     }
+
+    /// Ways from a long pad to the lattice through its exits (see `Access::exits`): a
+    /// straight stub along the pad's axis to just past its end, then a dogleg to a node
+    /// near there that does not turn back on the stub. Each as (node, points from the pad
+    /// to the node, cost).
+    pub fn exit_landings(&self, net: NetId, li: usize, s: &Access) -> Vec<((i64, i64), Vec<Point>, f64)> {
+        let layer = self.layers[li];
+        let snap = self.tune.snap.max(1);
+        let mut out = Vec::new();
+        for &(d, dist) in &s.exits {
+            let (dx, dy) = DIRS[d];
+            let step = if dx != 0 && dy != 0 { (dist as f64 / std::f64::consts::SQRT_2).ceil() as Coord } else { dist };
+            let step = (step + snap - 1) / snap * snap;
+            let e = s.point + Point::new(dx * step, dy * step);
+            let Some((_, ov)) = self.seg_eval(net, layer, s.point, e, 0) else { continue };
+            let stub = self.move_cost(li, s.point, e, ov, self.grid.nearest(e));
+            for (i, j) in self.grid.near(e, self.tune.landing_radius) {
+                let n = self.grid.pt(i, j);
+                let (poly, c) = if n == e {
+                    (vec![e], 0.0)
+                } else {
+                    match self.landing(net, li, e, n) {
+                        Some(x) => x,
+                        None => continue,
+                    }
+                };
+                if poly.len() >= 2 && dir_of(poly[1] - poly[0]).is_none_or(|t| turn(d, t) > 2) {
+                    continue;
+                }
+                let mut pts = vec![s.point];
+                // A dogleg that goes straight on from the stub continues it.
+                let straight = poly.len() >= 2 && dir_of(poly[1] - poly[0]) == Some(d);
+                pts.extend(poly.into_iter().skip(usize::from(straight)));
+                out.push(((i, j), pts, stub + c));
+            }
+        }
+        out
+    }
 }
 
 /// An `f64` priority with a total order (for the A* heaps).
@@ -399,7 +853,9 @@ impl Ord for F {
     }
 }
 
-type State = (i64, i64, usize, usize);
+/// (node i, node j, layer index, incoming direction (8: none), vias so far). The via count
+/// stays 0 unless the class limits vias (`NetClass::max_vias`).
+type State = (i64, i64, usize, usize, u8);
 /// Per-search cache of planar move evaluations: (node, layer index, direction) → result.
 type EdgeCache = FxMap<(i64, i64, usize, usize), Option<(Coord, usize)>>;
 
@@ -436,7 +892,7 @@ pub(crate) fn chamfer(env: &Env<'_>, net: NetId, path: Path) -> Path {
                     let clear = !board.has_conflict(&shape, a.layer, Some(net), ProbeKind::Track)
                         && env.avoid_ok(&shape, a.layer)
                         && env.overlaps(&shape, a.layer, net) == 0
-                        && crate::grid::edge_ok(board, pa, board.rules.edge_clearance + a.width / 2);
+                        && crate::grid::edge_ok(board, pa, board.edge_clearance(a.layer) + a.width / 2);
                     if clear {
                         segs[i].b = pa;
                         segs[i + 1].a = pb;
@@ -457,6 +913,19 @@ pub(crate) fn chamfer(env: &Env<'_>, net: NetId, path: Path) -> Path {
 /// A guide overestimates near blocked cells, so it can trade path quality for speed; it is
 /// switched on (`Env::guide_span = 0`) for jobs whose searches failed from both ends.
 pub(crate) const GUIDE_MIN_SPAN: Coord = Coord::MAX;
+/// Extra cost per unit length of a move over a gap in its reference plane (a crossing
+/// costs as much as this many times its length elsewhere, plus one).
+pub(crate) const REF_GAP_COST: f64 = 10.0;
+/// Extra cost per unit length of a move ending inside its class's edge margin.
+pub(crate) const EDGE_COST: f64 = 4.0;
+/// Extra cost per unit length of a move running beside another net's track within the
+/// class's crosstalk gap.
+pub(crate) const PARALLEL_COST: f64 = 4.0;
+/// Extra cost per unit length of an axis-aligned move for a pair bounded by the fibre
+/// weave: above √2 − 1, so a 45° zig-zag beats a straight run along the weave.
+pub(crate) const WEAVE_COST: f64 = 1.0;
+/// How far from square to a flex bend's fold line a move may run (1°, as `drc::flex_bends`).
+const BEND_SQUARE: f64 = std::f64::consts::PI / 180.0;
 
 /// Routes `net` from any of `src` to any of `dst`.
 pub(crate) fn route(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Access]) -> Option<Path> {
@@ -466,7 +935,7 @@ pub(crate) fn route(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Access]) -
 /// [`route`], also returning the search cost of the path found (length weighted by layer
 /// delay and direction bias, congestion and overlap terms, vias).
 pub(crate) fn route_with_cost(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Access]) -> Option<(Path, f64)> {
-    route_search(env, net, src, dst).ok()
+    route_search(env, net, src, dst).ok().filter(|(p, _)| !p.hole_clash(env.board))
 }
 
 /// Why a search found no path.
@@ -481,14 +950,51 @@ pub(crate) enum NoRoute {
 }
 
 /// [`route_with_cost`], telling a budget stop from a proof that no path exists.
+///
+/// A class's `max_vias` is a hard limit. Counting vias multiplies the search states, so the
+/// search runs without counting first and counts only when the path it found has too many
+/// vias: wherever the limit does not bind, the result is the unlimited search's.
 pub(crate) fn route_search(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Access]) -> Result<(Path, f64), NoRoute> {
+    let room = env
+        .board
+        .rules
+        .class(env.board.net(net).class)
+        .max_vias
+        .filter(|_| !env.via_limit_off)
+        .map(|m| m.saturating_sub(env.vias_spent).min(u8::MAX as u32) as u8);
+    let first = search(env, net, src, dst, None);
+    match (room, &first) {
+        (Some(m), Ok((p, _))) if p.vias.len() > m as usize => search(env, net, src, dst, Some(m)),
+        _ => first,
+    }
+}
+
+/// One A* search; `via_room`: vias it may still place (`None`: unlimited, not counted).
+fn search(
+    env: &Env<'_>,
+    net: NetId,
+    src: &[Access],
+    dst: &[Access],
+    via_room: Option<u8>,
+) -> Result<(Path, f64), NoRoute> {
     let grid = env.grid;
     let r = env.tune.landing_radius;
     let via_ps = env.via_padstack(net);
     let stitch = env.board.rules.class(env.board.net(net).class).require_stitching_via_radius;
+    // A via joining layers `a` and `b` must not leave a longer stub than the class allows.
+    let max_stub = env.board.rules.class(env.board.net(net).class).max_via_stub;
+    let stub_ok = |ps: PadstackId, a: LayerId, b: LayerId| {
+        max_stub.is_none_or(|m| {
+            let used: LayerSet = [a, b].into_iter().collect();
+            env.board.stackup().via_stub(env.board.padstack(ps).layers(), used) <= m
+        })
+    };
 
     // Goal nodes: (node, layer) → target access indices.
     let mut goals: FxMap<(i64, i64, usize), Vec<usize>> = FxMap::default();
+    // Goal nodes that reach a long pad through one of its exits: (node, layer) → the way
+    // from the node into the pad and its cost. Only for a pad no node reaches directly.
+    let mut exit_goals: FxMap<(i64, i64, usize), (Vec<Point>, f64)> = FxMap::default();
     for (k, t) in dst.iter().enumerate() {
         if t.area.is_some() {
             continue;
@@ -496,8 +1002,20 @@ pub(crate) fn route_search(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Acc
         for l in t.layers.iter() {
             let Some(li) = env.layer_index(l) else { continue };
             let nodes = grid.node_at(t.point).map_or_else(|| grid.near(t.point, r), |n| vec![n]);
+            let direct = t.exits.is_empty()
+                || grid.node_at(t.point).is_some()
+                || nodes.iter().any(|&(i, j)| env.landing(net, li, grid.pt(i, j), t.point).is_some());
             for (i, j) in nodes {
                 goals.entry((i, j, li)).or_default().push(k);
+            }
+            if !direct {
+                for (n, mut poly, c) in env.exit_landings(net, li, t) {
+                    poly.reverse();
+                    let e = exit_goals.entry((n.0, n.1, li)).or_insert((Vec::new(), f64::INFINITY));
+                    if c < e.1 {
+                        *e = (poly, c);
+                    }
+                }
             }
         }
     }
@@ -508,7 +1026,7 @@ pub(crate) fn route_search(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Acc
         .filter(|a| !a.via_drop || via_ps.is_some())
         .map(|a| (a, env.layer_index(a.layer)))
         .collect();
-    if goals.is_empty() && areas.is_empty() {
+    if goals.is_empty() && exit_goals.is_empty() && areas.is_empty() {
         return Err(NoRoute::Exhausted);
     }
     let targets: Vec<Point> = dst.iter().filter(|t| t.area.is_none()).map(|t| t.point).collect();
@@ -543,7 +1061,7 @@ pub(crate) fn route_search(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Acc
     for s in src {
         for l in s.layers.iter() {
             let Some(li) = env.layer_index(l) else { continue };
-            let starts: Vec<((i64, i64), Vec<Point>, f64)> = match grid.node_at(s.point) {
+            let mut starts: Vec<((i64, i64), Vec<Point>, f64)> = match grid.node_at(s.point) {
                 Some(n) => vec![(n, vec![s.point], 0.0)],
                 None => grid
                     .near(s.point, r)
@@ -553,13 +1071,16 @@ pub(crate) fn route_search(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Acc
                     })
                     .collect(),
             };
+            if starts.is_empty() {
+                starts = env.exit_landings(net, li, s);
+            }
             for ((i, j), poly, c) in starts {
                 let dir = if poly.len() >= 2 {
                     dir_of(poly[poly.len() - 1] - poly[poly.len() - 2]).unwrap_or(8)
                 } else {
                     env.start_dir.unwrap_or(8)
                 };
-                let st = (i, j, li, dir);
+                let st = (i, j, li, dir, 0);
                 if g.get(&st).is_none_or(|&old| c < old) {
                     g.insert(st, c);
                     parent.insert(st, (None, Step::Start(poly)));
@@ -574,10 +1095,14 @@ pub(crate) fn route_search(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Acc
     let turn_pen = [0.0, 0.1 * pitch, 0.6 * pitch];
     let mut expanded = 0usize;
     let mut cache: EdgeCache = FxMap::default();
-    let mut via_cache: FxMap<(i64, i64), Option<usize>> = FxMap::default();
+    let mut via_cache: FxMap<(i64, i64), Option<(usize, usize)>> = FxMap::default();
     while let Some(Reverse((_, _, st))) = heap.pop() {
         let gc = g[&st];
-        let (i, j, li, dir) = st;
+        let (i, j, li, dir, nv) = st;
+        // A state reached as cheaply with fewer vias was expanded already.
+        if (0..nv).any(|k| g.get(&(i, j, li, dir, k)).is_some_and(|&o| o <= gc)) {
+            continue;
+        }
         let here = grid.pt(i, j);
         for &(a, ali) in &areas {
             if !a.contains(here) {
@@ -586,9 +1111,9 @@ pub(crate) fn route_search(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Acc
             if !a.via_drop && ali == Some(li) {
                 return Ok((build(env, net, st, &parent, vec![here]), gc));
             }
-            if a.via_drop {
+            if a.via_drop && via_room.is_none_or(|m| nv < m) {
                 // A via here reaches the plane layer; it must clear everything else.
-                if let Some(ps) = via_ps {
+                if let Some(ps) = via_ps.filter(|&ps| stub_ok(ps, env.layers[li], a.layer)) {
                     if env.via_eval(net, ps, here).is_some_and(|ov| ov == 0) {
                         let mut path = build(env, net, st, &parent, vec![here]);
                         path.vias.push(ViaAt { at: here, padstack: ps });
@@ -611,6 +1136,9 @@ pub(crate) fn route_search(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Acc
             if let Some((poly, c)) = best {
                 return Ok((build(env, net, st, &parent, poly), gc + c));
             }
+        }
+        if let Some((poly, c)) = exit_goals.get(&(i, j, li)) {
+            return Ok((build(env, net, st, &parent, poly.clone()), gc + c));
         }
         expanded += 1;
         if expanded > env.tune.budget {
@@ -636,7 +1164,7 @@ pub(crate) fn route_search(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Acc
                 continue;
             };
             let ng = gc + env.move_cost(li, here, there, ov, (i, j)) + turn_pen[tn];
-            let ns = (ni, nj, li, d);
+            let ns = (ni, nj, li, d, nv);
             if g.get(&ns).is_none_or(|&old| ng < old) {
                 g.insert(ns, ng);
                 parent.insert(ns, (Some(st), Step::Move));
@@ -645,23 +1173,34 @@ pub(crate) fn route_search(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Acc
             }
         }
         // Layer changes.
-        if let Some(ps) = via_ps {
+        if let Some(ps) = via_ps.filter(|_| via_room.is_none_or(|m| nv < m)) {
             let span = env.board.padstack(ps).layers();
             if !span.contains(env.layers[li]) {
                 continue;
             }
-            let Some(ov) = *via_cache.entry((i, j)).or_insert_with(|| env.via_eval(net, ps, here)) else { continue };
+            let Some((ov, crowd)) = *via_cache.entry((i, j)).or_insert_with(|| {
+                // Return-sensitive jobs (pairs, match groups, impedance classes) keep the
+                // routes their delays were matched on.
+                let crowd = |ov| (ov, if env.delay_free(net) { env.antipad_crowding(net, ps, here) } else { 0 });
+                env.via_eval(net, ps, here).map(crowd)
+            }) else {
+                continue;
+            };
             let mut cost = env.tune.via_cost * (1.0 + env.cong.pf * env.tune.pf_scale * ov as f64);
-            if let Some(rad) = stitch {
-                if !env.gnd_via_near(here, rad) {
-                    cost += env.tune.stitch_penalty;
-                }
+            // A via whose plane void merges with another net's slots the plane: kept apart
+            // where there is room (Bogatin, *SI/PI Simplified* pp 247–248).
+            cost += env.tune.via_cost * ANTIPAD_COST * crowd as f64;
+            // Every change is priced as if it changed return plane, also one that keeps a
+            // plane (which needs no stitching via, and gets none: see `stitch`): pricing
+            // only plane changes made layer hops cheap and the delay stage worse.
+            if stitch.is_some_and(|rad| !env.gnd_via_near(here, rad)) {
+                cost += env.tune.stitch_penalty;
             }
             for (lj, &layer) in env.layers.iter().enumerate() {
-                if lj == li || !span.contains(layer) {
+                if lj == li || !span.contains(layer) || !stub_ok(ps, env.layers[li], layer) {
                     continue;
                 }
-                let ns = (i, j, lj, 8);
+                let ns = (i, j, lj, 8, if via_room.is_some() { nv + 1 } else { 0 });
                 let ng = gc + cost;
                 if g.get(&ns).is_none_or(|&old| ng < old) {
                     g.insert(ns, ng);
@@ -688,7 +1227,7 @@ fn build(
     let mut head: Vec<Point> = Vec::new();
     let mut cur = Some(last);
     while let Some(st) = cur {
-        let (i, j, li, _) = st;
+        let (i, j, li, _, _) = st;
         let (prev, step) = &parent[&st];
         match step {
             Step::Start(poly) => {
@@ -817,5 +1356,81 @@ mod tests {
         // Both pieces outside: joined as before.
         let outside = vec![seg(x + mm(1.0), x + mm(2.0)), seg(x + mm(2.0), x + mm(3.0))];
         assert_eq!(merge(&env, net, outside).len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod hole_tests {
+    use super::*;
+    use router_core::board::Padstack;
+    use router_core::rules::{LayerRule, NetClass, Rules};
+    use router_core::{Polygon, Rect, Shape, Stackup};
+
+    #[test]
+    fn a_paths_own_vias_keep_hole_to_hole() {
+        let rules = Rules::new(NetClass::new("d", LayerRule::new(150_000, 150_000)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(10_000_000, 10_000_000)));
+        let mut b = Board::new("t", Stackup::kicad_signal(4), rules, outline);
+        b.rules.limits.min_hole_to_hole = 250_000;
+        let all = b.stackup().all();
+        let through = b.add_padstack(Padstack::through("V", all, Shape::circle(Point::ORIGIN, 225_000), 250_000));
+        let via = |x: i64, ps| ViaAt { at: Point::new(x, 0), padstack: ps };
+        let path = |v: Vec<ViaAt>| Path { segs: Vec::new(), vias: v };
+        // Holes 0.25 mm: centres need 0.5 mm.
+        assert!(path(vec![via(0, through), via(400_000, through)]).hole_clash(&b));
+        assert!(!path(vec![via(0, through), via(500_000, through)]).hole_clash(&b));
+        assert!(!path(vec![via(0, through), via(0, through)]).hole_clash(&b), "one via, used twice");
+        // Microvias in different dielectrics (a stack) do not clash.
+        let mut l01 = LayerSet::EMPTY;
+        l01.insert(LayerId(0));
+        l01.insert(LayerId(1));
+        let mut l12 = LayerSet::EMPTY;
+        l12.insert(LayerId(1));
+        l12.insert(LayerId(2));
+        let m01 = b.add_padstack(Padstack::through("M01", l01, Shape::circle(Point::ORIGIN, 150_000), 100_000));
+        let m12 = b.add_padstack(Padstack::through("M12", l12, Shape::circle(Point::ORIGIN, 150_000), 100_000));
+        assert!(!path(vec![via(0, m01), via(100_000, m12)]).hole_clash(&b));
+    }
+
+    #[test]
+    fn a_drop_then_a_hop_becomes_one_via() {
+        let rules = Rules::new(NetClass::new("d", LayerRule::new(150_000, 150_000)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(10_000_000, 10_000_000)));
+        let mut b = Board::new("t", Stackup::kicad_signal(4), rules, outline);
+        b.rules.limits.min_hole_to_hole = 250_000;
+        let all = b.stackup().all();
+        let through = b.add_padstack(Padstack::through("V", all, Shape::circle(Point::ORIGIN, 225_000), 250_000));
+        let net = b.add_net("A", None).unwrap();
+        let grid = Grid::aligned(b.outline().bbox(), 200_000, Point::ORIGIN);
+        let soft = crate::soft::SoftIndex::new(b.stackup().len(), b.rules.max_clearance());
+        let cong = Congestion::default();
+        let env =
+            Env::new(&b, &grid, &soft, &cong, crate::pathfinder::tune(&crate::pathfinder::RouteOptions::default()));
+        let pt = |x: i64| Point::new(x, 5_000_000);
+        let seg = |l: u8, a: i64, c: i64| Seg { layer: LayerId(l), a: pt(a), b: pt(c), width: 150_000 };
+        // F.Cu to a via, 0.3 mm on In1, a second via, on along In2: holes 0.05 mm apart.
+        let path = Path {
+            segs: vec![seg(0, 2_000_000, 4_000_000), seg(1, 4_000_000, 4_300_000), seg(2, 4_300_000, 7_000_000)],
+            vias: vec![ViaAt { at: pt(4_000_000), padstack: through }, ViaAt { at: pt(4_300_000), padstack: through }],
+        };
+        assert!(path.hole_clash(&b));
+        let merged = path.merge_clashing_vias(&env, net).expect("mergeable");
+        assert!(!merged.hole_clash(&b));
+        assert_eq!(merged.vias.len(), 1);
+        // The link now runs on In2, the layer the second via led to.
+        assert_eq!(merged.segs[1].layer, LayerId(2));
+        assert!(merged.segs.iter().all(|s| s.layer != LayerId(1)));
+        // Different padstacks are not merged.
+        let mut l01 = LayerSet::EMPTY;
+        l01.insert(LayerId(0));
+        l01.insert(LayerId(1));
+        let blind = b.add_padstack(Padstack::through("B", l01, Shape::circle(Point::ORIGIN, 225_000), 250_000));
+        let env =
+            Env::new(&b, &grid, &soft, &cong, crate::pathfinder::tune(&crate::pathfinder::RouteOptions::default()));
+        let mixed = Path {
+            segs: vec![seg(0, 2_000_000, 4_000_000), seg(1, 4_000_000, 4_300_000), seg(2, 4_300_000, 7_000_000)],
+            vias: vec![ViaAt { at: pt(4_000_000), padstack: blind }, ViaAt { at: pt(4_300_000), padstack: through }],
+        };
+        assert!(mixed.merge_clashing_vias(&env, net).is_none());
     }
 }

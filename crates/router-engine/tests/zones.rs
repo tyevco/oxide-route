@@ -68,6 +68,8 @@ fn cut_outs_in_zones_and_rule_areas() {
         outline: rect(mm(1.0, 1.0), mm(29.0, 19.0)),
         priority: 0,
         holes: vec![hole],
+        thermal: None,
+        hatched: false,
     })
     .unwrap();
     let items: Vec<_> = b.net(gnd).pads.iter().map(|&p| router_core::ItemRef::Pad(p)).collect();
@@ -91,6 +93,7 @@ fn cut_outs_in_zones_and_rule_areas() {
         layers: LayerSet::single(LayerId(0)),
         kind: KeepoutKind::Track,
         holes: vec![rect(mm(8.0, 8.0), mm(22.0, 12.0))],
+        net: None,
     })
     .unwrap();
     let sig = b.add_net("S", None).unwrap();
@@ -123,6 +126,8 @@ fn a_pour_cut_by_a_route_is_repaired() {
             outline: Polygon::from_rect(&Rect::new(mm(1.0, 1.0), mm(29.0, 19.0))),
             priority: 0,
             holes: Vec::new(),
+            thermal: None,
+            hatched: false,
         })
         .unwrap();
         (b, gnd)
@@ -176,6 +181,8 @@ fn pads_touching_a_zone_are_one_island() {
         outline: pour,
         priority: 0,
         holes: Vec::new(),
+        thermal: None,
+        hatched: false,
     })
     .unwrap();
     let isl = net_islands(&b, &items);
@@ -205,6 +212,8 @@ fn pads_drop_vias_into_a_plane_zone() {
         outline: plane,
         priority: 0,
         holes: Vec::new(),
+        thermal: None,
+        hatched: false,
     })
     .unwrap();
     let rep = route_board(&mut b, &RouteOptions::default());
@@ -227,8 +236,17 @@ fn pads_reach_a_pour_on_a_routing_layer() {
     smd(&mut b, "G1", mm(4.0, 10.0), LayerId(0), gnd);
     smd(&mut b, "G2", mm(26.0, 10.0), LayerId(0), gnd);
     let pour = Polygon::from_rect(&Rect::new(mm(16.0, 1.0), mm(29.0, 19.0)));
-    b.add_zone(Zone { name: None, net: gnd, layer: LayerId(3), outline: pour, priority: 0, holes: Vec::new() })
-        .unwrap();
+    b.add_zone(Zone {
+        name: None,
+        net: gnd,
+        layer: LayerId(3),
+        outline: pour,
+        priority: 0,
+        holes: Vec::new(),
+        thermal: None,
+        hatched: false,
+    })
+    .unwrap();
     // Planned on the pours as they stand (`trust_pours`): the pads are joined through the
     // pour, and some GND copper ends inside it on B.Cu.
     let mut trusting = b.clone();

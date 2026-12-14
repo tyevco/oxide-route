@@ -20,6 +20,214 @@ pub struct OptimizeReport {
     pub corners_kept: usize,
     /// Vias removed because the net uses only one layer at them.
     pub vias_removed: usize,
+    /// Acute junctions (acid traps, `drc::acute_angles`) reshaped to 90° / 135°.
+    pub acute_fixed: usize,
+    /// Redundant tracks removed: ones closing a loop in a net's copper, and the stubs
+    /// that left dangling.
+    pub loop_tracks_removed: usize,
+}
+
+/// Breaks loops in the router's copper. Two connections that leave one pad a fraction of
+/// a millimetre apart and rejoin make a sliver loop whose corners are acid traps
+/// (`drc::acute_angles`) and whose copper carries nothing. Per net, `Unfixed` tracks
+/// join a spanning forest (longest first) over the net's copper, with pads, vias,
+/// locked tracks and T-joins as connections; a track whose ends are already joined is
+/// removed, then the stubs that leaves dangling. Not for nets whose length or delay is
+/// measured (pairs, match groups, length windows): their copper is accounted for.
+fn remove_loops(board: &mut Board, nets: &[NetId]) -> usize {
+    let measured: std::collections::HashSet<NetId> = board
+        .match_groups
+        .iter()
+        .flat_map(|g| g.nets.iter().copied().chain(g.reference))
+        .chain(board.length_windows.iter().flat_map(|w| w.nets.iter().copied()))
+        .collect();
+    let mut removed = 0;
+    for &net in nets {
+        if measured.contains(&net) || board.diff_pair_of(net).is_some() {
+            continue;
+        }
+        let doomed = net_loops(board, net);
+        if doomed.is_empty() {
+            continue;
+        }
+        // Kept only if the net stays as connected as it was (ends can also touch by
+        // overlap, which the graph does not see).
+        let count = |b: &Board| {
+            let items: Vec<ItemRef> = b
+                .net(net)
+                .pads
+                .iter()
+                .map(|&p| ItemRef::Pad(p))
+                .chain(b.tracks().filter(|(_, t)| t.net == net).map(|(id, _)| ItemRef::Track(id)))
+                .chain(b.vias().filter(|(_, v)| v.net == net).map(|(id, _)| ItemRef::Via(id)))
+                .collect();
+            router_core::connectivity::islands(b, &items).len()
+        };
+        let before = count(board);
+        let saved: Vec<router_core::board::Track> = doomed.iter().filter_map(|&t| board.remove_track(t)).collect();
+        if count(board) > before {
+            for t in saved {
+                let _ = board.add_track(t.net, t.layer, t.seg.a, t.seg.b, t.width, t.fixed);
+            }
+        } else {
+            removed += saved.len();
+        }
+    }
+    removed
+}
+
+/// The tracks [`remove_loops`] would remove from `net`.
+fn net_loops(board: &Board, net: NetId) -> Vec<TrackId> {
+    let tracks: Vec<(TrackId, router_core::board::Track)> =
+        board.tracks().filter(|(_, t)| t.net == net).map(|(id, t)| (id, t.clone())).collect();
+    if !tracks.iter().any(|(_, t)| t.fixed == FixedState::Unfixed) {
+        return Vec::new();
+    }
+    // Nodes: (layer, point) ends; pads and vias are nodes of their own.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    enum Node {
+        End(LayerId, Point),
+        Pad(router_core::ids::PadId),
+        Via(ViaId),
+    }
+    let mut ids: HashMap<Node, usize> = HashMap::new();
+    let mut parent: Vec<usize> = Vec::new();
+    let mut id = |n: Node, parent: &mut Vec<usize>| {
+        *ids.entry(n).or_insert_with(|| {
+            parent.push(parent.len());
+            parent.len() - 1
+        })
+    };
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    let pads: Vec<router_core::ids::PadId> = board.net(net).pads.clone();
+    let vias: Vec<(ViaId, Point, router_core::LayerSet)> =
+        board.vias().filter(|(_, v)| v.net == net).map(|(id, v)| (id, v.position, v.layers)).collect();
+    // What an end point touches besides tracks.
+    let anchors = |l: LayerId, p: Point| -> Vec<Node> {
+        let mut out = Vec::new();
+        for &pd in &pads {
+            let pad = board.pad(pd);
+            if pad.layers.contains(l) && pad.shape_on(l).is_some_and(|s| s.contains_point(p)) {
+                out.push(Node::Pad(pd));
+            }
+        }
+        for &(v, at, layers) in &vias {
+            if at == p && layers.contains(l) {
+                out.push(Node::Via(v));
+            }
+        }
+        out
+    };
+    let mut ends: Vec<[usize; 2]> = Vec::new();
+    let mut anchored: HashMap<(LayerId, Point), bool> = HashMap::new();
+    for (_, t) in &tracks {
+        let mut e = [0; 2];
+        for (k, p) in [t.seg.a, t.seg.b].into_iter().enumerate() {
+            e[k] = id(Node::End(t.layer, p), &mut parent);
+            let an = anchors(t.layer, p);
+            anchored.insert((t.layer, p), !an.is_empty());
+            for n in an {
+                let (x, y) = (find(&mut parent, e[k]), id(n, &mut parent));
+                let y = find(&mut parent, y);
+                parent[x] = y;
+            }
+        }
+        ends.push(e);
+    }
+    // Kept for certain: locked tracks, and tracks another track ends on (a T-join).
+    let mut keep: Vec<bool> = tracks.iter().map(|(_, t)| t.fixed != FixedState::Unfixed).collect();
+    for (i, (_, t)) in tracks.iter().enumerate() {
+        for (j, (_, o)) in tracks.iter().enumerate() {
+            if i != j && o.layer == t.layer {
+                for p in [o.seg.a, o.seg.b] {
+                    if p != t.seg.a && p != t.seg.b && t.seg.contains_point(p) {
+                        keep[i] = true;
+                        let (x, y) = (
+                            find(&mut parent, ends[j][if p == o.seg.a { 0 } else { 1 }]),
+                            find(&mut parent, ends[i][0]),
+                        );
+                        parent[x] = y;
+                    }
+                }
+            }
+        }
+    }
+    let union = |parent: &mut Vec<usize>, a: usize, b: usize| -> bool {
+        let (x, y) = (find(parent, a), find(parent, b));
+        if x == y {
+            return false;
+        }
+        parent[x] = y;
+        true
+    };
+    for (i, e) in ends.iter().enumerate() {
+        if keep[i] {
+            union(&mut parent, e[0], e[1]);
+        }
+    }
+    let mut order: Vec<usize> = (0..tracks.len()).filter(|&i| !keep[i]).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(tracks[i].1.seg.a.dist2(tracks[i].1.seg.b)));
+    let mut gone = vec![false; tracks.len()];
+    for i in order {
+        if !union(&mut parent, ends[i][0], ends[i][1]) {
+            gone[i] = true;
+        }
+    }
+    if !gone.iter().any(|&g| g) {
+        return Vec::new();
+    }
+    // Stubs left dangling: an unanchored end no other remaining track touches.
+    loop {
+        let mut degree: HashMap<(LayerId, Point), usize> = HashMap::new();
+        for (i, (_, t)) in tracks.iter().enumerate() {
+            if !gone[i] {
+                *degree.entry((t.layer, t.seg.a)).or_default() += 1;
+                *degree.entry((t.layer, t.seg.b)).or_default() += 1;
+            }
+        }
+        let tee = |l: LayerId, p: Point| {
+            tracks
+                .iter()
+                .enumerate()
+                .any(|(j, (_, o))| !gone[j] && o.layer == l && o.seg.contains_point(p) && o.seg.a != p && o.seg.b != p)
+        };
+        // Only ends a removed track left bare (a track ending in a pour is deliberate).
+        let bared: std::collections::HashSet<(LayerId, Point)> = tracks
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| gone[i])
+            .flat_map(|(_, (_, t))| [(t.layer, t.seg.a), (t.layer, t.seg.b)])
+            .collect();
+        let loose: Vec<usize> = tracks
+            .iter()
+            .enumerate()
+            .filter(|&(i, (_, t))| {
+                !gone[i]
+                    && !keep[i]
+                    && [t.seg.a, t.seg.b].into_iter().any(|p| {
+                        bared.contains(&(t.layer, p))
+                            && degree[&(t.layer, p)] == 1
+                            && !anchored[&(t.layer, p)]
+                            && !tee(t.layer, p)
+                    })
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let changed = !loose.is_empty();
+        for i in loose {
+            gone[i] = true;
+        }
+        if !changed {
+            break;
+        }
+    }
+    tracks.iter().enumerate().filter(|&(i, _)| gone[i]).map(|(_, (tid, _))| *tid).collect()
 }
 
 /// Removes vias of `nets` that connect copper on at most one layer (never ground or plane
@@ -126,6 +334,97 @@ fn mitre(board: &mut Board, nets: &[NetId], snap: Coord) -> (usize, usize) {
     (done, kept)
 }
 
+/// Reshapes acute (45°) junctions of unfixed tracks so no angle under 90° is left:
+/// * a corner between an axis-aligned and a diagonal track is cut by a chord square to the
+///   axis-aligned one (angles 90° and 135°);
+/// * a track ending at 45° on another (a T-join) is bent to arrive square to it (the joint
+///   at 90°, the bend at 135°).
+///
+/// Differential-pair nets are left alone: their legs are phase-matched to the picosecond.
+/// Every new piece is clearance-checked against everything but the tracks it replaces.
+fn fix_acute(board: &mut Board, nets: &[NetId], snap: Coord) -> usize {
+    let pair_nets: Vec<NetId> = board.diff_pairs().flat_map(|(_, p)| [p.p, p.n]).collect();
+    let warnings = router_core::drc::acute_angles(board);
+    let mut fixed = 0;
+    for w in warnings {
+        let (ItemRef::Track(ta), Some(ItemRef::Track(tb))) = (w.a, w.b) else { continue };
+        let (Some(a), Some(b)) = (board.get_track(ta).cloned(), board.get_track(tb).cloned()) else { continue };
+        let v = w.location;
+        if !nets.contains(&a.net) || pair_nets.contains(&a.net) || a.layer != b.layer {
+            continue;
+        }
+        let end_a = a.seg.a == v || a.seg.b == v;
+        let end_b = b.seg.a == v || b.seg.b == v;
+        let (layer, net) = (a.layer, a.net);
+        let clear = |board: &Board, from: Point, to: Point, width: Coord, ids: &[TrackId]| {
+            board
+                .clearance_conflicts(&Shape::track(from, to, width), layer, Some(net), ProbeKind::Track)
+                .iter()
+                .all(|it| matches!(it, ItemRef::Track(t) if ids.contains(t)))
+        };
+        let steps = |d: Point| d.x.abs().max(d.y.abs());
+        let movable = |t: &router_core::board::Track| t.fixed == FixedState::Unfixed;
+        // Copper of the net at `v` besides the two tracks (a third track, a zone): a chord
+        // would cut it off, so only a lone pair of tracks is cut.
+        let others = board.query_rect(layer, router_core::Rect::from_center(v, 1, 1)).any(|it| {
+            it != ItemRef::Track(ta)
+                && it != ItemRef::Track(tb)
+                && board.item_net(it) == Some(net)
+                && board.item_shape(it, layer).is_some_and(|sh| sh.intersects(&Shape::circle(v, 0)))
+        }) || board.zones().any(|(_, z)| z.net == net && z.layer == layer && z.outline.contains(v));
+        if end_a && end_b && !others && movable(&a) && movable(&b) && a.width == b.width {
+            // Corner of two movable tracks.
+            let far_a = if a.seg.a == v { a.seg.b } else { a.seg.a };
+            let far_b = if b.seg.a == v { b.seg.b } else { b.seg.a };
+            let (Some(ua), Some(ub)) = (away(v, far_a), away(v, far_b)) else { continue };
+            let room = steps(far_a - v).min(steps(far_b - v)) - snap;
+            let mut c = (2 * a.width).min(room) / snap * snap;
+            while c >= (a.width / 2).max(snap) {
+                let (pa, pb) = (v + ua * c, v + ub * c);
+                if clear(board, pa, pb, a.width, &[ta, tb]) {
+                    board.remove_track(ta);
+                    board.remove_track(tb);
+                    let _ = board.add_track(a.net, a.layer, far_a, pa, a.width, FixedState::Unfixed);
+                    let _ = board.add_track(a.net, a.layer, pa, pb, a.width, FixedState::Unfixed);
+                    let _ = board.add_track(a.net, a.layer, pb, far_b, a.width, FixedState::Unfixed);
+                    fixed += 1;
+                    break;
+                }
+                c = c / 2 / snap * snap;
+            }
+        } else if (end_a && movable(&a)) || (end_b && movable(&b)) {
+            // T-join (`stub` ends on `host`'s interior), or a corner with one leg locked:
+            // the movable `stub` is bent to meet `host` square, short of a locked end.
+            let ((ts, stub), host) = if end_a && movable(&a) { ((ta, a), b) } else { ((tb, b), a) };
+            let far = if stub.seg.a == v { stub.seg.b } else { stub.seg.a };
+            let Some(us) = away(v, far) else { continue };
+            // The host direction the stub makes 45° with.
+            let Some(h) = [host.seg.a, host.seg.b].into_iter().filter_map(|e| away(v, e)).find(|h| h.dot(us) > 0)
+            else {
+                continue;
+            };
+            let host_end = if away(v, host.seg.a) == Some(h) { host.seg.a } else { host.seg.b };
+            let diag_stub = us.x != 0 && us.y != 0;
+            let mut c = (2 * stub.width).min(steps(far - v) - snap) / (2 * snap) * (2 * snap);
+            while c >= (stub.width / 2).max(2 * snap) {
+                let ps = v + us * c;
+                // Square onto the host: straight across for a diagonal stub on an axis-aligned
+                // host, half-way back along the diagonal otherwise.
+                let q = if diag_stub { v + h * c } else { v + h * (c / 2) };
+                if steps(q - v) < steps(host_end - v) && clear(board, ps, q, stub.width, &[ts]) {
+                    board.remove_track(ts);
+                    let _ = board.add_track(stub.net, stub.layer, far, ps, stub.width, FixedState::Unfixed);
+                    let _ = board.add_track(stub.net, stub.layer, ps, q, stub.width, FixedState::Unfixed);
+                    fixed += 1;
+                    break;
+                }
+                c = c / 2 / (2 * snap) * (2 * snap);
+            }
+        }
+    }
+    fixed
+}
+
 /// Mitres 90° corners and removes redundant vias on `nets` (all nets when `None`).
 /// Computed points stay on the `snap` grid.
 pub fn optimize(board: &mut Board, nets: Option<&[NetId]>, snap: Coord) -> OptimizeReport {
@@ -134,6 +433,10 @@ pub fn optimize(board: &mut Board, nets: Option<&[NetId]>, snap: Coord) -> Optim
         None => board.nets().map(|(id, _)| id).collect(),
     };
     let vias_removed = remove_redundant_vias(board, &all);
+    // After the via pass: a loop's removal can leave a via with track ends on one layer
+    // that still joins copper by overlap, which that pass would take for redundant.
+    let loop_tracks_removed = remove_loops(board, &all);
     let (corners_mitred, corners_kept) = mitre(board, &all, snap.max(1));
-    OptimizeReport { corners_mitred, corners_kept, vias_removed }
+    let acute_fixed = fix_acute(board, &all, snap.max(1));
+    OptimizeReport { corners_mitred, corners_kept, vias_removed, acute_fixed, loop_tracks_removed }
 }

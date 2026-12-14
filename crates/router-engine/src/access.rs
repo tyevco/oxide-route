@@ -10,10 +10,11 @@ use std::collections::HashMap;
 
 use std::sync::Arc;
 
+use router_core::board::ProbeKind;
 use router_core::connectivity::{Island, net_islands, planning_islands};
 use router_core::ids::{ItemRef, NetId};
 use router_core::units::Coord;
-use router_core::{Board, FixedState, LayerId, LayerSet, Point, Polygon};
+use router_core::{Board, FixedState, LayerId, LayerSet, Point, Polygon, Shape};
 
 /// A point a route may start or end at, on any of `layers`, or (as a destination only) a
 /// copper area anywhere inside which the route may end.
@@ -27,11 +28,16 @@ pub(crate) struct Access {
     pub area: Option<Arc<AreaTarget>>,
     /// For a pad: its smaller dimension (tracks may neck down to it near the pin).
     pub pad_width: Option<Coord>,
+    /// For a long pad: ways out along its long axis, as (direction index, distance from
+    /// `point` to a spot just past the pad's end where a track may turn). A pin in a
+    /// fine-pitch row that is off the routing lattice can only be left this way: any
+    /// dogleg from its centre to a lattice node cuts the corner of the next pad.
+    pub exits: Vec<(usize, Coord)>,
 }
 
 impl Access {
     pub fn at(point: Point, layers: LayerSet, escape: bool) -> Self {
-        Access { point, layers, escape, area: None, pad_width: None }
+        Access { point, layers, escape, area: None, pad_width: None, exits: Vec::new() }
     }
 }
 
@@ -51,7 +57,7 @@ pub(crate) fn pin_necks(board: &Board, net: NetId, accesses: &[&Access]) -> Vec<
         .filter_map(|a| {
             let pw = a.pad_width?;
             (pw < widest).then(|| {
-                let w = pw.max(rules.limits.min_trace_width);
+                let w = pw.max(rules.limits.min_trace_width).max(class.min_trace_width.unwrap_or(0));
                 (a.point, (2 * pw + 300_000).min(1_500_000), w)
             })
         })
@@ -139,9 +145,17 @@ pub(crate) fn island_access(board: &Board, items: &[ItemRef]) -> Vec<Access> {
         match it {
             ItemRef::Pad(id) => {
                 let p = board.pad(id);
-                let mut a = Access::at(p.position, p.layers, false);
-                a.pad_width = p.shapes.iter().map(|(_, s)| s.bbox().width().min(s.bbox().height())).min();
-                out.push(a);
+                let pad_width = p.shapes.iter().map(|(_, s)| s.bbox().width().min(s.bbox().height())).min();
+                let layers = pin_layers(board, id);
+                for q in pad_points(board, id) {
+                    let mut a = Access::at(q, layers, false);
+                    a.pad_width = pad_width;
+                    // Exits are measured from the pad's own position.
+                    if q == p.position {
+                        a.exits = pad_exits(board, p);
+                    }
+                    out.push(a);
+                }
             }
             ItemRef::Via(id) => {
                 let v = board.via(id);
@@ -152,6 +166,113 @@ pub(crate) fn island_access(board: &Board, items: &[ItemRef]) -> Vec<Access> {
     }
     out.extend(free);
     out
+}
+
+/// Layers a route may attach to a pad on: all of its own, except that a through-hole pin
+/// of a class with a `max_via_stub` is entered only where the barrel left over (from the
+/// component's side) stays within it, so a fast connector pin is left from the far layer.
+/// When no layer qualifies, all stay (DRC reports the stub).
+fn pin_layers(board: &Board, id: router_core::ids::PadId) -> LayerSet {
+    let pad = board.pad(id);
+    let Some(max) = pad.net.and_then(|n| board.rules.class(board.net(n).class).max_via_stub) else {
+        return pad.layers;
+    };
+    let ok: LayerSet = pad.layers.iter().filter(|&l| board.pin_stub(id, LayerSet::single(l)) <= max).collect();
+    if ok.is_empty() { pad.layers } else { ok }
+}
+
+/// Where a route may attach to a pad: its centre, or, when a track end cannot sit there
+/// (a keepout or another net's clearance reaches it, as around a high-voltage pin next to
+/// a big shield pad), the points of the pad that can host one: 8 directions at the pad's
+/// edge less half a track, and halfway in. The track then starts on the pad's own copper.
+/// Offsets are multiples of 10 µm so the geometry stays on the output grid.
+fn pad_points(board: &Board, id: router_core::ids::PadId) -> Vec<Point> {
+    let pad = board.pad(id);
+    let Some(net) = pad.net else { return vec![pad.position] };
+    let class = board.rules.class(board.net(net).class);
+    let lim = board.rules.limits;
+    let layers: Vec<LayerId> = pad.layers.intersection(board.stackup().routable()).iter().collect();
+    let Some(w) = layers.iter().map(|&l| class.narrow_width(board.stackup(), l, &lim)).min() else {
+        return vec![pad.position];
+    };
+    let free = |q: Point| {
+        layers.iter().any(|&l| {
+            pad.shape_on(l).is_some_and(|s| s.contains_point(q))
+                && !board.has_conflict(&Shape::track(q, q, w), l, Some(net), ProbeKind::Track)
+        })
+    };
+    if free(pad.position) {
+        return vec![pad.position];
+    }
+    let half = pad.shapes.iter().map(|(_, s)| s.bbox().width().min(s.bbox().height())).min().unwrap_or(0) / 2;
+    let reach = half - w / 2;
+    const STEP: Coord = 10_000;
+    let mut out = Vec::new();
+    if reach > STEP {
+        for r in [reach, reach / 2] {
+            for k in 0..8 {
+                let a = k as f64 * std::f64::consts::FRAC_PI_4;
+                let off = |v: f64| ((r as f64 * v) / STEP as f64).trunc() as Coord * STEP;
+                let q = Point::new(pad.position.x + off(a.cos()), pad.position.y + off(a.sin()));
+                if q != pad.position && !out.contains(&q) && free(q) {
+                    out.push(q);
+                }
+            }
+        }
+    }
+    if out.is_empty() { vec![pad.position] } else { out }
+}
+
+/// The ways out of a long pad along its axis: both directions, each as far as the pad
+/// reaches from its position plus the room a track of the net needs to turn clear of the
+/// pads beside it (clearance and half a width, the largest over the pad's layers). Round
+/// pads, pads no longer than wide and pads whose axis is not octilinear have none.
+fn pad_exits(board: &Board, pad: &router_core::board::Pad) -> Vec<(usize, Coord)> {
+    use router_core::geom::Core;
+    let Some(net) = pad.net else { return Vec::new() };
+    let class = board.rules.class(board.net(net).class);
+    let mut room = 0;
+    let mut axis: Option<Point> = None;
+    let mut reach = [0f64; 2];
+    for (layer, shape) in &pad.shapes {
+        let pts: Vec<Point> = match &shape.core {
+            Core::Point(_) => return Vec::new(),
+            Core::Segment(s) => vec![s.a, s.b],
+            Core::Polygon(p) => p.points().to_vec(),
+        };
+        // The long axis: the longest edge of the core.
+        let n = pts.len();
+        let long = (0..n).map(|i| pts[(i + 1) % n] - pts[i]).max_by_key(|v| v.norm2()).unwrap_or(Point::ORIGIN);
+        // Within 1 % of an octilinear direction counts as it (polygon pads written by
+        // other tools are a few nanometres off axis).
+        let (ax, ay) = (long.x.abs(), long.y.abs());
+        let tol = ax.max(ay) / 100;
+        let long = if ay <= tol {
+            Point::new(long.x, 0)
+        } else if ax <= tol {
+            Point::new(0, long.y)
+        } else if (ax - ay).abs() <= tol {
+            Point::new(long.x.signum() * ax, long.y.signum() * ax)
+        } else {
+            long
+        };
+        let Some(d) = crate::grid::dir_of(long) else { return Vec::new() };
+        let (dx, dy) = crate::grid::DIRS[d];
+        let unit = (dx as f64).hypot(dy as f64);
+        let along = |v: Point| ((v.x - pad.position.x) * dx + (v.y - pad.position.y) * dy) as f64 / unit;
+        let across = |v: Point| ((v.x - pad.position.x) * -dy + (v.y - pad.position.y) * dx) as f64 / unit;
+        let (lo, hi) = pts.iter().fold((f64::MAX, f64::MIN), |(lo, hi), &v| (lo.min(along(v)), hi.max(along(v))));
+        let wide = pts.iter().fold(0f64, |w, &v| w.max(across(v).abs()));
+        if hi - lo <= 2.0 * wide * 1.2 || axis.is_some_and(|a| crate::grid::dir_of(a) != Some(d)) {
+            return Vec::new();
+        }
+        axis = Some(Point::new(dx, dy));
+        reach = [reach[0].max(hi + shape.inflate as f64), reach[1].max(-lo + shape.inflate as f64)];
+        let rule = class.rule(*layer);
+        room = room.max(rule.clearance + rule.trace_width / 2);
+    }
+    let Some(d) = axis.and_then(crate::grid::dir_of) else { return Vec::new() };
+    vec![(d, reach[0].ceil() as Coord + room), ((d + 4) % 8, reach[1].ceil() as Coord + room)]
 }
 
 /// Distance between two access points (an area counts as its bounding box; two areas are
@@ -192,6 +313,7 @@ fn access_of(board: &Board, island: &Island) -> Vec<Access> {
             layers: LayerSet::single(a.layer),
             escape: false,
             pad_width: None,
+            exits: Vec::new(),
             area: Some(Arc::new(AreaTarget {
                 layer: a.layer,
                 outline: a.outline.clone(),
@@ -220,12 +342,35 @@ pub(crate) fn net_connections(board: &Board, net: NetId, items: &[ItemRef], trus
     for j in 1..n {
         best[j] = (island_distance(&access[0], &access[j]), 0);
     }
+    // Fast edges see every branch as a stub: a net of a class with a rise time and no
+    // copper areas is joined as a daisy chain, each island attached to one end of the
+    // chain so far, never to its middle (Bogatin SI/PI pp 384–386; Montrose pp 138–139).
+    let chain = n > 2
+        && board.rules.class(board.net(net).class).rise_time_ps.is_some()
+        && access.iter().all(|a| a.iter().all(|x| x.area.is_none()));
+    let mut ends = (0usize, 0usize);
     let mut out = Vec::new();
     for _ in 1..n {
+        if chain {
+            for (j, b) in best.iter_mut().enumerate() {
+                if !in_tree[j] {
+                    let (dh, dt) =
+                        (island_distance(&access[ends.0], &access[j]), island_distance(&access[ends.1], &access[j]));
+                    *b = if dh <= dt { (dh, ends.0) } else { (dt, ends.1) };
+                }
+            }
+        }
         let Some(j) = (0..n).filter(|&j| !in_tree[j]).min_by(|&a, &b| best[a].0.total_cmp(&best[b].0).then(a.cmp(&b)))
         else {
             break;
         };
+        if chain {
+            if best[j].1 == ends.0 && ends.0 != ends.1 {
+                ends.0 = j;
+            } else {
+                ends.1 = j;
+            }
+        }
         in_tree[j] = true;
         let (est, from) = best[j];
         // Sources must be points and areas can only be reached as destinations: route

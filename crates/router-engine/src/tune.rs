@@ -244,6 +244,9 @@ struct Ctx<'a> {
     max_amp: Coord,
     gap_mult: f64,
     shove: bool,
+    /// Bumps may be as low as the chamfers allow (sides shorter than 1.5 widths), for the
+    /// fine trims that pair phase matching needs.
+    fine: bool,
     _board: std::marker::PhantomData<&'a Board>,
 }
 
@@ -270,7 +273,7 @@ fn poly_clear(
     others: &[NetId],
     anchors: &[Point],
 ) -> bool {
-    let edge = board.rules.edge_clearance + w / 2;
+    let edge = board.edge_clearance(layer) + w / 2;
     for s in pts.windows(2) {
         if s[0] == s[1] {
             continue;
@@ -322,9 +325,23 @@ pub(crate) fn lengthen(board: &mut Board, net: NetId, need_ps: f64, snap: Coord)
         max_amp: TuneOptions::default().max_amplitude,
         gap_mult: 3.0,
         shove: true,
+        fine: true,
         _board: std::marker::PhantomData,
     };
-    tune_single(board, &cx, net, need_ps, &[])
+    tune_single(board, &cx, net, need_ps, &[], None)
+}
+
+/// [`lengthen`] with serpentines on `layer` only (per-layer skew of a pair).
+pub(crate) fn lengthen_on(board: &mut Board, net: NetId, layer: LayerId, need_ps: f64, snap: Coord) -> (f64, usize) {
+    let cx = Ctx {
+        snap: snap.max(1),
+        max_amp: TuneOptions::default().max_amplitude,
+        gap_mult: 3.0,
+        shove: true,
+        fine: true,
+        _board: std::marker::PhantomData,
+    };
+    tune_single(board, &cx, net, need_ps, &[], Some(layer))
 }
 
 /// Full (not necked-down) track width of `net` on `layer`.
@@ -408,7 +425,7 @@ fn skyline<T>(
         return None;
     }
     let n = ((hi - lo) / q + 1) as usize;
-    let edge = board.rules.edge_clearance + w / 2;
+    let edge = board.edge_clearance(layer) + w / 2;
     let own = |it: ItemRef| match it {
         ItemRef::Track(t) if run.skip.contains(&t) => true,
         _ => board.item_net(it).is_some_and(|net| run.nets.contains(&net)),
@@ -545,7 +562,14 @@ fn skyline<T>(
 }
 
 /// Lengthens a single-ended net by about `need_ps`. Returns (ps added, cycles).
-fn tune_single(board: &mut Board, cx: &Ctx<'_>, net: NetId, mut need_ps: f64, guard: &[(NetId, f64)]) -> (f64, usize) {
+fn tune_single(
+    board: &mut Board,
+    cx: &Ctx<'_>,
+    net: NetId,
+    mut need_ps: f64,
+    guard: &[(NetId, f64)],
+    only: Option<LayerId>,
+) -> (f64, usize) {
     let (mut added, mut cycles) = (0.0, 0);
     let mut tried: Vec<(Point, Point)> = Vec::new();
     loop {
@@ -559,6 +583,7 @@ fn tune_single(board: &mut Board, cx: &Ctx<'_>, net: NetId, mut need_ps: f64, gu
         let cand = board
             .tracks()
             .filter(|(_, t)| t.net == net && t.fixed == FixedState::Unfixed && !tried.contains(&(t.seg.a, t.seg.b)))
+            .filter(|(_, t)| only.is_none_or(|l| t.layer == l))
             .filter(|(_, t)| t.width >= full_width(board, t.net, t.layer))
             .filter_map(|(id, t)| {
                 let (u, _) = frame(t.seg.a, t.seg.b, true)?;
@@ -578,7 +603,10 @@ fn tune_single(board: &mut Board, cx: &Ctx<'_>, net: NetId, mut need_ps: f64, gu
         let unit_len = if diag { std::f64::consts::SQRT_2 } else { 1.0 };
         // Geometry in direction steps.
         let s = cx.up(((((cx.gap_mult + 1.0) * w as f64) / unit_len).ceil()) as Coord);
-        let c = cx.up((w as f64 / unit_len).ceil() as Coord).min(s / 2);
+        // Every bend segment at least 1.5 widths (Sierra Circuits, High-Speed PCB Design
+        // Guide p 87): a chamfer of c steps is c·√2 steps long.
+        let seg = 1.5 * w as f64 / unit_len;
+        let c = cx.up((seg / std::f64::consts::SQRT_2).ceil() as Coord).min(s / 2);
         let lead = cx.up(((2 * w) as f64 / unit_len).ceil() as Coord).max(c);
         let n_max = ((f1 - f0 - 2 * lead) / (2 * s)).max(0) as usize;
         if n_max == 0 {
@@ -586,8 +614,10 @@ fn tune_single(board: &mut Board, cx: &Ctx<'_>, net: NetId, mut need_ps: f64, gu
         }
         let corner = 4.0 * c as f64 * (2.0 - std::f64::consts::SQRT_2); // steps saved per cycle
         let h_max = cx.down((cx.max_amp as f64 / unit_len) as Coord);
-        // Low bumps are fine (the legs keep their pitch); they allow fine trims.
-        let h_min = cx.up(2 * c + cx.snap);
+        // Low bumps are fine (the legs keep their pitch); they allow fine trims. Their
+        // straight sides stay 1.5 widths long too, except for pair phase matching.
+        let side = if cx.fine { cx.snap } else { seg.ceil() as Coord };
+        let h_min = cx.up(2 * c + side);
         let need_steps = need_ps / ps_per_nm / unit_len;
         // Amplitude that lands exactly on the need with `n` cycles.
         let h_for = |n: usize| ((need_steps / n as f64 + corner) / 2.0).ceil() as Coord;
@@ -671,7 +701,7 @@ fn split_to_partner(board: &mut Board, class: router_core::ids::NetClassId, a: N
     for (tid, t) in tracks {
         let Some(d) = dir_of(t.seg.b - t.seg.a) else { continue };
         let rule = board.rules.class(class).rule(t.layer);
-        let Some(gap) = rule.diff_pair_gap else { continue };
+        let gap = board.rules.class(class).pair_gap(t.layer);
         let pitch = (rule.trace_width.max(board.rules.limits.min_trace_width) + gap) as f64;
         let (ux, uy) = crate::grid::DIRS[d];
         // Position along the track in lattice steps of `u` (exact for octilinear points).
@@ -736,7 +766,7 @@ fn tune_pair(board: &mut Board, cx: &Ctx<'_>, p: NetId, n: NetId, mut need_ps: f
                 continue;
             }
             let rule = board.rules.class(class).rule(pt.layer);
-            let Some(gap) = rule.diff_pair_gap else { continue };
+            let gap = board.rules.class(class).pair_gap(pt.layer);
             let pitch = (rule.trace_width.max(board.rules.limits.min_trace_width) + gap) as f64;
             let len = (pt.seg.b - pt.seg.a).length();
             for (nid, nt) in
@@ -789,7 +819,10 @@ fn tune_pair(board: &mut Board, cx: &Ctx<'_>, p: NetId, n: NetId, mut need_ps: f
         let stagger = |q: Point, c: Point| ((q - c).x * u0.x + (q - c).y * u0.y).abs();
         let Some((f0, f1)) = free_span(board, ca, u0, units, cx.up(50_000)) else { continue };
         let s = cx.up((((2.0 * half + w as f64 + cx.gap_mult * w as f64) / unit_len).ceil()) as Coord);
-        let c = cx.up((half / unit_len).ceil() as Coord).min(s / 2);
+        // The inner leg's chamfers are shorter than the centre-line's by 2·tan(22.5°) per
+        // unit of offset: size them so that leg's still reach 1.5 widths.
+        let inner = (1.5 * w as f64 + 2.0 * (std::f64::consts::SQRT_2 - 1.0) * half) / std::f64::consts::SQRT_2;
+        let c = cx.up((half.max(inner) / unit_len).ceil() as Coord).min(s / 2);
         let lead = cx.up(((2.0 * half + 2.0 * w as f64) / unit_len).ceil() as Coord).max(c);
         let n_max = ((f1 - f0 - 2 * lead) / (2 * s)).max(0) as usize;
         if n_max == 0 || stagger(na, ca).max(stagger(nb, cb)) * 2 > lead {
@@ -922,6 +955,7 @@ pub fn tune_match_groups(board: &mut Board, opts: &TuneOptions) -> TuneReport {
             max_amp: opts.max_amplitude,
             gap_mult: g.meander_gap_multiplier.max(1.0),
             shove: opts.shove,
+            fine: false,
             _board: std::marker::PhantomData,
         };
         // A few passes: a member left short can retry once its neighbours have moved.
@@ -950,7 +984,7 @@ pub fn tune_match_groups(board: &mut Board, opts: &TuneOptions) -> TuneReport {
                     .map(|n| (n, (target + 0.5 * g.tolerance_ps.max(0.0)).max(d[&n].total_ps() + 0.01)))
                     .collect();
                 let c = match u {
-                    Unit::Single(n) => tune_single(board, &cx, n, need, &guard).1,
+                    Unit::Single(n) => tune_single(board, &cx, n, need, &guard, None).1,
                     Unit::Pair(p, n) => tune_pair(board, &cx, p, n, need, g.tolerance_ps.max(0.0)).1,
                 };
                 cycles[k] += c;
@@ -1030,6 +1064,7 @@ pub fn tune_length_windows(board: &mut Board, opts: &TuneOptions) -> Vec<WindowT
         max_amp: opts.max_amplitude,
         gap_mult: 3.0,
         shove: opts.shove,
+        fine: false,
         _board: std::marker::PhantomData,
     };
     for w in &windows {
@@ -1085,7 +1120,7 @@ pub fn tune_length_windows(board: &mut Board, opts: &TuneOptions) -> Vec<WindowT
                     })
                     .collect();
                 let c = match u {
-                    Unit::Single(n) => tune_single(&mut trial, &cx, n, need_mm * ps_mm, &guard).1,
+                    Unit::Single(n) => tune_single(&mut trial, &cx, n, need_mm * ps_mm, &guard, None).1,
                     Unit::Pair(p, n) => {
                         let class = trial
                             .diff_pair_of(p)
@@ -1144,6 +1179,28 @@ mod tests {
                 assert!(cseg.dist_to_segment(&lseg) >= 150_000.0 - 1e-6, "{cw:?} {lw:?}");
             }
         }
+    }
+
+    #[test]
+    fn lengthen_on_meanders_only_its_layer() {
+        use router_core::rules::{LayerRule, NetClass, Rules};
+        use router_core::{Polygon, Rect, Stackup};
+        let rules = Rules::new(NetClass::new("default", LayerRule::new(100_000, 100_000)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(40 * MM, 40 * MM)));
+        let mut b = Board::new("t", Stackup::kicad_signal(2), rules, outline);
+        let net = b.add_net("A", None).unwrap();
+        for l in [LayerId(0), LayerId(1)] {
+            let y = 10 * MM + l.0 as i64 * 20 * MM;
+            b.add_track(net, l, Point::new(5 * MM, y), Point::new(35 * MM, y), 100_000, FixedState::Unfixed).unwrap();
+        }
+        let len = |b: &Board, l: LayerId| -> f64 {
+            b.tracks().filter(|(_, t)| t.layer == l).map(|(_, t)| (t.seg.b - t.seg.a).length()).sum()
+        };
+        let before = len(&b, LayerId(0));
+        let (added, cycles) = lengthen_on(&mut b, net, LayerId(1), 5.0, 1000);
+        assert!(added >= 5.0 - 0.5 && cycles > 0, "{added} ps in {cycles}");
+        assert_eq!(len(&b, LayerId(0)), before, "the other layer is untouched");
+        assert!(len(&b, LayerId(1)) > 30.0 * MM as f64);
     }
 
     #[test]

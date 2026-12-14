@@ -248,8 +248,14 @@ the terminal.
   ≤ 90°, via moves, cost = length · `ps/mm` of the layer · direction bias (inner layers
   alternate H / V) · congestion, plus the via cost (0.8 mm) and a 2 mm stitching penalty for
   a via of a class with `require_stitching_via_radius` when no GND via is in reach.
-  Off-lattice pins are reached with two-segment octilinear doglegs; every segment is
-  probed with `Board::has_conflict` and the board-edge clearance.
+  Off-lattice pins are reached with two-segment octilinear doglegs to the lattice nodes
+  within two pitches; every segment is probed with `Board::has_conflict` and the
+  board-edge clearance. A long pad in a row too tight for any dogleg (the next pad is a
+  hard obstacle, so none is valid whatever the congestion) is left through its *exits*:
+  one straight segment along the pad's long axis, either way, to the pad's end plus a
+  clearance and half a width, where a track can turn along the row, and a dogleg from
+  there that does not turn back. Both ends of a search use them, and only for a pad with
+  no valid dogleg, so pads the lattice reaches route as before.
 * **Coupled pairs.** As blueprint B, with practical refinements:
   * The centre-line state also records which side the P leg is on, so the legs never swap.
     A route whose ends need the other order (e.g. a U between two connectors with the same
@@ -370,7 +376,12 @@ reference-plane splits are not modelled (planes are whole layers).
 | F.Cu / B.Cu  | 3.15   | 5.92    |
 | In2 / In3    | 4.20   | 6.84    |
 
-`Stackup::trace_delay_ps` and `Stackup::length_for_delay` implement this.
+`Stackup::trace_delay_ps` and `Stackup::length_for_delay` implement this. The table is
+the DSN fixture's sidecar values. Where the stackup gives its dielectrics (a KiCad
+`(stackup …)`, or `dielectric_er` / `copper_thickness_nm` / solder mask in the sidecar),
+Dk_eff is field-solved instead (§H) for the default class width: microstrip under air and
+solder mask comes out near 3.3–3.5 on FR-4, where the closed-form guess used before gave
+about 3.05, so outer-layer delays had been some 7 % short.
 
 **Via barrels.** `Stackup::layer_z` gives each copper layer's depth: dielectric gaps with a
 known `thickness_below` (`thickness_nm` in the sidecar) keep it, and the rest share what is
@@ -705,3 +716,90 @@ bench while the report said complete.
   a pour starts at a point on the piece (`Fill::anchor`); starting at the middle of the
   zone's outline, as the outline model did, "connected" an isolated pad with a 50 µm stub
   in the middle of the board.
+
+## H. Impedance (`router-core/src/impedance.rs`)
+
+Closed-form impedance formulas, the IPC microstrip/stripline approximations in
+particular, are sensitivity tools: Bogatin (*Signal and Power Integrity — Simplified*,
+3rd ed., §7.16–7.17) shows them 10–25 % off a field solver away from 50 Ω and says a
+stack-up is signed off with a 2D field solver. Effective Dk, which sets delay, is likewise
+only available from a field solution once mask, unlike prepreg and core, or copper
+thickness come in (§5.8). So oxide-route solves the cross-section.
+
+* **Model.** Dielectric slabs over a reference plane at `y = 0`, an optional plane on top
+  (stripline), rectangular conductors. The domain extends 25 dielectric heights past the
+  conductors (open top for microstrip); the far boundary is grounded.
+* **Mesh.** A tensor grid with a node on every interface and conductor edge, cells
+  growing geometrically (ratio `r`) from `feature / divisions` at each of them, capped
+  at twice the dielectric height so cells stay near square.
+* **Solve.** Laplace's equation `∇·(ε∇φ) = 0` with linear finite elements, which on a
+  rectangular grid is the five-point stencil with each cell's permittivity; the system is
+  solved by conjugate gradients with an SSOR preconditioner on a padded grid (ghost
+  nodes, no bounds checks). `C = Σ ε (Δφ)² / V²` over the edges. The energy is
+  variational: with the conductor potentials fixed it is an upper bound on C, and its
+  error is second order in the potential's, which is why the impedance comes out slightly
+  low and converges smoothly.
+* **Results.** One solve with the dielectrics (C) and one in vacuum (C₀):
+  `εeff = C / C₀`, `Z₀ = 1 / (c √(C C₀))`, delay `√εeff / c`. A symmetric pair is solved
+  at (+1, −1) V and (+1, +1) V, giving the odd and even modes; `Zdiff = 2 Z_odd`,
+  `Zcm = Z_even / 2`.
+* **Accuracy.** Checked against the exact zero-thickness forms (Cohn's stripline,
+  `Z₀ = η₀/(4√εr) · K(k)/K(k')`, `k = sech(πw/2b)`, and his edge-coupled stripline even
+  and odd modes, with K by the arithmetic-geometric mean) and Hammerstad & Jensen's
+  microstrip (itself ≈0.2 %): within 1 % on the fine mesh, where the r^-½ field
+  singularity at a zero-thickness edge makes the error O(h). Real traces (35 µm copper)
+  have only the corner's r^-⅓ singularity: the default mesh (divisions 20, ratio 1.2) is
+  0.2–0.3 % low against a very fine one, at ≈0.1 s per solve; searches run on a coarser
+  mesh (≈0.6 % low) and report on the default; Dk_eff needs only a 5-division mesh,
+  because the two capacitances' errors cancel in their ratio (±0.05 %). Fabricators
+  quote ±10 %.
+* **Which planes.** A trace's references are the nearest plane layers above and below
+  (`Plane` / `Mixed`, or its own `reference_plane`); signal layers in between are
+  dielectric. A plane on one side only makes an embedded microstrip (dielectric, then mask
+  and air, on the other side). A stackup that declares no planes at all, which is how
+  KiCad boards arrive unless `--infer-planes` is given, uses the adjacent copper on both
+  sides, as a fabricator's calculator does.
+* **Synthesis.** Width and gap searches are regula falsi on `ln w` (impedance is close to
+  linear in it), bracketed from a closed-form guess; a solve at the 10 µm / 5 mm limit
+  settles reachability at once, since impedance is monotonic in both. A sidecar class
+  with `impedance_ohm` / `diff_impedance_ohm` gets its width (from Z₀) and gap (from
+  Zdiff at that width) solved on every routable layer, over the fab minimums; a gap the
+  fab cannot make is held at the minimum clearance and the width solved for Zdiff
+  instead, so the differential target wins. Values given for a layer in the sidecar are
+  kept. Compromises are warnings.
+* **Report.** `load --impedance` (`impedance::class_report`) lists every class in use on
+  every routable layer: width, Z₀, εeff, ps/mm, and for pair classes gap and Zdiff,
+  flagging targets missed by more than 10 %.
+
+Not modelled: etch trapezoid, conductor and dielectric loss (impedance at high frequency
+is the lossless value), glass-weave skew, a reference plane narrower than about three
+dielectric heights beside the trace (Bogatin §7.17: the impedance drifts by more than 1 %
+below that), and coplanar ground (pour beside the trace).
+
+## I. Current-carrying width and the narrow fallback (`router-core/src/current.rs`)
+
+**Width for a current.** IPC-2221 fits a trace's temperature rise to its current and
+cross-section: `I = k · ΔT^0.44 · A^0.725` (A in mil², ΔT in °C, `k` 0.048 for outer
+layers, 0.024 for inner ones, which shed heat about half as well). Solved for `A` and
+divided by the layer's copper thickness, it gives the width; 1 A at a 10 °C rise on
+35 µm copper needs ≈0.30 mm outside and ≈0.78 mm inside. IPC-2152 replaced it with
+measured charts that credit planes and board thickness, but those are charts in the
+standard, not public formulas; IPC-2221 is their conservative side (it asks for wider
+traces), so a width sized here is safe. (Summarised from the IPC-2221 section of Sierra
+Circuits' *IPC Standards Handbook*; see also their *Trace and Space Handbook* on IPC-2152.)
+
+A sidecar class with `current_a` (and `temperature_rise_c`, default 10 °C) is widened on
+every routable layer to what its current needs; this wins over an impedance target (a
+warning says so).
+
+**Narrow fallback.** A class may declare how narrow it can go: `min_trace_width` (KiCad's
+`track_width` `min` when the rule also has a larger `opt`, or the sidecar's
+`min_trace_width_nm`). DRC enforces that minimum instead of only the fab minimum. A
+single-ended connection whose search fails at the class width is searched again at once
+at the class's narrow width, `max(min_trace_width, current need, fab minimum)`, and keeps
+it for the rest of the run (`ConnReport::narrowed`). The whole connection goes narrow, not
+only the tight stretch: per-segment widths would make the search state depend on the
+width chosen, which the lattice search and its caches do not model. Pairs are never
+narrowed (their width is their impedance). Shove may move a narrowed track (its width is
+legal), and pin-entry necks stay at or above a declared minimum.
+

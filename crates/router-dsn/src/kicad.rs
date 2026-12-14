@@ -21,8 +21,11 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use router_core::board::{Footprint, FootprintPin, Keepout, KeepoutKind, NetKind, Padstack, Placement, Zone};
-use router_core::layer::{Layer, LayerKind};
+use router_core::board::{
+    Footprint, FootprintPin, Keepout, KeepoutKind, NetKind, PadMask, PadThermal, Padstack, Placement, RuleArea,
+    ThermalRelief, ViaFinish, Zone, ZoneConnection,
+};
+use router_core::layer::{Layer, LayerKind, SolderMask};
 use router_core::rules::{LayerRule, NetClass, Rules};
 use router_core::units::{Coord, MM, UM};
 use router_core::{Board, FixedState, LayerId, LayerSet, NetId, Point, Polygon, Rect, Shape, Stackup};
@@ -35,8 +38,12 @@ use crate::units::parse_scaled;
 /// Options for [`read_kicad`].
 #[derive(Clone, Debug, Default)]
 pub struct KicadOptions {
-    /// Do not import existing tracks and vias (route from a clean board).
+    /// Do not import existing unlocked tracks and vias (route from a clean board); locked
+    /// copper is the design's and stays, `UserFixed`.
     pub strip_routing: bool,
+    /// With `strip_routing`, drop locked tracks and vias too (benchmarks route the whole
+    /// board from scratch).
+    pub strip_locked: bool,
     /// Take an inner `signal` layer that a single zone covers and that carries no track in
     /// the file (while other layers do) for what the design uses it as: a reference plane
     /// of the zone's net, not to be cut up by routing. Off by default: every `signal`
@@ -80,7 +87,12 @@ pub fn read_kicad_file(path: impl AsRef<Path>, opts: &KicadOptions) -> Result<Ki
     let pro_path: PathBuf = path.with_extension("kicad_pro");
     let pro = std::fs::read_to_string(&pro_path).ok();
     let dru = std::fs::read_to_string(path.with_extension("kicad_dru")).ok();
-    read_kicad_with_rules(&src, pro.as_deref(), dru.as_deref(), opts)
+    let mut kb = read_kicad_with_rules(&src, pro.as_deref(), dru.as_deref(), opts)?;
+    // The board is named after its file, so outputs of different boards do not collide.
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+        kb.board.name = stem.to_owned();
+    }
+    Ok(kb)
 }
 
 /// Reads `.kicad_pcb` text with optional `.kicad_pro` JSON.
@@ -96,7 +108,7 @@ pub fn read_kicad_with_rules(
     dru: Option<&str>,
     opts: &KicadOptions,
 ) -> Result<KicadBoard, DsnError> {
-    let root = sexpr::parse(src)?;
+    let root = sexpr::parse_kicad(src)?;
     let lines = LineIndex::new(src);
     let mut r = Reader { lines: &lines, warnings: Vec::new() };
     if root.head() != "kicad_pcb" {
@@ -146,6 +158,10 @@ pub fn read_kicad_with_rules(
         }
     };
     let (rules, classes) = rules_from_project(project.as_ref(), &mut r.warnings);
+    // Dk_eff from a field solution where the stackup gives the dielectrics (outer layers
+    // under air and solder mask, inner ones between unlike prepreg and core), for the
+    // default class width; the closed-form estimate above stays where it cannot.
+    router_core::impedance::derive_dk_eff(&mut stackup, rules.class(rules.default_class()).default_rule.trace_width);
 
     // Outline and cutouts from Edge.Cuts (board and footprint graphics).
     let (outline, cutouts) = r.board_outline(&root);
@@ -160,6 +176,28 @@ pub fn read_kicad_with_rules(
         rules,
         outline,
     );
+    // Solder mask: the board's expansion and minimum web (a web of 0 means none set).
+    if let Some(setup) = root.child("setup") {
+        // IPC-4761 via protection defaults (KiCad 9): fill and capping.
+        if let Some(f) = yes_no(setup.child("filling")) {
+            board.rules.limits.vias_filled = f;
+        }
+        if let Some(c) = yes_no(setup.child("capping")) {
+            board.rules.limits.vias_capped = c;
+        }
+        if let Some((top, bottom)) = tenting(setup.child("tenting")) {
+            board.rules.limits.vias_open_top = top == Some(false);
+            board.rules.limits.vias_open_bottom = bottom == Some(false);
+        }
+        if let Some(v) = setup.child("pad_to_mask_clearance").and_then(|c| c.atom(0)).and_then(|a| r.mm(a).ok()) {
+            board.rules.limits.mask_expansion = v;
+        }
+        if let Some(v) = setup.child("solder_mask_min_width").and_then(|c| c.atom(0)).and_then(|a| r.mm(a).ok()) {
+            if v > 0 {
+                board.rules.limits.min_mask_web = v;
+            }
+        }
+    }
     let mut ctx = KicadContext { version, layer_names: layer_names.clone(), net_codes: HashMap::new() };
     let all_copper: LayerSet = board.stackup().ids().collect();
     let layer_of = |name: &str| layer_names.iter().position(|n| n == name).map(|i| LayerId(i as u8));
@@ -238,7 +276,8 @@ pub fn read_kicad_with_rules(
     let mut padstacks: HashMap<String, router_core::ids::PadstackId> = HashMap::new();
     let mut refdes_seen: HashMap<String, usize> = HashMap::new();
     let default_clearance = board.rules.class(board.rules.default_class()).rule(LayerId(0)).clearance;
-    let hole_clearance = board.rules.limits.min_clearance.max(default_clearance);
+    let lim = board.rules.limits;
+    let hole_clearance = lim.min_clearance.max(default_clearance).max(lim.min_hole_clearance);
     for fp in root.children("footprint") {
         let Some((fx, fy, frot)) = r.at(fp) else {
             r.warn(Some(fp), "footprint without position skipped");
@@ -270,6 +309,21 @@ pub fn read_kicad_with_rules(
         };
         let mut pins = Vec::new();
         let mut pad_nets: Vec<Option<String>> = Vec::new();
+        let mut pad_thermals: Vec<PadThermal> = Vec::new();
+        let mut pad_masks: Vec<PadMask> = Vec::new();
+        let fp_margin = r.len_child(fp, "solder_mask_margin");
+        // Pad numbers with paste per side, paste-only aperture pads included.
+        let mut pasted: std::collections::HashSet<(String, char)> = Default::default();
+        for pad in fp.children("pad") {
+            let Some(n) = pad.atom(0) else { continue };
+            for l in pad.child("layers").map(|l| l.atoms().map(|a| a.text).collect::<Vec<_>>()).unwrap_or_default() {
+                for side in ['F', 'B'] {
+                    if l == format!("{side}.Paste") || l == "*.Paste" {
+                        pasted.insert((n.text.to_owned(), side));
+                    }
+                }
+            }
+        }
         for pad in fp.children("pad") {
             let (Some(pname), Some(ptype), Some(pshape)) = (pad.atom(0), pad.atom(1), pad.atom(2)) else { continue };
             let Some((px, py, prot)) = r.at(pad) else { continue };
@@ -286,6 +340,7 @@ pub fn read_kicad_with_rules(
                         layers: all_copper,
                         kind: KeepoutKind::All,
                         holes: Vec::new(),
+                        net: None,
                     });
                 }
                 continue;
@@ -312,6 +367,7 @@ pub fn read_kicad_with_rules(
                     shapes: layers.iter().map(|l| (l, shape.clone())).collect(),
                     drill: drill.map(|d| d.0.min(d.1)),
                     allow_via_in_pad: false,
+                    laser: None,
                 };
                 if p.shapes.is_empty() {
                     p.shapes.push((LayerId(0), shape.clone()));
@@ -320,6 +376,17 @@ pub fn read_kicad_with_rules(
             });
             pins.push(FootprintPin { name: pname.text.to_owned(), padstack: ps, offset, rotation_mdeg: prot - frot });
             pad_nets.push(net_name(pad));
+            pad_thermals.push(r.pad_thermal(pad, fp));
+            let mask_layers: Vec<&str> =
+                pad.child("layers").map(|l| l.atoms().map(|a| a.text).collect()).unwrap_or_default();
+            let open = |side: &str| mask_layers.iter().any(|l| *l == format!("{side}.Mask") || *l == "*.Mask");
+            pad_masks.push(PadMask {
+                top: open("F"),
+                bottom: open("B"),
+                margin: r.len_child(pad, "solder_mask_margin").or(fp_margin).filter(|&m| m != 0),
+                paste_top: pasted.contains(&(pname.text.to_owned(), 'F')),
+                paste_bottom: pasted.contains(&(pname.text.to_owned(), 'B')),
+            });
         }
         // Courtyard (local bounding box of the courtyard graphics).
         let mut cy: Option<Rect> = None;
@@ -380,6 +447,14 @@ pub fn read_kicad_with_rules(
                 board.link_pads(w[0], w[1]);
             }
         }
+        for (&pad, &m) in pads.iter().zip(&pad_masks) {
+            board.set_pad_mask(pad, Some(m));
+        }
+        for (&pad, &t) in pads.iter().zip(&pad_thermals) {
+            if t != PadThermal::default() {
+                board.set_pad_thermal(pad, t);
+            }
+        }
         for (pad, name) in pads.into_iter().zip(pad_nets) {
             if let Some(n) = name.and_then(|n| net_id(&mut board, &n)) {
                 if let Err(e) = board.connect_pad(pad, n) {
@@ -401,6 +476,7 @@ pub fn read_kicad_with_rules(
             layers: all_copper,
             kind: KeepoutKind::All,
             holes: Vec::new(),
+            net: None,
         });
     }
 
@@ -412,6 +488,16 @@ pub fn read_kicad_with_rules(
             let w = g.child("stroke").and_then(|s| s.child("width")).or_else(|| g.child("width"));
             let w = w.and_then(|w| w.atom(0)).and_then(|a| r.mm(a).ok()).unwrap_or(0);
             add_copper_obstacle(&mut board, layer, &pts, w, default_clearance, "board");
+        }
+    }
+
+    // Text on a copper layer is copper without a net: nothing may be routed through it.
+    // Its glyphs are not rendered; the box the text occupies is kept clear.
+    for g in root.children("gr_text") {
+        let Some(l) = g.child("layer").and_then(|l| l.atom(0)).map(|a| a.text) else { continue };
+        let Some(layer) = l.ends_with(".Cu").then(|| layer_of(l)).flatten() else { continue };
+        if let Some(corners) = r.text_box(g) {
+            add_copper_obstacle(&mut board, layer, &corners, 0, default_clearance, "text");
         }
     }
 
@@ -429,7 +515,9 @@ pub fn read_kicad_with_rules(
         if let Some(l) = t.child("layer").and_then(|l| l.atom(0)).and_then(|a| layer_of(a.text)) {
             tracks_on[l.idx()] += 1;
         }
-        if opts.strip_routing {
+        // Stripping removes the unlocked routing only: locked copper is the design's.
+        let f = fixed(t);
+        if opts.strip_routing && (f == FixedState::Unfixed || opts.strip_locked) {
             continue;
         }
         let (Some(layer), Some(net)) = (
@@ -450,16 +538,16 @@ pub fn read_kicad_with_rules(
                 _ => continue,
             }
         };
-        let f = fixed(t);
         for s in pts.windows(2).filter(|s| s[0] != s[1]) {
             if let Err(e) = board.add_track(net, layer, s[0], s[1], w.max(1), f) {
                 r.warn(Some(t), e.to_string());
             }
         }
     }
+    let mut strip_vias = Vec::new();
     for v in root.children("via") {
         original_vias += 1;
-        if opts.strip_routing {
+        if opts.strip_routing && (fixed(v) == FixedState::Unfixed || opts.strip_locked) {
             continue;
         }
         let (Some(at), Some(net)) = (r.point(v.child("at")), net_name(v).and_then(|n| net_id(&mut board, &n))) else {
@@ -470,23 +558,54 @@ pub fn read_kicad_with_rules(
         let names: Vec<&str> = v.child("layers").map(|l| l.atoms().map(|a| a.text).collect()).unwrap_or_default();
         let span: Vec<LayerId> = layer_set(&names).iter().collect();
         let (Some(&lo), Some(&hi)) = (span.first(), span.last()) else { continue };
-        let key = format!("via|{d}|{drill}|{}|{}", lo.0, hi.0);
+        // KiCad says how the hole is made: `(via micro …)` is laser drilled, `(via blind …)`
+        // mechanical; a plain via is a through via.
+        let laser = v.atoms().find_map(|a| match a.text {
+            "micro" => Some(true),
+            "blind" => Some(false),
+            _ => None,
+        });
+        let key = format!("via|{d}|{drill}|{}|{}|{laser:?}", lo.0, hi.0);
         let ps = *padstacks.entry(key).or_insert_with(|| {
-            board.add_padstack(Padstack::through(
+            let mut p = Padstack::through(
                 via_name(d, drill, lo.idx(), hi.idx()),
                 LayerSet::span(lo, hi),
                 Shape::circle(Point::ORIGIN, d / 2),
                 drill,
-            ))
+            );
+            p.laser = laser;
+            board.add_padstack(p)
         });
-        if let Err(e) = board.add_via(net, at, ps, None, fixed(v)) {
-            r.warn(Some(v), e.to_string());
+        match board.add_via(net, at, ps, None, fixed(v)) {
+            Ok(id) => {
+                if yes_no(v.child("remove_unused_layers")) == Some(true) {
+                    strip_vias.push(id);
+                }
+                let (tented_top, tented_bottom) = tenting(v.child("tenting")).unwrap_or_default();
+                let finish = ViaFinish {
+                    filled: yes_no(v.child("filling")),
+                    capped: yes_no(v.child("capping")),
+                    tented_top,
+                    tented_bottom,
+                };
+                if finish != ViaFinish::default() {
+                    board.set_via_finish(id, finish);
+                }
+            }
+            Err(e) => r.warn(Some(v), e.to_string()),
         }
     }
 
     // Zones and rule areas.
     for z in root.children("zone") {
         r.zone(z, &mut board, &layer_set, &mut net_id, &net_name, None);
+    }
+    // Vias that drop their unused inner pads (`remove_unused_layers`), now that the tracks
+    // and zones that use them are in.
+    for id in strip_vias {
+        for l in router_core::nfp::unused_via_layers(&board, id).iter() {
+            board.remove_via_pad(id, l);
+        }
     }
 
     // Reference planes drawn as zones on `signal` layers (KiCad's default layer type): an
@@ -552,6 +671,29 @@ pub fn read_kicad_with_rules(
     Ok(KicadBoard { board, context: ctx, warnings: r.warnings, original_tracks, original_vias })
 }
 
+/// File version of KiCad 9, the first with per-via fill, capping and `(key yes)` flags.
+const KICAD9: u32 = 20241229;
+
+/// `(key yes)` / `(key no)`.
+fn yes_no(node: Option<&List<'_>>) -> Option<bool> {
+    match node?.atom(0)?.text {
+        "yes" => Some(true),
+        "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// `(tenting (front yes) (back no))` (KiCad 9) or `(tenting front back)` (KiCad 8: the
+/// sides listed are tented, the others bare) as (top, bottom).
+fn tenting(node: Option<&List<'_>>) -> Option<(Option<bool>, Option<bool>)> {
+    let node = node?;
+    let atoms: Vec<&str> = node.atoms().map(|a| a.text).collect();
+    if node.child("front").is_some() || node.child("back").is_some() {
+        return Some((yes_no(node.child("front")), yes_no(node.child("back"))));
+    }
+    Some((Some(atoms.contains(&"front")), Some(atoms.contains(&"back"))))
+}
+
 /// KiCad-style via padstack name (`Via[0-3]_400:200_um`), so a `.ses` round-trips.
 fn via_name(d: Coord, drill: Coord, lo: usize, hi: usize) -> String {
     format!("Via[{lo}-{hi}]_{}:{}_um", d / UM, drill / UM)
@@ -574,6 +716,7 @@ fn add_copper_obstacle(board: &mut Board, layer: LayerId, pts: &[Point], width: 
         layers: LayerSet::single(layer),
         kind: KeepoutKind::All,
         holes: Vec::new(),
+        net: None,
     });
 }
 
@@ -633,6 +776,15 @@ fn rules_from_project(
         }
         if let Some(v) = nm(r.get("min_microvia_diameter")).filter(|&v| v > 0) {
             lim.min_microvia_pad = v;
+        }
+        if let Some(v) = nm(r.get("min_hole_to_hole")).filter(|&v| v > 0) {
+            lim.min_hole_to_hole = v;
+        }
+        if let Some(v) = nm(r.get("min_hole_clearance")).filter(|&v| v > 0) {
+            lim.min_hole_clearance = v;
+        }
+        if let Some(v) = nm(r.get("min_via_annular_width")).filter(|&v| v > 0) {
+            lim.min_annular_ring = v;
         }
         if let Some(v) = nm(r.get("min_copper_edge_clearance")).filter(|&v| v > 0) {
             rules.edge_clearance = v;
@@ -701,6 +853,48 @@ impl Reader<'_> {
             let (line, col) = self.lines.line_col(a.span.start);
             DsnError::invalid(Loc { line, col }, format!("bad number `{}`", a.text))
         })
+    }
+
+    /// A length child `(name v)` of `l`, in nm.
+    fn len_child(&self, l: &List<'_>, name: &str) -> Option<Coord> {
+        l.child(name).and_then(|c| c.atom(0)).and_then(|a| self.mm(a).ok())
+    }
+
+    /// A zone's thermal-relief settings: `(connect_pads [yes|no|thru_hole_only] …)` and
+    /// the fill's `thermal_gap` / `thermal_bridge_width` (KiCad's 0.5 mm defaults).
+    fn zone_thermal(&self, z: &List<'_>) -> ThermalRelief {
+        let connection = match z.child("connect_pads").and_then(|c| c.atom(0)).map(|a| a.text) {
+            Some("yes") => ZoneConnection::Solid,
+            Some("no") => ZoneConnection::None,
+            Some("thru_hole_only") => ZoneConnection::ThroughHoleThermal,
+            _ => ZoneConnection::Thermal,
+        };
+        let fill = z.child("fill");
+        let get = |name: &str| fill.and_then(|f| self.len_child(f, name));
+        ThermalRelief {
+            connection,
+            spoke_width: get("thermal_bridge_width").unwrap_or(MM / 2),
+            gap: get("thermal_gap").unwrap_or(MM / 2),
+        }
+    }
+
+    /// A pad's own thermal settings (`zone_connect`, `thermal_bridge_width` or KiCad 6's
+    /// `thermal_width`), falling back to its footprint's `zone_connect`.
+    fn pad_thermal(&self, pad: &List<'_>, fp: &List<'_>) -> PadThermal {
+        let connect = |l: &List<'_>| match l.child("zone_connect").and_then(|c| c.atom(0)).map(|a| a.text) {
+            Some("0") => Some(ZoneConnection::None),
+            Some("1") => Some(ZoneConnection::Thermal),
+            Some("2") => Some(ZoneConnection::Solid),
+            Some("3") => Some(ZoneConnection::ThroughHoleThermal),
+            _ => None,
+        };
+        PadThermal {
+            connection: connect(pad).or_else(|| connect(fp)),
+            spoke_width: self
+                .len_child(pad, "thermal_bridge_width")
+                .or_else(|| self.len_child(pad, "thermal_width"))
+                .filter(|&w| w > 0),
+        }
     }
 
     /// `(at x y [angle])` → (x, y in KiCad's frame, angle in millidegrees).
@@ -787,6 +981,17 @@ impl Reader<'_> {
                     ]),
                 }
                 let mut grow = 0;
+                // One filled polygon holding the whole anchor is the pad's exact shape,
+                // concave or not (the interlocking halves of a solder jumper: their
+                // convex hulls overlap, which read as a short between its two nets).
+                let prims: Vec<&List<'_>> = pad.child("primitives").map(|p| p.lists().collect()).unwrap_or_default();
+                if let [g] = prims[..] {
+                    let w = g.child("width").and_then(|w| w.atom(0)).and_then(|a| self.mm(a).ok()).unwrap_or(0);
+                    let exact = (g.head() == "gr_poly").then(|| Polygon::try_new(self.graphic_points(g))).flatten();
+                    if let Some(poly) = exact.filter(|p| pts.iter().all(|&a| p.contains(a))) {
+                        return Some(Shape { inflate: w / 2, ..Shape::polygon(poly) });
+                    }
+                }
                 if let Some(prims) = pad.child("primitives") {
                     for g in prims.lists() {
                         pts.extend(self.graphic_points(g));
@@ -823,6 +1028,52 @@ impl Reader<'_> {
             "poly" => g.child("pts").map(|p| self.pts(p)).unwrap_or_default(),
             _ => Vec::new(),
         }
+    }
+
+    /// The box a `(gr_text "…" (at x y [angle]) (effects (font (size h w) (thickness t))
+    /// (justify …)))` occupies, as four board points. Generous rather than exact: one
+    /// glyph is taken as wide as the font's width and a line as 1.6 times its height.
+    fn text_box(&self, g: &List<'_>) -> Option<Vec<Point>> {
+        let text = g.atom(0)?.text;
+        let (x, y, rot) = self.at(g)?;
+        let effects = g.child("effects");
+        let font = effects.and_then(|e| e.child("font"));
+        let size = font.and_then(|f| f.child("size"));
+        let h = size.and_then(|s| s.atom(0)).and_then(|a| self.mm(a).ok()).unwrap_or(MM);
+        let w = size.and_then(|s| s.atom(1)).and_then(|a| self.mm(a).ok()).unwrap_or(h);
+        let t = font.and_then(|f| f.child("thickness")).and_then(|t| t.atom(0)).and_then(|a| self.mm(a).ok());
+        let t = t.unwrap_or(h / 8);
+        // Lines are separated by an escaped newline, kept as written by the tokenizer.
+        let lines: Vec<&str> = text.split("\\n").collect();
+        let chars = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) as Coord;
+        if chars == 0 {
+            return None;
+        }
+        let (bw, bh) = (chars * w + t, lines.len() as Coord * h * 8 / 5 + t);
+        let just: Vec<&str> =
+            effects.and_then(|e| e.child("justify")).map(|j| j.atoms().map(|a| a.text).collect()).unwrap_or_default();
+        let mirror = just.contains(&"mirror");
+        // Local frame: x along the text, y down the page; the anchor is at the origin.
+        let (x0, x1) = match (just.contains(&"left"), just.contains(&"right")) {
+            (true, _) => (0, bw),
+            (_, true) => (-bw, 0),
+            _ => (-bw / 2, bw / 2),
+        };
+        let (x0, x1) = if mirror { (-x1, -x0) } else { (x0, x1) };
+        let (y0, y1) = match (just.contains(&"top"), just.contains(&"bottom")) {
+            (true, _) => (0, bh),
+            (_, true) => (-bh, 0),
+            _ => (-bh / 2, bh / 2),
+        };
+        let a = (rot as f64 / 1000.0).to_radians();
+        let (s, c) = a.sin_cos();
+        let corner = |lx: Coord, ly: Coord| {
+            // KiCad angles turn anticlockwise on screen, where y points down.
+            let (lx, ly) = (lx as f64, ly as f64);
+            let (px, py) = (lx * c + ly * s, -lx * s + ly * c);
+            Point::new(x + px.round() as Coord, -(y + py.round() as Coord))
+        };
+        Some(vec![corner(x0, y0), corner(x1, y0), corner(x1, y1), corner(x0, y1)])
     }
 
     /// The cut-outs of a zone or rule area (its polygons after the first). One that is not
@@ -865,40 +1116,123 @@ impl Reader<'_> {
             }
         }
         let Some(su) = root.child("setup").and_then(|s| s.child("stackup")) else { return };
-        // Walk the layers in order, summing dielectric thickness below each copper layer.
-        let mut current: Option<usize> = None;
-        let mut below: Coord = 0;
-        let mut dk_sum = 0.0;
-        let mut dk_n = 0.0;
+        // One dielectric between two copper layers: thickness (nm) and Σ εr·t over the plies
+        // whose εr is known (with their thickness), so εr is thickness-weighted.
+        #[derive(Clone, Copy, Default)]
+        struct Gap {
+            t: Coord,
+            er_t: f64,
+            t_er: f64,
+            df_t: f64,
+            t_df: f64,
+        }
+        impl Gap {
+            fn er(self) -> Option<f64> {
+                (self.t_er > 0.0).then(|| self.er_t / self.t_er)
+            }
+            fn df(self) -> Option<f64> {
+                (self.t_df > 0.0).then(|| self.df_t / self.t_df)
+            }
+            fn add(&mut self, o: Gap) {
+                self.t += o.t;
+                self.er_t += o.er_t;
+                self.t_er += o.t_er;
+                self.df_t += o.df_t;
+                self.t_df += o.t_df;
+            }
+        }
+        // Copper layers in stackup order with their own thickness, and the gap below each.
         let n = copper.len();
+        let mut cu_t: Vec<Coord> = vec![0; n];
+        let mut gap_below: Vec<Gap> = vec![Gap::default(); n];
+        let mut current: Option<usize> = None;
+        let mut all = Gap::default();
         for l in su.children("layer") {
             let Some(name) = l.atom(0).map(|a| a.text) else { continue };
             let ty = l.child("type").and_then(|t| t.atom(0)).map_or("", |a| a.text);
-            let th = l.child("thickness").and_then(|t| t.atom(0)).and_then(|a| self.mm(a).ok()).unwrap_or(0);
             if let Some(i) = copper.iter().position(|c| c == name) {
-                if let Some(prev) = current {
-                    if below > 0 {
-                        stackup.layer_mut(LayerId(prev as u8)).thickness_below = Some(below);
+                cu_t[i] = l.child("thickness").and_then(|t| t.atom(0)).and_then(|a| self.mm(a).ok()).unwrap_or(0);
+                current = Some(i);
+            } else if ty.contains("Solder Mask") {
+                let t = l.child("thickness").and_then(|t| t.atom(0)).and_then(|a| self.mm(a).ok()).unwrap_or(0);
+                let er = l.child("epsilon_r").and_then(|e| e.atom(0)).and_then(|a| a.text.parse::<f64>().ok());
+                let mask = (t > 0).then(|| SolderMask { thickness: t, er: er.filter(|e| *e >= 1.0).unwrap_or(3.5) });
+                if name.starts_with("B.") {
+                    stackup.solder_mask_bottom = mask;
+                } else {
+                    stackup.solder_mask_top = mask;
+                }
+            } else if ty.contains("core") || ty.contains("prepreg") || ty.contains("dielectric") {
+                // A multi-ply dielectric is one layer whose plies are separated by the atom
+                // `addsublayer`, each with its own `(thickness …)` / `(epsilon_r …)`.
+                let mut plies: Vec<(Coord, Option<f64>, Option<f64>)> = vec![(0, None, None)];
+                for node in l.args() {
+                    match node {
+                        sexpr::Node::Atom(a) if a.text == "addsublayer" => plies.push((0, None, None)),
+                        sexpr::Node::List(c) if c.head() == "thickness" => {
+                            if let Some(t) = c.atom(0).and_then(|a| self.mm(a).ok()) {
+                                plies.last_mut().expect("one ply").0 = t;
+                            }
+                        }
+                        sexpr::Node::List(c) if c.head() == "epsilon_r" => {
+                            plies.last_mut().expect("one ply").1 = c.atom(0).and_then(|a| a.text.parse::<f64>().ok());
+                        }
+                        sexpr::Node::List(c) if c.head() == "loss_tangent" => {
+                            plies.last_mut().expect("one ply").2 = c.atom(0).and_then(|a| a.text.parse::<f64>().ok());
+                        }
+                        _ => {}
                     }
                 }
-                current = Some(i);
-                below = 0;
-            } else if ty.contains("core") || ty.contains("prepreg") || ty.contains("dielectric") {
-                below += th;
-                if let Some(e) = l.child("epsilon_r").and_then(|e| e.atom(0)).and_then(|a| a.text.parse::<f64>().ok()) {
-                    dk_sum += e;
-                    dk_n += 1.0;
+                let mut g = Gap::default();
+                for (t, er, df) in plies {
+                    g.t += t;
+                    if let Some(er) = er.filter(|e| e.is_finite() && *e >= 1.0) {
+                        g.er_t += er * t as f64;
+                        g.t_er += t as f64;
+                    }
+                    // KiCad writes 0 for "not set".
+                    if let Some(df) = df.filter(|d| d.is_finite() && *d > 0.0 && *d < 1.0) {
+                        g.df_t += df * t as f64;
+                        g.t_df += t as f64;
+                    }
+                }
+                all.add(g);
+                if let Some(i) = current {
+                    gap_below[i].add(g);
                 }
             }
         }
-        if dk_n > 0.0 {
-            let er = dk_sum / dk_n;
-            for i in 0..n {
-                // Inner layers are stripline (Dk_eff = εr); outer layers microstrip.
-                let outer = i == 0 || i + 1 == n;
-                let eff = if outer { (er + 1.0) / 2.0 + (er - 1.0) / 2.0 * 0.277 } else { er };
-                stackup.layer_mut(LayerId(i as u8)).dk_eff = Some((eff * 100.0).round() / 100.0);
+        // Copper centre to the next copper centre: half of each copper plus the dielectric.
+        for i in 0..n {
+            let g = gap_below[i];
+            let layer = stackup.layer_mut(LayerId(i as u8));
+            if cu_t[i] > 0 {
+                layer.copper_thickness = Some(cu_t[i]);
             }
+            if i + 1 < n && g.t > 0 {
+                layer.thickness_below = Some(cu_t[i] / 2 + g.t + cu_t[i + 1] / 2);
+                layer.dielectric_thickness = Some(g.t);
+                layer.dielectric_er = g.er();
+                layer.dielectric_df = g.df();
+            }
+        }
+        let round = |x: f64| (x * 100.0).round() / 100.0;
+        for i in 0..n {
+            // Outer layers are microstrip over the one dielectric they sit on; inner layers
+            // stripline in the two dielectrics around them.
+            let outer = i == 0 || i + 1 == n;
+            let mut around = Gap::default();
+            if i + 1 < n {
+                around.add(gap_below[i]);
+            }
+            if i > 0 {
+                around.add(gap_below[i - 1]);
+            }
+            let Some(er) = around.er() else { continue };
+            let eff = if outer { (er + 1.0) / 2.0 + (er - 1.0) / 2.0 * 0.277 } else { er };
+            stackup.layer_mut(LayerId(i as u8)).dk_eff = Some(round(eff));
+        }
+        if let Some(er) = all.er() {
             stackup.set_via_dk(Some(er));
         }
     }
@@ -1021,7 +1355,14 @@ impl Reader<'_> {
                 (true, true) => KeepoutKind::All,
                 (true, false) => KeepoutKind::Track,
                 (false, true) => KeepoutKind::Via,
-                (false, false) => return, // pads / pours / footprints only: not a routing rule
+                (false, false) => {
+                    // Pads / pours / footprints only: not a routing rule. A named one is
+                    // kept for custom rules that select copper in it.
+                    if let Some(name) = name {
+                        board.rule_areas.push(RuleArea { name, outline });
+                    }
+                    return;
+                }
             };
             if rings.len() > 1 {
                 // A rule area with holes. The common one is a ring hugging the board edge,
@@ -1057,15 +1398,27 @@ impl Reader<'_> {
                 }
             }
             let holes = self.holes(z, &rings[1..], "rule area");
-            let _ = board.add_keepout(Keepout { name, shape: Shape::polygon(outline), layers, kind, holes });
+            let _ = board.add_keepout(Keepout { name, shape: Shape::polygon(outline), layers, kind, holes, net: None });
             return;
         }
         let Some(net) = net_name(z).and_then(|n| net_id(board, &n)) else { return };
         let priority = z.child("priority").and_then(|p| p.atom(0)).and_then(|a| a.text.parse().ok()).unwrap_or(0);
         let holes = self.holes(z, &rings[1..], "zone");
+        let thermal = Some(self.zone_thermal(z));
+        // `(fill yes (mode hatch) …)`: a cross-hatched pour.
+        let hatched =
+            z.child("fill").and_then(|f| f.child("mode")).and_then(|m| m.atom(0)).is_some_and(|a| a.text == "hatch");
         for layer in layers.iter() {
-            let zone =
-                Zone { name: name.clone(), net, layer, outline: outline.clone(), priority, holes: holes.clone() };
+            let zone = Zone {
+                name: name.clone(),
+                net,
+                layer,
+                outline: outline.clone(),
+                priority,
+                holes: holes.clone(),
+                thermal,
+                hatched,
+            };
             if let Err(e) = board.add_zone(zone) {
                 self.warn(Some(z), e.to_string());
             }
@@ -1163,7 +1516,7 @@ pub struct KicadWrite {
 /// back as the segments they were approximated by. Zones keep their old fill: refill them in
 /// KiCad (`B`) after opening.
 pub fn write_kicad(board: &Board, ctx: &KicadContext, src: &str) -> Result<KicadWrite, DsnError> {
-    let root = sexpr::parse(src)?;
+    let root = sexpr::parse_kicad(src)?;
     // Spans of the routing to drop (with the indentation before them).
     let mut cut: Vec<(usize, usize)> = root
         .lists()
@@ -1233,7 +1586,7 @@ pub fn write_kicad(board: &Board, ctx: &KicadContext, src: &str) -> Result<Kicad
         let (Some(&lo), Some(&hi)) = (span.first(), span.last()) else { continue };
         let kind = if lo.idx() == 0 && hi.idx() + 1 == n_layers {
             ""
-        } else if hi.idx() == lo.idx() + 1 {
+        } else if board.is_microvia(v) {
             " micro"
         } else {
             " blind"
@@ -1241,13 +1594,21 @@ pub fn write_kicad(board: &Board, ctx: &KicadContext, src: &str) -> Result<Kicad
         let size = v.shapes.iter().map(|(_, s)| s.bbox().width()).max().unwrap_or(0);
         let drill = v.drill.or(board.padstack(v.padstack).drill).unwrap_or(size / 2);
         out.push_str(&format!(
-            "\n\t(via{kind}\n\t\t(at {})\n\t\t(size {})\n\t\t(drill {})\n\t\t(layers \"{}\" \"{}\"){}\n\t\t{}\n\t\t(uuid \"{}\")\n\t)",
+            "\n\t(via{kind}\n\t\t(at {})\n\t\t(size {})\n\t\t(drill {})\n\t\t(layers \"{}\" \"{}\"){}{}\n\t\t{}\n\t\t(uuid \"{}\")\n\t)",
             pt(v.position),
             mm(size),
             mm(drill),
             layer_name(lo),
             layer_name(hi),
             locked(v.fixed),
+            // KiCad 9 (file version 20241229) spells these as `(key yes)`; older files
+            // keep the pads, which the routes were made around anyway.
+            if ctx.version < KICAD9 { String::new() } else { format!(
+                "{}{}{}",
+                if v.pads_removed.is_empty() { "" } else { "\n\t\t(remove_unused_layers yes)\n\t\t(keep_end_layers yes)" },
+                v.finish.capped.map_or(String::new(), |c| format!("\n\t\t(capping {})", if c { "yes" } else { "no" })),
+                v.finish.filled.map_or(String::new(), |f| format!("\n\t\t(filling {})", if f { "yes" } else { "no" })),
+            ) },
             net(v.net),
             uuid()
         ));

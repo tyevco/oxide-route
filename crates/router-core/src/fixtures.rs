@@ -165,7 +165,9 @@ pub fn ddr_stackup() -> Stackup {
     let gnd = LayerId(1);
     let vdd = LayerId(4);
     Stackup::new(vec![
-        Layer::signal("F.Cu").with_dk(3.15).with_reference(gnd),
+        // F.Cu–In1.Cu is the sidecar's 0.1 mm prepreg (a laser microvia layer); the other
+        // dielectrics share the rest of the 1.6 mm.
+        Layer::signal("F.Cu").with_dk(3.15).with_reference(gnd).with_thickness_below(100 * UM),
         Layer::plane("In1.Cu", Some("GND")),
         Layer::signal("In2.Cu").with_dk(4.20).with_reference(gnd),
         Layer::signal("In3.Cu").with_dk(4.20).with_reference(vdd),
@@ -200,14 +202,17 @@ pub fn ddr_rules() -> (Rules, DdrClasses) {
         .with_layer_rule(in2, LayerRule::new(95 * UM, 140 * UM))
         .with_layer_rule(in3, LayerRule::new(95 * UM, 140 * UM))
         .with_layer_rule(b, LayerRule::new(135 * UM, 150 * UM));
-    se.max_vias = Some(2);
+    // Router vias per connection (escape vias are the fanout's). The dense full board needs
+    // four on a few single-ended nets and up to six on a pair leg whose crossed ends hop a
+    // layer; tighter limits hold (`max_vias` is hard) at the cost of delay matching.
+    se.max_vias = Some(4);
     se.require_stitching_via_radius = Some(1_500 * UM);
     let mut diff = NetClass::new("DDR_DIFF_85OHM", LayerRule::diff(110 * UM, 115 * UM, 200 * UM))
         .with_layer_rule(f, LayerRule::diff(110 * UM, 115 * UM, 200 * UM))
         .with_layer_rule(in2, LayerRule::diff(85 * UM, 100 * UM, 180 * UM))
         .with_layer_rule(in3, LayerRule::diff(85 * UM, 100 * UM, 180 * UM))
         .with_layer_rule(b, LayerRule::diff(110 * UM, 115 * UM, 200 * UM));
-    diff.max_vias = Some(2);
+    diff.max_vias = Some(6);
     diff.max_uncoupled_length = Some(1_200 * UM);
     diff.intra_pair_skew_tolerance_ps = Some(0.5);
     let classes = DdrClasses { default: rules.default_class(), se: rules.add_class(se), diff: rules.add_class(diff) };
@@ -606,6 +611,7 @@ pub fn bga_ddr_fixture(spec: &BgaFixtureSpec) -> BgaFixture {
             layers: b.stackup().all(),
             kind: KeepoutKind::All,
             holes: Vec::new(),
+            net: None,
         })
         .expect("keepout");
     }
@@ -735,7 +741,10 @@ pub fn primitives_showcase() -> Board {
         )),
         b.add_padstack(Padstack::through("PTH_1200:700um", all, Shape::circle(o, 600 * UM), 700 * UM)),
     ];
-    let via = b.add_padstack(Padstack::through("Via_600:300um", all, Shape::circle(o, 300 * UM), 300 * UM));
+    // Mechanically drilled, also where it is used as a one-dielectric blind via.
+    let mut via_ps = Padstack::through("Via_600:300um", all, Shape::circle(o, 300 * UM), 300 * UM);
+    via_ps.laser = Some(false);
+    let via = b.add_padstack(via_ps);
     let sot_pad = b.add_padstack(Padstack::smd(
         "Poly_D_Shape",
         f,
@@ -815,6 +824,7 @@ pub fn primitives_showcase() -> Board {
         layers: all,
         kind: KeepoutKind::All,
         holes: Vec::new(),
+        net: None,
     })
     .expect("keepout");
     b
