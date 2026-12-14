@@ -36,7 +36,14 @@ fn layers_stackup_and_rules() {
     assert_eq!(st.layer(LayerId(0)).thickness_below, Some(235 * UM));
     assert_eq!(st.layer(LayerId(1)).thickness_below, Some(MM + 35 * UM));
     assert_eq!(st.layer(LayerId(1)).dk_eff, Some(4.5));
-    assert!((st.layer(LayerId(0)).dk_eff.unwrap() - 3.23).abs() < 0.01);
+    // Field-solved microstrip: 200 µm trace, 35 µm copper over 0.2 mm of εr 4.5, no mask.
+    // Hammerstad–Jensen gives 3.23 at zero thickness, ≈3.10 with its thickness correction.
+    assert!((st.layer(LayerId(0)).dk_eff.unwrap() - 3.08).abs() < 0.03, "{:?}", st.layer(LayerId(0)).dk_eff);
+    assert_eq!(st.layer(LayerId(0)).copper_thickness, Some(35 * UM));
+    assert_eq!(
+        (st.layer(LayerId(0)).dielectric_thickness, st.layer(LayerId(0)).dielectric_er),
+        (Some(200 * UM), Some(4.5))
+    );
 
     let r = &b.rules;
     assert!(!r.class_width_is_minimum, "KiCad class widths are defaults");
@@ -66,9 +73,14 @@ fn multi_ply_dielectric_is_summed_and_thickness_weighted() {
     let kb = router_dsn::read_kicad(&src.replace(old, new), Some(&pro), &KicadOptions::default()).unwrap();
     let st = kb.board.stackup();
     assert_eq!(st.layer(LayerId(1)).thickness_below, Some(900 * UM + 35 * UM), "all three plies");
-    // In2 sits between the 0.9 mm sandwich and 0.2 mm of εr 4.5, weighted by thickness.
-    let want = (0.2 * 4.0 + 0.7 * 4.6 + 0.2 * 4.5) / 1.1;
-    assert!((st.layer(LayerId(2)).dk_eff.unwrap() - want).abs() < 0.006, "{:?}", st.layer(LayerId(2)).dk_eff);
+    // The sandwich's εr is thickness-weighted over its plies.
+    let sandwich = (0.1 * 4.0 + 0.7 * 4.6 + 0.1 * 4.0) / 0.9;
+    assert!((st.layer(LayerId(1)).dielectric_er.unwrap() - sandwich).abs() < 1e-9);
+    // In2's only plane is In1 (B.Cu is a signal layer): an embedded microstrip under
+    // 0.2 mm of εr 4.5 and B.Cu's side, so εeff is below both dielectrics but well above
+    // a bare microstrip's.
+    let eff = st.layer(LayerId(2)).dk_eff.unwrap();
+    assert!(eff > 3.5 && eff < sandwich, "{eff}");
     let all = (0.2 * 4.5 + 0.2 * 4.0 + 0.7 * 4.6 + 0.2 * 4.5) / 1.3;
     assert!((st.via_dk() - all).abs() < 1e-9);
     // In1 → In2 is now a 0.935 mm barrel, not the first ply's 0.1 mm.
@@ -325,4 +337,54 @@ fn sidecar_neckdown_marks_named_courtyards() {
     let (sig, gnd) = (b.net_by_name("SIG"), b.net_by_name("GND"));
     let at = b.pad(b.pad_by_pin("R1", "1").unwrap()).position;
     assert_eq!(b.effective_clearance(LayerId(0), sig, gnd, at, at), 120 * UM, "never below the fab minimum");
+}
+
+#[test]
+fn sidecar_impedance_targets_size_widths_and_gaps_per_layer() {
+    use router_core::impedance::LayerGeometry;
+    let toml = "[net_classes.Default]\nimpedance_ohm = 50\ndiff_impedance_ohm = 90\n\
+                [net_classes.Default.layers.\"B.Cu\"]\ntrace_width_nm = 250000\n";
+    // As designed, B.Cu's nearest plane is In1, 1.2 mm away through In2 (a signal layer);
+    // with In2 a plane too, both outer layers are microstrip over 0.2 mm.
+    let mut kb = load("mini.kicad_pcb");
+    kb.board.stackup_mut().layer_mut(LayerId(2)).kind = LayerKind::Plane;
+    let applied = router_dsn::Constraints::from_toml(toml).unwrap().apply(&mut kb.board);
+    let b = &kb.board;
+    let class = b.rules.class(b.rules.default_class());
+    assert_eq!((class.impedance, class.diff_impedance), (Some(50.0), Some(90.0)));
+    let rows: Vec<_> = applied.impedance.iter().map(|r| r.layer.as_str()).collect();
+    assert_eq!(rows, ["F.Cu", "B.Cu"], "routable layers only");
+    for row in &applied.impedance {
+        let l = b.stackup().by_name(&row.layer).unwrap();
+        let rule = class.rule(l);
+        assert_eq!((rule.trace_width, rule.diff_pair_gap), (row.trace_width, row.diff_pair_gap));
+        assert!((row.z_diff.unwrap() - 90.0).abs() < 1.5, "{row:?}");
+        // The rule really has that impedance on that layer.
+        let g = LayerGeometry::of(b.stackup(), l).unwrap();
+        let p = g.pair(rule.trace_width, rule.diff_pair_gap.unwrap()).unwrap();
+        assert!((p.z_diff - row.z_diff.unwrap()).abs() < 1e-6);
+    }
+    let row = |n: &str| applied.impedance.iter().find(|r| r.layer == n).unwrap();
+    assert!((row("F.Cu").z0 - 50.0).abs() < 0.75, "{:?}", row("F.Cu"));
+    // The width given for B.Cu is kept (narrower than F.Cu's 50 Ω width on the same
+    // dielectric, so above 50 Ω); only the gap is solved there.
+    assert_eq!(row("B.Cu").trace_width, 250 * UM);
+    assert!(row("F.Cu").trace_width > 250 * UM && row("B.Cu").z0 > 52.0, "{:?}", row("B.Cu"));
+}
+
+#[test]
+fn impedance_targets_without_dielectric_data_warn() {
+    let mut kb = load("mini.kicad_pcb");
+    let mut st = kb.board.stackup().clone();
+    for l in st.ids().collect::<Vec<_>>() {
+        st.layer_mut(l).dielectric_er = None;
+    }
+    *kb.board.stackup_mut() = st;
+    let toml = "[net_classes.Default]\nimpedance_ohm = 50\n";
+    let applied = router_dsn::Constraints::from_toml(toml).unwrap().apply(&mut kb.board);
+    assert!(applied.impedance.is_empty());
+    let msgs: Vec<&str> = applied.warnings.iter().map(|w| w.message.as_str()).collect();
+    assert!(msgs.iter().any(|m| m.contains("impedance targets not solved on F.Cu, In2.Cu, B.Cu")), "{msgs:?}");
+    // Out-of-range targets are rejected when the sidecar is parsed.
+    assert!(router_dsn::Constraints::from_toml("[net_classes.X]\nimpedance_ohm = 0\n").is_err());
 }

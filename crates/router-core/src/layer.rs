@@ -159,6 +159,24 @@ pub struct Layer {
     /// gaps share the rest of the board thickness equally.
     #[serde(default)]
     pub thickness_below: Option<Coord>,
+    /// Copper thickness of this layer (nm), when the stackup gives it.
+    #[serde(default)]
+    pub copper_thickness: Option<Coord>,
+    /// Thickness of the dielectric alone between this layer and the next one down (nm).
+    #[serde(default)]
+    pub dielectric_thickness: Option<Coord>,
+    /// Relative permittivity of that dielectric (thickness-weighted over its plies).
+    #[serde(default)]
+    pub dielectric_er: Option<f64>,
+}
+
+/// A solder-mask coating over an outer layer.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SolderMask {
+    /// Thickness (nm).
+    pub thickness: Coord,
+    /// Relative permittivity.
+    pub er: f64,
 }
 
 impl Layer {
@@ -171,6 +189,9 @@ impl Layer {
             reference_plane: None,
             plane_net: None,
             thickness_below: None,
+            copper_thickness: None,
+            dielectric_thickness: None,
+            dielectric_er: None,
         }
     }
 
@@ -183,6 +204,9 @@ impl Layer {
             reference_plane: None,
             plane_net: net.map(str::to_owned),
             thickness_below: None,
+            copper_thickness: None,
+            dielectric_thickness: None,
+            dielectric_er: None,
         }
     }
 
@@ -230,6 +254,12 @@ pub struct Stackup {
     /// Dielectric constant seen by a via barrel (defaults to the largest layer Dk_eff).
     #[serde(default)]
     via_dk: Option<f64>,
+    /// Solder mask over the top layer.
+    #[serde(default)]
+    pub solder_mask_top: Option<SolderMask>,
+    /// Solder mask over the bottom layer.
+    #[serde(default)]
+    pub solder_mask_bottom: Option<SolderMask>,
 }
 
 impl Stackup {
@@ -242,7 +272,7 @@ impl Stackup {
         for (i, l) in layers.iter().enumerate() {
             assert!(layers[..i].iter().all(|o| o.name != l.name), "duplicate layer name {}", l.name);
         }
-        Stackup { layers, board_thickness: None, via_dk: None }
+        Stackup { layers, board_thickness: None, via_dk: None, solder_mask_top: None, solder_mask_bottom: None }
     }
 
     /// A plain all-signal stackup with the KiCad naming convention (`F.Cu`, `In1.Cu`, …, `B.Cu`).

@@ -59,6 +59,12 @@ pub struct NetClass {
     /// `AB.isCoupledDiffPair()` clearance rule).
     #[serde(default)]
     pub diff_pair_clearance: Option<Coord>,
+    /// Single-ended impedance target (Ω), when the class has one.
+    #[serde(default)]
+    pub impedance: Option<f64>,
+    /// Differential impedance target (Ω), when the class has one.
+    #[serde(default)]
+    pub diff_impedance: Option<f64>,
 }
 
 impl NetClass {
@@ -74,6 +80,8 @@ impl NetClass {
             intra_pair_skew_tolerance_ps: None,
             require_stitching_via_radius: None,
             diff_pair_clearance: None,
+            impedance: None,
+            diff_impedance: None,
         }
     }
 

@@ -121,6 +121,11 @@ struct LoadArgs {
     /// Do not infer differential pairs from net names (`_P`/`_N`, `+`/`-`, …).
     #[arg(long)]
     no_infer_pairs: bool,
+    /// Report each net class's impedance on every routable layer (2D field solution from
+    /// the stackup): single-ended Z0, εeff and delay of its width, differential impedance
+    /// at its pair gap, and misses of the class's targets.
+    #[arg(long)]
+    impedance: bool,
     /// Also render a zoomed view of these components (`<name>_<REFDES>.svg`).
     #[arg(long, value_delimiter = ',')]
     zoom: Vec<String>,
@@ -839,6 +844,22 @@ fn load(a: &LoadArgs) -> Result<RunSummary> {
     }
     if !a.no_infer_pairs {
         input.inferred_pairs = lb.board.infer_diff_pairs().len();
+    }
+    if a.impedance {
+        let t = Instant::now();
+        let rows = router_core::impedance::class_report(&lb.board);
+        if rows.is_empty() {
+            warn!(phase = "impedance", "the stackup gives no dielectric εr / thickness: nothing to solve");
+        }
+        eprintln!("{}", router_cli::report::impedance_table(&rows));
+        info!(
+            phase = "impedance",
+            rows = rows.len(),
+            off_target = rows.iter().filter(|r| r.off_target).count(),
+            elapsed_ms = t.elapsed().as_secs_f64() * 1e3,
+            "impedance solved"
+        );
+        input.impedance = rows;
     }
     if let Some(path) = &a.import_ses {
         let session = router_dsn::read_ses_file(path).with_context(|| format!("reading {}", path.display()))?;
