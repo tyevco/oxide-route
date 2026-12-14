@@ -351,6 +351,12 @@ pub struct ViaFinish {
     pub filled: Option<bool>,
     /// Plated over (capped).
     pub capped: Option<bool>,
+    /// Covered by solder mask on the top side (KiCad 9 `tenting`).
+    #[serde(default)]
+    pub tented_top: Option<bool>,
+    /// Covered by solder mask on the bottom side.
+    #[serde(default)]
+    pub tented_bottom: Option<bool>,
 }
 
 impl Via {
@@ -1079,6 +1085,14 @@ impl Board {
         let vippo = self.padstack(v.padstack).allow_via_in_pad;
         let lim = &self.rules.limits;
         v.finish.filled.unwrap_or(vippo || lim.vias_filled) && v.finish.capped.unwrap_or(vippo || lim.vias_capped)
+    }
+
+    /// Whether a via is bare through the solder mask on one side (`top`, else bottom): its
+    /// own tenting, else the board's (`limits.vias_open_top` / `vias_open_bottom`).
+    pub fn via_mask_open(&self, v: &Via, top: bool) -> bool {
+        let lim = &self.rules.limits;
+        let tented = if top { v.finish.tented_top } else { v.finish.tented_bottom };
+        tented.map_or(if top { lim.vias_open_top } else { lim.vias_open_bottom }, |t| !t)
     }
 
     /// Sets a pad's own thermal-relief settings.

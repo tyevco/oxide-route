@@ -185,6 +185,10 @@ pub fn read_kicad_with_rules(
         if let Some(c) = yes_no(setup.child("capping")) {
             board.rules.limits.vias_capped = c;
         }
+        if let Some((top, bottom)) = tenting(setup.child("tenting")) {
+            board.rules.limits.vias_open_top = top == Some(false);
+            board.rules.limits.vias_open_bottom = bottom == Some(false);
+        }
         if let Some(v) = setup.child("pad_to_mask_clearance").and_then(|c| c.atom(0)).and_then(|a| r.mm(a).ok()) {
             board.rules.limits.mask_expansion = v;
         }
@@ -573,7 +577,13 @@ pub fn read_kicad_with_rules(
         });
         match board.add_via(net, at, ps, None, fixed(v)) {
             Ok(id) => {
-                let finish = ViaFinish { filled: yes_no(v.child("filling")), capped: yes_no(v.child("capping")) };
+                let (tented_top, tented_bottom) = tenting(v.child("tenting")).unwrap_or_default();
+                let finish = ViaFinish {
+                    filled: yes_no(v.child("filling")),
+                    capped: yes_no(v.child("capping")),
+                    tented_top,
+                    tented_bottom,
+                };
                 if finish != ViaFinish::default() {
                     board.set_via_finish(id, finish);
                 }
@@ -657,6 +667,17 @@ fn yes_no(node: Option<&List<'_>>) -> Option<bool> {
         "no" => Some(false),
         _ => None,
     }
+}
+
+/// `(tenting (front yes) (back no))` (KiCad 9) or `(tenting front back)` (KiCad 8: the
+/// sides listed are tented, the others bare) as (top, bottom).
+fn tenting(node: Option<&List<'_>>) -> Option<(Option<bool>, Option<bool>)> {
+    let node = node?;
+    let atoms: Vec<&str> = node.atoms().map(|a| a.text).collect();
+    if node.child("front").is_some() || node.child("back").is_some() {
+        return Some((yes_no(node.child("front")), yes_no(node.child("back"))));
+    }
+    Some((Some(atoms.contains(&"front")), Some(atoms.contains(&"back"))))
 }
 
 /// KiCad-style via padstack name (`Via[0-3]_400:200_um`), so a `.ses` round-trips.
