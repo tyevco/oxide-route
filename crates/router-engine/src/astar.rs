@@ -741,10 +741,11 @@ fn search(
             }
             let Some(ov) = *via_cache.entry((i, j)).or_insert_with(|| env.via_eval(net, ps, here)) else { continue };
             let mut cost = env.tune.via_cost * (1.0 + env.cong.pf * env.tune.pf_scale * ov as f64);
-            if let Some(rad) = stitch {
-                if !env.gnd_via_near(here, rad) {
-                    cost += env.tune.stitch_penalty;
-                }
+            // Every change is priced as if it changed return plane, also one that keeps a
+            // plane (which needs no stitching via, and gets none: see `stitch`): pricing
+            // only plane changes made layer hops cheap and the delay stage worse.
+            if stitch.is_some_and(|rad| !env.gnd_via_near(here, rad)) {
+                cost += env.tune.stitch_penalty;
             }
             for (lj, &layer) in env.layers.iter().enumerate() {
                 if lj == li || !span.contains(layer) {

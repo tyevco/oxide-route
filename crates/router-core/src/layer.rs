@@ -399,6 +399,28 @@ impl Stackup {
         self.via_dk = dk;
     }
 
+    /// The planes carrying the return current of a trace on `l`: its own `reference_plane`
+    /// when declared, else the nearest `Plane` / `Mixed` layer above and below (one for a
+    /// microstrip, two for a stripline). Empty when the stackup declares no planes.
+    pub fn return_planes(&self, l: LayerId) -> Vec<LayerId> {
+        if let Some(r) = self.layer(l).reference_plane {
+            return vec![r];
+        }
+        let plane = |i: usize| matches!(self.layers[i].kind, LayerKind::Plane | LayerKind::Mixed);
+        let i = l.idx();
+        let above = (0..i).rev().find(|&k| plane(k));
+        let below = (i + 1..self.layers.len()).find(|&k| plane(k));
+        above.into_iter().chain(below).map(|k| LayerId(k as u8)).collect()
+    }
+
+    /// `true` if a signal changing from layer `a` to `b` keeps a return plane: the return
+    /// current then flows on through the antipad wall and needs no stitching via. With no
+    /// planes declared nothing is known, and every change counts as a change of reference.
+    pub fn shares_return_plane(&self, a: LayerId, b: LayerId) -> bool {
+        let (ra, rb) = (self.return_planes(a), self.return_planes(b));
+        a == b || ra.iter().any(|p| rb.contains(p))
+    }
+
     /// Depth of a layer below the top copper (nm). Gaps without a known
     /// `thickness_below` share what is left of the board thickness equally.
     pub fn layer_z(&self, l: LayerId) -> Coord {
@@ -424,6 +446,35 @@ impl Stackup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layer_changes_that_keep_a_return_plane() {
+        // F / GND / In2 / In3 / PWR / B: microstrips over one plane, striplines between two.
+        let st = Stackup::new(vec![
+            Layer::signal("F.Cu"),
+            Layer::plane("GND", Some("GND")),
+            Layer::signal("In2.Cu"),
+            Layer::signal("In3.Cu"),
+            Layer::plane("PWR", Some("VDD")),
+            Layer::signal("B.Cu"),
+        ]);
+        let l = LayerId;
+        assert_eq!(st.return_planes(l(0)), [l(1)]);
+        assert_eq!(st.return_planes(l(2)), [l(1), l(4)]);
+        // Over and under one plane: the return current goes through the antipad wall.
+        assert!(st.shares_return_plane(l(0), l(2)));
+        assert!(st.shares_return_plane(l(3), l(5)));
+        // Top to bottom changes plane (GND to PWR): a stitching via (or capacitor) is due.
+        assert!(!st.shares_return_plane(l(0), l(5)));
+        // A declared reference wins: In2 over GND only, In3 over PWR only.
+        let mut st = st;
+        st.layer_mut(l(2)).reference_plane = Some(l(1));
+        st.layer_mut(l(3)).reference_plane = Some(l(4));
+        assert!(!st.shares_return_plane(l(2), l(3)));
+        // No planes declared: nothing is known, so every change counts.
+        let bare = Stackup::kicad_signal(4);
+        assert!(!bare.shares_return_plane(l(0), l(1)));
+    }
 
     #[test]
     fn via_barrel_delay() {

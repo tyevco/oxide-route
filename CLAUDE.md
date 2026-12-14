@@ -265,6 +265,9 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   are exact whole-net delays (escapes and via spans), and detour corners are pre-chamfered.
   Members further short get priority (lower present-overlap price, `tolerance / shortfall`);
   a member that would overshoot its ceiling takes top priority for its plain route.
+- Return planes come from `Stackup::return_planes` (a layer's `reference_plane`, else the
+  nearest planes on each side); a via joining layers that share one keeps its return path
+  and gets no stitching via (`stitch`).
 - Board-edge tests use `Board::edge_ok` (exact, indexed outline). Caches that live across
   negotiation passes may only remember outcomes congestion cannot change (e.g. a search
   that ran out of states, never one that ran out of budget), so speed-ups keep results

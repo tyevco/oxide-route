@@ -1,10 +1,12 @@
 //! Return-path stitching: every signal via of a class with `require_stitching_via_radius`
-//! gets a GND via within that radius (so the return current can change reference plane
-//! next to the signal), placed at the nearest clear lattice node when none exists.
+//! that changes return plane (the layers it joins share no plane:
+//! `Stackup::shares_return_plane`) gets a GND via within that radius, so the return
+//! current can change plane next to the signal; it is placed at the nearest clear lattice
+//! node when none exists.
 
 use router_core::board::ProbeKind;
 use router_core::ids::NetId;
-use router_core::{Board, FixedState, NetKind, Point};
+use router_core::{Board, FixedState, ItemRef, LayerId, NetKind, Point};
 
 use crate::grid::{Grid, edge_ok};
 
@@ -16,12 +18,35 @@ fn gnd_via_within(board: &Board, p: Point, r: i64) -> bool {
 
 /// Adds stitching vias for the router's vias on `nets`. Returns (added, still missing).
 pub(crate) fn stitch(board: &mut Board, grid: &Grid, nets: &[NetId]) -> (usize, usize) {
+    let st = board.stackup();
     let needs: Vec<(Point, i64)> = board
         .vias()
         .filter(|(_, v)| v.fixed == FixedState::Unfixed && nets.contains(&v.net))
         .filter_map(|(_, v)| {
             let r = board.rules.class(board.net(v.net).class).require_stitching_via_radius?;
-            Some((v.position, r))
+            // Layers the net leaves the via on; a change between layers that share a
+            // return plane keeps its return path and needs no stitching via.
+            let used: Vec<LayerId> = v
+                .layers
+                .iter()
+                .filter(|&l| {
+                    v.shape_on(l).is_some_and(|s| {
+                        board.query_rect(l, s.bbox()).any(|it| match it {
+                            ItemRef::Track(t) => {
+                                let t = board.track(t);
+                                t.net == v.net && (t.seg.a == v.position || t.seg.b == v.position)
+                            }
+                            ItemRef::Pad(p) => {
+                                let p = board.pad(p);
+                                p.net == Some(v.net) && p.shape_on(l).is_some_and(|ps| s.intersects(ps))
+                            }
+                            _ => false,
+                        })
+                    })
+                })
+                .collect();
+            let kept = used.iter().all(|&a| used.iter().all(|&b| st.shares_return_plane(a, b)));
+            (!kept).then_some((v.position, r))
         })
         .collect();
     if needs.is_empty() {
