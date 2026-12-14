@@ -10,10 +10,11 @@ use std::collections::HashMap;
 
 use std::sync::Arc;
 
+use router_core::board::ProbeKind;
 use router_core::connectivity::{Island, net_islands, planning_islands};
 use router_core::ids::{ItemRef, NetId};
 use router_core::units::Coord;
-use router_core::{Board, FixedState, LayerId, LayerSet, Point, Polygon};
+use router_core::{Board, FixedState, LayerId, LayerSet, Point, Polygon, Shape};
 
 /// A point a route may start or end at, on any of `layers`, or (as a destination only) a
 /// copper area anywhere inside which the route may end.
@@ -139,9 +140,12 @@ pub(crate) fn island_access(board: &Board, items: &[ItemRef]) -> Vec<Access> {
         match it {
             ItemRef::Pad(id) => {
                 let p = board.pad(id);
-                let mut a = Access::at(p.position, p.layers, false);
-                a.pad_width = p.shapes.iter().map(|(_, s)| s.bbox().width().min(s.bbox().height())).min();
-                out.push(a);
+                let pad_width = p.shapes.iter().map(|(_, s)| s.bbox().width().min(s.bbox().height())).min();
+                for q in pad_points(board, id) {
+                    let mut a = Access::at(q, p.layers, false);
+                    a.pad_width = pad_width;
+                    out.push(a);
+                }
             }
             ItemRef::Via(id) => {
                 let v = board.via(id);
@@ -152,6 +156,48 @@ pub(crate) fn island_access(board: &Board, items: &[ItemRef]) -> Vec<Access> {
     }
     out.extend(free);
     out
+}
+
+/// Where a route may attach to a pad: its centre, or, when a track end cannot sit there
+/// (a keepout or another net's clearance reaches it, as around a high-voltage pin next to
+/// a big shield pad), the points of the pad that can host one: 8 directions at the pad's
+/// edge less half a track, and halfway in. The track then starts on the pad's own copper.
+/// Offsets are multiples of 10 µm so the geometry stays on the output grid.
+fn pad_points(board: &Board, id: router_core::ids::PadId) -> Vec<Point> {
+    let pad = board.pad(id);
+    let Some(net) = pad.net else { return vec![pad.position] };
+    let class = board.rules.class(board.net(net).class);
+    let lim = board.rules.limits;
+    let layers: Vec<LayerId> = pad.layers.intersection(board.stackup().routable()).iter().collect();
+    let Some(w) = layers.iter().map(|&l| class.narrow_width(board.stackup(), l, &lim)).min() else {
+        return vec![pad.position];
+    };
+    let free = |q: Point| {
+        layers.iter().any(|&l| {
+            pad.shape_on(l).is_some_and(|s| s.contains_point(q))
+                && !board.has_conflict(&Shape::track(q, q, w), l, Some(net), ProbeKind::Track)
+        })
+    };
+    if free(pad.position) {
+        return vec![pad.position];
+    }
+    let half = pad.shapes.iter().map(|(_, s)| s.bbox().width().min(s.bbox().height())).min().unwrap_or(0) / 2;
+    let reach = half - w / 2;
+    const STEP: Coord = 10_000;
+    let mut out = Vec::new();
+    if reach > STEP {
+        for r in [reach, reach / 2] {
+            for k in 0..8 {
+                let a = k as f64 * std::f64::consts::FRAC_PI_4;
+                let off = |v: f64| ((r as f64 * v) / STEP as f64).trunc() as Coord * STEP;
+                let q = Point::new(pad.position.x + off(a.cos()), pad.position.y + off(a.sin()));
+                if q != pad.position && !out.contains(&q) && free(q) {
+                    out.push(q);
+                }
+            }
+        }
+    }
+    if out.is_empty() { vec![pad.position] } else { out }
 }
 
 /// Distance between two access points (an area counts as its bounding box; two areas are
