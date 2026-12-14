@@ -175,6 +175,10 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
 - A job whose searches ran out of budget from both ends is routed at once at a capped
   present factor (`FALLBACK_PF`), so it holds a route and its blockers see a conflict; it
   still steps the retry ladder (other end, more budget), which bounds the fallback.
+- A long pad no lattice node reaches directly (a fine-pitch row off the lattice) is left
+  through its exits (`Access::exits`, `Env::exit_landings`): straight along the pad's long
+  axis to just past its end, then onto the lattice. Exits are a fallback only, so pads the
+  lattice reaches keep their routes.
 - Search guides (`router_engine::guide`) use only fixed copper and the outline (cached per
   run) plus per-pass history; single-ended searches use them only after failing from both
   ends (they overestimate, so they cost path quality).

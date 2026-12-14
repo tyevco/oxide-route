@@ -227,16 +227,19 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
    through, the fanout continues that escape into open ground (see "Closed"). One pair on
    the full 0.65 mm board keeps 14 ps of skew. *Plan:* a finer lattice
    only around fine-pitch parts (or gridless detail routing near pins), and a cheaper
-   delay stage. Pins off the lattice (QFNs, parts not on the aligned grid) are reached with
-   doglegs, which works down to 0.4 mm-pitch QFNs on the KiCad boards; 0.35 mm BGAs and
-   0.3 mm WLCSP are untested.
+   delay stage. Pins off the lattice (QFNs, QFPs, parts not on the aligned grid) are
+   reached with doglegs and, where the next pad is too close for any dogleg, through the
+   pad's own exit: straight along its long axis to just past the row (`Access::exits`).
+   That works down to 0.4 mm-pitch QFNs on the KiCad boards; 0.35 mm BGAs and 0.3 mm
+   WLCSP are untested.
 4. **Holes are per area, not per shape.** Zones, copper areas and keepouts carry a list
    of cut-outs (`Zone::holes`, `Keepout::holes`): a pad inside a zone's cut-out is not
    connected by the zone, a route cannot end there, and copper wholly inside a rule area's
    cut-out is allowed (`Shape::within`, exact). `Shape` cores themselves are still simple
    polygons, which is all copper needs. A cut-out that is not a simple polygon is ignored
-   with a warning, and a Specctra `(keepout … (window …))` is not read. A rule-area ring
-   hugging the board edge is still applied as an edge clearance (indexed, exact).
+   with a warning, as is a Specctra `(window …)` that is not a polygon or rectangle. In
+   a KiCad file a rule-area ring hugging the board edge is still applied as an edge
+   clearance (indexed, exact).
 5. **Pours are rastered, and only for connectivity.** A zone's fill is a 0.1 mm raster
    (`router_core::fill`): fine for deciding which pads a pour joins, not a geometry. No
    thermal reliefs or spokes, no minimum island size, no zone priorities where zones of
@@ -345,6 +348,32 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
   pair's span: 11/11 on both boards. The explanation given here before ("topologically
   tight": eleven interleaved intervals that no ribbon can leave) described the
   single-layer router, not the board.
+* Fine-pitch rows off the lattice (found by the external harness on an LQFP-64: 0.5 mm
+  pitch, 0.3 mm pads, 0.2 mm clearance, 0.25 mm tracks): a track fits between two pads
+  only within 0.025 mm of the pad's own axis, the 0.2 mm lattice has a line there for
+  every other pin of two sides and for no pin of the other two, and a dogleg from the
+  pad's centre reaches 0.4 mm while the pad is 1.5 mm long. Half the MCU's pins had no
+  path; the board stopped at 188 of 232 connections and each negotiation pass took longer
+  than the last, hunting for ways that did not exist → a long pad that no lattice node
+  reaches directly is left through its exits (231 of 231, 2 s).
+* Found by the external KiCad harness (`benchmarks/`), all in the readers:
+  * a KiCad string containing `\"` ended at the escaped quote, and the reader silently
+    dropped every footprint up to the next place the quotes lined up again (18 of 28
+    loaded on one board, which was then routed through the missing parts' pads) or
+    failed to parse → KiCad files are tokenized with escapes (`sexpr::parse_kicad`);
+  * a Specctra keepout's `(window …)` was ignored, so the board-sized ring KiCad exports
+    for an edge rule area blocked the whole board → windows are holes;
+  * every Specctra `(plane …)` became a whole-layer plane, the last one on a layer
+    winning → on a signal layer a plane is a zone with its outline and windows;
+  * text on a copper layer was not an obstacle → its box is kept clear;
+  * a custom pad was always the convex hull of its primitives, so the interlocking
+    halves of an open solder jumper overlapped: a short between its two nets, and no way
+    in for either → a custom pad drawn as one polygon keeps its shape (several
+    primitives are still a hull, with a warning);
+  * the router's own DRC reported a mounting hole's ring of same-numbered pads as shorts
+    → pads of one part sharing a pin name are one pin;
+  * every `.kicad_pcb` board was named `kicad`, so outputs of different boards overwrote
+    each other → boards are named after their file.
 * Zones trusted as outlines (a pad anywhere inside counted as connected, while the
   router's own tracks cut the pour: every KiCad board came out with its ground net open,
   unnoticed) → poured zones (`router_core::fill`), connections planned without counting
