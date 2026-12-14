@@ -280,6 +280,9 @@ pub struct Pad {
     /// The pad's own thermal-relief settings (KiCad `zone_connect`, `thermal_bridge_width`).
     #[serde(default)]
     pub thermal: PadThermal,
+    /// Solder-mask openings; `None`: open wherever it has copper on an outer layer.
+    #[serde(default)]
+    pub mask: Option<PadMask>,
 }
 
 impl Pad {
@@ -407,6 +410,17 @@ pub struct ThermalRelief {
 /// Spokes a thermal relief has (KiCad and most tools draw four; fewer survive where
 /// other copper blocks them).
 pub const THERMAL_SPOKES: i64 = 4;
+
+/// A pad's solder-mask openings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PadMask {
+    /// Opening on the top side.
+    pub top: bool,
+    /// Opening on the bottom side.
+    pub bottom: bool,
+    /// The pad's own expansion (nm, may be negative), over `limits.mask_expansion`.
+    pub margin: Option<Coord>,
+}
 
 /// A pad's own thermal settings, over its pours'.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -962,6 +976,7 @@ impl Board {
                 shapes,
                 drill: ps.drill,
                 thermal: PadThermal::default(),
+                mask: None,
             });
         }
         let cid = self.components.insert(Component {
@@ -1007,6 +1022,11 @@ impl Board {
     /// Enables / disables neck-down rules inside a component's courtyard.
     pub fn set_component_neckdown(&mut self, id: ComponentId, enabled: bool) {
         self.components[id].neckdown = enabled;
+    }
+
+    /// Sets a pad's solder-mask openings.
+    pub fn set_pad_mask(&mut self, id: PadId, mask: Option<PadMask>) {
+        self.pads[id].mask = mask;
     }
 
     /// Sets a pad's own thermal-relief settings.
