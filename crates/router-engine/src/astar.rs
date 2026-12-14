@@ -284,6 +284,11 @@ pub(crate) struct Env<'a> {
     /// layers with no plane between (broadside) at what the separation leaves of it
     /// (`drc::parallel_rule`; Bogatin, *SI/PI Simplified* pp 516–518).
     pub parallel: Option<Coupling>,
+    /// Fibre weave: the job is a pair whose class bounds straight runs along the glass
+    /// weave (`max_weave_run`, unless the fab rotates the artwork): moves along an axis
+    /// cost more, so long runs zig-zag at 45° across warp and fill alike (TI, *High-Speed
+    /// Interface Layout Guidelines* pp 3–5).
+    pub weave: bool,
 }
 
 /// A job's nets and, per routable layer, the layers a move there couples to with their
@@ -370,6 +375,7 @@ impl<'a> Env<'a> {
                 })
                 .collect(),
             parallel: None,
+            weave: false,
         }
     }
 
@@ -408,6 +414,7 @@ impl<'a> Env<'a> {
             sections: self.sections.clone(),
             bends: self.bends.clone(),
             parallel: self.parallel.clone(),
+            weave: self.weave,
         }
     }
 
@@ -571,6 +578,8 @@ impl<'a> Env<'a> {
             }
             _ => edge,
         };
+        let d = b - a;
+        let edge = if self.weave && (d.x == 0 || d.y == 0) { edge * (1.0 + WEAVE_COST) } else { edge };
         len * self.delay[li]
             * bias
             * reference
@@ -730,6 +739,9 @@ pub(crate) const EDGE_COST: f64 = 4.0;
 /// Extra cost per unit length of a move running beside another net's track within the
 /// class's crosstalk gap.
 pub(crate) const PARALLEL_COST: f64 = 4.0;
+/// Extra cost per unit length of an axis-aligned move for a pair bounded by the fibre
+/// weave: above √2 − 1, so a 45° zig-zag beats a straight run along the weave.
+pub(crate) const WEAVE_COST: f64 = 1.0;
 /// How far from square to a flex bend's fold line a move may run (1°, as `drc::flex_bends`).
 const BEND_SQUARE: f64 = std::f64::consts::PI / 180.0;
 

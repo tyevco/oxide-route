@@ -476,6 +476,15 @@ fn parallel(board: &Board, job: &Job) -> Option<crate::astar::Coupling> {
     near.iter().any(|v| !v.is_empty()).then_some((own, near))
 }
 
+/// `true` if a job is a pair whose class bounds straight runs along the fibre weave
+/// (`max_weave_run`) on a board whose fab does not rotate the artwork.
+fn weave(board: &Board, job: &Job) -> bool {
+    match job {
+        Job::Pair(pj) => !board.rules.limits.weave_rotated && board.rules.class(pj.class).max_weave_run.is_some(),
+        Job::Single(_) => false,
+    }
+}
+
 /// `true` if a job's copper should stay over its reference plane: differential pairs,
 /// members of match groups and classes with an impedance target.
 fn needs_reference(board: &Board, job: &Job) -> bool {
@@ -532,6 +541,7 @@ impl Negotiation<'_> {
             env.edge_margin = edge_margin(board, &self.jobs[k]);
             env.sections = sections(board, &self.jobs[k]);
             env.parallel = parallel(board, &self.jobs[k]);
+            env.weave = weave(board, &self.jobs[k]);
             env.breakouts = Some(&self.breakouts[k]);
             env.ribbon_boost = 3;
             let fresh = crate::pair::route_pair(&env, pj)
@@ -622,6 +632,7 @@ impl Negotiation<'_> {
                         env.edge_margin = edge_margin(board, &self.jobs[k]);
                         env.sections = sections(board, &self.jobs[k]);
                         env.parallel = parallel(board, &self.jobs[k]);
+                        env.weave = weave(board, &self.jobs[k]);
                         // A job that failed twice (from both ends) is guided whatever its length.
                         if self.boost[k] >= 4 {
                             env.guide_span = 0;

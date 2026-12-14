@@ -839,3 +839,23 @@ fn crosstalk_rule_keeps_adjacent_layers_apart() {
     let w = drc::parallel_runs(&b);
     assert!(w.is_empty(), "{w:#?}");
 }
+
+#[test]
+fn weave_bounded_pairs_zig_zag() {
+    let mut b = board(2, false);
+    let diff = b.rules.add_class(NetClass::new("DIFF", LayerRule::diff(100 * UM, 120 * UM, 200 * UM)));
+    b.rules.class_mut(diff).max_uncoupled_length = Some(MM);
+    b.rules.class_mut(diff).max_weave_run = Some(5 * MM);
+    let (p, n) = (b.add_net("D_P", Some(diff)).unwrap(), b.add_net("D_N", Some(diff)).unwrap());
+    b.add_diff_pair("D", p, n, Some(diff)).unwrap();
+    tp(&mut b, "P1", mm(2.0, 10.2), 125 * UM, p);
+    tp(&mut b, "N1", mm(2.0, 9.8), 125 * UM, n);
+    tp(&mut b, "P2", mm(18.0, 10.2), 125 * UM, p);
+    tp(&mut b, "N2", mm(18.0, 9.8), 125 * UM, n);
+    let rep = route_board(&mut b, &RouteOptions::default());
+    assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
+    assert_clean_and_connected(&b);
+    assert!(rep.pairs[0].coupled, "{:#?}", rep.pairs[0]);
+    let w = drc::weave_runs(&b);
+    assert!(w.is_empty(), "{w:#?}");
+}

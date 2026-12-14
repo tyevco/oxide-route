@@ -191,8 +191,11 @@ centre-to-centre).** — **Done.**
   (0° or 90°, collinear tracks merged, `drc::longest_weave_run`) for longer. 45° runs cross
   warp and fill alike and do not count. `[board] weave_rotated` (the fab rotates the
   artwork 10–35° on the panel, TI's first option) turns the check off.
-- Missing: the router does not angle or zig-zag pairs (it is octilinear); a long pair is
-  only reported.
+- The router zig-zags such pairs: their axis-aligned moves cost double (`astar::Env::weave`),
+  so a long run goes at 45° across warp and fill alike, turning back through short axis
+  steps.
+- Missing: the 10–35° angles TI prefers (the router is octilinear, and 45° costs about
+  41 % more length than a straight run).
 
 ## 4. Length, delay and meanders
 
