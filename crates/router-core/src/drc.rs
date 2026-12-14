@@ -64,6 +64,9 @@ pub enum ViolationKind {
     /// A net loses more than its class's `loss_budget_db` at the budget frequency. A
     /// warning.
     LossBudget,
+    /// A branch off a net's path (a T to a pin, or a dangling track) whose delay exceeds
+    /// 20 % of the class's rise time. A warning.
+    TopologyStub,
 }
 
 /// One rule violation.
@@ -146,6 +149,7 @@ pub fn check(board: &Board) -> DrcReport {
     warnings.extend(edge_margins(board));
     warnings.extend(stitching_capacitors(board));
     warnings.extend(loss_budgets(board));
+    warnings.extend(topology_stubs(board));
     DrcReport { violations, items_checked: occurrences.len(), pairs_checked, warnings }
 }
 
@@ -213,6 +217,148 @@ pub fn stitching_capacitors(board: &Board) -> Vec<Violation> {
                 to_mm(v.position.x),
                 to_mm(v.position.y),
                 names.join(" and ")
+            ),
+        });
+    }
+    out
+}
+
+/// Fraction of the rise time a stub's delay may reach (Bogatin, *SI/PI Simplified* p 352:
+/// about 1 inch per ns of rise time).
+pub const STUB_RISE_FRACTION: f64 = 0.2;
+
+/// Stubs of nets whose class gives a `rise_time_ps`: branches that leave the net's path at a
+/// junction and end (at a pin, or nowhere) with a delay over `STUB_RISE_FRACTION` of the
+/// rise time. The net's copper is a graph: track ends by point and layer, joined by vias and
+/// pads, with tracks split where another track's end lands on them. At a junction the
+/// branches that lead on to other junctions are the path; the two longest branches are the
+/// path when fewer lead on; the rest are stubs. A daisy chain (pins on the path) has none.
+/// Nets with copper areas are skipped.
+pub fn topology_stubs(board: &Board) -> Vec<Violation> {
+    use std::collections::HashMap;
+    let st = board.stackup();
+    let mut out = Vec::new();
+    for (net_id, net) in board.nets() {
+        let Some(rise) = board.rules.class(net.class).rise_time_ps else { continue };
+        if !board.areas_of(net_id).is_empty() {
+            continue;
+        }
+        let tracks: Vec<(crate::ids::TrackId, &crate::board::Track)> =
+            board.tracks().filter(|(_, t)| t.net == net_id).collect();
+        if tracks.len() < 2 {
+            continue;
+        }
+        // Nodes: (point, layer) keys merged by vias and pads (union-find).
+        let mut key: HashMap<(Point, LayerId), usize> = HashMap::new();
+        let mut parent: Vec<usize> = Vec::new();
+        let mut node = |p: Point, l: LayerId, parent: &mut Vec<usize>| -> usize {
+            *key.entry((p, l)).or_insert_with(|| {
+                parent.push(parent.len());
+                parent.len() - 1
+            })
+        };
+        fn root(parent: &mut [usize], mut i: usize) -> usize {
+            while parent[i] != i {
+                parent[i] = parent[parent[i]];
+                i = parent[i];
+            }
+            i
+        }
+        // Track pieces, split at other track ends lying on their interior.
+        let mut edges: Vec<(usize, usize, f64, crate::ids::TrackId, Point)> = Vec::new();
+        for &(id, t) in &tracks {
+            let mut cuts: Vec<Point> = vec![t.seg.a, t.seg.b];
+            for &(oid, o) in &tracks {
+                if oid == id || o.layer != t.layer {
+                    continue;
+                }
+                for q in [o.seg.a, o.seg.b] {
+                    if q != t.seg.a && q != t.seg.b && t.seg.contains_point(q) {
+                        cuts.push(q);
+                    }
+                }
+            }
+            cuts.sort_by_key(|&q| (q - t.seg.a).norm2());
+            cuts.dedup();
+            for w in cuts.windows(2) {
+                let (i, j) = (node(w[0], t.layer, &mut parent), node(w[1], t.layer, &mut parent));
+                edges.push((i, j, st.segment_delay_ps(t.layer, w[0], w[1]), id, w[0]));
+            }
+        }
+        let keys: Vec<((Point, LayerId), usize)> = key.iter().map(|(k, v)| (*k, *v)).collect();
+        for (_, v) in board.vias().filter(|(_, v)| v.net == net_id) {
+            let at: Vec<usize> =
+                keys.iter().filter(|((p, l), _)| *p == v.position && v.layers.contains(*l)).map(|x| x.1).collect();
+            for w in at.windows(2) {
+                let (a, b) = (root(&mut parent, w[0]), root(&mut parent, w[1]));
+                parent[a] = b;
+            }
+        }
+        for (_, pad) in board.pads().filter(|(_, p)| p.net == Some(net_id)) {
+            let at: Vec<usize> = keys
+                .iter()
+                .filter(|((p, l), _)| pad.shape_on(*l).is_some_and(|s| s.contains_point(*p)))
+                .map(|x| x.1)
+                .collect();
+            for w in at.windows(2) {
+                let (a, b) = (root(&mut parent, w[0]), root(&mut parent, w[1]));
+                parent[a] = b;
+            }
+        }
+        let n = parent.len();
+        // Adjacency on merged nodes.
+        let mut adj: Vec<Vec<(usize, f64, usize)>> = vec![Vec::new(); n];
+        for (k, &(a, b, d, _, _)) in edges.iter().enumerate() {
+            let (a, b) = (root(&mut parent, a), root(&mut parent, b));
+            if a != b {
+                adj[a].push((b, d, k));
+                adj[b].push((a, d, k));
+            }
+        }
+        let limit = STUB_RISE_FRACTION * rise;
+        let mut worst: Option<(f64, usize)> = None;
+        for j in 0..n {
+            if adj[j].len() < 3 {
+                continue;
+            }
+            // Walk each branch through degree-2 nodes; (delay, leaf, first edge).
+            let mut branches: Vec<(f64, bool, usize)> = Vec::new();
+            for &(next, d, k) in &adj[j] {
+                let (mut at, mut delay, mut edge) = (next, d, k);
+                let mut steps = 0;
+                while adj[at].len() == 2 && at != j && steps < edges.len() {
+                    let &(nx, nd, nk) = adj[at].iter().find(|e| e.2 != edge).unwrap_or(&adj[at][0]);
+                    at = nx;
+                    delay += nd;
+                    edge = nk;
+                    steps += 1;
+                }
+                branches.push((delay, adj[at].len() == 1, k));
+            }
+            let through = branches.iter().filter(|b| !b.1).count();
+            let mut leaves: Vec<(f64, usize)> = branches.iter().filter(|b| b.1).map(|b| (b.0, b.2)).collect();
+            leaves.sort_by(|a, b| b.0.total_cmp(&a.0));
+            // The longest leaves carry the path where fewer than two branches lead on.
+            for &(delay, k) in leaves.iter().skip(2usize.saturating_sub(through)) {
+                if delay > limit && worst.is_none_or(|w| delay > w.0) {
+                    worst = Some((delay, k));
+                }
+            }
+        }
+        let Some((delay, k)) = worst else { continue };
+        let (_, _, _, id, at) = edges[k];
+        out.push(Violation {
+            kind: ViolationKind::TopologyStub,
+            layer: Some(board.track(id).layer),
+            a: ItemRef::Track(id),
+            b: None,
+            location: at,
+            required: 0,
+            actual: delay,
+            message: format!(
+                "stub: {} has a {:.0} ps branch off its path (limit {:.0} ps, 20 % of the {:.0} ps rise time); \
+                 daisy-chain the pins instead",
+                net.name, delay, limit, rise
             ),
         });
     }
@@ -1468,5 +1614,32 @@ mod tests {
         b.stackup_mut().layer_mut(LayerId(0)).dielectric_df = Some(0.002);
         b.stackup_mut().layer_mut(LayerId(1)).dielectric_df = Some(0.002);
         assert!(check(&b).warnings.iter().all(|w| w.kind != ViolationKind::LossBudget));
+    }
+
+    #[test]
+    fn long_branches_off_a_fast_net_are_stub_warnings() {
+        let stubs = |branch_mm: i64| {
+            let mut b = board();
+            let d = b.rules.default_class();
+            b.rules.class_mut(d).rise_time_ps = Some(200.0);
+            let a = b.add_net("A", None).unwrap();
+            let l = LayerId(0);
+            let mut track = |p: Point, q: Point| {
+                b.add_track(a, l, p, q, 100 * UM, FixedState::Unfixed).unwrap();
+            };
+            // One straight track; the branch's end lands on its middle.
+            track(Point::new(2 * MM, 10 * MM), Point::new(18 * MM, 10 * MM));
+            track(Point::new(10 * MM, 10 * MM), Point::new(10 * MM, (10 + branch_mm) * MM));
+            let w: Vec<Violation> =
+                check(&b).warnings.into_iter().filter(|w| w.kind == ViolationKind::TopologyStub).collect();
+            (w, b.stackup().layer(l).ps_per_mm())
+        };
+        // 8 mm: well over 40 ps (20 % of 200 ps).
+        let (w, ps_mm) = stubs(8);
+        assert_eq!(w.len(), 1, "{w:#?}");
+        assert!((w[0].actual - 8.0 * ps_mm).abs() < 0.01, "{} vs {}", w[0].actual, 8.0 * ps_mm);
+        assert!(w[0].message.starts_with("stub: A has a"), "{}", w[0].message);
+        // 2 mm: within it.
+        assert!(stubs(2).0.is_empty());
     }
 }
