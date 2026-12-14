@@ -232,8 +232,8 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   pair's leg-to-leg clearance (`NetClass::diff_pair_clearance`), never a net clearance.
 - Length windows (`Board::length_windows`) are lengths in mm (copper plus via barrels), not
   delays: measured with `router_engine::length_windows`, met from below by
-  `tune_length_windows` (after match groups) and from above, for pairs, by the length
-  repair after convergence (bounded ribbon search). The repair, like any stage that
+  `tune_length_windows` (after match groups) and from above by the length repair after
+  convergence (pairs: bounded ribbon search; single-ended nets: cheap vias). The repair, like any stage that
   re-negotiates a settled board, is transactional: kept only if no connection or coupled
   pair is lost and the over-length shrinks.
 - Zones are copper areas (connectivity, never obstacles); plane layers are whole-board

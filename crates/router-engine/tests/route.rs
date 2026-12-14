@@ -968,3 +968,30 @@ fn the_optimiser_breaks_sliver_loops_in_a_net() {
     assert!(drc::acute_angles(&b).is_empty());
     assert_eq!(ratsnest(&b).incomplete_nets, 0);
 }
+
+/// A single-ended net over its length window's maximum is re-routed under it by the
+/// length repair, as a pair is: the wall leaves a way round its end on F.Cu, the window a
+/// crossing under it.
+#[test]
+fn a_single_net_over_its_length_window_is_rerouted_under_it() {
+    use router_core::board::LengthWindow;
+    let build = |window: bool| {
+        let mut b = board(4, true);
+        let a = b.add_net("SIG", None).unwrap();
+        tp(&mut b, "A1", mm(2.0, 10.0), 125 * UM, a);
+        tp(&mut b, "A2", mm(18.0, 10.0), 125 * UM, a);
+        let wall = b.add_net("WALL", None).unwrap();
+        b.add_track(wall, LayerId(0), mm(10.0, 2.0), mm(10.0, 19.5), 300 * UM, FixedState::UserFixed).unwrap();
+        if window {
+            b.length_windows.push(LengthWindow { name: "w".into(), nets: vec![a], min: None, max: Some(20_000 * UM) });
+        }
+        let rep = route_board(&mut b, &RouteOptions { via_cost_mm: 20.0, ..RouteOptions::default() });
+        assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
+        assert_clean_and_connected(&b);
+        router_engine::net_delay(&b, a).routed_mm()
+    };
+    let free = build(false);
+    assert!(free > 22.0, "round the wall: {free} mm");
+    let bounded = build(true);
+    assert!(bounded <= 20.0, "{bounded} mm");
+}

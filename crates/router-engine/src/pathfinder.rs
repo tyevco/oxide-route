@@ -213,6 +213,8 @@ pub struct RouteReport {
 
 /// Present-overlap scale for differential-pair jobs.
 const PAIR_PRIORITY: f64 = 0.3;
+/// Via cost scale of a single-ended net re-routed under its length ceiling.
+const BOUNDED_VIA_SCALE: f64 = 0.1;
 
 /// A unit of routing work.
 pub(crate) enum Job {
@@ -649,6 +651,11 @@ impl Negotiation<'_> {
                         }
                         if self.bounded[k] {
                             tn.pf_scale = tn.pf_scale.min(self.bound_pf / self.cong.pf);
+                            // A single-ended net over its length ceiling: vias come cheap,
+                            // so the search trades layer changes for length.
+                            if matches!(self.jobs[k], Job::Single(_)) {
+                                tn.via_cost *= BOUNDED_VIA_SCALE;
+                            }
                         }
                         let mut env = Env::new(board, &self.grid, &self.soft, &self.cong, tn);
                         env.narrow = narrow;
@@ -1031,11 +1038,34 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     // round stops as soon as it gives a connection up.
     let ceilings = !board.length_windows.is_empty() || board.rules.classes().any(|(_, c)| c.loss_budget_db.is_some());
     if report.converged && ceilings {
+        // Single-ended nets: their connections' routes together against the net's room.
+        let rooms: BTreeMap<NetId, f64> = jobs
+            .iter()
+            .filter_map(|j| match j {
+                Job::Single(c) => Some(c.net),
+                Job::Pair(_) => None,
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter_map(|n| crate::pair::single_room(board, n).map(|r| (n, r)))
+            .collect();
         let over = |neg: &Negotiation<'_>| -> Vec<(usize, f64)> {
+            let mut used: BTreeMap<NetId, f64> = BTreeMap::new();
+            for (k, j) in jobs.iter().enumerate() {
+                if let (Job::Single(c), Some(JobRoute::Single(_, p))) = (j, &neg.routes[k]) {
+                    if rooms.contains_key(&c.net) {
+                        *used.entry(c.net).or_default() += crate::pair::path_nm(board, p);
+                    }
+                }
+            }
             (0..jobs.len())
                 .filter_map(|k| match (&jobs[k], &neg.routes[k]) {
                     (Job::Pair(pj), Some(JobRoute::Pair(r))) => {
                         Some((k, crate::pair::over_window(board, pj, r))).filter(|x| x.1 > 0.0)
+                    }
+                    (Job::Single(c), Some(JobRoute::Single(..))) => {
+                        let o = used.get(&c.net).zip(rooms.get(&c.net)).map_or(0.0, |(u, r)| u - r);
+                        Some((k, o)).filter(|x| x.1 > 0.0)
                     }
                     _ => None,
                 })
