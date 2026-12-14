@@ -230,9 +230,14 @@ reference the same plane.** — **Done.**
 - Sources: Ott pp 654–656; TI p 8; Bogatin SI/PI pp 316–324.
 - Implementation: `require_stitching_via_radius`; `Stackup::shares_return_plane`.
 
-**A plane change between different nets needs a stitching capacitor.** — **Open.**
+**A plane change between different nets needs a stitching capacitor.** — **Partial.**
 - Sources: Ott pp 654–655; Bogatin SI/PI p 321.
-- Would fit: a report of such vias.
+- Have: DRC warns (`drc::stitching_capacitors`, `StitchingCapacitor`) at each via of a
+  return-sensitive net (`Board::return_sensitive`: pairs, match groups, impedance classes)
+  whose used layers' nearest return planes share no net at the via (plane-layer nets and
+  covering zones).
+- Missing: the router does not prefer layer changes that keep the same plane net, and does
+  not check that a capacitor is actually placed nearby.
 
 **No fast trace over splits, slots or voids in its reference plane.** — **Done.**
 - Sources: Ott pp 650–652; TI pp 6–8; SC 10 pp 37–41; SC 26 pp 30, 44.
