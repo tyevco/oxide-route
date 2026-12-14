@@ -819,3 +819,23 @@ fn crosstalk_rule_keeps_neighbours_apart() {
     let w = drc::parallel_runs(&b);
     assert!(w.is_empty(), "{w:#?}");
 }
+
+#[test]
+fn crosstalk_rule_keeps_adjacent_layers_apart() {
+    let mut b = board(4, true);
+    let d = b.rules.default_class();
+    b.rules.class_mut(d).max_parallel_length = Some(3 * MM);
+    b.rules.class_mut(d).parallel_gap = Some(MM);
+    let (x, y) = (b.add_net("X", None).unwrap(), b.add_net("Y", None).unwrap());
+    let st = b.stackup();
+    let rise = (st.layer_z(LayerId(1)) - st.layer_z(LayerId(0))).abs();
+    assert!(rise < MM, "layers closer than the gap: {rise} nm");
+    smd_on(&mut b, "X1", mm(2.0, 10.0), 300 * UM, LayerId(0), x);
+    smd_on(&mut b, "X2", mm(18.0, 10.0), 300 * UM, LayerId(0), x);
+    smd_on(&mut b, "Y1", mm(2.0, 10.3), 300 * UM, LayerId(1), y);
+    smd_on(&mut b, "Y2", mm(18.0, 10.3), 300 * UM, LayerId(1), y);
+    route_board(&mut b, &RouteOptions::default());
+    assert_clean_and_connected(&b);
+    let w = drc::parallel_runs(&b);
+    assert!(w.is_empty(), "{w:#?}");
+}

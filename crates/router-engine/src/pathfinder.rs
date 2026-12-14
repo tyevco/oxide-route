@@ -445,20 +445,35 @@ fn sections<'a>(board: &'a Board, job: &Job) -> crate::astar::Sections<'a> {
     out
 }
 
-/// A job's crosstalk rule (`drc::parallel_rule`) per routable layer, with its nets; `None`
-/// when no layer has one.
-fn parallel(board: &Board, job: &Job) -> Option<([NetId; 2], Vec<Option<router_core::Coord>>)> {
+/// A job's crosstalk rule (`drc::parallel_rule`) per routable layer, with its nets: the
+/// layers a move couples to and the lateral gap on each (an adjacent routable layer, with
+/// no plane between, at what the layers' separation leaves of the gap, as
+/// `drc::parallel_runs` measures it). `None` when no layer has a rule.
+fn parallel(board: &Board, job: &Job) -> Option<crate::astar::Coupling> {
     let own = match job {
         Job::Single(c) => [c.net, c.net],
         Job::Pair(pj) => [pj.p.net, pj.n.net],
     };
-    let gaps: Vec<Option<router_core::Coord>> = board
-        .stackup()
-        .routable()
+    let st = board.stackup();
+    let routable = st.routable();
+    let near: Vec<Vec<(LayerId, router_core::Coord)>> = routable
         .iter()
-        .map(|l| router_core::drc::parallel_rule(board, own[0], l).map(|(_, gap)| gap))
+        .map(|l| {
+            let Some((_, gap)) = router_core::drc::parallel_rule(board, own[0], l) else { return Vec::new() };
+            let mut v = vec![(l, gap)];
+            for k in [l.0.checked_sub(1), l.0.checked_add(1)].into_iter().flatten() {
+                let m = LayerId(k);
+                if (k as usize) < st.len() && routable.contains(m) {
+                    let rise = (st.layer_z(m) - st.layer_z(l)).abs() as f64;
+                    if rise < gap as f64 {
+                        v.push((m, ((gap as f64).powi(2) - rise * rise).sqrt() as router_core::Coord));
+                    }
+                }
+            }
+            v
+        })
         .collect();
-    gaps.iter().any(Option::is_some).then_some((own, gaps))
+    near.iter().any(|v| !v.is_empty()).then_some((own, near))
 }
 
 /// `true` if a job's copper should stay over its reference plane: differential pairs,
