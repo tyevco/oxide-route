@@ -105,8 +105,8 @@ uncoupled limit and a 0.05 mm skew limit, and a length window per HDMI lane grou
 (13.2 mm wide). They are applied (gap 7 lists what is read): pairs are phase-matched to
 the rule's skew (0.05 mm is 0.30 ps on the fastest layer), and the 16 lane nets are
 measured against their windows after the length repair and the tuner. On six layers
-every net is inside its window on both boards. With the planes kept, 10 nets (bridge)
-and 6 (bridge-hop) end outside (gap 1).
+every net is inside its window on both boards. With the planes kept, 4 nets (bridge)
+and 12 (bridge-hop) end outside (gap 1).
 
 **Pours.** A zone is poured before connectivity is judged (`router_core::fill`): rastered
 at 0.1 mm around every other net's copper, with its cut-outs, and split into the pieces
@@ -164,13 +164,12 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
      the fanout), so the coupled run stays free for an accordion.
    * Delay detours are single long loops (often with a layer change) where a designer
      would use serpentines, and cost vias. *Plan:* nested bump planning per bundle.
-   * The KVM boards' `+planes` variants (one routing layer fewer) have not recovered fully
-     since the boards' 0.25 mm hole-to-hole rule is read: bridge+planes leaves 4 nets
-     open and couples 7/11 pairs (bridge-hop+planes routes everything, 9/11 coupled).
-     The ribbon search no longer plans a pair via within hole-to-hole of its start's
-     breakout vias, and a leg's drop-then-hop vias merge into one, which recovered the
-     full-stackup variants. What is left is congestion: negotiation gives a few pairs up,
-     and small changes move which ones.
+   * The KVM boards' `+planes` variants (one routing layer fewer) route every connection
+     again: bridge+planes couples 11/11 pairs, bridge-hop+planes 10/11. Two changes did
+     it: a pair's ribbon search budget now grows with its retry ladder (it was capped
+     below the single-ended budget, so retries never gave the ribbon more room), and
+     jobs given up before the board settled get a transactional second chance once it
+     has. What is left: one uncoupled pair on bridge-hop+planes, and its length windows.
    * Pair legs can carry unequal via counts (reported as `leg_vias`): where a pair's ends
      are crossed, one breakout hops a layer (DQS0 on the synthetic board: 3 and 1).
      Rejecting such candidates or pricing them did not help (see
@@ -186,8 +185,8 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
    * Length windows (KiCad `length` rules) are met from below by the tuner and from above
      by the length repair (`docs/algorithms.md` §B): a pair that comes out over its
      maximum is re-routed with a bounded search once the board has settled. Both KVM
-     boards meet every window on six layers. With the planes kept the bridge has 10 of 16
-     lane nets outside and bridge-hop 6 (three layers force long climbs, the ground vias
+     boards meet every window on six layers. With the planes kept the bridge has 4 of 16
+     lane nets outside and bridge-hop 12 (three layers force long climbs, the ground vias
      every finger now needs take room, and the repair rounds that would shorten the
      routes lose a connection and are rolled back). Single-ended nets over their maximum
      are not repaired.
