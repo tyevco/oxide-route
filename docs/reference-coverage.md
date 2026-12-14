@@ -326,8 +326,15 @@ capacitors.** — **Partial.**
 - Sources: Bogatin SI/PI pp 722–731; Smith & Bogatin.
 - An analysis, not a routing rule.
 
-**Thermal via arrays under exposed pads.** — **Open.**
+**Thermal via arrays under exposed pads.** — **Done.**
 - Sources: SC 20 pp 24–27; Bogatin PG p 48.
+- Implementation: DRC warning `ThermalVias` (`drc::thermal_vias`). A part's exposed pad
+  (its largest surface pad, ≥ 1 mm² and twice any other, under the centre of its other
+  pads) needs vias of its net inside it. With sidecar `[components.<REFDES>] power_w`
+  their capacity must reach that power: 150 mW per 10 mil via with 1 oz plating (the
+  guide's 100–200 mW), scaled by barrel cross-section (`[board] via_plating_nm`), so 1 W
+  takes a 3×3 array of 0.3 mm vias. Without a power, a pad with no via at all is reported
+  (two WSON-8 parts on the dial-me-spinner main board). The fanout does not place arrays.
 
 **Thermal reliefs (spokes sized for the current); none on vias.** — **Open.**
 - Sources: SC 02 pp 34–35; Bogatin PG pp 433–435.

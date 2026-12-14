@@ -53,6 +53,17 @@ pub struct Constraints {
     /// `[[class_clearance]]`: clearances between classes over their own.
     #[serde(default)]
     pub class_clearance: Vec<ClassClearanceSection>,
+    /// `[components.<REFDES>]` (globs: `U*`): per-part settings.
+    #[serde(default)]
+    pub components: BTreeMap<String, ComponentSection>,
+}
+
+/// `[components.<REFDES>]`.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComponentSection {
+    /// Power the part dissipates (W): sizes the thermal via array under its exposed pad.
+    pub power_w: Option<f64>,
 }
 
 /// `[[class_clearance]]`: `classes = ["PCIE", "*"]` keeps nets of class `PCIE` this far
@@ -484,6 +495,11 @@ impl Constraints {
             positive(&format!("bga.{name}.max_pitch_nm"), s.max_pitch_nm)?;
             positive(&format!("bga.{name}.neckdown_clearance_nm"), s.neckdown_clearance_nm)?;
             positive(&format!("bga.{name}.neckdown_trace_width_nm"), s.neckdown_trace_width_nm)?;
+        }
+        for (name, c) in &self.components {
+            if c.power_w.is_some_and(|w| !(w > 0.0 && w <= 1e4)) {
+                return bad(format!("components.{name}.power_w must be above 0 and at most 10000 W"));
+            }
         }
         for (name, c) in &self.net_classes {
             for (k, v) in [("impedance_ohm", c.impedance_ohm), ("diff_impedance_ohm", c.diff_impedance_ohm)] {
@@ -1169,6 +1185,21 @@ impl Constraints {
                         board.set_component_neckdown(*id, true);
                     } else {
                         warn(format!("neckdown: {refdes} has no courtyard; not a neck-down region"));
+                    }
+                }
+            }
+        }
+        if !self.components.is_empty() {
+            let comps: Vec<(router_core::ids::ComponentId, String)> =
+                board.components().map(|(id, c)| (id, c.refdes.clone())).collect();
+            for (pat, spec) in &self.components {
+                let hits: Vec<_> = comps.iter().filter(|(_, r)| glob_match(pat, r)).collect();
+                if hits.is_empty() {
+                    warn(format!("components: no component matches `{pat}`"));
+                }
+                for (id, _) in hits {
+                    if spec.power_w.is_some() {
+                        board.set_component_power(*id, spec.power_w);
                     }
                 }
             }
