@@ -527,8 +527,11 @@ capacitors.** — **Partial.**
   Tracks in it must be perpendicular to the axis (within 1°). Pours across it must be
   cross-hatched: zones carry `hatched` from KiCad's `(fill (mode hatch))`, since a solid
   flood does not bend (SC 07 pp 14–15).
-- Missing: the router does not steer tracks square across a bend or stagger conductors
-  between layers; bends come only from the sidecar (KiCad has no bend-area object).
+- The router prices moves inside a bend that do not cross its fold line square (within
+  1°) like the edge margin (`astar::Env::bends`), so tracks cross it at right angles where
+  there is room; a fold line no octilinear move crosses square is not priced.
+- Missing: conductors are not staggered between layers; bends come only from the sidecar
+  (KiCad has no bend-area object).
 
 **Test-point access and spacing.** — **Out.**
 - Source: SC 17 pp 15–22.

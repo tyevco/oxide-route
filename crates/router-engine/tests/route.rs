@@ -773,3 +773,17 @@ fn high_current_layer_changes_get_via_arrays() {
     let w = drc::via_currents(&b);
     assert!(w.is_empty(), "{w:#?}");
 }
+
+#[test]
+fn tracks_cross_flex_bends_square() {
+    let mut b = board(2, true);
+    let net = b.add_net("S", None).unwrap();
+    tp(&mut b, "TP1", mm(3.0, 4.0), 300 * UM, net);
+    tp(&mut b, "TP2", mm(17.0, 16.0), 300 * UM, net);
+    let outline = Polygon::from_rect(&Rect::new(mm(8.0, 0.5), mm(12.0, 19.5)));
+    b.bend_areas.push(router_core::board::BendArea { name: "FOLD".into(), outline, axis_mdeg: 90_000 });
+    route_board(&mut b, &RouteOptions::default());
+    assert_clean_and_connected(&b);
+    let w = drc::flex_bends(&b);
+    assert!(w.is_empty(), "{w:#?}");
+}
