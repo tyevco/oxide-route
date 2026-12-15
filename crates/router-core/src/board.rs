@@ -477,6 +477,14 @@ pub struct NeckRegion {
     pub layers: Option<LayerSet>,
 }
 
+impl NeckRegion {
+    /// `true` if copper `shape` touches the region (KiCad `intersectsArea` /
+    /// `intersectsCourtyard`: the whole item counts, whatever layer it is on).
+    pub fn touches(&self, shape: &Shape) -> bool {
+        self.outline.bbox().intersects(&shape.bbox()) && shape.touches_polygon(&self.outline)
+    }
+}
+
 /// How a pour joins the pads of its net.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ZoneConnection {
@@ -1691,18 +1699,59 @@ impl Board {
         self.neck_width(layer, a, b).map(|w| w.max(self.rules.limits.min_trace_width).max(floor))
     }
 
+    /// The width DRC accepts for `net`'s track `seg` on `layer` where a neck-down applies:
+    /// a neck region with a width counts when the track touches it (KiCad: the whole
+    /// item), a neck-down courtyard when it holds both ends. Never above what the router
+    /// uses ([`Board::neck_width_for`]).
+    pub fn drc_neck_width_for(&self, layer: LayerId, seg: Segment, width: Coord) -> Option<Coord> {
+        let shape = Shape::track(seg.a, seg.b, width);
+        let court = self.rules.neckdown.filter(|_| self.in_neck_courtyard(seg.a) && self.in_neck_courtyard(seg.b));
+        let region = self
+            .neck_regions
+            .iter()
+            .filter(|r| r.layers.is_none_or(|ls| ls.contains(layer)))
+            .filter_map(|r| r.width.filter(|_| r.touches(&shape)))
+            .min();
+        // Floored at the fab minimum only: an area or courtyard rule is written after the
+        // net's own and wins in KiCad (the router still floors at the class minimum).
+        court.map(|n| n.trace_width).into_iter().chain(region).min().map(|w| w.max(self.rules.limits.min_trace_width))
+    }
+
     /// The relaxed clearance between copper at `a` and `b` on `layer`, if a neck-down
-    /// courtyard or a neck region with a clearance holds both.
+    /// courtyard or a neck region with a clearance holds both (what router probes use: it
+    /// never relaxes more than [`Board::neck_clearance_of`], so routed copper passes DRC).
     pub fn neck_clearance(&self, layer: LayerId, a: Point, b: Point) -> Option<Coord> {
         let court = self.rules.neckdown.filter(|_| self.in_neck_courtyard(a) && self.in_neck_courtyard(b));
         let region = self.neck_value(layer, a, b, |r| r.clearance);
         court.map(|n| n.clearance).into_iter().chain(region).min()
     }
 
-    /// Clearance required between copper of nets `a` and `b` on `layer` whose anchors are
-    /// `pa` and `pb`: the layer-aware class clearance, relaxed to the neck-down clearance
-    /// (never below the fabrication minimum) when both anchors lie in a neck-down
-    /// courtyard. DRC and [`Board::clearance_conflicts`] both use this rule.
+    /// The relaxed clearance DRC grants copper shapes `sa` and `sb` on `layer`: a neck
+    /// region with a clearance applies when either shape touches it (KiCad tests an area or
+    /// courtyard condition on both items of the pair, whole items); a neck-down courtyard
+    /// when it holds both anchors.
+    pub fn neck_clearance_of(&self, layer: LayerId, sa: &Shape, sb: &Shape) -> Option<Coord> {
+        // The anchor of a shape: a track's midpoint, a pad's centre.
+        let at = |s: &Shape| match &s.core {
+            crate::geom::Core::Point(p) => *p,
+            crate::geom::Core::Segment(g) => g.a.midpoint(g.b),
+            crate::geom::Core::Polygon(p) => p.bbox().center(),
+        };
+        let court = self.rules.neckdown.filter(|_| self.in_neck_courtyard(at(sa)) && self.in_neck_courtyard(at(sb)));
+        let region = self
+            .neck_regions
+            .iter()
+            .filter(|r| r.layers.is_none_or(|ls| ls.contains(layer)))
+            .filter_map(|r| r.clearance.filter(|_| r.touches(sa) || r.touches(sb)))
+            .min();
+        court.map(|n| n.clearance).into_iter().chain(region).min()
+    }
+
+    /// Clearance router probes keep between copper of nets `a` and `b` on `layer` whose
+    /// anchors are `pa` and `pb`: the layer-aware class clearance, relaxed to the
+    /// neck-down clearance (never below the fabrication minimum) when both anchors lie in
+    /// one neck-down region ([`Board::neck_clearance`]). It is never below what DRC
+    /// requires ([`Board::drc_clearance`]), so routed copper is DRC-clean.
     pub fn effective_clearance(
         &self,
         layer: LayerId,
@@ -1711,8 +1760,22 @@ impl Board {
         pa: Point,
         pb: Point,
     ) -> Coord {
+        self.relaxed(layer, a, b, self.neck_clearance(layer, pa, pb))
+    }
+
+    /// Clearance DRC requires between copper shapes `sa` (net `a`) and `sb` (net `b`) on
+    /// `layer`: as [`Board::effective_clearance`], but a neck region relaxes the pair when
+    /// either item touches it ([`Board::neck_clearance_of`], KiCad's semantics).
+    pub fn drc_clearance(&self, layer: LayerId, a: Option<NetId>, b: Option<NetId>, sa: &Shape, sb: &Shape) -> Coord {
+        if self.rules.neckdown.is_none() && self.neck_regions.is_empty() {
+            return self.required_clearance(layer, a, b);
+        }
+        self.relaxed(layer, a, b, self.neck_clearance_of(layer, sa, sb))
+    }
+
+    fn relaxed(&self, layer: LayerId, a: Option<NetId>, b: Option<NetId>, neck: Option<Coord>) -> Coord {
         let required = self.required_clearance(layer, a, b);
-        match self.neck_clearance(layer, pa, pb) {
+        match neck {
             Some(c) => required.min(c.max(self.rules.limits.min_clearance)).max(self.voltage_clearance(layer, a, b)),
             None => required,
         }
@@ -1730,6 +1793,7 @@ impl Board {
             r.layers.is_none_or(|ls| ls.contains(layer))
                 && r.zone_nets.as_ref().is_none_or(|ns| ns.contains(&zone_net))
                 && r.components.as_ref().is_none_or(|cs| comp.is_some_and(|c| cs.contains(&c)))
+                && r.item_classes.as_ref().is_none_or(|cs| cs.contains(&self.class_of(self.item_net(item))))
         });
         match rule {
             Some(r) => r.clearance.max(self.rules.limits.min_clearance),

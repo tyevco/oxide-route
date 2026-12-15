@@ -1006,9 +1006,6 @@ fn search(
     let r = env.tune.landing_radius;
     let via_ps = env.via_padstack(net);
     let stitch = env.board.rules.class(env.board.net(net).class).require_stitching_via_radius;
-    // Layers the net's class may use (`NetClass::layers`).
-    let allowed = env.board.rules.class(env.board.net(net).class).layers;
-    let layer_allowed = |l: LayerId| allowed.is_none_or(|s| s.contains(l));
     // A via joining layers `a` and `b` must not leave a longer stub than the class allows.
     let max_stub = env.board.rules.class(env.board.net(net).class).max_via_stub;
     let stub_ok = |ps: PadstackId, a: LayerId, b: LayerId| {
@@ -1027,7 +1024,7 @@ fn search(
         if t.area.is_some() {
             continue;
         }
-        for l in t.layers.iter().filter(|&l| layer_allowed(l)) {
+        for l in t.layers.iter() {
             let Some(li) = env.layer_index(l) else { continue };
             let nodes = grid.node_at(t.point).map_or_else(|| grid.near(t.point, r), |n| vec![n]);
             let direct = t.exits.is_empty()
@@ -1087,7 +1084,7 @@ fn search(
     let mut heap = BinaryHeap::new();
     let mut tick = 0u64;
     for s in src {
-        for l in s.layers.iter().filter(|&l| layer_allowed(l)) {
+        for l in s.layers.iter() {
             let Some(li) = env.layer_index(l) else { continue };
             let mut starts: Vec<((i64, i64), Vec<Point>, f64)> = match grid.node_at(s.point) {
                 Some(n) => vec![(n, vec![s.point], 0.0)],
@@ -1231,7 +1228,7 @@ fn search(
                 cost += env.tune.stitch_penalty;
             }
             for (lj, &layer) in env.layers.iter().enumerate() {
-                if lj == li || !span.contains(layer) || !layer_allowed(layer) || !stub_ok(ps, env.layers[li], layer) {
+                if lj == li || !span.contains(layer) || !stub_ok(ps, env.layers[li], layer) {
                     continue;
                 }
                 let ns = (i, j, lj, 8, if via_room.is_some() { nv + 1 } else { 0 });

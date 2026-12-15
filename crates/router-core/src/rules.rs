@@ -120,9 +120,10 @@ pub struct NetClass {
     /// are minimums, else only the fabrication minimum.
     #[serde(default)]
     pub min_trace_width: Option<Coord>,
-    /// Layers this class may be routed on (`None`: every routable layer).
+    /// Layers `min_trace_width` is declared for (`None`: every layer); DRC enforces it only
+    /// there (a `(layer outer)` rule says nothing about inner layers).
     #[serde(default)]
-    pub layers: Option<crate::layer::LayerSet>,
+    pub min_trace_width_layers: Option<LayerSet>,
     /// Current the class's nets carry (A): no width the router uses is below what it
     /// needs (IPC-2221, `crate::current`).
     #[serde(default)]
@@ -164,7 +165,7 @@ impl NetClass {
             impedance: None,
             diff_impedance: None,
             min_trace_width: None,
-            layers: None,
+            min_trace_width_layers: None,
             current_a: None,
             temperature_rise_c: None,
             voltage: None,
@@ -227,7 +228,8 @@ impl NetClass {
     /// most the layer's width), or the class width when class widths are minimums; never
     /// below `limits`.
     pub fn required_width(&self, layer: LayerId, width_is_minimum: bool, limits: &ManufacturingLimits) -> Coord {
-        let own = match self.min_trace_width {
+        let declared = self.min_trace_width.filter(|_| self.min_trace_width_layers.is_none_or(|ls| ls.contains(layer)));
+        let own = match declared {
             // A track at the layer's own width is always legal.
             Some(m) => m.min(self.rule(layer).trace_width),
             None if width_is_minimum => self.rule(layer).trace_width,
@@ -452,6 +454,9 @@ pub struct PourClearance {
     pub components: Option<Vec<crate::ids::ComponentId>>,
     /// Layers (`None`: every layer).
     pub layers: Option<crate::layer::LayerSet>,
+    /// Classes of the other item's net (`None`: any).
+    #[serde(default)]
+    pub item_classes: Option<Vec<NetClassId>>,
     /// The clearance (nm).
     pub clearance: Coord,
 }

@@ -504,6 +504,16 @@ pub struct PairSummary {
 }
 
 impl RouteSummary {
+    /// Measures every pair's uncoupled length (KiCad's model) on the finished board, after
+    /// the optimiser and tuner, so branch rows of one pair agree.
+    pub fn remeasure_pairs(&mut self, board: &router_core::Board) {
+        for p in &mut self.pairs {
+            if let Some((_, d)) = board.diff_pairs().find(|(_, d)| d.name == p.name) {
+                p.uncoupled_total_mm = router_core::drc::uncoupled_length(board, d.p, d.n).0 / 1e6;
+            }
+        }
+    }
+
     /// Builds the summary from a router report.
     pub fn new(r: &router_engine::RouteReport, elapsed_ms: f64) -> Self {
         RouteSummary {

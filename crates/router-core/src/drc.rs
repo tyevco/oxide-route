@@ -798,9 +798,11 @@ fn point_to_point(board: &Board, pair: &crate::board::DiffPair) -> bool {
 
 /// Uncoupled length of a pair as KiCad measures it (`diff_pair_uncoupled`), in nm:
 /// `max(P length, N length)` minus the coupled length. A P and an N track on one layer
-/// are coupled over the part of N whose projection onto P's line overlaps P, when their
-/// edge-to-edge gap there is at least the board's minimum clearance and no other copper
-/// lies between them; the coupled length is that part of N. Returns (uncoupled, total).
+/// are coupled when they are parallel (KiCad's `ApproxParallel`: N's ends within 1 nm of
+/// the same offset from P's line), over the part of P that N's projection overlaps. Each
+/// P segment counts once, with its closest such N segment, when their edge-to-edge gap
+/// there is at least the board's minimum clearance and no other copper lies between
+/// them. Returns (uncoupled, total).
 pub fn uncoupled_length(board: &Board, p: crate::ids::NetId, n: crate::ids::NetId) -> (f64, f64) {
     type Seg = (LayerId, (f64, f64), (f64, f64), f64, crate::ids::TrackId);
     let segs = |net| -> Vec<Seg> {
@@ -826,10 +828,16 @@ pub fn uncoupled_length(board: &Board, p: crate::ids::NetId, n: crate::ids::NetI
             continue;
         }
         let t = |q: (f64, f64)| ((q.0 - a.0) * d.0 + (q.1 - a.1) * d.1) / l2;
+        // Signed offset of a point from P's line.
+        let off = |q: (f64, f64)| ((q.0 - a.0) * d.1 - (q.1 - a.1) * d.0) / l2.sqrt();
+        // The closest parallel N segment overlapping P: (edge gap, clipped P, clipped N, id).
+        type Pt = (f64, f64);
+        type Cand = (f64, (Pt, Pt), (Pt, Pt), (Pt, Pt), crate::ids::TrackId);
+        let mut best: Option<Cand> = None;
         for sn in ns.iter().filter(|sn| sn.0 == sp.0) {
             let (c, e) = (sn.1, sn.2);
             let (tc, te) = (t(c), t(e));
-            if (te - tc).abs() < 1e-12 || len(sn) <= 2.0 || seg_cross(a, b, c, e) {
+            if (te - tc).abs() < 1e-12 || len(sn) <= 2.0 || (off(c) - off(e)).abs() > 1.0 {
                 continue;
             }
             let (lo, hi) = (tc.min(te).max(0.0), tc.max(te).min(1.0));
@@ -841,16 +849,21 @@ pub fn uncoupled_length(board: &Board, p: crate::ids::NetId, n: crate::ids::NetI
             let (p0, p1) = (at(lo, a, b), at(hi, a, b));
             let s_of = |tt: f64| (tt - tc) / (te - tc);
             let (n0, n1) = (at(s_of(lo), c, e), at(s_of(hi), c, e));
-            let (np, nn, dist) = nearest(p0, p1, n0, n1);
-            if dist - (sp.3 + sn.3) / 2.0 < min_gap {
+            let gap = off(c).abs() - (sp.3 + sn.3) / 2.0;
+            if gap < min_gap || best.as_ref().is_some_and(|x| x.0 <= gap) {
                 continue;
             }
+            best = Some((gap, (p0, p1), (n0, n1), (sn.1, sn.2), sn.4));
+        }
+        let Some((_, (p0, p1), (n0, n1), (nc, ne), nid)) = best else { continue };
+        {
+            let (np, nn, _) = nearest(p0, p1, n0, n1);
             // Nothing else between the legs (KiCad: only the two tracks themselves, tracks
             // and vias touching the clipped ends, and pads either track leaves are exempt).
             let pt = |q: (f64, f64)| crate::Point::new(q.0.round() as Coord, q.1.round() as Coord);
             let probe = crate::Shape::track(pt(np), pt(nn), 0);
             let ends = [pt(p0), pt(p1), pt(n0), pt(n1)];
-            let parents = [ItemRef::Track(sp.4), ItemRef::Track(sn.4)];
+            let parents = [ItemRef::Track(sp.4), ItemRef::Track(nid)];
             let blocked = board.query_rect(sp.0, probe.bbox()).any(|it| {
                 if !it.is_copper() || parents.contains(&it) {
                     return false;
@@ -859,24 +872,17 @@ pub fn uncoupled_length(board: &Board, p: crate::ids::NetId, n: crate::ids::NetI
                 let touches = |q: crate::Point| shape.intersects(&crate::Shape::circle(q, 0));
                 let exempt = match it {
                     ItemRef::Track(_) | ItemRef::Via(_) => ends.iter().any(|&q| touches(q)),
-                    ItemRef::Pad(_) => [sp.1, sp.2, sn.1, sn.2].iter().any(|&q| touches(pt(q))),
+                    ItemRef::Pad(_) => [sp.1, sp.2, nc, ne].iter().any(|&q| touches(pt(q))),
                     ItemRef::Keepout(_) => true,
                 };
                 !exempt && shape.intersects(&probe)
             });
             if !blocked {
-                coupled += ((n1.0 - n0.0).powi(2) + (n1.1 - n0.1).powi(2)).sqrt();
+                coupled += ((p1.0 - p0.0).powi(2) + (p1.1 - p0.1).powi(2)).sqrt();
             }
         }
     }
     ((total - coupled).max(0.0), total)
-}
-
-/// `true` if segments a→b and c→d cross (proper intersection).
-fn seg_cross(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> bool {
-    let o = |p: (f64, f64), q: (f64, f64), r: (f64, f64)| (q.0 - p.0) * (r.1 - p.1) - (q.1 - p.1) * (r.0 - p.0);
-    let (d1, d2, d3, d4) = (o(c, d, a), o(c, d, b), o(a, b, c), o(a, b, d));
-    d1 * d2 < 0.0 && d3 * d4 < 0.0
 }
 
 /// Nearest points of segments p0→p1 and n0→n1, and their distance.
@@ -2951,8 +2957,7 @@ fn check_occurrence(board: &Board, item: ItemRef, layer: LayerId, reach: Coord) 
             }
         }
         pairs += 1;
-        let mut required =
-            board.effective_clearance(layer, net, onet, board.item_anchor(item), board.item_anchor(other));
+        let mut required = board.drc_clearance(layer, net, onet, &shape, &oshape);
         // Pads of one part keep the land pattern's spacing when a rule gives one.
         if let (ItemRef::Pad(a), ItemRef::Pad(b), Some(c)) = (item, other, board.rules.same_part_pad_clearance) {
             if board.pad(a).component == board.pad(b).component {
@@ -3129,7 +3134,7 @@ fn check_items(board: &Board) -> Vec<Violation> {
         let class = board.rules.class(board.net(t.net).class);
         // Neck-down relaxes the class's width inside its regions; it never asks more.
         let class_req = class.required_width(t.layer, board.rules.class_width_is_minimum, &limits);
-        let required = match board.neck_width_for(t.net, t.layer, t.seg.a, t.seg.b) {
+        let required = match board.drc_neck_width_for(t.layer, t.seg, t.width) {
             Some(w) => w.min(class_req),
             None => class_req,
         };
@@ -3360,6 +3365,24 @@ mod tests {
         rules.edge_clearance = 200 * UM;
         let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
         Board::new("drc", Stackup::kicad_signal(2), rules, outline)
+    }
+
+    #[test]
+    fn uncoupled_length_counts_each_segment_once_with_its_closest_parallel_partner() {
+        let mut b = board();
+        let (p, n) = (b.add_net("D_P", None).unwrap(), b.add_net("D_N", None).unwrap());
+        let (l, w, f) = (LayerId(0), 100 * UM, FixedState::Unfixed);
+        let pt = |x: f64, y: f64| Point::new((x * MM as f64) as Coord, (y * MM as f64) as Coord);
+        // P: 10 mm along y = 5. N: parallel 0.3 mm below over x 2..8 (coupled 6 mm), a
+        // second parallel run further away over the same span (must not count again), and a
+        // perpendicular stub whose projection lands on P (must not count at all).
+        b.add_track(p, l, pt(1.0, 5.0), pt(11.0, 5.0), w, f).unwrap();
+        b.add_track(n, l, pt(2.0, 4.7), pt(8.0, 4.7), w, f).unwrap();
+        b.add_track(n, l, pt(2.0, 3.0), pt(8.0, 3.0), w, f).unwrap();
+        b.add_track(n, l, pt(9.0, 4.7), pt(9.0, 2.0), w, f).unwrap();
+        let (unc, total) = uncoupled_length(&b, p, n);
+        assert!((total - 14.7 * MM as f64).abs() < 1.0, "{total}");
+        assert!((unc - 8.7 * MM as f64).abs() < 10.0, "{unc}");
     }
 
     #[test]
@@ -3622,6 +3645,36 @@ mod tests {
         // Without a hole clearance rule there is nothing to keep.
         b.rules.limits.min_hole_clearance = 0;
         assert!(check(&b).is_clean());
+    }
+
+    #[test]
+    fn a_neck_region_relaxes_pairs_where_either_item_touches_it() {
+        use crate::board::NeckRegion;
+        let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(200 * UM, 250 * UM)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(30 * MM, 30 * MM)));
+        let mut b = Board::new("neck", Stackup::kicad_signal(4), rules, outline);
+        b.neck_regions.push(NeckRegion {
+            name: "fanout".into(),
+            outline: Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(10 * MM, 10 * MM))),
+            width: None,
+            clearance: Some(90 * UM),
+            layers: None,
+        });
+        let (a, c) = (b.add_net("A", None).unwrap(), b.add_net("C", None).unwrap());
+        let (l, f) = (LayerId(1), FixedState::Unfixed);
+        // A wide track reaching into the region, and a track beside it entirely outside:
+        // KiCad relaxes the pair (one item intersects the area), whole items.
+        b.add_track(a, l, Point::new(8 * MM, 15 * MM), Point::new(8 * MM, 9 * MM), MM, f).unwrap();
+        let x = 8 * MM + MM / 2 + 150 * UM + 100 * UM;
+        b.add_track(c, l, Point::new(x, 25 * MM), Point::new(x, 14 * MM), 200 * UM, f).unwrap();
+        assert_eq!(check(&b).count(ViolationKind::Clearance), 0);
+        // Router probes stay stricter (both anchors in the region), so routed copper passes.
+        let probe = Shape::track(Point::new(x, 13 * MM), Point::new(x, 12 * MM), 200 * UM);
+        assert!(b.has_conflict(&probe, l, Some(c), ProbeKind::Track));
+        // Neither item touching it: the class clearance.
+        let far = Shape::track(Point::new(20 * MM, 20 * MM), Point::new(20 * MM, 25 * MM), MM);
+        let near = Shape::track(Point::new(21 * MM, 20 * MM), Point::new(21 * MM, 25 * MM), 200 * UM);
+        assert_eq!(b.drc_clearance(l, Some(a), Some(c), &far, &near), 250 * UM);
     }
 
     #[test]

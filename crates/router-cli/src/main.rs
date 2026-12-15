@@ -660,10 +660,6 @@ fn run_route(board: &mut Board, args: &RouteArgs, snap: router_core::units::Coor
         if let Some(n) = &p.note {
             warn!(phase = "route", pair = %p.name, "{n}");
         }
-        // KiCad limits the whole pair's uncoupled length (twice our per-end limit).
-        if let Some(m) = p.max_uncoupled_mm.filter(|&m| p.coupled && p.uncoupled_total_mm > 2.0 * m) {
-            warn!(phase = "route", pair = %p.name, "uncoupled {:.2} mm over the pair's {:.2} mm", p.uncoupled_total_mm, 2.0 * m);
-        }
         // Unequal via counts convert modes (TI p 12): a fault, not only a figure.
         if p.leg_vias[0] != p.leg_vias[1] {
             warn!(phase = "route", pair = %p.name, "unequal via counts on the legs: P {}, N {}", p.leg_vias[0], p.leg_vias[1]);
@@ -962,8 +958,11 @@ fn load(a: &LoadArgs) -> Result<RunSummary> {
     } else {
         (None, Vec::new())
     };
-    let route = if a.route.route { Some(run_route(&mut lb.board, &a.route, snap)?) } else { None };
+    let mut route = if a.route.route { Some(run_route(&mut lb.board, &a.route, snap)?) } else { None };
     let (optimize, tune) = run_post(&mut lb.board, &a.route, snap)?;
+    if let Some(r) = &mut route {
+        r.remeasure_pairs(&lb.board);
+    }
     let mut summary = analyze_and_render("load", &lb.board, &a.render, &windows, overlays)?;
     summary.fanout = fanout;
     summary.route = route;
@@ -1059,8 +1058,11 @@ fn run(cli: &Cli) -> Result<RunSummary> {
                 } else {
                     (None, Vec::new())
                 };
-                let route = if a.route.route { Some(run_route(&mut fx.board, &a.route, 100)?) } else { None };
+                let mut route = if a.route.route { Some(run_route(&mut fx.board, &a.route, 100)?) } else { None };
                 let (optimize, tune) = run_post(&mut fx.board, &a.route, 100)?;
+                if let Some(r) = &mut route {
+                    r.remeasure_pairs(&fx.board);
+                }
                 let mut summary = analyze_and_render("fixture bga", &fx.board, &a.render, &windows, overlays)?;
                 summary.bga = Some(BgaSummary::from(&fx));
                 summary.fanout = fanout;

@@ -96,6 +96,14 @@ pub enum Selector {
     OtherPad,
     /// `A.Parent == B.Parent`: both items belong to one footprint.
     SameParent,
+    /// `A.NetName != 'GLOB'`: nets whose name does not match.
+    NetNameNot(String),
+    /// `B.hasNetclass('C')` / `B.NetClass == 'C'`: the other item's net is of that class
+    /// (pour rules only).
+    OtherClass(String),
+    /// `B.NetName != 'NAME'`: the other item is not on that net (with pad terms, a hole
+    /// ring that net may enter; `''` is copper without a net, which routing never places).
+    OtherNetNot(String),
     /// No condition: everything.
     Any,
     /// Every one of these (`&&`).
@@ -324,6 +332,15 @@ fn term(t: &str) -> Option<Selector> {
     }
     if let Some(g) = call_arg(t, "B.memberOfFootprint") {
         return Some(Selector::OtherFootprint(own(g)));
+    }
+    if let Some(g) = ne_arg(t, "B.NetName") {
+        return Some(Selector::OtherNetNot(own(g)));
+    }
+    if let Some(g) = ne_arg(t, "A.NetName") {
+        return Some(Selector::NetNameNot(own(g)));
+    }
+    if let Some(g) = call_arg(t, "B.hasNetclass").or_else(|| eq_arg(t, "B.NetClass")) {
+        return Some(Selector::OtherClass(own(g)));
     }
     if ne_arg(t, "A.Type").is_some_and(|ty| ty.eq_ignore_ascii_case("zone")) {
         return Some(Selector::NotZone);
@@ -607,6 +624,10 @@ pub fn apply_custom_rules(board: &mut Board, rules: &CustomRules) -> Vec<Diagnos
 /// [`apply_custom_rules`]; with `infer_current`, a net whose width rules cover only the
 /// outer layers gets the current its outer width carries (IPC-2221, the layer's copper,
 /// `current::DEFAULT_RISE_C`), so every other routable layer is drawn wide enough too.
+/// Largest inferred width on any layer, as a multiple of the outer width (an inner layer
+/// of the same copper needs about 2.6 times; past this the current belongs in a pour).
+const INFERRED_WIDTH_CAP: Coord = 3;
+
 pub fn apply_custom_rules_with(board: &mut Board, rules: &CustomRules, infer_current: bool) -> Vec<Diagnostic> {
     let mut warnings = Vec::new();
     // Clearance rules not understood: loud when they ask for more than any class gives.
@@ -646,6 +667,7 @@ pub fn apply_custom_rules_with(board: &mut Board, rules: &CustomRules, infer_cur
             match s {
                 Selector::InDiffPair(g) => board.diff_pair_of(id).is_some() && glob_match(g, name),
                 Selector::NetName(g) => glob_match(g, name),
+                Selector::NetNameNot(g) => !glob_match(g, name),
                 Selector::NetClass(c) => c == class,
                 Selector::CoupledPair => board.diff_pair_of(id).is_some(),
                 Selector::Track | Selector::NotZone | Selector::Any => true,
@@ -655,7 +677,9 @@ pub fn apply_custom_rules_with(board: &mut Board, rules: &CustomRules, infer_cur
                 | Selector::Zone
                 | Selector::OtherFootprint(_)
                 | Selector::OtherPad
-                | Selector::SameParent => false,
+                | Selector::SameParent
+                | Selector::OtherNetNot(_)
+                | Selector::OtherClass(_) => false,
                 Selector::Footprint(_) | Selector::Pad | Selector::PadNumber(_) | Selector::ExceptFootprint(_) => false,
             }
         }
@@ -666,7 +690,9 @@ pub fn apply_custom_rules_with(board: &mut Board, rules: &CustomRules, infer_cur
     fn hole_match(s: &Selector, refdes: &str) -> bool {
         match s {
             Selector::Footprint(g) => glob_match(g, refdes),
-            Selector::Pad | Selector::NotZone | Selector::Any => true,
+            // A plain hole has no net.
+            Selector::Pad | Selector::NotZone | Selector::Any | Selector::OtherNetNot(_) => true,
+            Selector::NetName(g) => g.is_empty(),
             Selector::ExceptFootprint(g) => !glob_match(g, refdes),
             Selector::All(v) => v.iter().all(|t| hole_match(t, refdes)),
             _ => false,
@@ -679,7 +705,9 @@ pub fn apply_custom_rules_with(board: &mut Board, rules: &CustomRules, infer_cur
                 Selector::Footprint(g) => glob_match(g, &board.component(p.component).refdes),
                 Selector::Pad => true,
                 Selector::PadNumber(g) => glob_match(g, &p.pin),
-                Selector::ExceptFootprint(_) | Selector::NotZone | Selector::Any => true,
+                Selector::ExceptFootprint(_) | Selector::NotZone | Selector::Any | Selector::OtherNetNot(_) => true,
+                // `A.NetName == ''`: a pad without a net.
+                Selector::NetName(g) if g.is_empty() => p.net.is_none(),
                 Selector::Track
                 | Selector::Courtyard(_)
                 | Selector::Area(_)
@@ -769,11 +797,20 @@ pub fn apply_custom_rules_with(board: &mut Board, rules: &CustomRules, infer_cur
                 };
                 let mut zone_nets: Option<Vec<NetId>> = None;
                 let mut comps: Option<Vec<router_core::ids::ComponentId>> = None;
+                let mut item_classes: Option<Vec<NetClassId>> = None;
                 let mut ok = terms.iter().any(|t| matches!(t, Selector::Zone));
                 for t in &terms {
                     match t {
                         Selector::Zone => {}
-                        Selector::NetName(_) | Selector::NetClass(_) => {
+                        Selector::OtherClass(c) => {
+                            let ids: Vec<NetClassId> =
+                                board.rules.classes().filter(|(_, k)| &k.name == c).map(|(id, _)| id).collect();
+                            if ids.is_empty() {
+                                warn(&mut warnings, format!("custom rule `{}`: no net class `{c}`", rule.name));
+                            }
+                            item_classes.get_or_insert_with(Vec::new).extend(ids);
+                        }
+                        Selector::NetName(_) | Selector::NetNameNot(_) | Selector::NetClass(_) => {
                             let ids: Vec<NetId> =
                                 nets.iter().map(|(id, _, _)| *id).filter(|&id| net_match(board, t, id)).collect();
                             zone_nets = Some(
@@ -802,6 +839,7 @@ pub fn apply_custom_rules_with(board: &mut Board, rules: &CustomRules, infer_cur
                     zone_nets,
                     components: comps,
                     layers: scope,
+                    item_classes,
                     clearance: cl,
                 });
             }
@@ -931,12 +969,45 @@ pub fn apply_custom_rules_with(board: &mut Board, rules: &CustomRules, infer_cur
                             }
                             out
                         };
+                        // `B.NetName != 'X'`: net X may enter the ring (one net at most; with
+                        // more, none is exempt, the safe side).
+                        fn exempt_names(s: &Selector, out: &mut Vec<String>) {
+                            match s {
+                                Selector::OtherNetNot(g) if !g.is_empty() => out.push(g.clone()),
+                                Selector::All(v) => v.iter().for_each(|t| exempt_names(t, out)),
+                                _ => {}
+                            }
+                        }
+                        let mut names = Vec::new();
+                        rule.selectors.iter().for_each(|t| exempt_names(t, &mut names));
+                        names.sort();
+                        names.dedup();
+                        let exempt = match names.as_slice() {
+                            [] => None,
+                            [one] => {
+                                let id = board.net_by_name(one);
+                                if id.is_none() {
+                                    warn(&mut warnings, format!("custom rule `{}`: no net `{one}`", rule.name));
+                                }
+                                id
+                            }
+                            _ => {
+                                warn(
+                                    &mut warnings,
+                                    format!(
+                                        "custom rule `{}`: only one excluded net is honoured; none is exempt",
+                                        rule.name
+                                    ),
+                                );
+                                None
+                            }
+                        };
                         let mut rings_here = Vec::new();
                         for &p in &pads {
                             let pad = board.pad(p);
                             let Some(d) = pad.drill.filter(|&d| d > 0) else { continue };
                             let name = format!("{}: {}-{}", rule.name, board.component(pad.component).refdes, pad.pin);
-                            rings_here.push((name, pad.position, d, on(pad.layers), pad.net));
+                            rings_here.push((name, pad.position, d, on(pad.layers), pad.net.or(exempt)));
                         }
                         for &k in &holes {
                             let h = &board.plain_holes[k];
@@ -945,7 +1016,7 @@ pub fn apply_custom_rules_with(board: &mut Board, rules: &CustomRules, infer_cur
                                 h.at,
                                 h.drill,
                                 on(all),
-                                None,
+                                exempt,
                             ));
                         }
                         for (name, at, drill, layers, net) in rings_here.into_iter().filter(|r| !r.3.is_empty()) {
@@ -1141,37 +1212,52 @@ pub fn apply_custom_rules_with(board: &mut Board, rules: &CustomRules, infer_cur
                     .fold(0.0f64, f64::max)
             })
             .filter(|&a| a > 0.0);
+        // Widths for that current on every routable layer (IPC-2221, drawn for the etch
+        // tolerance), at most `INFERRED_WIDTH_CAP` times the outer width. Only the drawn
+        // widths change: a connection that does not fit falls back to the declared minimum
+        // (`NetClass::narrow_width`), and no current is claimed for DRC or via arrays.
+        let mut inferred: Vec<(LayerId, Coord)> = Vec::new();
+        if let Some(a) = amps {
+            let mut probe = board.rules.class(base).clone();
+            probe.current_a = Some(a);
+            let outer = routable
+                .iter()
+                .filter(|l| l.0 == 0 || l.0 == last)
+                .map(|&l| probe.current_width(&st, l, &fab))
+                .max()
+                .unwrap_or(0);
+            let mut capped = Vec::new();
+            for &l in &routable {
+                let need = probe.current_width(&st, l, &fab);
+                let w = need.min(INFERRED_WIDTH_CAP * outer);
+                if w < need {
+                    capped.push(st.layer(l).name.clone());
+                }
+                inferred.push((l, w));
+            }
+            let mm = |v: Coord| v as f64 / 1e6;
+            let widths: Vec<String> =
+                inferred.iter().map(|&(l, w)| format!("{} {:.2} mm", st.layer(l).name, mm(w))).collect();
+            let mut msg = format!(
+                "net `{}`: inferred {a:.2} A from its outer width; drawn {}",
+                board.net(net).name,
+                widths.join(", ")
+            );
+            if !capped.is_empty() {
+                msg += &format!(" (capped at {INFERRED_WIDTH_CAP}x the outer width on {})", capped.join(", "));
+            }
+            warn(&mut warnings, msg);
+        }
         let id = match net_derived.get(&(base, lim.clone())) {
             Some(&id) => id,
             None => {
-                let (st, routable, lims) = (&st, &routable, &fab);
+                let inferred = &inferred;
                 let id = derive_class(board, base, |class| {
-                    if let Some(a) = amps {
-                        class.current_a = Some(a);
-                        // A layer that would need more than three times the outer width (IPC-2221
-                        // asks about 2.6 times on inner layers of the same copper) is left
-                        // to the outer layers (a current like that runs in a pour there).
-                        let outer_w = routable
-                            .iter()
-                            .filter(|l| l.0 == 0 || l.0 == last)
-                            .map(|&l| class.current_width(st, l, lims))
-                            .max()
-                            .unwrap_or(0);
-                        let mut keep = LayerSet::EMPTY;
-                        for &l in routable {
-                            let need = class.current_width(st, l, lims);
-                            if need > 3 * outer_w && l.0 != 0 && l.0 != last {
-                                continue;
-                            }
-                            keep.insert(l);
-                            let mut r = class.rule(l);
-                            if r.trace_width < need {
-                                r.trace_width = need;
-                                class.set_layer_rule(l, r);
-                            }
-                        }
-                        if keep.iter().count() < routable.len() {
-                            class.layers = Some(keep);
+                    for &(l, w) in inferred {
+                        let mut r = class.rule(l);
+                        if r.trace_width < w {
+                            r.trace_width = w;
+                            class.set_layer_rule(l, r);
                         }
                     }
                     set_per_layer(class, &lim.width, n_layers, |r, w: Range| {
@@ -1181,14 +1267,19 @@ pub fn apply_custom_rules_with(board: &mut Board, rules: &CustomRules, infer_cur
                     // where `opt` does not fit (a wide power net through a pin field); DRC
                     // enforces it (never above a layer's own width). A `min` alone is a
                     // floor the width is already raised to.
-                    let fallback = lim
+                    let asks: Vec<_> = lim
                         .width
-                        .values()
-                        .filter(|w| w.opt.is_some_and(|o| Some(o) > w.min))
-                        .filter_map(|w| w.min)
-                        .min();
-                    if let Some(m) = fallback {
+                        .iter()
+                        .filter(|(_, w)| w.opt.is_some_and(|o| Some(o) > w.min) && w.min.is_some())
+                        .collect();
+                    if let Some(m) = asks.iter().filter_map(|(_, w)| w.min).min() {
                         class.min_trace_width = Some(m);
+                        // Scoped rules declare it on their layers only.
+                        if asks.iter().all(|(k, _)| k.is_some()) {
+                            let mut ls = LayerSet::EMPTY;
+                            asks.iter().filter_map(|(k, _)| **k).for_each(|l| ls.insert(LayerId(l)));
+                            class.min_trace_width_layers = Some(ls);
+                        }
                     }
                     set_per_layer(class, &lim.clearance, n_layers, |r, c| r.clearance = c);
                 });
@@ -1274,6 +1365,20 @@ pub fn apply_custom_rules_with(board: &mut Board, rules: &CustomRules, infer_cur
         };
         if let Err(e) = board.add_keepout(k) {
             warn(&mut warnings, format!("custom rule `{name}`: {refdes}-{pin}: {e}"));
+        }
+    }
+    // A class named in a pour rule covers the classes derived from it above.
+    let stems: Vec<(NetClassId, String)> =
+        board.rules.classes().map(|(id, c)| (id, c.name.split("+rules").next().unwrap_or("").to_owned())).collect();
+    let names: HashMap<NetClassId, String> = board.rules.classes().map(|(id, c)| (id, c.name.clone())).collect();
+    for r in &mut board.rules.pour_clearances {
+        if let Some(cs) = &mut r.item_classes {
+            let base: Vec<String> = cs.iter().map(|id| names[id].clone()).collect();
+            for (id, stem) in &stems {
+                if base.contains(stem) && !cs.contains(id) {
+                    cs.push(*id);
+                }
+            }
         }
     }
     warnings
@@ -1401,15 +1506,20 @@ mod tests {
         let (mut plain, _, [_, _, _, x]) = hs_board();
         apply_custom_rules(&mut plain, &custom);
         let (mut b, _, _) = hs_board();
-        apply_custom_rules_with(&mut b, &custom, true);
+        let w = apply_custom_rules_with(&mut b, &custom, true);
         let (top, inner) = (LayerId(0), LayerId(1));
         let (cp, c) = (plain.rules.class(plain.class_of(Some(x))), b.rules.class(b.class_of(Some(x))));
         // Off: the inner layer keeps the class width. On: wide enough for the outer width's
-        // current (inner copper runs hotter, so wider than the outer 1.5 mm).
+        // current (inner copper runs hotter, so wider than the outer 1.5 mm), at most 3x.
         assert_eq!(cp.rule(inner).trace_width, 200 * UM);
-        assert_eq!(c.rule(top).trace_width, 1500 * UM);
-        assert!(c.rule(inner).trace_width > 1500 * UM, "{}", c.rule(inner).trace_width);
-        assert!(c.current_a.is_some_and(|a| a > 1.0), "{:?}", c.current_a);
+        assert!(c.rule(top).trace_width >= 1500 * UM);
+        let wi = c.rule(inner).trace_width;
+        assert!(wi > 1500 * UM && wi <= 3 * c.rule(top).trace_width, "{wi}");
+        // Only drawn widths: no current is claimed, and a connection that does not fit
+        // falls back to the declared minimum.
+        assert_eq!(c.current_a, None);
+        assert_eq!(c.narrow_width(b.stackup(), inner, &b.rules.limits), 400 * UM);
+        assert!(w.iter().any(|w| w.message.contains("inferred")), "{w:?}");
     }
 
     #[test]
@@ -1418,16 +1528,21 @@ mod tests {
 (rule "pad to pad" (condition "A.Type == 'Pad' && B.Type == 'Pad' && A.Parent == B.Parent") (constraint clearance (min 0.09mm)))
 (rule "webs" (layer inner) (condition "A.Type == 'Zone' && A.NetName == 'X'") (constraint clearance (min 0.09mm)))
 (rule "pin web" (condition "A.Type == 'Zone' && B.memberOfFootprint('U4')") (constraint clearance (min 0.1mm)))
+(rule "hs gap" (layer outer) (condition "A.Type == 'Zone' && A.NetName != 'D0' && B.hasNetclass('HS')") (constraint clearance (min 0.4mm)))
 "#;
-        let (mut b, _, [_, _, _, x]) = hs_board();
+        let (mut b, hs, [p, _, d0, x]) = hs_board();
         let w = apply_custom_rules(&mut b, &parse_custom_rules(src));
         assert!(!w.iter().any(|w| w.message.contains("not understood")), "{w:?}");
         assert_eq!(b.rules.same_part_pad_clearance, Some(90 * UM));
         let pc = &b.rules.pour_clearances;
-        assert_eq!(pc.len(), 2);
+        assert_eq!(pc.len(), 3);
         assert_eq!((pc[0].zone_nets.clone(), pc[0].clearance), (Some(vec![x]), 90 * UM));
         assert!(pc[0].layers.is_some_and(|ls| !ls.contains(b.stackup().top())), "inner only");
         assert_eq!((pc[1].zone_nets.clone(), pc[1].components.clone()), (None, Some(vec![])));
+        // Pours of every net but D0 keep 0.4 mm from HS copper on the outer layers.
+        let zn = pc[2].zone_nets.clone().unwrap();
+        assert!(zn.contains(&x) && zn.contains(&p) && !zn.contains(&d0), "{zn:?}");
+        assert_eq!((pc[2].item_classes.clone(), pc[2].clearance), (Some(vec![hs]), 400 * UM));
     }
 
     #[test]
@@ -1453,6 +1568,27 @@ mod tests {
         let st = b.stackup();
         assert!(rings[0].layers.contains(st.top()) && rings[0].layers.contains(st.bottom()));
         assert_eq!(rings[0].layers.iter().count(), 2);
+    }
+
+    #[test]
+    fn a_hole_ring_for_no_net_pads_exempts_the_excluded_net() {
+        use router_core::Point;
+        use router_core::board::PlainHole;
+        let (mut b, _, [_, _, _, x]) = hs_board();
+        for (r, cx) in [("H5", 5), ("H6", 15)] {
+            b.plain_holes.push(PlainHole { refdes: r.into(), at: Point::new(cx * MM, 5 * MM), drill: 3200 * UM });
+        }
+        let src = r#"(version 1)
+(rule "ring" (layer outer)
+  (condition "A.Type == 'Pad' && A.NetName == '' && (A.memberOfFootprint('H5') || A.memberOfFootprint('H6')) && B.NetName != 'X' && B.NetName != ''")
+  (constraint hole_clearance (min 1.9mm)))
+"#;
+        let before = b.keepouts().count();
+        let w = apply_custom_rules(&mut b, &parse_custom_rules(src));
+        assert!(w.is_empty(), "{w:?}");
+        let rings: Vec<_> = b.keepouts().skip(before).map(|(_, k)| k.clone()).collect();
+        assert_eq!(rings.len(), 2);
+        assert!(rings.iter().all(|k| k.net == Some(x)), "{rings:?}");
     }
 
     #[test]
@@ -1521,12 +1657,16 @@ mod tests {
         apply_custom_rules(&mut b, &parse_custom_rules(src));
         let c = b.rules.class(b.net(x).class);
         assert_eq!((c.rule(LayerId(0)).trace_width, c.min_trace_width), (3600 * UM, Some(250 * UM)));
+        // An outer rule's minimum is not enforced on inner layers.
+        let ls = c.min_trace_width_layers.expect("scoped");
+        assert!(ls.contains(LayerId(0)) && !ls.contains(LayerId(1)));
         let lim = b.rules.limits;
         assert_eq!(c.narrow_width(b.stackup(), LayerId(0), &lim), 250 * UM);
         assert_eq!(c.required_width(LayerId(0), false, &lim), 250 * UM, "DRC holds the minimum");
-        // Inner layers keep the class width (200 µm): never asked for more than that.
+        // Inner layers keep the class width (200 µm) and DRC holds only the fab minimum
+        // there (the rule is outer only).
         assert_eq!(c.rule(LayerId(1)).trace_width, 200 * UM);
-        assert_eq!(c.required_width(LayerId(1), false, &lim), 200 * UM);
+        assert_eq!(c.required_width(LayerId(1), false, &lim), lim.min_trace_width);
         assert_eq!(c.narrow_width(b.stackup(), LayerId(1), &lim), 200 * UM);
     }
 

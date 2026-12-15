@@ -274,9 +274,11 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
    nets must keep out of; so does a pad's own local clearance). Courtyard and area
    conditions (`intersectsCourtyard`, `intersectsArea`) become per-rule neck-down regions
    (`NeckRegion`: only that rule's width / clearance, on its layers); `A.Type == 'Zone'`
-   (with `B.memberOfFootprint` / `B.Type == 'Pad'`) becomes a pour clearance;
-   `A.Parent == B.Parent` a same-part pad clearance. Still not read: other conditions
-   about `B` (class-to-class clearance), `hole_clearance` / `hole_to_hole` /
+   (with `A.NetName != 'X'`, `B.memberOfFootprint`, `B.Type == 'Pad'` or
+   `B.hasNetclass`) becomes a pour clearance; `A.Parent == B.Parent` a same-part pad
+   clearance; `hole_clearance` on footprints / pads (`A.NetName == ''` for pads without
+   a net, `B.NetName != 'X'` exempting one net) rings their drills. Still not read: other
+   conditions about `B` (class-to-class clearance), `hole_to_hole` /
    `courtyard_clearance` constraints (the `.kicad_pro` values are used). A clearance rule
    that is not understood and asks for more than any class gives is reported as
    `UNENFORCED CLEARANCE`. Hole-to-hole is checked (`Board::hole_conflicts`, DRC
@@ -308,10 +310,15 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
 13. **Uncoupled length is measured, not budgeted.** `drc::uncoupled_length` follows
     KiCad's coupling model and warns (`PairUncoupled`), but the pair search prices
     breakouts per end on its own geometry and does not budget the KiCad figure.
-14. **Current on inner layers.** `--infer-current` turns an outer-only width rule into a
-    current and draws every layer for it, dropping layers that would need over 3× the outer
-    width; where the design carries such a current in pours, tracks at full IPC width
-    may not fit, so it stays opt-in.
+14. **Current on inner layers.** `--infer-current` draws every layer at the IPC width of
+    an outer-only width rule's current (at most 3× the outer width) and falls back to the
+    declared minimum where that does not fit; where the design carries such a current in
+    pours, wide tracks crowd the board, so it stays opt-in.
+15. **Neck regions in the router.** DRC relaxes a pair when either whole item touches an
+    area or courtyard (KiCad); the router still needs both anchors inside, which is safe
+    but gives away room beside large pads and tracks that only clip a region. Item
+    semantics in the probes doubled the run time on a board with many courtyard rules and
+    changed negotiation for the worse, so they wait for a cached region index.
 
 ## Closed
 

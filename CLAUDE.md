@@ -136,6 +136,9 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   nets/layers become warnings).
 - Clearance probes and DRC share one rule (`Board::effective_clearance`, neck-down aware);
   routers must probe with `Board::clearance_conflicts` so anything they place is DRC-clean.
+  DRC alone applies KiCad's item semantics for neck regions (`Board::drc_clearance`,
+  `drc_neck_width_for`: a region relaxes a pair when either whole item touches it); probes
+  need both anchors inside, which is never looser, so routed copper still passes.
 - Everything the fanout places is `FixedState::EscapeLocked`; Phase 3 routes from the
   reported `Terminal`s. Escape bends never exceed 45° (interior angle ≥ 135°). Both balls
   of a differential pair in one array escape to one side, on one layer, the same way
@@ -231,15 +234,20 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   relaxes clearance, a clearance-only rule never narrows, and a class `min_trace_width` or
   the fab minimum still floors the width. An area clearance above every class clearance
   stays `UNENFORCED CLEARANCE`. Neck-down only relaxes (DRC requires `min(neck width,
-  class requirement)`), never tightens. Zone rules (`A.Type == 'Zone'`, optionally `B` a
-  footprint or pad) become `Rules::pour_clearances` (used by `fill`), and `A.Parent ==
+  class requirement)`), never tightens; DRC floors a region's width at the fab minimum
+  only (the area rule comes later and wins in KiCad). A layer-scoped width rule's `min`
+  is enforced only on its layers (`NetClass::min_trace_width_layers`). Zone rules
+  (`A.Type == 'Zone'`, optionally `A.NetName != 'X'`, `B` a footprint, pad or
+  `B.hasNetclass('C')`) become `Rules::pour_clearances` (used by `fill`), and `A.Parent ==
   B.Parent` pad rules `Rules::same_part_pad_clearance`. A `hole_clearance` rule on
-  footprints / pads rings their drills (plated pads, and `Board::plain_holes` for NPTH)
-  with a keepout of `drill/2 + value` on its layers; one between items of the same part is
-  a relaxation DRC already grants. With `KicadOptions::infer_current` (`--infer-current`)
-  a net whose width rules cover only outer layers gets the IPC-2221 current of its outer
-  width, so every routable layer is drawn for it (a layer that would need over 3× the outer
-  width is dropped from the class, `NetClass::layers`, which the search honours).
+  footprints / pads rings their drills (plated pads, and `Board::plain_holes` for NPTH;
+  `A.NetName == ''` selects pads without a net) with a keepout of `drill/2 + value` on its
+  layers; a `B.NetName != 'X'` exclusion makes X the ring's own net (one net at most).
+  One between items of the same part is a relaxation DRC already grants. With
+  `KicadOptions::infer_current` (`--infer-current`) a net whose width rules cover only
+  outer layers is drawn, on every routable layer, at the IPC-2221 width of its outer
+  width's current (at most 3× the outer width; logged per net); no current is claimed, so
+  a connection that does not fit falls back to the declared minimum.
 - KiCad courtyards are the outline their graphics close (`close_loops`: lines and arcs
   chained, concave kept); the bounding box only when nothing closes.
 - DRC clearance compares with KiCad's 0.5 µm epsilon (`drc::DRC_EPSILON`); probes do not.
@@ -349,9 +357,10 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   one coupled job per segment (phase matched once, on its last); others are routed
   single-ended and listed `coupled: false` with the reason. Unequal leg via counts warn.
   A pair's uncoupled length is also measured as KiCad does (`drc::uncoupled_length`:
-  `max(P, N)` length minus same-layer parallel-projection overlaps at ≥ the board minimum
-  clearance with nothing between; `RouteReport` `uncoupled_total_mm`, DRC warning
-  `PairUncoupled` above twice the per-end limit).
+  `max(P, N)` length minus, per P segment, its overlap with the closest parallel N segment
+  on its layer at ≥ the board minimum clearance with nothing between; reported per pair
+  on the finished board, `uncoupled_total_mm`, and DRC warning `PairUncoupled` above twice
+  the per-end limit).
 - A custom pad's shape is its anchor plus filled primitives; stroked primitives (rings,
   lines, arcs, unfilled shapes) become keepouts only the pad's net may cross.
 - Board-edge tests use `Board::edge_ok` (exact, indexed outline). Caches that live across
