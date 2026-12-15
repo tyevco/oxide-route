@@ -305,6 +305,13 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
     rule shows. Pair vias are spaced for it (each drill keeps the hole clearance from the
     partner's pad) and vias there are priced up (`HOLE_NECK_COST`), but via sites are not
     planned around it, so very dense regions can still plateau.
+13. **Uncoupled length is measured, not budgeted.** `drc::uncoupled_length` follows
+    KiCad's coupling model and warns (`PairUncoupled`), but the pair search prices
+    breakouts per end on its own geometry and does not budget the KiCad figure.
+14. **Current on inner layers.** `--infer-current` turns an outer-only width rule into a
+    current and draws every layer for it, dropping layers that would need over 3× the outer
+    width; where the design carries such a current in pours, tracks at full IPC width
+    may not fit, so it stays opt-in.
 
 ## Closed
 

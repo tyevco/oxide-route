@@ -448,6 +448,18 @@ pub struct RuleArea {
     pub outline: Polygon,
 }
 
+/// A plain (non-plated) hole of a footprint; copper keeps away from it through a keepout,
+/// and custom rules may ask for more (`hole_clearance` on that footprint).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlainHole {
+    /// Reference of the footprint it belongs to.
+    pub refdes: String,
+    /// Centre.
+    pub at: Point,
+    /// Drill diameter.
+    pub drill: Coord,
+}
+
 /// A region where a custom rule relaxes the track width and / or the clearance (a KiCad
 /// rule over courtyards or rule areas). Each region keeps its own rule's values and
 /// layers: a width-only rule never relaxes clearance, a clearance-only rule never narrows.
@@ -711,6 +723,8 @@ pub struct Board {
     pub partitions: Vec<Partition>,
     /// Named regions custom rules refer to (they constrain nothing by themselves).
     pub rule_areas: Vec<RuleArea>,
+    /// Plain (non-plated) footprint holes.
+    pub plain_holes: Vec<PlainHole>,
     /// Regions with their own relaxed width / clearance, besides the neck-down courtyards
     /// of `rules.neckdown`.
     pub neck_regions: Vec<NeckRegion>,
@@ -751,6 +765,7 @@ impl Board {
             length_windows: Vec::new(),
             bend_areas: Vec::new(),
             rule_areas: Vec::new(),
+            plain_holes: Vec::new(),
             neck_regions: Vec::new(),
             partitions: Vec::new(),
             stackup,

@@ -49,6 +49,10 @@ pub struct KicadOptions {
     /// of the zone's net, not to be cut up by routing. Off by default: every `signal`
     /// layer stays routable.
     pub infer_planes: bool,
+    /// A net whose `.kicad_dru` width rules cover only the outer layers is given the
+    /// current its outer width carries (IPC-2221), so inner layers are drawn wide enough
+    /// for it too. Off by default.
+    pub infer_current: bool,
 }
 
 /// What a writer needs to put routes back into the source file.
@@ -337,6 +341,11 @@ pub fn read_kicad_with_rules(
                 // A plain hole: keep copper away by the hole clearance.
                 if let Some((dx, dy, _)) = drill {
                     let c = to_board(offset);
+                    board.plain_holes.push(router_core::board::PlainHole {
+                        refdes: refdes.clone(),
+                        at: c,
+                        drill: dx.max(dy),
+                    });
                     let shape = Shape::circle(c, dx.max(dy) / 2 + hole_clearance);
                     let _ = board.add_keepout(Keepout {
                         name: Some(format!("{refdes} hole")),
@@ -401,15 +410,23 @@ pub fn read_kicad_with_rules(
                 paste_bottom: pasted.contains(&(pname.text.to_owned(), 'B')),
             });
         }
-        // Courtyard (local bounding box of the courtyard graphics).
+        // Courtyard: the outline its graphics close (lines and arcs chained end to end),
+        // concave shapes kept; the bounding box only when they close nothing.
         let mut cy: Option<Rect> = None;
+        let mut cy_open: Vec<Vec<Point>> = Vec::new();
+        let mut cy_closed: Vec<Vec<Point>> = Vec::new();
         for g in fp.lists().filter(|g| g.head().starts_with("fp_")) {
             let on = g.child("layer").and_then(|l| l.atom(0)).map(|a| a.text);
             match on {
                 Some("F.CrtYd") | Some("B.CrtYd") => {
-                    for p in r.graphic_points(g) {
-                        let p = Point::new(p.x, p.y);
+                    let pts = r.graphic_points(g);
+                    for &p in &pts {
                         cy = Some(cy.map_or(Rect::new(p, p), |c| c.union(&Rect::new(p, p))));
+                    }
+                    if matches!(g.head(), "fp_line" | "fp_arc") {
+                        cy_open.push(pts);
+                    } else {
+                        cy_closed.push(pts);
                     }
                 }
                 Some(l) if l.ends_with(".Cu") => {
@@ -424,7 +441,9 @@ pub fn read_kicad_with_rules(
                 _ => {}
             }
         }
-        let courtyard = cy.map(|c| Polygon::from_rect(&c));
+        cy_closed.extend(close_loops(cy_open));
+        let outline = cy_closed.into_iter().filter_map(Polygon::try_new).max_by_key(|p| p.signed_area2().abs());
+        let courtyard = outline.or_else(|| cy.map(|c| Polygon::from_rect(&c)));
         let fid = board.add_footprint(Footprint {
             name: format!("{refdes}:{}", fp.atom(0).map_or("", |a| a.text)),
             pins,
@@ -715,7 +734,7 @@ pub fn read_kicad_with_rules(
     if let Some(text) = dru {
         let custom = crate::kicad_dru::parse_custom_rules(text);
         r.warnings.extend(custom.warnings.iter().cloned());
-        r.warnings.extend(crate::kicad_dru::apply_custom_rules(&mut board, &custom));
+        r.warnings.extend(crate::kicad_dru::apply_custom_rules_with(&mut board, &custom, opts.infer_current));
     }
 
     Ok(KicadBoard { board, context: ctx, warnings: r.warnings, original_tracks, original_vias })
@@ -768,6 +787,34 @@ fn add_copper_obstacle(board: &mut Board, layer: LayerId, pts: &[Point], width: 
         holes: Vec::new(),
         net: None,
     });
+}
+
+/// Chains open polylines whose ends meet (within 1 µm) into closed loops; pieces that
+/// close nothing are dropped.
+fn close_loops(mut open: Vec<Vec<Point>>) -> Vec<Vec<Point>> {
+    const TOL: i128 = 1_000;
+    let near = |a: Point, b: Point| (a - b).norm2() <= TOL * TOL;
+    open.retain(|p| p.len() >= 2);
+    let mut loops = Vec::new();
+    while let Some(mut cur) = open.pop() {
+        loop {
+            let (first, last) = (cur[0], *cur.last().expect("non-empty"));
+            if cur.len() > 2 && near(first, last) {
+                loops.push(cur);
+                break;
+            }
+            let Some(k) = open.iter().position(|p| near(p[0], last) || near(*p.last().expect("non-empty"), last))
+            else {
+                break;
+            };
+            let mut next = open.swap_remove(k);
+            if !near(next[0], last) {
+                next.reverse();
+            }
+            cur.extend(next.into_iter().skip(1));
+        }
+    }
+    loops
 }
 
 /// `true` for a stroked custom-pad primitive: a line or arc, or a circle / polygon /

@@ -712,3 +712,42 @@ fn a_custom_pads_stroked_ring_is_an_obstacle_not_its_shape() {
     assert!(ring.iter().all(|k| k.net == b.net_by_name("GND") && k.kind == KeepoutKind::All));
     assert!(!kb.warnings.iter().any(|w| w.message.contains("convex hull")));
 }
+
+/// A courtyard drawn as lines is the outline they close, concave or not (a C shape keeps
+/// its notch), not its bounding box.
+#[test]
+fn a_courtyard_drawn_as_lines_keeps_its_concave_outline() {
+    let src = std::fs::read_to_string(fixture("mini.kicad_pcb")).unwrap();
+    let old = r#"(fp_rect (start -0.9 -0.5) (end 0.9 0.5) (layer "F.CrtYd") (stroke (width 0.05) (type solid)))"#;
+    assert_eq!(src.matches(old).count(), 1);
+    // A C open to the right: 2 × 2 mm with a 1 × 1 mm notch.
+    let pts = [(-1.0, -1.0), (1.0, -1.0), (1.0, -0.5), (0.0, -0.5), (0.0, 0.5), (1.0, 0.5), (1.0, 1.0), (-1.0, 1.0)];
+    // Drawn out of order and with one segment reversed, as editors save them.
+    let mut lines: Vec<String> = (0..pts.len())
+        .map(|k| {
+            let (a, b) = (pts[k], pts[(k + 1) % pts.len()]);
+            let (a, b) = if k == 3 { (b, a) } else { (a, b) };
+            format!(
+                r#"(fp_line (start {} {}) (end {} {}) (layer "F.CrtYd") (stroke (width 0.05) (type solid)))"#,
+                a.0, a.1, b.0, b.1
+            )
+        })
+        .collect();
+    lines.swap(0, 5);
+    let pro = std::fs::read_to_string(fixture("mini.kicad_pro")).unwrap();
+    let kb =
+        router_dsn::read_kicad(&src.replace(old, &lines.join("\n")), Some(&pro), &KicadOptions::default()).unwrap();
+    let b = &kb.board;
+    let r1 = b.components().find(|(_, c)| c.refdes == "R1").map(|(_, c)| c).unwrap();
+    let cy = r1.courtyard.as_ref().unwrap();
+    let outer = cy.bbox();
+    assert_eq!((outer.width(), outer.height()), (2 * MM, 2 * MM));
+    assert_eq!(cy.points().len(), 8);
+    // Half a millimetre from the centre in each direction: only the notch side is outside
+    // (whatever way R1's rotation turned it).
+    let c = outer.center();
+    let h = 500 * UM;
+    let probes =
+        [Point::new(c.x + h, c.y), Point::new(c.x - h, c.y), Point::new(c.x, c.y + h), Point::new(c.x, c.y - h)];
+    assert_eq!(probes.iter().filter(|&&q| !cy.contains(q)).count(), 1);
+}

@@ -105,6 +105,11 @@ struct LoadArgs {
     /// every `signal` layer is routable.
     #[arg(long)]
     infer_planes: bool,
+    /// KiCad boards: a net whose custom width rules cover only the outer layers carries
+    /// the current its outer width implies (IPC-2221), so inner layers get a width for
+    /// it too.
+    #[arg(long)]
+    infer_current: bool,
     /// Write the routed board as a KiCad `.kicad_pcb` (a copy of the input with its tracks
     /// and vias replaced by the board's; refill zones in KiCad after opening).
     #[arg(long)]
@@ -206,7 +211,8 @@ struct RouteArgs {
     /// pair or impedance-controlled class that declares no `require_stitching_via_radius`.
     #[arg(long)]
     stitch_radius_mm: Option<f64>,
-    /// Stitch every layer change, also those between layers that share a return plane.
+    /// Stitch every layer change, also those between layers that share a return plane
+    /// (with no `--stitch-radius-mm`, within 1 mm).
     #[arg(long)]
     stitch_all: bool,
     /// Do not detour match-group members that are short of their group's target delay
@@ -622,7 +628,11 @@ fn run_route(board: &mut Board, args: &RouteArgs, snap: router_core::units::Coor
         snap,
         delay_detours: !args.no_detours,
         pair_vias: !args.no_pair_vias,
-        stitch_radius: args.stitch_radius_mm.map(|mm| (mm * 1e6).round() as i64),
+        // `--stitch-all` alone stitches pairs and impedance classes within 1 mm.
+        stitch_radius: args
+            .stitch_radius_mm
+            .or(args.stitch_all.then_some(DEFAULT_STITCH_RADIUS_MM))
+            .map(|mm| (mm * 1e6).round() as i64),
         stitch_all: args.stitch_all,
         ..router_engine::RouteOptions::default()
     };
@@ -649,6 +659,10 @@ fn run_route(board: &mut Board, args: &RouteArgs, snap: router_core::units::Coor
         );
         if let Some(n) = &p.note {
             warn!(phase = "route", pair = %p.name, "{n}");
+        }
+        // KiCad limits the whole pair's uncoupled length (twice our per-end limit).
+        if let Some(m) = p.max_uncoupled_mm.filter(|&m| p.coupled && p.uncoupled_total_mm > 2.0 * m) {
+            warn!(phase = "route", pair = %p.name, "uncoupled {:.2} mm over the pair's {:.2} mm", p.uncoupled_total_mm, 2.0 * m);
         }
         // Unequal via counts convert modes (TI p 12): a fault, not only a figure.
         if p.leg_vias[0] != p.leg_vias[1] {
@@ -737,15 +751,26 @@ fn run_post(
             for n in g.nets.iter().filter(|n| (g.target_ps - n.after_ps).abs() > g.tolerance_ps) {
                 let off = g.target_ps - n.after_ps;
                 // The tuner only lengthens movable copper: say why a member was not tried.
-                let movable = board.net_by_name(&n.net).is_some_and(|id| {
-                    board.tracks().any(|(_, t)| t.net == id && t.fixed == router_core::FixedState::Unfixed)
-                });
+                let id = board.net_by_name(&n.net);
+                let tracks = |movable: bool| {
+                    id.is_some_and(|id| {
+                        board
+                            .tracks()
+                            .any(|(_, t)| t.net == id && (!movable || t.fixed == router_core::FixedState::Unfixed))
+                    })
+                };
                 let why = if off < 0.0 {
                     format!("{:.1} ps over the target (the tuner only adds delay)", -off)
-                } else if !movable {
+                } else if !tracks(false) {
+                    format!("{off:.1} ps short of the target: it is not routed")
+                } else if !tracks(true) {
                     format!("{off:.1} ps short of the target: its copper is locked, so it was not tuned")
+                } else if n.meanders == 0 && n.pair {
+                    format!("{off:.1} ps short of the target: no coupled section with room beside it for a meander")
+                } else if n.meanders == 0 {
+                    format!("{off:.1} ps short of the target: no room beside its movable tracks for a meander")
                 } else {
-                    format!("{off:.1} ps short of the target after {} meander cycles", n.meanders)
+                    format!("{off:.1} ps short of the target after {} meander cycles (no room for more)", n.meanders)
                 };
                 warn!(phase = "tune", group = %g.name, net = %n.net, "{why}");
             }
@@ -784,10 +809,11 @@ fn read_kicad_as_loaded(
     strip: bool,
     strip_locked: bool,
     infer_planes: bool,
+    infer_current: bool,
 ) -> Result<(router_dsn::LoadedBoard, router_dsn::KicadContext)> {
     let kb = router_dsn::read_kicad_file(
         path,
-        &router_dsn::KicadOptions { strip_routing: strip, strip_locked, infer_planes },
+        &router_dsn::KicadOptions { strip_routing: strip, strip_locked, infer_planes, infer_current },
     )
     .with_context(|| format!("loading {}", path.display()))?;
     info!(
@@ -817,7 +843,7 @@ fn load(a: &LoadArgs) -> Result<RunSummary> {
     let kicad = a.dsn.extension().is_some_and(|e| e == "kicad_pcb");
     let mut kicad_ctx = None;
     let mut lb = if kicad {
-        let (lb, ctx) = read_kicad_as_loaded(&a.dsn, a.strip_routing, a.strip_locked, a.infer_planes)?;
+        let (lb, ctx) = read_kicad_as_loaded(&a.dsn, a.strip_routing, a.strip_locked, a.infer_planes, a.infer_current)?;
         kicad_ctx = Some(ctx);
         lb
     } else {
@@ -1130,6 +1156,9 @@ fn bench(cli: &Cli, a: &BenchArgs) -> Result<bool> {
     });
     Ok(regressed)
 }
+
+/// Stitching radius `--stitch-all` uses when no `--stitch-radius-mm` is given (mm).
+const DEFAULT_STITCH_RADIUS_MM: f64 = 1.0;
 
 fn main() -> std::process::ExitCode {
     let cli = Cli::parse();

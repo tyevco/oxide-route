@@ -212,7 +212,12 @@ pub fn default_cases(fixtures: &Path, boards: &[PathBuf]) -> Vec<Case> {
         // A board whose zone-covered inner layers would be taken as planes is also routed
         // that way (fewer routing layers: the harder, more faithful problem).
         let planes = |infer_planes| {
-            let opts = router_dsn::KicadOptions { strip_routing: true, strip_locked: true, infer_planes };
+            let opts = router_dsn::KicadOptions {
+                strip_routing: true,
+                strip_locked: true,
+                infer_planes,
+                ..Default::default()
+            };
             router_dsn::read_kicad_file(b, &opts).ok().map(|kb| {
                 let st = kb.board.stackup();
                 st.ids().filter(|&l| st.layer(l).kind == router_core::layer::LayerKind::Plane).count()
@@ -318,6 +323,7 @@ fn prepare(source: &Source) -> anyhow::Result<Prepared> {
                     strip_routing: true,
                     strip_locked: *strip_locked,
                     infer_planes: *infer_planes,
+                    ..Default::default()
                 },
             )
             .with_context(|| format!("loading {}", path.display()))?;

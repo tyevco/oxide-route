@@ -136,6 +136,21 @@ impl Selector {
         }
     }
 
+    /// `true` if the term pairs `A` with an item of its own part (`B.memberOfFootprint` of
+    /// the same footprint, or `A.Parent == B.Parent`).
+    fn is_same_part(&self) -> bool {
+        match self {
+            Selector::SameParent => true,
+            Selector::All(v) => {
+                v.contains(&Selector::SameParent)
+                    || v.iter().any(|a| {
+                        matches!(a, Selector::Footprint(f) if v.iter().any(|b| matches!(b, Selector::OtherFootprint(g) if g == f)))
+                    })
+            }
+            _ => false,
+        }
+    }
+
     /// `true` if `AB.isCoupledDiffPair()` is part of the term.
     fn is_coupled(&self) -> bool {
         match self {
@@ -197,6 +212,8 @@ pub enum Constraint {
     TrackWidth(Range),
     /// Copper clearance (`min`).
     Clearance(Coord),
+    /// Hole wall to other copper (`min`); on footprints / pads a ring around their holes.
+    HoleClearance(Coord),
     /// Gap between hole walls (`min`; board-wide rules only).
     HoleToHole(Coord),
     /// Copper to board edge (`min`; board-wide rules only).
@@ -475,6 +492,7 @@ pub fn parse_custom_rules(src: &str) -> CustomRules {
                 "track_width" if r != Range::default() => Some(Constraint::TrackWidth(r)),
                 "clearance" => r.min.map(Constraint::Clearance),
                 "hole_to_hole" => r.min.map(Constraint::HoleToHole),
+                "hole_clearance" => r.min.map(Constraint::HoleClearance),
                 "edge_clearance" => r.min.map(Constraint::EdgeClearance),
                 _ => None,
             };
@@ -583,6 +601,13 @@ fn set_per_layer<T: Copy>(
 /// Applies the rules to `board` (differential pairs are inferred from net names first, as
 /// KiCad does). Returns what could not be applied.
 pub fn apply_custom_rules(board: &mut Board, rules: &CustomRules) -> Vec<Diagnostic> {
+    apply_custom_rules_with(board, rules, false)
+}
+
+/// [`apply_custom_rules`]; with `infer_current`, a net whose width rules cover only the
+/// outer layers gets the current its outer width carries (IPC-2221, the layer's copper,
+/// `current::DEFAULT_RISE_C`), so every other routable layer is drawn wide enough too.
+pub fn apply_custom_rules_with(board: &mut Board, rules: &CustomRules, infer_current: bool) -> Vec<Diagnostic> {
     let mut warnings = Vec::new();
     // Clearance rules not understood: loud when they ask for more than any class gives.
     let class_max = board.rules.max_clearance();
@@ -637,6 +662,16 @@ pub fn apply_custom_rules(board: &mut Board, rules: &CustomRules) -> Vec<Diagnos
         let (name, class) = &net_info[&id];
         go(board, s, id, name, class)
     };
+    // A plain hole of footprint `refdes` (KiCad selects it as an NPTH pad).
+    fn hole_match(s: &Selector, refdes: &str) -> bool {
+        match s {
+            Selector::Footprint(g) => glob_match(g, refdes),
+            Selector::Pad | Selector::NotZone | Selector::Any => true,
+            Selector::ExceptFootprint(g) => !glob_match(g, refdes),
+            Selector::All(v) => v.iter().all(|t| hole_match(t, refdes)),
+            _ => false,
+        }
+    }
     let pad_match = |board: &Board, s: &Selector, pad: PadId| -> bool {
         fn go(board: &Board, s: &Selector, pad: PadId, net: &dyn Fn(&Selector) -> bool) -> bool {
             let p = board.pad(pad);
@@ -869,12 +904,64 @@ pub fn apply_custom_rules(board: &mut Board, rules: &CustomRules) -> Vec<Diagnos
                 .map(|(id, _)| id)
                 .filter(|&id| rule.selectors.iter().any(|s| pad_match(board, s, id)))
                 .collect();
-            if pads.is_empty() {
+            let holes: Vec<usize> = (0..board.plain_holes.len())
+                .filter(|&k| rule.selectors.iter().any(|s| hole_match(s, &board.plain_holes[k].refdes)))
+                .collect();
+            // Between pads of one part (`B` of the same footprint, or the same parent): a
+            // relaxation of what DRC already exempts there.
+            let same_part = rule.selectors.iter().all(Selector::is_same_part);
+            if rule.constraints.iter().all(|c| matches!(c, Constraint::HoleClearance(_))) && same_part {
+                continue;
+            }
+            if pads.is_empty() && holes.is_empty() {
                 warn(&mut warnings, format!("custom rule `{}` selects no pad", rule.name));
                 continue;
             }
             for c in &rule.constraints {
                 match *c {
+                    Constraint::HoleClearance(min) => {
+                        if min <= board.rules.limits.min_hole_clearance {
+                            continue;
+                        }
+                        let all = board.stackup().all();
+                        let on = |set: LayerSet| -> LayerSet {
+                            let mut out = LayerSet::EMPTY;
+                            for l in set.iter().filter(|&l| scope.is_none_or(|s| s.contains(l))) {
+                                out.insert(l);
+                            }
+                            out
+                        };
+                        let mut rings_here = Vec::new();
+                        for &p in &pads {
+                            let pad = board.pad(p);
+                            let Some(d) = pad.drill.filter(|&d| d > 0) else { continue };
+                            let name = format!("{}: {}-{}", rule.name, board.component(pad.component).refdes, pad.pin);
+                            rings_here.push((name, pad.position, d, on(pad.layers), pad.net));
+                        }
+                        for &k in &holes {
+                            let h = &board.plain_holes[k];
+                            rings_here.push((
+                                format!("{}: {} hole", rule.name, h.refdes),
+                                h.at,
+                                h.drill,
+                                on(all),
+                                None,
+                            ));
+                        }
+                        for (name, at, drill, layers, net) in rings_here.into_iter().filter(|r| !r.3.is_empty()) {
+                            let k = Keepout {
+                                name: Some(name),
+                                shape: router_core::Shape::circle(at, drill / 2 + min),
+                                layers,
+                                kind: KeepoutKind::All,
+                                holes: Vec::new(),
+                                net,
+                            };
+                            if let Err(e) = board.add_keepout(k) {
+                                warn(&mut warnings, format!("custom rule `{}`: {e}", rule.name));
+                            }
+                        }
+                    }
                     Constraint::Clearance(min) => {
                         for &p in &pads {
                             for l in board.pad(p).layers.iter() {
@@ -1013,6 +1100,10 @@ pub fn apply_custom_rules(board: &mut Board, rules: &CustomRules) -> Vec<Diagnos
                     }
                 }),
                 Constraint::HoleToHole(_) | Constraint::EdgeClearance(_) => unreachable!("handled above"),
+                Constraint::HoleClearance(_) => warn(
+                    &mut warnings,
+                    format!("custom rule `{}`: hole clearance applies to pads / footprints only", rule.name),
+                ),
             }
         }
     }
@@ -1020,13 +1111,69 @@ pub fn apply_custom_rules(board: &mut Board, rules: &CustomRules) -> Vec<Diagnos
     // Width / clearance: one derived class per (base class, limits); pairs then derive
     // from the nets' new class.
     let mut net_derived: HashMap<(NetClassId, NetLimits), NetClassId> = HashMap::new();
+    let st = board.stackup().clone();
+    let fab = board.rules.limits;
+    let last = st.len().saturating_sub(1) as u8;
+    let routable: Vec<LayerId> = st.routable().iter().collect();
     for net in net_order {
         let lim = net_limits[&net].clone();
         let base = board.net(net).class;
+        // The current an outer-only width rule implies (it says nothing about inner layers).
+        // Only rules that ask for a width (`opt`) count; a bare `min` is a fab floor.
+        let asks: Vec<_> = lim.width.iter().filter(|(_, w)| w.opt.is_some()).collect();
+        let outer_only = !asks.is_empty()
+            && asks.iter().all(|(k, _)| matches!(k, Some(l) if *l == 0 || *l == last))
+            && routable.iter().any(|l| l.0 != 0 && l.0 != last);
+        let amps = (infer_current && outer_only && board.rules.class(base).current_a.is_none())
+            .then(|| {
+                asks.iter()
+                    .filter_map(|&(k, w)| {
+                        let l = LayerId(k.expect("scoped"));
+                        let copper = st.layer(l).copper_thickness.unwrap_or(router_core::impedance::DEFAULT_COPPER);
+                        let w = w.opt.or(w.min)?;
+                        Some(router_core::current::current_for_width(
+                            w,
+                            copper,
+                            router_core::current::DEFAULT_RISE_C,
+                            true,
+                        ))
+                    })
+                    .fold(0.0f64, f64::max)
+            })
+            .filter(|&a| a > 0.0);
         let id = match net_derived.get(&(base, lim.clone())) {
             Some(&id) => id,
             None => {
+                let (st, routable, lims) = (&st, &routable, &fab);
                 let id = derive_class(board, base, |class| {
+                    if let Some(a) = amps {
+                        class.current_a = Some(a);
+                        // A layer that would need more than three times the outer width (IPC-2221
+                        // asks about 2.6 times on inner layers of the same copper) is left
+                        // to the outer layers (a current like that runs in a pour there).
+                        let outer_w = routable
+                            .iter()
+                            .filter(|l| l.0 == 0 || l.0 == last)
+                            .map(|&l| class.current_width(st, l, lims))
+                            .max()
+                            .unwrap_or(0);
+                        let mut keep = LayerSet::EMPTY;
+                        for &l in routable {
+                            let need = class.current_width(st, l, lims);
+                            if need > 3 * outer_w && l.0 != 0 && l.0 != last {
+                                continue;
+                            }
+                            keep.insert(l);
+                            let mut r = class.rule(l);
+                            if r.trace_width < need {
+                                r.trace_width = need;
+                                class.set_layer_rule(l, r);
+                            }
+                        }
+                        if keep.iter().count() < routable.len() {
+                            class.layers = Some(keep);
+                        }
+                    }
                     set_per_layer(class, &lim.width, n_layers, |r, w: Range| {
                         r.trace_width = w.fit(Some(r.trace_width)).unwrap_or(r.trace_width);
                     });
@@ -1245,6 +1392,27 @@ mod tests {
     }
 
     #[test]
+    fn an_outer_width_rule_implies_a_current_for_the_inner_layers() {
+        let src = r#"(version 1)
+(rule "fab" (constraint track_width (min 0.09mm)))
+(rule "X 3A" (layer outer) (condition "A.Type == 'Track' && A.NetName == 'X'") (constraint track_width (min 0.4mm) (opt 1.5mm)))
+"#;
+        let custom = parse_custom_rules(src);
+        let (mut plain, _, [_, _, _, x]) = hs_board();
+        apply_custom_rules(&mut plain, &custom);
+        let (mut b, _, _) = hs_board();
+        apply_custom_rules_with(&mut b, &custom, true);
+        let (top, inner) = (LayerId(0), LayerId(1));
+        let (cp, c) = (plain.rules.class(plain.class_of(Some(x))), b.rules.class(b.class_of(Some(x))));
+        // Off: the inner layer keeps the class width. On: wide enough for the outer width's
+        // current (inner copper runs hotter, so wider than the outer 1.5 mm).
+        assert_eq!(cp.rule(inner).trace_width, 200 * UM);
+        assert_eq!(c.rule(top).trace_width, 1500 * UM);
+        assert!(c.rule(inner).trace_width > 1500 * UM, "{}", c.rule(inner).trace_width);
+        assert!(c.current_a.is_some_and(|a| a > 1.0), "{:?}", c.current_a);
+    }
+
+    #[test]
     fn pour_and_same_part_pad_rules_are_read() {
         let src = r#"(version 1)
 (rule "pad to pad" (condition "A.Type == 'Pad' && B.Type == 'Pad' && A.Parent == B.Parent") (constraint clearance (min 0.09mm)))
@@ -1260,6 +1428,31 @@ mod tests {
         assert_eq!((pc[0].zone_nets.clone(), pc[0].clearance), (Some(vec![x]), 90 * UM));
         assert!(pc[0].layers.is_some_and(|ls| !ls.contains(b.stackup().top())), "inner only");
         assert_eq!((pc[1].zone_nets.clone(), pc[1].components.clone()), (None, Some(vec![])));
+    }
+
+    #[test]
+    fn hole_clearance_rules_ring_the_holes_of_their_footprints() {
+        use router_core::board::PlainHole;
+        use router_core::{Point, Shape};
+        let (mut b, _, _) = hs_board();
+        b.rules.limits.min_hole_clearance = 250 * UM;
+        b.plain_holes.push(PlainHole { refdes: "H5".into(), at: Point::new(5 * MM, 5 * MM), drill: 3200 * UM });
+        b.plain_holes.push(PlainHole { refdes: "H6".into(), at: Point::new(15 * MM, 5 * MM), drill: 3200 * UM });
+        let src = r#"(version 1)
+(rule "hole ring" (layer outer) (condition "A.memberOfFootprint('H5')") (constraint hole_clearance (min 1.9mm)))
+(rule "own pegs" (condition "A.memberOfFootprint('SW1') && B.memberOfFootprint('SW1')") (constraint hole_clearance (min 0mm)))
+"#;
+        let before = b.keepouts().count();
+        let w = apply_custom_rules(&mut b, &parse_custom_rules(src));
+        assert!(w.is_empty(), "{w:?}");
+        let rings: Vec<_> = b.keepouts().skip(before).map(|(_, k)| k.clone()).collect();
+        assert_eq!(rings.len(), 1);
+        assert_eq!(rings[0].shape, Shape::circle(Point::new(5 * MM, 5 * MM), 1600 * UM + 1900 * UM));
+        assert_eq!(rings[0].net, None);
+        // Outer layers only.
+        let st = b.stackup();
+        assert!(rings[0].layers.contains(st.top()) && rings[0].layers.contains(st.bottom()));
+        assert_eq!(rings[0].layers.iter().count(), 2);
     }
 
     #[test]

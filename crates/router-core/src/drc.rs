@@ -119,6 +119,8 @@ pub enum ViolationKind {
     Partition,
     /// The two legs of a differential pair pass through different numbers of vias.
     PairViaCount,
+    /// A differential pair's uncoupled length (KiCad's measure) is over its limit.
+    PairUncoupled,
     /// A decoupling capacitor's plane via sits off the end of its pad instead of beside it.
     DecouplingViaAtEnd,
     /// A mixed-signal design splits its ground into separate nets.
@@ -234,6 +236,7 @@ pub fn check(board: &Board) -> DrcReport {
     warnings.extend(split_grounds(board));
     warnings.extend(decoupling_via_ends(board));
     warnings.extend(pair_via_counts(board));
+    warnings.extend(pair_uncoupled(board));
     warnings.extend(layer_skews(board));
     DrcReport { violations, items_checked: occurrences.len(), pairs_checked, warnings }
 }
@@ -791,6 +794,130 @@ pub fn guard_traces(board: &Board) -> Vec<Violation> {
 /// only such pairs. A multi-drop net named `_P` / `_N` is routed single-ended.
 fn point_to_point(board: &Board, pair: &crate::board::DiffPair) -> bool {
     board.net(pair.p).pads.len() <= 2 && board.net(pair.n).pads.len() <= 2
+}
+
+/// Uncoupled length of a pair as KiCad measures it (`diff_pair_uncoupled`), in nm:
+/// `max(P length, N length)` minus the coupled length. A P and an N track on one layer
+/// are coupled over the part of N whose projection onto P's line overlaps P, when their
+/// edge-to-edge gap there is at least the board's minimum clearance and no other copper
+/// lies between them; the coupled length is that part of N. Returns (uncoupled, total).
+pub fn uncoupled_length(board: &Board, p: crate::ids::NetId, n: crate::ids::NetId) -> (f64, f64) {
+    type Seg = (LayerId, (f64, f64), (f64, f64), f64, crate::ids::TrackId);
+    let segs = |net| -> Vec<Seg> {
+        board
+            .tracks()
+            .filter(|(_, t)| t.net == net)
+            .map(|(id, t)| {
+                let f = |q: crate::Point| (q.x as f64, q.y as f64);
+                (t.layer, f(t.seg.a), f(t.seg.b), t.width as f64, id)
+            })
+            .collect()
+    };
+    let (ps, ns) = (segs(p), segs(n));
+    let len = |s: &Seg| ((s.2.0 - s.1.0).powi(2) + (s.2.1 - s.1.1).powi(2)).sqrt();
+    let total = ps.iter().map(len).sum::<f64>().max(ns.iter().map(len).sum::<f64>());
+    let min_gap = board.rules.limits.min_clearance as f64 - DRC_EPSILON as f64;
+    let mut coupled = 0.0;
+    for sp in &ps {
+        let (a, b) = (sp.1, sp.2);
+        let d = (b.0 - a.0, b.1 - a.1);
+        let l2 = d.0 * d.0 + d.1 * d.1;
+        if l2 <= 4.0 {
+            continue;
+        }
+        let t = |q: (f64, f64)| ((q.0 - a.0) * d.0 + (q.1 - a.1) * d.1) / l2;
+        for sn in ns.iter().filter(|sn| sn.0 == sp.0) {
+            let (c, e) = (sn.1, sn.2);
+            let (tc, te) = (t(c), t(e));
+            if (te - tc).abs() < 1e-12 || len(sn) <= 2.0 || seg_cross(a, b, c, e) {
+                continue;
+            }
+            let (lo, hi) = (tc.min(te).max(0.0), tc.max(te).min(1.0));
+            if hi <= lo {
+                continue;
+            }
+            // The clipped parts: P over [lo, hi]; N where its projection falls there.
+            let at = |u: f64, q0: (f64, f64), q1: (f64, f64)| (q0.0 + (q1.0 - q0.0) * u, q0.1 + (q1.1 - q0.1) * u);
+            let (p0, p1) = (at(lo, a, b), at(hi, a, b));
+            let s_of = |tt: f64| (tt - tc) / (te - tc);
+            let (n0, n1) = (at(s_of(lo), c, e), at(s_of(hi), c, e));
+            let (np, nn, dist) = nearest(p0, p1, n0, n1);
+            if dist - (sp.3 + sn.3) / 2.0 < min_gap {
+                continue;
+            }
+            // Nothing else between the legs (KiCad: only the two tracks themselves, tracks
+            // and vias touching the clipped ends, and pads either track leaves are exempt).
+            let pt = |q: (f64, f64)| crate::Point::new(q.0.round() as Coord, q.1.round() as Coord);
+            let probe = crate::Shape::track(pt(np), pt(nn), 0);
+            let ends = [pt(p0), pt(p1), pt(n0), pt(n1)];
+            let parents = [ItemRef::Track(sp.4), ItemRef::Track(sn.4)];
+            let blocked = board.query_rect(sp.0, probe.bbox()).any(|it| {
+                if !it.is_copper() || parents.contains(&it) {
+                    return false;
+                }
+                let Some(shape) = board.item_shape(it, sp.0) else { return false };
+                let touches = |q: crate::Point| shape.intersects(&crate::Shape::circle(q, 0));
+                let exempt = match it {
+                    ItemRef::Track(_) | ItemRef::Via(_) => ends.iter().any(|&q| touches(q)),
+                    ItemRef::Pad(_) => [sp.1, sp.2, sn.1, sn.2].iter().any(|&q| touches(pt(q))),
+                    ItemRef::Keepout(_) => true,
+                };
+                !exempt && shape.intersects(&probe)
+            });
+            if !blocked {
+                coupled += ((n1.0 - n0.0).powi(2) + (n1.1 - n0.1).powi(2)).sqrt();
+            }
+        }
+    }
+    ((total - coupled).max(0.0), total)
+}
+
+/// `true` if segments a→b and c→d cross (proper intersection).
+fn seg_cross(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> bool {
+    let o = |p: (f64, f64), q: (f64, f64), r: (f64, f64)| (q.0 - p.0) * (r.1 - p.1) - (q.1 - p.1) * (r.0 - p.0);
+    let (d1, d2, d3, d4) = (o(c, d, a), o(c, d, b), o(a, b, c), o(a, b, d));
+    d1 * d2 < 0.0 && d3 * d4 < 0.0
+}
+
+/// Nearest points of segments p0→p1 and n0→n1, and their distance.
+fn nearest(p0: (f64, f64), p1: (f64, f64), n0: (f64, f64), n1: (f64, f64)) -> ((f64, f64), (f64, f64), f64) {
+    let onto = |q: (f64, f64), a: (f64, f64), b: (f64, f64)| {
+        let d = (b.0 - a.0, b.1 - a.1);
+        let l2 = d.0 * d.0 + d.1 * d.1;
+        let u = if l2 > 0.0 { (((q.0 - a.0) * d.0 + (q.1 - a.1) * d.1) / l2).clamp(0.0, 1.0) } else { 0.0 };
+        (a.0 + d.0 * u, a.1 + d.1 * u)
+    };
+    let dist = |x: (f64, f64), y: (f64, f64)| ((x.0 - y.0).powi(2) + (x.1 - y.1).powi(2)).sqrt();
+    let cands = [(p0, onto(p0, n0, n1)), (p1, onto(p1, n0, n1)), (onto(n0, p0, p1), n0), (onto(n1, p0, p1), n1)];
+    let (x, y) = cands.into_iter().min_by(|u, v| dist(u.0, u.1).total_cmp(&dist(v.0, v.1))).expect("four");
+    (x, y, dist(x, y))
+}
+
+/// Pairs whose uncoupled length (KiCad's measure, [`uncoupled_length`]) exceeds their
+/// whole-pair limit (twice the class's per-end `max_uncoupled_length`).
+pub fn pair_uncoupled(board: &Board) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for (_, pair) in board.diff_pairs() {
+        let class = board.rules.class(pair.class.unwrap_or(board.net(pair.p).class));
+        let Some(per_end) = class.max_uncoupled_length else { continue };
+        let Some((tid, t)) = board.tracks().find(|(_, t)| t.net == pair.p) else { continue };
+        let (unc, _) = uncoupled_length(board, pair.p, pair.n);
+        let limit = 2 * per_end;
+        if unc <= limit as f64 + DRC_EPSILON as f64 {
+            continue;
+        }
+        out.push(Violation {
+            kind: ViolationKind::PairUncoupled,
+            layer: Some(t.layer),
+            a: ItemRef::Track(tid),
+            b: None,
+            location: t.seg.a,
+            required: limit,
+            actual: unc / 1e6,
+            message: format!("uncoupled length: {} {:.2} mm > {:.2} mm", pair.name, unc / 1e6, limit as f64 / 1e6),
+        });
+    }
+    out
 }
 
 pub fn pair_via_counts(board: &Board) -> Vec<Violation> {

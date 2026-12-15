@@ -489,6 +489,8 @@ pub struct PairSummary {
     pub coupled_mm: f64,
     /// Longest uncoupled breakout (mm).
     pub uncoupled_mm: f64,
+    /// Uncoupled length of the whole pair, KiCad's measure (mm).
+    pub uncoupled_total_mm: f64,
     /// Skew before phase matching (ps).
     pub skew_ps_before: f64,
     /// Skew after phase matching (ps).
@@ -518,6 +520,7 @@ impl RouteSummary {
                     layer: p.layer.clone(),
                     coupled_mm: p.coupled_mm,
                     uncoupled_mm: p.uncoupled_mm,
+                    uncoupled_total_mm: p.uncoupled_total_mm,
                     skew_ps_before: p.skew_ps_before,
                     skew_ps: p.skew_ps,
                     bumps: p.bumps,

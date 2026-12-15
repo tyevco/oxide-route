@@ -233,7 +233,15 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   stays `UNENFORCED CLEARANCE`. Neck-down only relaxes (DRC requires `min(neck width,
   class requirement)`), never tightens. Zone rules (`A.Type == 'Zone'`, optionally `B` a
   footprint or pad) become `Rules::pour_clearances` (used by `fill`), and `A.Parent ==
-  B.Parent` pad rules `Rules::same_part_pad_clearance`.
+  B.Parent` pad rules `Rules::same_part_pad_clearance`. A `hole_clearance` rule on
+  footprints / pads rings their drills (plated pads, and `Board::plain_holes` for NPTH)
+  with a keepout of `drill/2 + value` on its layers; one between items of the same part is
+  a relaxation DRC already grants. With `KicadOptions::infer_current` (`--infer-current`)
+  a net whose width rules cover only outer layers gets the IPC-2221 current of its outer
+  width, so every routable layer is drawn for it (a layer that would need over 3× the outer
+  width is dropped from the class, `NetClass::layers`, which the search honours).
+- KiCad courtyards are the outline their graphics close (`close_loops`: lines and arcs
+  chained, concave kept); the bounding box only when nothing closes.
 - DRC clearance compares with KiCad's 0.5 µm epsilon (`drc::DRC_EPSILON`); probes do not.
 - `--strip-routing` removes unlocked tracks and vias only; locked KiCad copper stays
   `UserFixed`. `--strip-locked` (`KicadOptions::strip_locked`) removes it too; `bench`
@@ -335,11 +343,15 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   nearest planes on each side); a via joining layers that share one keeps its return path
   and gets no stitching via (`stitch`). `--stitch-radius-mm` gives return-sensitive
   classes (pairs, impedance targets) that declare no radius one; `--stitch-all` stitches
-  every layer change.
+  every layer change (alone, within 1 mm).
 - Every inferred pair is in `RouteReport::pairs`: a branched pair whose nets have equal
   connection counts (≤ `MAX_PAIR_SEGMENTS`), each P segment beside an N one, is routed as
   one coupled job per segment (phase matched once, on its last); others are routed
   single-ended and listed `coupled: false` with the reason. Unequal leg via counts warn.
+  A pair's uncoupled length is also measured as KiCad does (`drc::uncoupled_length`:
+  `max(P, N)` length minus same-layer parallel-projection overlaps at ≥ the board minimum
+  clearance with nothing between; `RouteReport` `uncoupled_total_mm`, DRC warning
+  `PairUncoupled` above twice the per-end limit).
 - A custom pad's shape is its anchor plus filled primitives; stroked primitives (rings,
   lines, arcs, unfilled shapes) become keepouts only the pad's net may cross.
 - Board-edge tests use `Board::edge_ok` (exact, indexed outline). Caches that live across

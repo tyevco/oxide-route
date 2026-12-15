@@ -120,6 +120,9 @@ pub struct NetClass {
     /// are minimums, else only the fabrication minimum.
     #[serde(default)]
     pub min_trace_width: Option<Coord>,
+    /// Layers this class may be routed on (`None`: every routable layer).
+    #[serde(default)]
+    pub layers: Option<crate::layer::LayerSet>,
     /// Current the class's nets carry (A): no width the router uses is below what it
     /// needs (IPC-2221, `crate::current`).
     #[serde(default)]
@@ -161,6 +164,7 @@ impl NetClass {
             impedance: None,
             diff_impedance: None,
             min_trace_width: None,
+            layers: None,
             current_a: None,
             temperature_rise_c: None,
             voltage: None,

@@ -154,6 +154,9 @@ pub struct PairReport {
     pub coupled_mm: f64,
     /// Longest uncoupled breakout (mm) at either end.
     pub uncoupled_mm: f64,
+    /// Uncoupled length of the whole pair as KiCad measures it (mm,
+    /// `router_core::drc::uncoupled_length`): its limit is twice `max_uncoupled_mm`.
+    pub uncoupled_total_mm: f64,
     /// The class's `max_uncoupled_length` (mm), if any.
     pub max_uncoupled_mm: Option<f64>,
     /// Intra-pair skew before phase matching (ps).
@@ -1271,6 +1274,7 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
             layer: None,
             coupled_mm: 0.0,
             uncoupled_mm: 0.0,
+            uncoupled_total_mm: 0.0,
             max_uncoupled_mm: None,
             skew_ps_before: skew,
             skew_ps: skew,
