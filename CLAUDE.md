@@ -249,7 +249,8 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   arrays, the drills of fixed and tentative vias / pads in clearance probes, and DRC
   `HoleClearance`. The via probe counts tentative copper only the hole reaches (copper
   its pad already overlaps is counted once). Pair breakouts and legs keep it from the
-  partner's vias too (`astar::Avoid` carries each via pad's drill). Inside neck-down
+  partner's vias too (`astar::Avoid` carries each via pad's drill), and pair vias are
+  spaced so each drill keeps it from the partner's pad. Inside neck-down
   regions whose clearance plus a via's ring is under it, vias cost `HOLE_NECK_COST` more
   (`Env::hole_binds`). A `.kicad_dru` `AB.isCoupledDiffPair()` clearance is the
   pair's leg-to-leg clearance (`NetClass::diff_pair_clearance`), never a net clearance.

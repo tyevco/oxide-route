@@ -301,10 +301,10 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
 11. **Branched pairs.** A pair whose nets branch differently (unequal connection counts,
     or branches that do not run side by side) is routed single-ended and reported so.
 12. **Hole clearance in relaxed regions.** Where a neck-down clearance is far below
-    `min_hole_clearance` minus a via's annular ring, vias need much more room than the
-    copper rule shows. A dense board with a large neck-down area there still leaves pairs
-    unrouted (negotiation plateaus); vias are only priced up there (`HOLE_NECK_COST`), not
-    planned around it.
+    `min_hole_clearance` minus a via's annular ring, vias need more room than the copper
+    rule shows. Pair vias are spaced for it (each drill keeps the hole clearance from the
+    partner's pad) and vias there are priced up (`HOLE_NECK_COST`), but via sites are not
+    planned around it, so very dense regions can still plateau.
 
 ## Closed
 

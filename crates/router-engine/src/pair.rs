@@ -499,6 +499,11 @@ fn ribbon_on(
         let up = |v: Coord| (v + snap - 1) / snap * snap;
         let halves: Vec<Coord> = ribs.iter().flatten().map(|r| up(r.half.ceil() as Coord)).collect();
         let clear = bo.pair_clear.iter().map(|x| x.1).max().unwrap_or(0);
+        // Each drill keeps the hole clearance from the partner's pad, also where a
+        // neck-down region relaxes the pair clearance below it.
+        let hc = board.rules.limits.min_hole_clearance;
+        let ring = board.padstack(vps).drill.map_or(0, |d| via_r - d / 2);
+        let clear = clear.max(hc - ring);
         let vh = up(via_r + (clear + 1) / 2 + snap).max(halves.iter().copied().max()?);
         let half_step = grid.pitch / 2;
         if grid.pitch % 2 != 0 || half_step % snap != 0 {
