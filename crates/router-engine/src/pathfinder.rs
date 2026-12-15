@@ -894,7 +894,7 @@ fn commit(board: &mut Board, routes: &[Option<JobRoute>]) -> (usize, usize) {
 /// Drops connections from the soft index until no two conflict: each time the one with
 /// the most conflicting items (single-ended before pairs, later jobs, which are longer,
 /// before earlier ones on ties). Returns the dropped jobs.
-fn shed_conflicts(board: &Board, soft: &mut SoftIndex, jobs: &[Job]) -> Vec<usize> {
+fn shed_conflicts(board: &Board, soft: &mut SoftIndex, jobs: &[Job]) -> Vec<(usize, String)> {
     let mut dropped = Vec::new();
     loop {
         let (conns, items) = soft.conflict_set(board);
@@ -911,8 +911,30 @@ fn shed_conflicts(board: &Board, soft: &mut SoftIndex, jobs: &[Job]) -> Vec<usiz
         else {
             return dropped;
         };
+        // What it still clashed with: the other nets, and where the first clash was.
+        let mut with: Vec<String> = Vec::new();
+        let mut at = None;
+        for (_, it) in soft.items().filter(|(_, it)| it.conn == k) {
+            for (_, o) in soft.conflicts(board, &it.shape, it.layer, it.net) {
+                let name = board.net(o.net).name.clone();
+                if !with.contains(&name) {
+                    with.push(name);
+                }
+                at.get_or_insert((it.layer, crate::soft::shape_anchor(&it.shape)));
+            }
+        }
+        let why = match at {
+            Some((l, p)) => format!(
+                " (against {} on {} near ({:.3}, {:.3}) mm)",
+                with.join(", "),
+                board.stackup().layer(l).name,
+                p.x as f64 / 1e6,
+                p.y as f64 / 1e6
+            ),
+            None => String::new(),
+        };
         soft.remove_conn(k);
-        dropped.push(k);
+        dropped.push((k, why));
     }
 }
 
@@ -1211,9 +1233,9 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         if left > 0 {
             *board = before;
             report.shoves = 0;
-            for k in shed_conflicts(board, &mut soft, &jobs) {
+            for (k, why) in shed_conflicts(board, &mut soft, &jobs) {
                 routes[k] = None;
-                errors[k] = Some("dropped: still in conflict when negotiation stopped".into());
+                errors[k] = Some(format!("dropped: still in conflict when negotiation stopped{why}"));
             }
             (report.tracks, report.vias) = commit(board, &routes);
         }

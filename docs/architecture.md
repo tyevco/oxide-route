@@ -318,7 +318,13 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
     area or courtyard (KiCad); the router still needs both anchors inside, which is safe
     but gives away room beside large pads and tracks that only clip a region. Item
     semantics in the probes doubled the run time on a board with many courtyard rules and
-    changed negotiation for the worse, so they wait for a cached region index.
+    changed negotiation for the worse, so they wait for a cached region index. Two-item
+    rules (`Rules::pair_rules`, pin-field rules over pads, vias and tracks) are DRC only
+    for the same reason: relaxing probes against fixed copper alone lost connections and a
+    coupled pair, since tentative copper still kept the class clearance.
+16. **A pair's legs clashing with each other.** When negotiation stops with a pair whose
+    own legs conflict (breakouts at fine-pitch pads), the drop message names it, but the
+    negotiation does not treat it as a pair-geometry failure to re-plan.
 
 ## Closed
 

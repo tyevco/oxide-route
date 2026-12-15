@@ -969,6 +969,34 @@ fn the_optimiser_breaks_sliver_loops_in_a_net() {
     assert_eq!(ratsnest(&b).incomplete_nets, 0);
 }
 
+#[test]
+fn the_optimiser_removes_router_copper_that_joins_nothing() {
+    let mut b = board(2, false);
+    let a = b.add_net("A", None).unwrap();
+    tp(&mut b, "T1", mm(2.0, 5.0), 300 * UM, a);
+    tp(&mut b, "T2", mm(8.0, 5.0), 300 * UM, a);
+    let w = 200 * UM;
+    b.add_track(a, LayerId(0), mm(2.0, 5.0), mm(8.0, 5.0), w, FixedState::Unfixed).unwrap();
+    // A stub off the route with a bare end, and a via only that stub reached.
+    b.add_track(a, LayerId(0), mm(5.0, 5.0), mm(5.0, 7.0), w, FixedState::Unfixed).unwrap();
+    b.add_track(a, LayerId(0), mm(5.0, 7.0), mm(5.3, 7.3), w, FixedState::Unfixed).unwrap();
+    let ps = b.add_padstack(router_core::board::Padstack::through(
+        "v",
+        router_core::LayerSet::all(2),
+        router_core::Shape::circle(router_core::Point::ORIGIN, 300 * UM),
+        150 * UM,
+    ));
+    b.add_via(a, mm(5.3, 7.3), ps, None, FixedState::Unfixed).unwrap();
+    // A locked stub stays.
+    b.add_track(a, LayerId(0), mm(8.0, 5.0), mm(8.0, 9.0), w, FixedState::UserFixed).unwrap();
+    let rep = router_engine::optimize(&mut b, None, 1000);
+    // The via pass takes the one-layer via; the stub tracks are then bare.
+    assert_eq!((rep.vias_removed, rep.dangling_removed), (1, 2), "{rep:?}");
+    assert_eq!(b.tracks().count(), 2);
+    assert_eq!(b.vias().count(), 0);
+    assert_eq!(ratsnest(&b).incomplete_nets, 0);
+}
+
 /// A single-ended net over its length window's maximum is re-routed under it by the
 /// length repair, as a pair is: the wall leaves a way round its end on F.Cu, the window a
 /// crossing under it.

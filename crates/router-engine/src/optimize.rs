@@ -25,6 +25,98 @@ pub struct OptimizeReport {
     /// Redundant tracks removed: ones closing a loop in a net's copper, and the stubs
     /// that left dangling.
     pub loop_tracks_removed: usize,
+    /// Dangling router copper removed: track ends and vias that join nothing.
+    pub dangling_removed: usize,
+}
+
+/// Removes `Unfixed` copper that joins nothing (KiCad `track_dangling` / `via_dangling`):
+/// a track with an end touching no other copper of its net (track, T-join, pad, via or
+/// copper area), and a via its net's copper reaches on at most one layer, repeated until
+/// none is left. Locked copper is never touched. Per net it is transactional: kept only
+/// if the net's islands (pours included) do not grow, since copper can also join by
+/// overlap and through pours the test above does not see.
+fn remove_dangling(board: &mut Board, nets: &[NetId]) -> usize {
+    let mut removed = 0;
+    for &net in nets {
+        if loose_copper(board, net).is_none() {
+            continue;
+        }
+        let mut scratch = board.clone();
+        let mut n = 0;
+        while let Some((tracks, vias)) = loose_copper(&scratch, net) {
+            n += tracks.len() + vias.len();
+            for id in tracks {
+                scratch.remove_track(id);
+            }
+            for id in vias {
+                scratch.remove_via(id);
+            }
+        }
+        let count = |b: &Board| {
+            let items: Vec<ItemRef> = b
+                .net(net)
+                .pads
+                .iter()
+                .map(|&p| ItemRef::Pad(p))
+                .chain(b.tracks().filter(|(_, t)| t.net == net).map(|(id, _)| ItemRef::Track(id)))
+                .chain(b.vias().filter(|(_, v)| v.net == net).map(|(id, _)| ItemRef::Via(id)))
+                .collect();
+            router_core::connectivity::net_islands(b, &items).len()
+        };
+        if count(&scratch) <= count(board) {
+            *board = scratch;
+            removed += n;
+        }
+    }
+    removed
+}
+
+/// The `Unfixed` tracks and vias of `net` that join nothing (see [`remove_dangling`]),
+/// or `None` if there are none.
+fn loose_copper(board: &Board, net: NetId) -> Option<(Vec<TrackId>, Vec<ViaId>)> {
+    let areas = board.areas_of(net);
+    let tracks: Vec<(TrackId, &router_core::board::Track)> = board.tracks().filter(|(_, t)| t.net == net).collect();
+    if !tracks.iter().any(|(_, t)| t.fixed == FixedState::Unfixed)
+        && !board.vias().any(|(_, v)| v.net == net && v.fixed == FixedState::Unfixed)
+    {
+        return None;
+    }
+    let vias: Vec<(ViaId, &router_core::board::Via)> = board.vias().filter(|(_, v)| v.net == net).collect();
+    let pads = &board.net(net).pads;
+    // Copper of the net other than track `skip` at `p` on `l`.
+    let joined = |l: LayerId, p: Point, skip: TrackId| {
+        let dot = Shape::circle(p, 0);
+        tracks.iter().any(|(id, o)| *id != skip && o.layer == l && o.shape().contains_point(p))
+            || vias.iter().any(|(_, v)| v.shapes.iter().any(|(vl, s)| *vl == l && s.intersects(&dot)))
+            || pads.iter().any(|&q| board.pad(q).shape_on(l).is_some_and(|s| s.intersects(&dot)))
+            || areas.iter().any(|a| a.layer == l && a.contains(p))
+    };
+    let loose_tracks: Vec<TrackId> = tracks
+        .iter()
+        .filter(|(id, t)| {
+            t.fixed == FixedState::Unfixed && [t.seg.a, t.seg.b].iter().any(|&p| !joined(t.layer, p, *id))
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    // A via joins what reaches it, layer by layer: tracks on it, pads over it, areas
+    // holding it.
+    let loose_vias: Vec<ViaId> = vias
+        .iter()
+        .filter(|(_, v)| v.fixed == FixedState::Unfixed)
+        .filter(|(_, v)| {
+            v.shapes
+                .iter()
+                .filter(|(l, s)| {
+                    tracks.iter().any(|(_, t)| t.layer == *l && t.shape().intersects(s))
+                        || pads.iter().any(|&q| board.pad(q).shape_on(*l).is_some_and(|ps| ps.intersects(s)))
+                        || areas.iter().any(|a| a.layer == *l && a.contains(v.position))
+                })
+                .count()
+                <= 1
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    (!loose_tracks.is_empty() || !loose_vias.is_empty()).then_some((loose_tracks, loose_vias))
 }
 
 /// Breaks loops in the router's copper. Two connections that leave one pad a fraction of
@@ -438,5 +530,6 @@ pub fn optimize(board: &mut Board, nets: Option<&[NetId]>, snap: Coord) -> Optim
     let loop_tracks_removed = remove_loops(board, &all);
     let (corners_mitred, corners_kept) = mitre(board, &all, snap.max(1));
     let acute_fixed = fix_acute(board, &all, snap.max(1));
-    OptimizeReport { corners_mitred, corners_kept, vias_removed, acute_fixed, loop_tracks_removed }
+    let dangling_removed = remove_dangling(board, &all);
+    OptimizeReport { corners_mitred, corners_kept, vias_removed, acute_fixed, loop_tracks_removed, dangling_removed }
 }

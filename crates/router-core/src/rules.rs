@@ -457,6 +457,9 @@ pub struct PourClearance {
     /// Classes of the other item's net (`None`: any).
     #[serde(default)]
     pub item_classes: Option<Vec<NetClassId>>,
+    /// Conditions on the other item, any of (all of) (`None`: any item).
+    #[serde(default)]
+    pub item_conds: Option<Vec<Vec<crate::item_rule::ItemCond>>>,
     /// The clearance (nm).
     pub clearance: Coord,
 }
@@ -498,6 +501,11 @@ pub struct Rules {
     /// raster that judges connectivity, never routing. Later entries win.
     #[serde(default)]
     pub pour_clearances: Vec<PourClearance>,
+    /// Clearances between items meeting two-item conditions (`.kicad_dru` rules on `A` and
+    /// `B`); the last that matches wins. DRC applies them; the router keeps the class
+    /// clearances (relaxing its probes with them made negotiation worse).
+    #[serde(default)]
+    pub pair_rules: Vec<crate::item_rule::PairRule>,
     /// Clearance between pads of one part (KiCad `A.Parent == B.Parent`): the land
     /// pattern's own spacing. Pads are never routed, so only DRC uses it.
     #[serde(default)]
@@ -526,6 +534,7 @@ impl Rules {
             voltage_env: Default::default(),
             class_clearances: Vec::new(),
             pour_clearances: Vec::new(),
+            pair_rules: Vec::new(),
             same_part_pad_clearance: None,
             emc_frequency_ghz: None,
         }

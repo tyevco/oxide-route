@@ -57,6 +57,7 @@ use crate::constraints::glob_match;
 use crate::error::Diagnostic;
 use crate::sexpr::{self, List};
 use crate::units::parse_scaled;
+use router_core::item_rule::{ItemCond, ItemKind, PairRule};
 
 /// Which items a rule applies to (one term of a condition, or `All` of several).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,6 +102,8 @@ pub enum Selector {
     /// `B.hasNetclass('C')` / `B.NetClass == 'C'`: the other item's net is of that class
     /// (pour rules only).
     OtherClass(String),
+    /// A condition on one item of the pair (`side`), for rules that test both items.
+    Item(Side, ItemSpec),
     /// `B.NetName != 'NAME'`: the other item is not on that net (with pad terms, a hole
     /// ring that net may enter; `''` is copper without a net, which routing never places).
     OtherNetNot(String),
@@ -308,11 +311,102 @@ fn ne_arg<'t>(term: &'t str, name: &str) -> Option<&'t str> {
     rest.strip_prefix('\'')?.strip_suffix('\'')
 }
 
+/// Which item of the pair a term is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    /// `A.*`.
+    A,
+    /// `B.*`.
+    B,
+}
+
+/// An item condition before names are resolved (`router_core::item_rule::ItemCond`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ItemSpec {
+    /// `X.Type == 'K'`.
+    Kind(ItemKind),
+    /// `X.Type != 'K'`.
+    NotKind(ItemKind),
+    /// `X.Pad_Type == 'SMD'`.
+    Smd,
+    /// `X.Pad_Number == 'GLOB'`.
+    PadNumber(String),
+    /// `X.Pad_Number != 'GLOB'`.
+    NotPadNumber(String),
+    /// `X.memberOfFootprint('GLOB')`.
+    Footprint(String),
+    /// `X.enclosedByArea('GLOB')`.
+    Enclosed(String),
+    /// `X.intersectsArea('GLOB')`.
+    Intersects(String),
+    /// `X.NetName == 'GLOB'`.
+    NetName(String),
+}
+
+fn kind_named(s: &str) -> Option<ItemKind> {
+    [("track", ItemKind::Track), ("via", ItemKind::Via), ("pad", ItemKind::Pad), ("zone", ItemKind::Zone)]
+        .into_iter()
+        .find(|(n, _)| s.eq_ignore_ascii_case(n))
+        .map(|(_, k)| k)
+}
+
+/// Terms only rules over both items use (`A.Type == 'Via'`, `B.Type == 'Track'`,
+/// `X.Pad_Type`, `X.Pad_Number !=`, `X.enclosedByArea`, `B.intersectsArea`, …).
+fn item_term(t: &str) -> Option<Selector> {
+    let own = |g: &str| g.to_owned();
+    for (x, side) in [("A", Side::A), ("B", Side::B)] {
+        let f = |name: &str| format!("{x}.{name}");
+        let item = |spec| Some(Selector::Item(side, spec));
+        if let Some(k) = eq_arg(t, &f("Type")).and_then(kind_named) {
+            // `A.Type == 'Track' | 'Pad' | 'Zone'` and `B.Type == 'Pad'` keep their own terms.
+            let legacy = match side {
+                Side::A => k != ItemKind::Via,
+                Side::B => k == ItemKind::Pad,
+            };
+            if !legacy {
+                return item(ItemSpec::Kind(k));
+            }
+        }
+        if let Some(k) = ne_arg(t, &f("Type")).and_then(kind_named) {
+            if !(side == Side::A && k == ItemKind::Zone) {
+                return item(ItemSpec::NotKind(k));
+            }
+        }
+        if eq_arg(t, &f("Pad_Type")).is_some_and(|v| v.eq_ignore_ascii_case("smd")) {
+            return item(ItemSpec::Smd);
+        }
+        if let Some(g) = ne_arg(t, &f("Pad_Number")) {
+            return item(ItemSpec::NotPadNumber(own(g)));
+        }
+        if let Some(g) = call_arg(t, &f("enclosedByArea")) {
+            return item(ItemSpec::Enclosed(own(g)));
+        }
+        if side == Side::B {
+            if let Some(g) = eq_arg(t, "B.Pad_Number") {
+                return item(ItemSpec::PadNumber(own(g)));
+            }
+            if let Some(g) = call_arg(t, "B.intersectsArea") {
+                return item(ItemSpec::Intersects(own(g)));
+            }
+            if let Some(g) = call_arg(t, "B.insideArea") {
+                return item(ItemSpec::Enclosed(own(g)));
+            }
+            if let Some(g) = eq_arg(t, "B.NetName") {
+                return item(ItemSpec::NetName(own(g)));
+            }
+        }
+    }
+    None
+}
+
 /// One condition term, or `None` if it is not one this reader knows.
 fn term(t: &str) -> Option<Selector> {
     let compact: String = t.chars().filter(|c| !c.is_whitespace()).collect();
     if compact == "AB.isCoupledDiffPair()" || compact == "A.isCoupledDiffPair()" {
         return Some(Selector::CoupledPair);
+    }
+    if let Some(s) = item_term(t) {
+        return Some(s);
     }
     let own = |g: &str| g.to_owned();
     if let Some(rest) = t.strip_prefix('!') {
@@ -624,6 +718,46 @@ pub fn apply_custom_rules(board: &mut Board, rules: &CustomRules) -> Vec<Diagnos
 /// [`apply_custom_rules`]; with `infer_current`, a net whose width rules cover only the
 /// outer layers gets the current its outer width carries (IPC-2221, the layer's copper,
 /// `current::DEFAULT_RISE_C`), so every other routable layer is drawn wide enough too.
+/// One term as a condition on one item of the pair, names resolved against `board`;
+/// `None` for terms a two-item rule cannot use.
+fn item_cond(board: &Board, t: &Selector) -> Option<(Side, ItemCond)> {
+    let comps = |g: &str| board.components().filter(|(_, c)| glob_match(g, &c.refdes)).map(|(id, _)| id).collect();
+    let nets = |g: &str| board.nets().filter(|(_, n)| glob_match(g, &n.name)).map(|(id, _)| id).collect();
+    let class_nets =
+        |c: &str| board.nets().filter(|(_, n)| board.rules.class(n.class).name == c).map(|(id, _)| id).collect();
+    Some(match t {
+        Selector::Item(side, spec) => (
+            *side,
+            match spec {
+                ItemSpec::Kind(k) => ItemCond::Kind(*k),
+                ItemSpec::NotKind(k) => ItemCond::NotKind(*k),
+                ItemSpec::Smd => ItemCond::SmdPad,
+                ItemSpec::PadNumber(g) => ItemCond::PadNumber(g.clone()),
+                ItemSpec::NotPadNumber(g) => ItemCond::NotPadNumber(g.clone()),
+                ItemSpec::Footprint(g) => ItemCond::Footprint(comps(g)),
+                ItemSpec::Enclosed(g) => ItemCond::EnclosedBy(g.clone()),
+                ItemSpec::Intersects(g) => ItemCond::Intersects(g.clone()),
+                ItemSpec::NetName(g) => ItemCond::Nets(nets(g)),
+            },
+        ),
+        Selector::Pad => (Side::A, ItemCond::Kind(ItemKind::Pad)),
+        Selector::Track => (Side::A, ItemCond::Kind(ItemKind::Track)),
+        Selector::Zone => (Side::A, ItemCond::Kind(ItemKind::Zone)),
+        Selector::NotZone => (Side::A, ItemCond::NotKind(ItemKind::Zone)),
+        Selector::Footprint(g) => (Side::A, ItemCond::Footprint(comps(g))),
+        Selector::PadNumber(g) => (Side::A, ItemCond::PadNumber(g.clone())),
+        Selector::Area(g) => (Side::A, ItemCond::Intersects(g.clone())),
+        Selector::NetName(g) => (Side::A, ItemCond::Nets(nets(g))),
+        Selector::NetNameNot(g) => (Side::A, ItemCond::NotNets(nets(g))),
+        Selector::NetClass(c) => (Side::A, ItemCond::Nets(class_nets(c))),
+        Selector::OtherFootprint(g) => (Side::B, ItemCond::Footprint(comps(g))),
+        Selector::OtherPad => (Side::B, ItemCond::Kind(ItemKind::Pad)),
+        Selector::OtherNetNot(g) => (Side::B, ItemCond::NotNets(nets(g))),
+        Selector::OtherClass(c) => (Side::B, ItemCond::Nets(class_nets(c))),
+        _ => return None,
+    })
+}
+
 /// Largest inferred width on any layer, as a multiple of the outer width (an inner layer
 /// of the same copper needs about 2.6 times; past this the current belongs in a pour).
 const INFERRED_WIDTH_CAP: Coord = 3;
@@ -679,7 +813,8 @@ pub fn apply_custom_rules_with(board: &mut Board, rules: &CustomRules, infer_cur
                 | Selector::OtherPad
                 | Selector::SameParent
                 | Selector::OtherNetNot(_)
-                | Selector::OtherClass(_) => false,
+                | Selector::OtherClass(_)
+                | Selector::Item(..) => false,
                 Selector::Footprint(_) | Selector::Pad | Selector::PadNumber(_) | Selector::ExceptFootprint(_) => false,
             }
         }
@@ -798,10 +933,16 @@ pub fn apply_custom_rules_with(board: &mut Board, rules: &CustomRules, infer_cur
                 let mut zone_nets: Option<Vec<NetId>> = None;
                 let mut comps: Option<Vec<router_core::ids::ComponentId>> = None;
                 let mut item_classes: Option<Vec<NetClassId>> = None;
+                let mut other: Vec<ItemCond> = Vec::new();
                 let mut ok = terms.iter().any(|t| matches!(t, Selector::Zone));
                 for t in &terms {
                     match t {
                         Selector::Zone => {}
+                        // Conditions on the item the pour keeps away from.
+                        Selector::Item(Side::B, _) | Selector::OtherPad => match item_cond(board, t) {
+                            Some((_, c)) => other.push(c),
+                            None => ok = false,
+                        },
                         Selector::OtherClass(c) => {
                             let ids: Vec<NetClassId> =
                                 board.rules.classes().filter(|(_, k)| &k.name == c).map(|(id, _)| id).collect();
@@ -840,9 +981,63 @@ pub fn apply_custom_rules_with(board: &mut Board, rules: &CustomRules, infer_cur
                     components: comps,
                     layers: scope,
                     item_classes,
+                    item_conds: (!other.is_empty()).then(|| vec![other]),
                     clearance: cl,
                 });
             }
+            continue;
+        }
+        // Rules over both items (`B.Type`, `X.enclosedByArea`, `X.Pad_Type`, …): a pair rule
+        // DRC applies (the router keeps the class clearances).
+        if has(&|s| matches!(s, Selector::Item(..))) {
+            let Some(cl) =
+                rule.constraints.iter().find_map(|c| if let Constraint::Clearance(v) = *c { Some(v) } else { None })
+            else {
+                warn(&mut warnings, format!("custom rule `{}`: only clearance applies between two items", rule.name));
+                continue;
+            };
+            let alternatives: Option<Vec<(Vec<ItemCond>, Vec<ItemCond>)>> = rule
+                .selectors
+                .iter()
+                .map(|conj| {
+                    let terms: Vec<&Selector> = match conj {
+                        Selector::All(v) => v.iter().collect(),
+                        t => vec![t],
+                    };
+                    let (mut a, mut b) = (Vec::new(), Vec::new());
+                    for t in terms {
+                        match item_cond(board, t)? {
+                            (Side::A, c) => a.push(c),
+                            (Side::B, c) => b.push(c),
+                        }
+                    }
+                    Some((a, b))
+                })
+                .collect();
+            let Some(alternatives) = alternatives else {
+                warn(&mut warnings, format!("custom rule `{}`: condition not understood, rule not applied", rule.name));
+                continue;
+            };
+            if rule.constraints.len() > 1 {
+                warn(&mut warnings, format!("custom rule `{}`: only clearance applies between two items", rule.name));
+            }
+            let widest = board.rules.classes().map(|(_, c)| c.max_clearance()).max().unwrap_or(0);
+            if cl > widest {
+                warn(
+                    &mut warnings,
+                    format!(
+                        "UNENFORCED CLEARANCE: custom rule `{}` asks {:.3} mm between two items; DRC checks it, the router does not keep it",
+                        rule.name,
+                        cl as f64 / 1e6
+                    ),
+                );
+            }
+            board.rules.pair_rules.push(PairRule {
+                name: rule.name.clone(),
+                layers: scope,
+                alternatives,
+                clearance: cl,
+            });
             continue;
         }
         // Courtyard rules: neck-down regions.
@@ -1476,8 +1671,8 @@ mod tests {
         );
         // Anything about B, or not understood, rejects the whole condition.
         assert_eq!(sel("A.NetClass == 'HV' && B.NetClass != 'HV'"), None);
-        assert_eq!(sel("A.intersectsCourtyard('J4')"), Some(vec![Selector::Courtyard("J4".into())]));
-        assert_eq!(sel("A.intersectsCourtyardOf('J4')"), None);
+        assert_eq!(sel("A.intersectsCourtyard('U9')"), Some(vec![Selector::Courtyard("U9".into())]));
+        assert_eq!(sel("A.intersectsCourtyardOf('U9')"), None);
         assert_eq!(sel("(A.NetName == 'X'"), None);
         assert_eq!(sel("A.NetName == 'X' ||"), None);
     }
@@ -1589,6 +1784,61 @@ mod tests {
         let rings: Vec<_> = b.keepouts().skip(before).map(|(_, k)| k.clone()).collect();
         assert_eq!(rings.len(), 2);
         assert!(rings.iter().all(|k| k.net == Some(x)), "{rings:?}");
+    }
+
+    #[test]
+    fn pin_field_rules_over_both_items_become_pair_rules() {
+        use router_core::board::{Footprint, FootprintPin, Padstack, Placement, RuleArea};
+        use router_core::item_rule::{ItemKind, ItemView};
+        use router_core::{Point, Polygon, Rect, Shape};
+        let (mut b, _, [p, n, _, _]) = hs_board();
+        let ps = b.add_padstack(Padstack::smd("p", LayerId(0), Shape::circle(Point::ORIGIN, 150 * UM)));
+        let fp = b.add_footprint(Footprint {
+            name: "CONN".into(),
+            pins: vec![
+                FootprintPin { name: "1".into(), padstack: ps, offset: Point::ORIGIN, rotation_mdeg: 0 },
+                FootprintPin { name: "MP".into(), padstack: ps, offset: Point::new(2 * MM, 0), rotation_mdeg: 0 },
+            ],
+            courtyard: None,
+        });
+        b.place_component("U9", fp, Placement::front(Point::new(5 * MM, 5 * MM), 0)).unwrap();
+        b.rule_areas.push(RuleArea {
+            name: "FIELD_U9".into(),
+            outline: Polygon::from_rect(&Rect::new(Point::new(3 * MM, 3 * MM), Point::new(9 * MM, 7 * MM))),
+        });
+        let src = r#"(version 1)
+(rule "pads" (layer F.Cu) (condition "A.Type == 'Pad' && A.Pad_Type == 'SMD' && A.Pad_Number != 'MP' && (A.memberOfFootprint('U9')) && B.Type == 'Track'")
+  (constraint clearance (min 0.09mm)))
+(rule "vias" (condition "A.Type == 'Via' && B.Type == 'Via' && (A.enclosedByArea('FIELD_U9') && B.enclosedByArea('FIELD_U9'))")
+  (constraint clearance (min 0.09mm)))
+(rule "webs" (condition "A.Type == 'Zone' && A.NetName == 'X' && ((B.Type == 'Via' && B.enclosedByArea('FIELD_U9')) || (B.Type == 'Pad' && B.memberOfFootprint('U9') && B.Pad_Number != 'MP'))")
+  (constraint clearance (min 0.1mm)))
+"#;
+        let w = apply_custom_rules(&mut b, &parse_custom_rules(src));
+        assert!(!w.iter().any(|w| w.message.contains("not understood")), "{w:?}");
+        assert_eq!(b.rules.pair_rules.len(), 2);
+        assert_eq!(b.rules.pour_clearances.len(), 2, "one per alternative");
+        let (top, inner) = (LayerId(0), LayerId(1));
+        let pad = |pin| b.pad_by_pin("U9", pin).unwrap();
+        let shape = |pin| b.pad(pad(pin)).shape_on(top).unwrap().clone();
+        let (s1, smp) = (shape("1"), shape("MP"));
+        let track = Shape::track(Point::new(5 * MM, 5300 * UM), Point::new(8 * MM, 5300 * UM), 100 * UM);
+        let pv = |pin, s| ItemView { kind: ItemKind::Pad, net: None, pad: Some(pad(pin)), shape: s };
+        let tv = ItemView { kind: ItemKind::Track, net: Some(p), pad: None, shape: &track };
+        // Either order; only the numbered SMD pad; only on F.Cu.
+        assert_eq!(b.pair_rule_clearance(top, &pv("1", &s1), &tv), Some(90 * UM));
+        assert_eq!(b.pair_rule_clearance(top, &tv, &pv("1", &s1)), Some(90 * UM));
+        assert_eq!(b.pair_rule_clearance(top, &pv("MP", &smp), &tv), None);
+        assert_eq!(b.pair_rule_clearance(inner, &pv("1", &s1), &tv), None);
+        // Vias: both enclosed by the field.
+        let (vin, vin2, vout) = (
+            Shape::circle(Point::new(4 * MM, 4 * MM), 200 * UM),
+            Shape::circle(Point::new(4500 * UM, 4 * MM), 200 * UM),
+            Shape::circle(Point::new(4 * MM, 8 * MM), 200 * UM),
+        );
+        let vv = |s| ItemView { kind: ItemKind::Via, net: Some(n), pad: None, shape: s };
+        assert_eq!(b.pair_rule_clearance(inner, &vv(&vin), &vv(&vin2)), Some(90 * UM));
+        assert_eq!(b.pair_rule_clearance(inner, &vv(&vin), &vv(&vout)), None);
     }
 
     #[test]

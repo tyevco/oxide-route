@@ -1781,6 +1781,62 @@ impl Board {
         }
     }
 
+    /// What a two-item rule condition sees of `item` with copper `shape` (`None` for
+    /// keepouts).
+    pub fn item_view<'s>(&self, item: ItemRef, shape: &'s Shape) -> Option<crate::item_rule::ItemView<'s>> {
+        use crate::item_rule::{ItemKind, ItemView};
+        let (kind, pad) = match item {
+            ItemRef::Track(_) => (ItemKind::Track, None),
+            ItemRef::Via(_) => (ItemKind::Via, None),
+            ItemRef::Pad(p) => (ItemKind::Pad, Some(p)),
+            ItemRef::Keepout(_) => return None,
+        };
+        Some(ItemView { kind, net: self.item_net(item), pad, shape })
+    }
+
+    /// `true` if `v` meets condition `c` (KiCad semantics: enclosed = the whole item inside
+    /// the area, intersects = any overlap).
+    pub fn item_cond_holds(&self, c: &crate::item_rule::ItemCond, v: &crate::item_rule::ItemView<'_>) -> bool {
+        use crate::item_rule::{ItemCond, glob_match};
+        let pad = v.pad.map(|p| &self.pads[p]);
+        match c {
+            ItemCond::Kind(k) => v.kind == *k,
+            ItemCond::NotKind(k) => v.kind != *k,
+            ItemCond::SmdPad => pad.is_some_and(|p| p.drill.is_none_or(|d| d == 0)),
+            ItemCond::PadNumber(g) => pad.is_some_and(|p| glob_match(g, &p.pin)),
+            ItemCond::NotPadNumber(g) => !pad.is_some_and(|p| glob_match(g, &p.pin)),
+            ItemCond::Footprint(cs) => pad.is_some_and(|p| cs.contains(&p.component)),
+            ItemCond::EnclosedBy(name) => {
+                self.rule_areas.iter().any(|a| glob_match(name, &a.name) && v.shape.within(&a.outline, 0))
+            }
+            ItemCond::Intersects(name) => self.rule_areas.iter().any(|a| {
+                glob_match(name, &a.name)
+                    && a.outline.bbox().intersects(&v.shape.bbox())
+                    && v.shape.touches_polygon(&a.outline)
+            }),
+            ItemCond::Nets(ns) => v.net.is_some_and(|n| ns.contains(&n)),
+            ItemCond::NotNets(ns) => !v.net.is_some_and(|n| ns.contains(&n)),
+        }
+    }
+
+    /// The clearance the last matching two-item rule (`Rules::pair_rules`) sets between
+    /// `x` and `y` on `layer`, either way round.
+    pub fn pair_rule_clearance(
+        &self,
+        layer: LayerId,
+        x: &crate::item_rule::ItemView<'_>,
+        y: &crate::item_rule::ItemView<'_>,
+    ) -> Option<Coord> {
+        let all = |cs: &[crate::item_rule::ItemCond], v| cs.iter().all(|c| self.item_cond_holds(c, v));
+        self.rules
+            .pair_rules
+            .iter()
+            .rev()
+            .filter(|r| r.layers.is_none_or(|ls| ls.contains(layer)))
+            .find(|r| r.alternatives.iter().any(|(a, b)| (all(a, x) && all(b, y)) || (all(a, y) && all(b, x))))
+            .map(|r| r.clearance)
+    }
+
     /// The clearance a pour of `zone_net` on `layer` keeps from `item` of another net: the
     /// nets' clearance, unless a pour rule (`Rules::pour_clearances`, the last that
     /// matches) says otherwise.
@@ -1794,6 +1850,11 @@ impl Board {
                 && r.zone_nets.as_ref().is_none_or(|ns| ns.contains(&zone_net))
                 && r.components.as_ref().is_none_or(|cs| comp.is_some_and(|c| cs.contains(&c)))
                 && r.item_classes.as_ref().is_none_or(|cs| cs.contains(&self.class_of(self.item_net(item))))
+                && r.item_conds.as_ref().is_none_or(|alts| {
+                    let shape = self.item_shape(item, layer);
+                    let view = shape.as_deref().and_then(|s| self.item_view(item, s));
+                    view.is_some_and(|v| alts.iter().any(|cs| cs.iter().all(|c| self.item_cond_holds(c, &v))))
+                })
         });
         match rule {
             Some(r) => r.clearance.max(self.rules.limits.min_clearance),

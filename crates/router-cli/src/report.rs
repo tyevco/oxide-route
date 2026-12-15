@@ -574,6 +574,10 @@ pub struct OptimizeSummary {
     pub vias_removed: usize,
     /// Acute junctions (acid traps) reshaped.
     pub acute_fixed: usize,
+    /// Tracks closing a loop removed (with the stubs that left).
+    pub loop_tracks_removed: usize,
+    /// Dangling router tracks and vias removed.
+    pub dangling_removed: usize,
     /// Wall time (ms).
     pub elapsed_ms: f64,
 }
@@ -586,6 +590,8 @@ impl OptimizeSummary {
             corners_kept: r.corners_kept,
             vias_removed: r.vias_removed,
             acute_fixed: r.acute_fixed,
+            loop_tracks_removed: r.loop_tracks_removed,
+            dangling_removed: r.dangling_removed,
             elapsed_ms,
         }
     }

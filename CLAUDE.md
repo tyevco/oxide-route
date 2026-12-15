@@ -139,6 +139,11 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   DRC alone applies KiCad's item semantics for neck regions (`Board::drc_clearance`,
   `drc_neck_width_for`: a region relaxes a pair when either whole item touches it); probes
   need both anchors inside, which is never looser, so routed copper still passes.
+  Two-item `.kicad_dru` rules (`B.Type`, `X.enclosedByArea`, `B.intersectsArea`,
+  `X.Pad_Type`, `X.Pad_Number !=`, …) become `Rules::pair_rules`
+  (`router_core::item_rule`: per alternative, conditions on each item, matched either way
+  round, last match wins) that DRC applies; the router keeps class clearances there, and
+  zone rules carry such `B` conditions as `PourClearance::item_conds`.
 - Everything the fanout places is `FixedState::EscapeLocked`; Phase 3 routes from the
   reported `Terminal`s. Escape bends never exceed 45° (interior angle ≥ 135°). Both balls
   of a differential pair in one array escape to one side, on one layer, the same way

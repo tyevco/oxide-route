@@ -12,7 +12,7 @@
     "groups": [
       {
         "name": "DDR_BYTE_LANE_0",
-        "spread_ps": 1.62615180391046,
+        "spread_ps": 1.6261518039104033,
         "within": true
       },
       {
@@ -22,7 +22,7 @@
       },
       {
         "name": "DDR_ADDR_CMD",
-        "spread_ps": 17.87101024537219,
+        "spread_ps": 17.87101024537216,
         "within": false
       }
     ],
@@ -32,17 +32,17 @@
     "warnings": {
       "AcuteAngle": 8,
       "AntipadSize": 2,
-      "AntipadWeb": 171,
+      "AntipadWeb": 162,
       "LayerSkew": 3,
       "PairUncoupled": 3,
       "PairViaCount": 1,
       "StitchingCapacitor": 82
     },
-    "vias": 193,
+    "vias": 182,
     "length_mm": 2524.1846583340543,
     "converged": true,
-    "route_s": 34.870870404,
-    "total_s": 34.916465102,
+    "route_s": 38.104720577,
+    "total_s": 38.15806715,
     "error": null
   },
   {
@@ -62,7 +62,7 @@
         "within": true
       }
     ],
-    "outside_ps": 0,
+    "outside_ps": 0.0,
     "window_nets": 0,
     "window_misses": 0,
     "warnings": {
@@ -76,8 +76,8 @@
     "vias": 13,
     "length_mm": 161.55835848575504,
     "converged": true,
-    "route_s": 0.932748407,
-    "total_s": 0.947532617,
+    "route_s": 1.033021536,
+    "total_s": 1.050301781,
     "error": null
   },
   {
@@ -97,22 +97,22 @@
         "within": true
       }
     ],
-    "outside_ps": 0,
+    "outside_ps": 0.0,
     "window_nets": 0,
     "window_misses": 0,
     "warnings": {
       "AntipadSize": 2,
-      "AntipadWeb": 51,
+      "AntipadWeb": 50,
       "LayerSkew": 2,
       "PairUncoupled": 1,
       "PairViaCount": 1,
       "StitchingCapacitor": 16
     },
-    "vias": 15,
+    "vias": 14,
     "length_mm": 173.31850292940135,
     "converged": true,
-    "route_s": 3.719649253,
-    "total_s": 3.735792492,
+    "route_s": 4.4795905,
+    "total_s": 4.49869777,
     "error": null
   },
   {
@@ -132,7 +132,7 @@
         "within": true
       }
     ],
-    "outside_ps": 0,
+    "outside_ps": 0.0,
     "window_nets": 0,
     "window_misses": 0,
     "warnings": {
@@ -144,11 +144,11 @@
       "PairUncoupled": 1,
       "StitchingCapacitor": 9
     },
-    "vias": 18,
+    "vias": 17,
     "length_mm": 169.63399107742998,
     "converged": true,
-    "route_s": 4.751902211,
-    "total_s": 4.765311189,
+    "route_s": 6.106086367,
+    "total_s": 6.123360451,
     "error": null
   },
   {
@@ -168,21 +168,21 @@
         "within": true
       }
     ],
-    "outside_ps": 0,
+    "outside_ps": 0.0,
     "window_nets": 0,
     "window_misses": 0,
     "warnings": {
       "AntipadSize": 2,
-      "AntipadWeb": 1209,
+      "AntipadWeb": 1208,
       "LayerSkew": 2,
       "PairUncoupled": 1,
       "StitchingCapacitor": 12
     },
-    "vias": 17,
+    "vias": 15,
     "length_mm": 163.22326850758253,
     "converged": true,
-    "route_s": 1.589659305,
-    "total_s": 1.60716987,
+    "route_s": 2.033055397,
+    "total_s": 2.061577475,
     "error": null
   },
   {
@@ -202,22 +202,22 @@
         "within": true
       }
     ],
-    "outside_ps": 0,
+    "outside_ps": 0.0,
     "window_nets": 0,
     "window_misses": 0,
     "warnings": {
       "AcuteAngle": 1,
       "AntipadSize": 2,
-      "AntipadWeb": 7,
+      "AntipadWeb": 4,
       "LayerSkew": 2,
       "PairUncoupled": 2,
       "StitchingCapacitor": 4
     },
-    "vias": 27,
+    "vias": 23,
     "length_mm": 255.5219008148397,
     "converged": true,
-    "route_s": 1.200117321,
-    "total_s": 1.204459072,
+    "route_s": 1.743590351,
+    "total_s": 1.749571713,
     "error": null
   },
   {
@@ -229,17 +229,17 @@
     "router_drc": 0,
     "pairs_coupled": 0,
     "pairs": 0,
-    "worst_skew_ps": 0,
+    "worst_skew_ps": 0.0,
     "groups": [],
-    "outside_ps": 0,
+    "outside_ps": 0.0,
     "window_nets": 0,
     "window_misses": 0,
     "warnings": {},
     "vias": 2,
     "length_mm": 8.435533905932738,
     "converged": true,
-    "route_s": 0.004735826,
-    "total_s": 0.25006048,
+    "route_s": 0.005184968,
+    "total_s": 0.282570596,
     "error": null
   },
   {
@@ -251,9 +251,9 @@
     "router_drc": 0,
     "pairs_coupled": 0,
     "pairs": 0,
-    "worst_skew_ps": 0,
+    "worst_skew_ps": 0.0,
     "groups": [],
-    "outside_ps": 0,
+    "outside_ps": 0.0,
     "window_nets": 0,
     "window_misses": 0,
     "warnings": {
@@ -263,8 +263,8 @@
     "vias": 64,
     "length_mm": 453.55499783561794,
     "converged": true,
-    "route_s": 0.265815102,
-    "total_s": 0.401111112,
+    "route_s": 0.298900885,
+    "total_s": 0.711594915,
     "error": null
   },
   {
@@ -276,9 +276,9 @@
     "router_drc": 0,
     "pairs_coupled": 0,
     "pairs": 0,
-    "worst_skew_ps": 0,
+    "worst_skew_ps": 0.0,
     "groups": [],
-    "outside_ps": 0,
+    "outside_ps": 0.0,
     "window_nets": 0,
     "window_misses": 0,
     "warnings": {
@@ -288,8 +288,8 @@
     "vias": 130,
     "length_mm": 1155.0316252188934,
     "converged": true,
-    "route_s": 1.354895524,
-    "total_s": 1.378912383,
+    "route_s": 1.63926496,
+    "total_s": 1.696076329,
     "error": null
   },
   {
@@ -301,17 +301,17 @@
     "router_drc": 0,
     "pairs_coupled": 0,
     "pairs": 0,
-    "worst_skew_ps": 0,
+    "worst_skew_ps": 0.0,
     "groups": [],
-    "outside_ps": 0,
+    "outside_ps": 0.0,
     "window_nets": 0,
     "window_misses": 0,
     "warnings": {},
     "vias": 0,
     "length_mm": 82.99994688046927,
     "converged": true,
-    "route_s": 0.239069434,
-    "total_s": 0.476550333,
+    "route_s": 0.250998468,
+    "total_s": 0.98876226,
     "error": null
   },
   {
@@ -323,17 +323,17 @@
     "router_drc": 0,
     "pairs_coupled": 0,
     "pairs": 0,
-    "worst_skew_ps": 0,
+    "worst_skew_ps": 0.0,
     "groups": [],
-    "outside_ps": 0,
+    "outside_ps": 0.0,
     "window_nets": 0,
     "window_misses": 0,
     "warnings": {},
     "vias": 0,
-    "length_mm": 0,
+    "length_mm": 0.0,
     "converged": true,
-    "route_s": 0.00033316,
-    "total_s": 0.00664643,
+    "route_s": 0.000386221,
+    "total_s": 0.006934617,
     "error": null
   },
   {
@@ -359,8 +359,8 @@
     "vias": 445,
     "length_mm": 2077.607421840335,
     "converged": true,
-    "route_s": 2.726644999,
-    "total_s": 3.370390645,
+    "route_s": 2.788203651,
+    "total_s": 3.443181276,
     "error": null
   },
   {
@@ -372,17 +372,17 @@
     "router_drc": 0,
     "pairs_coupled": 0,
     "pairs": 0,
-    "worst_skew_ps": 0,
+    "worst_skew_ps": 0.0,
     "groups": [],
-    "outside_ps": 0,
+    "outside_ps": 0.0,
     "window_nets": 0,
     "window_misses": 0,
     "warnings": {},
     "vias": 0,
-    "length_mm": 0,
+    "length_mm": 0.0,
     "converged": true,
-    "route_s": 3.8814e-05,
-    "total_s": 0.001098457,
+    "route_s": 4.5476e-05,
+    "total_s": 0.001319967,
     "error": null
   },
   {
@@ -407,10 +407,10 @@
       "SharedDecouplingVia": 3
     },
     "vias": 518,
-    "length_mm": 2821.9278745386678,
+    "length_mm": 2820.550566466363,
     "converged": true,
-    "route_s": 9.406558733,
-    "total_s": 10.443230238,
+    "route_s": 9.689689709,
+    "total_s": 10.834131103,
     "error": null
   },
   {
@@ -424,7 +424,7 @@
     "pairs": 11,
     "worst_skew_ps": 0.2985955169576755,
     "groups": [],
-    "outside_ps": 0,
+    "outside_ps": 0.0,
     "window_nets": 16,
     "window_misses": 2,
     "warnings": {
@@ -436,8 +436,8 @@
     "vias": 192,
     "length_mm": 2808.9495671824675,
     "converged": true,
-    "route_s": 152.565481366,
-    "total_s": 152.703505465,
+    "route_s": 187.069152483,
+    "total_s": 187.322850246,
     "error": null
   },
   {
@@ -451,7 +451,7 @@
     "pairs": 11,
     "worst_skew_ps": 0.30669001151607933,
     "groups": [],
-    "outside_ps": 0,
+    "outside_ps": 0.0,
     "window_nets": 16,
     "window_misses": 4,
     "warnings": {
@@ -459,14 +459,13 @@
       "AntipadWeb": 390,
       "FabEdgeClearance": 10,
       "LayerSkew": 9,
-      "PairUncoupled": 1,
       "PairViaCount": 6
     },
     "vias": 207,
     "length_mm": 2823.632782076935,
     "converged": true,
-    "route_s": 99.981236832,
-    "total_s": 100.272588762,
+    "route_s": 127.495367379,
+    "total_s": 127.936030182,
     "error": null
   },
   {
@@ -480,21 +479,20 @@
     "pairs": 11,
     "worst_skew_ps": 0.4179331289994934,
     "groups": [],
-    "outside_ps": 0,
+    "outside_ps": 0.0,
     "window_nets": 16,
     "window_misses": 0,
     "warnings": {
       "AcuteAngle": 12,
       "FabEdgeClearance": 15,
       "LayerSkew": 6,
-      "PairUncoupled": 2,
       "PairViaCount": 4
     },
     "vias": 185,
     "length_mm": 9579.83922821006,
     "converged": true,
-    "route_s": 152.209963928,
-    "total_s": 152.430437834,
+    "route_s": 181.091019464,
+    "total_s": 181.595679057,
     "error": null
   },
   {
@@ -508,7 +506,7 @@
     "pairs": 11,
     "worst_skew_ps": 0.09228535003475358,
     "groups": [],
-    "outside_ps": 0,
+    "outside_ps": 0.0,
     "window_nets": 16,
     "window_misses": 12,
     "warnings": {
@@ -522,8 +520,8 @@
     "vias": 238,
     "length_mm": 9431.558491046511,
     "converged": true,
-    "route_s": 316.139916145,
-    "total_s": 316.632957631,
+    "route_s": 444.435819313,
+    "total_s": 445.377447182,
     "error": null
   }
 ]
