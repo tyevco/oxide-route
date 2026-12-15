@@ -34,7 +34,7 @@
       "AntipadSize": 2,
       "AntipadWeb": 171,
       "LayerSkew": 3,
-      "PairUncoupled": 1,
+      "PairUncoupled": 3,
       "PairViaCount": 1,
       "StitchingCapacitor": 82
     },
@@ -141,6 +141,7 @@
       "AntipadWeb": 553,
       "DrillToCopper": 2,
       "LayerSkew": 2,
+      "PairUncoupled": 1,
       "StitchingCapacitor": 9
     },
     "vias": 18,
@@ -174,6 +175,7 @@
       "AntipadSize": 2,
       "AntipadWeb": 1209,
       "LayerSkew": 2,
+      "PairUncoupled": 1,
       "StitchingCapacitor": 12
     },
     "vias": 17,
@@ -208,6 +210,7 @@
       "AntipadSize": 2,
       "AntipadWeb": 7,
       "LayerSkew": 2,
+      "PairUncoupled": 2,
       "StitchingCapacitor": 4
     },
     "vias": 27,
@@ -456,6 +459,7 @@
       "AntipadWeb": 390,
       "FabEdgeClearance": 10,
       "LayerSkew": 9,
+      "PairUncoupled": 1,
       "PairViaCount": 6
     },
     "vias": 207,
@@ -483,6 +487,7 @@
       "AcuteAngle": 12,
       "FabEdgeClearance": 15,
       "LayerSkew": 6,
+      "PairUncoupled": 2,
       "PairViaCount": 4
     },
     "vias": 185,
