@@ -322,9 +322,11 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
     rules (`Rules::pair_rules`, pin-field rules over pads, vias and tracks) are DRC only
     for the same reason: relaxing probes against fixed copper alone lost connections and a
     coupled pair, since tentative copper still kept the class clearance.
-16. **A pair's legs clashing with each other.** When negotiation stops with a pair whose
-    own legs conflict (breakouts at fine-pitch pads), the drop message names it, but the
-    negotiation does not treat it as a pair-geometry failure to re-plan.
+16. **A pair's legs clashing with each other.** A breakout via's own drill now keeps the
+    hole clearance from the partner's copper, and a job dropped at commit is searched
+    again alone on the committed board with the whole-pair check. During negotiation
+    candidates are not checked whole (refusing them cost connections on other boards),
+    so clashes are still settled by negotiation, or dropped and rescued.
 
 ## Closed
 

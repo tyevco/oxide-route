@@ -553,7 +553,7 @@ pub fn solder_mask(board: &Board) -> Vec<Violation> {
                         "solder mask: the bare {} via at ({:.3}, {:.3}) mm {what} the opening of {}-{} on {side}",
                         board.net(v.net).name,
                         to_mm(v.position.x),
-                        to_mm(v.position.y),
+                        board.report_y(v.position.y),
                         cb.refdes,
                         pb.pin
                     ),
@@ -662,7 +662,7 @@ pub fn via_fence(board: &Board) -> Vec<Violation> {
                  at {f:.2} GHz its fence vias should be at most {:.1} mm (λ/20) apart",
                 len / 1e6,
                 to_mm(mid.x),
-                to_mm(mid.y),
+                board.report_y(mid.y),
                 spacing / 1e6
             ),
         });
@@ -778,7 +778,7 @@ pub fn guard_traces(board: &Board) -> Vec<Violation> {
                 board.net(v).name,
                 st.layer(l).name,
                 to_mm(q.x),
-                to_mm(q.y),
+                board.report_y(q.y),
             ),
         });
     }
@@ -1074,7 +1074,7 @@ pub fn partitions(board: &Board) -> Vec<Violation> {
                 board.rules.class(board.net(net).class).name,
                 len / 1e6,
                 to_mm(at.x),
-                to_mm(at.y)
+                board.report_y(at.y)
             ),
         });
     }
@@ -1169,7 +1169,7 @@ pub fn partition_placements(board: &Board) -> Vec<Violation> {
                 board.component(c).refdes,
                 classes.join(", "),
                 to_mm(at.x),
-                to_mm(at.y)
+                board.report_y(at.y)
             ),
         });
     }
@@ -1246,7 +1246,7 @@ pub fn flex_bends(board: &Board) -> Vec<Violation> {
                     bend.name,
                     items.len(),
                     to_mm(at.x),
-                    to_mm(at.y)
+                    board.report_y(at.y)
                 ),
             });
         };
@@ -1347,7 +1347,7 @@ pub fn weave_runs(board: &Board) -> Vec<Violation> {
                 to_mm(len),
                 board.stackup().layer(layer).name,
                 to_mm(at.x),
-                to_mm(at.y),
+                board.report_y(at.y),
                 to_mm(max),
             ),
         });
@@ -1420,7 +1420,7 @@ pub fn antipad_sizes(board: &Board) -> Vec<Violation> {
                 st.layer(area.layer).name,
                 describe(board, it),
                 to_mm(at.x),
-                to_mm(at.y),
+                board.report_y(at.y),
                 to_mm(drill) + 2.0 * ring / 1e6,
                 to_mm(drill),
             ),
@@ -1504,7 +1504,7 @@ pub fn antipad_webs(board: &Board) -> Vec<Violation> {
                         board.net(area.net).name,
                         st.layer(area.layer).name,
                         to_mm(at.x),
-                        to_mm(at.y),
+                        board.report_y(at.y),
                     ),
                 });
             }
@@ -1596,7 +1596,7 @@ pub fn drill_to_copper_checks(board: &Board) -> Vec<Violation> {
                         "drill to copper: copper of another net {:.3} mm from the hole wall at ({:.3}, {:.3}) mm on {} (the fab holds {:.3} mm)",
                         wall.max(0.0) / 1e6,
                         to_mm(at.x),
-                        to_mm(at.y),
+                        board.report_y(at.y),
                         st.layer(l).name,
                         to_mm(limit),
                     ),
@@ -1689,7 +1689,7 @@ pub fn open_vias_in_pads(board: &Board) -> Vec<Violation> {
                 "open via in pad: {} via at ({:.3}, {:.3}) mm is drilled into pad {} on {} and is not filled and capped",
                 board.net(v.net).name,
                 to_mm(v.position.x),
-                to_mm(v.position.y),
+                board.report_y(v.position.y),
                 describe(board, ItemRef::Pad(pad)),
                 st.layer(layer).name,
             ),
@@ -1830,7 +1830,7 @@ pub fn decoupling_via_ends(board: &Board) -> Vec<Violation> {
                     comp.refdes,
                     ends.len(),
                     to_mm(at.x),
-                    to_mm(at.y)
+                    board.report_y(at.y)
                 ),
             });
         }
@@ -1884,7 +1884,7 @@ pub fn shared_decoupling_vias(board: &Board) -> Vec<Violation> {
                 "shared decoupling via: the {} via at ({:.3}, {:.3}) mm serves {}; give each capacitor its own",
                 board.net(via.net).name,
                 to_mm(via.position.x),
-                to_mm(via.position.y),
+                board.report_y(via.position.y),
                 names.join(", ")
             ),
         });
@@ -1955,7 +1955,7 @@ pub fn copper_weights(board: &Board) -> Vec<Violation> {
                     to_mm(t.width),
                     layer.name,
                     to_mm(mid.x),
-                    to_mm(mid.y),
+                    board.report_y(mid.y),
                     to_mm(min_w),
                 ),
             });
@@ -1989,7 +1989,7 @@ pub fn copper_weights(board: &Board) -> Vec<Violation> {
                     gap.max(0.0) / 1e6,
                     layer.name,
                     to_mm(mid.x),
-                    to_mm(mid.y),
+                    board.report_y(mid.y),
                     to_mm(min_s),
                 ),
             });
@@ -2058,7 +2058,7 @@ pub fn sequential_laminations(board: &Board) -> Vec<Violation> {
         message: format!(
             "sequential laminations: the holes need {sequential} presses after the first (at most {max}); the deepest is {depth} layers in, at ({:.3}, {:.3}) mm",
             to_mm(at.x),
-            to_mm(at.y),
+            board.report_y(at.y),
         ),
     }]
 }
@@ -2154,7 +2154,7 @@ pub fn split_crossings(board: &Board) -> Vec<Violation> {
                                 names(was),
                                 names(&here),
                                 to_mm(mid.x),
-                                to_mm(mid.y),
+                                board.report_y(mid.y),
                                 to_mm(STITCH_CAP_REACH)
                             ),
                         });
@@ -2244,7 +2244,7 @@ pub fn stitching_capacitors(board: &Board) -> Vec<Violation> {
                  between them within {:.1} mm",
                 board.net(v.net).name,
                 to_mm(v.position.x),
-                to_mm(v.position.y),
+                board.report_y(v.position.y),
                 names.join(" and "),
                 to_mm(STITCH_CAP_REACH)
             ),
@@ -2662,7 +2662,7 @@ pub fn via_currents(board: &Board) -> Vec<Violation> {
                      ({need} needed, {} µm plating)",
                     net.name,
                     to_mm(vias[r].1.x),
-                    to_mm(vias[r].1.y),
+                    board.report_y(vias[r].1.y),
                     plating / 1000
                 ),
             });
@@ -2875,7 +2875,7 @@ pub fn acute_angles(board: &Board) -> Vec<Violation> {
                             if tee { "T-join" } else { "corner" },
                             board.stackup().layer(t.layer).name,
                             to_mm(p.x),
-                            to_mm(p.y)
+                            board.report_y(p.y)
                         ),
                     });
                 }
@@ -2987,7 +2987,7 @@ fn check_occurrence(board: &Board, item: ItemRef, layer: LayerId, reach: Coord) 
                 let short = shape.intersects(&oshape);
                 let gap = shape.gap(&oshape).max(0.0);
                 let location = marker(&bbox, &oshape.bbox(), required / 2);
-                let at = format!("({:.3}, {:.3}) mm", to_mm(location.x), to_mm(location.y));
+                let at = format!("({:.3}, {:.3}) mm", to_mm(location.x), board.report_y(location.y));
                 out.push(Violation {
                     kind: if short { ViolationKind::Short } else { ViolationKind::Clearance },
                     layer: Some(layer),

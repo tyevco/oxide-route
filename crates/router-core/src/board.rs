@@ -719,6 +719,9 @@ pub struct BoardStats {
 pub struct Board {
     /// Board / design name.
     pub name: String,
+    /// The source format's y axis points down (KiCad): messages print y negated so
+    /// positions read as in the source tool. Geometry is always y-up.
+    pub source_y_down: bool,
     /// Design rules (mutable: rules do not affect the spatial index).
     pub rules: Rules,
     /// Propagation-delay match groups.
@@ -768,6 +771,7 @@ impl Board {
         let index = SpatialIndex::new(stackup.len());
         Board {
             name: name.into(),
+            source_y_down: false,
             rules,
             match_groups: Vec::new(),
             length_windows: Vec::new(),
@@ -794,6 +798,17 @@ impl Board {
             pair_of_net: HashMap::new(),
             index,
         }
+    }
+
+    /// `y` in mm as the source tool shows it (see [`Board::source_y_down`]), for messages.
+    pub fn report_y(&self, y: Coord) -> f64 {
+        let mm = y as f64 / 1e6;
+        if self.source_y_down { -mm } else { mm }
+    }
+
+    /// `p` as `(x, y) mm` in the source tool's coordinates, for messages.
+    pub fn at_mm(&self, p: Point) -> String {
+        format!("({:.3}, {:.3}) mm", p.x as f64 / 1e6, self.report_y(p.y))
     }
 
     // ----------------------------------------------------------------- structure

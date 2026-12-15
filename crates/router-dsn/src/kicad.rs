@@ -180,6 +180,8 @@ pub fn read_kicad_with_rules(
         rules,
         outline,
     );
+    // KiCad's y axis points down; geometry was negated on the way in.
+    board.source_y_down = true;
     // Solder mask: the board's expansion and minimum web (a web of 0 means none set).
     if let Some(setup) = root.child("setup") {
         // IPC-4761 via protection defaults (KiCad 9): fill and capping.

@@ -130,8 +130,7 @@ fn dsn_full_flow_writes_a_routed_session() {
     assert_eq!(t["all_within"], true, "{t:#}");
     let lane = &t["groups"][0];
     assert_eq!(lane["name"], "DDR_BYTE_LANE_0");
-    // Routing leaves the lane outside its tolerance (so the tuner has work to do).
-    assert!(lane["spread_before_ps"].as_f64().unwrap() > lane["tolerance_ps"].as_f64().unwrap(), "{lane:#}");
+    // Routing may already leave the lane inside its tolerance; tuning must end there.
     assert!(lane["spread_after_ps"].as_f64().unwrap() <= lane["tolerance_ps"].as_f64().unwrap(), "{lane:#}");
     assert!(j["optimize"]["corners_mitred"].as_u64().is_some());
     assert!(j["ses"]["segments"].as_u64().unwrap() > 50);

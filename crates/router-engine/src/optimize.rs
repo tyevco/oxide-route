@@ -36,39 +36,108 @@ pub struct OptimizeReport {
 /// if the net's islands (pours included) do not grow, since copper can also join by
 /// overlap and through pours the test above does not see.
 fn remove_dangling(board: &mut Board, nets: &[NetId]) -> usize {
+    let measured = measured_nets(board);
     let mut removed = 0;
     for &net in nets {
-        if loose_copper(board, net).is_none() {
+        if loose_copper(board, net).is_some() {
+            let mut scratch = board.clone();
+            let n = strip_loose(&mut scratch, net);
+            if islands_of(&scratch, net) <= islands_of(board, net) {
+                *board = scratch;
+                removed += n;
+            }
+        }
+        if !measured.contains(&net) && board.diff_pair_of(net).is_none() {
+            removed += remove_tee_stubs(board, net);
+        }
+    }
+    removed
+}
+
+/// Short `Unfixed` segments with an end teed onto the middle of another track of their
+/// net, removed when the net does not need them (a stub whose other end only crosses
+/// copper, which the loop pass's graph does not see). Each attempt also removes what it
+/// leaves dangling, and is kept only if the net's islands do not grow and nothing is left
+/// dangling.
+fn remove_tee_stubs(board: &mut Board, net: NetId) -> usize {
+    const SHORT: Coord = 1_000_000;
+    let mut removed = 0;
+    let candidates: Vec<TrackId> = board
+        .tracks()
+        .filter(|(_, t)| {
+            t.net == net && t.fixed == FixedState::Unfixed && t.seg.a.dist2(t.seg.b) < (SHORT * SHORT) as i128
+        })
+        .filter(|(id, t)| {
+            [t.seg.a, t.seg.b].into_iter().any(|p| {
+                board.tracks().any(|(o, ot)| {
+                    o != *id
+                        && ot.net == net
+                        && ot.layer == t.layer
+                        && ot.seg.a != p
+                        && ot.seg.b != p
+                        && ot.seg.contains_point(p)
+                })
+            })
+        })
+        .map(|(id, _)| id)
+        .collect();
+    if candidates.is_empty() {
+        return 0;
+    }
+    let mut islands = islands_of(board, net);
+    for id in candidates {
+        if !board.contains_item(ItemRef::Track(id)) {
             continue;
         }
         let mut scratch = board.clone();
-        let mut n = 0;
-        while let Some((tracks, vias)) = loose_copper(&scratch, net) {
-            n += tracks.len() + vias.len();
-            for id in tracks {
-                scratch.remove_track(id);
-            }
-            for id in vias {
-                scratch.remove_via(id);
-            }
-        }
-        let count = |b: &Board| {
-            let items: Vec<ItemRef> = b
-                .net(net)
-                .pads
-                .iter()
-                .map(|&p| ItemRef::Pad(p))
-                .chain(b.tracks().filter(|(_, t)| t.net == net).map(|(id, _)| ItemRef::Track(id)))
-                .chain(b.vias().filter(|(_, v)| v.net == net).map(|(id, _)| ItemRef::Via(id)))
-                .collect();
-            router_core::connectivity::net_islands(b, &items).len()
-        };
-        if count(&scratch) <= count(board) {
+        scratch.remove_track(id);
+        let n = 1 + strip_loose(&mut scratch, net);
+        let after = islands_of(&scratch, net);
+        if after <= islands {
             *board = scratch;
+            islands = after;
             removed += n;
         }
     }
     removed
+}
+
+/// Removes [`loose_copper`] of `net` until none is left; returns how many items went.
+fn strip_loose(board: &mut Board, net: NetId) -> usize {
+    let mut n = 0;
+    while let Some((tracks, vias)) = loose_copper(board, net) {
+        n += tracks.len() + vias.len();
+        for id in tracks {
+            board.remove_track(id);
+        }
+        for id in vias {
+            board.remove_via(id);
+        }
+    }
+    n
+}
+
+/// How many islands `net`'s copper makes, pours included.
+fn islands_of(board: &Board, net: NetId) -> usize {
+    let items: Vec<ItemRef> = board
+        .net(net)
+        .pads
+        .iter()
+        .map(|&p| ItemRef::Pad(p))
+        .chain(board.tracks().filter(|(_, t)| t.net == net).map(|(id, _)| ItemRef::Track(id)))
+        .chain(board.vias().filter(|(_, v)| v.net == net).map(|(id, _)| ItemRef::Via(id)))
+        .collect();
+    router_core::connectivity::net_islands(board, &items).len()
+}
+
+/// Nets whose length or delay is measured (match groups, length windows).
+fn measured_nets(board: &Board) -> std::collections::HashSet<NetId> {
+    board
+        .match_groups
+        .iter()
+        .flat_map(|g| g.nets.iter().copied().chain(g.reference))
+        .chain(board.length_windows.iter().flat_map(|w| w.nets.iter().copied()))
+        .collect()
 }
 
 /// The `Unfixed` tracks and vias of `net` that join nothing (see [`remove_dangling`]),
@@ -127,12 +196,7 @@ fn loose_copper(board: &Board, net: NetId) -> Option<(Vec<TrackId>, Vec<ViaId>)>
 /// removed, then the stubs that leaves dangling. Not for nets whose length or delay is
 /// measured (pairs, match groups, length windows): their copper is accounted for.
 fn remove_loops(board: &mut Board, nets: &[NetId]) -> usize {
-    let measured: std::collections::HashSet<NetId> = board
-        .match_groups
-        .iter()
-        .flat_map(|g| g.nets.iter().copied().chain(g.reference))
-        .chain(board.length_windows.iter().flat_map(|w| w.nets.iter().copied()))
-        .collect();
+    let measured = measured_nets(board);
     let mut removed = 0;
     for &net in nets {
         if measured.contains(&net) || board.diff_pair_of(net).is_some() {

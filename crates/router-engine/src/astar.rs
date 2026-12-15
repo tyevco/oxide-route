@@ -246,6 +246,17 @@ pub(crate) struct Env<'a> {
     /// Per-layer overrides of `avoid_gap` (e.g. a pair's clearance, which follows the
     /// layer's diff-pair gap).
     pub avoid_gaps: Vec<(LayerId, Coord)>,
+    /// Leave and enter long pads through their exits (`Access::exits`) even where a node
+    /// reaches the pad directly: pair breakouts from side-by-side long pads, where a
+    /// landing along a pad's edge leaves the partner no room.
+    pub prefer_exits: bool,
+    /// `avoid` is another net's copper (a pair partner's), so a new via's drill keeps the
+    /// hole clearance from it too; detours avoid their own net's earlier legs, which a
+    /// drill may come close to.
+    pub avoid_other_net: bool,
+    /// A finished coupled candidate is refused if its legs clash with each other
+    /// (`pair::legs_clash`); set where nothing negotiates afterwards.
+    pub strict_legs: bool,
     /// Heading the route arrives with at a start point lying on a lattice node, so the first
     /// move turns by at most 90° from it (a detour leg continuing the previous one).
     pub start_dir: Option<usize>,
@@ -399,6 +410,9 @@ impl<'a> Env<'a> {
             avoid: Vec::new(),
             avoid_gap: 0,
             avoid_gaps: Vec::new(),
+            prefer_exits: false,
+            avoid_other_net: false,
+            strict_legs: false,
             start_dir: None,
             pin_necks: Vec::new(),
             ribbons: true,
@@ -449,6 +463,9 @@ impl<'a> Env<'a> {
             avoid: self.avoid.clone(),
             avoid_gap: self.avoid_gap,
             avoid_gaps: self.avoid_gaps.clone(),
+            prefer_exits: self.prefer_exits,
+            avoid_other_net: self.avoid_other_net,
+            strict_legs: self.strict_legs,
             start_dir: self.start_dir,
             pin_necks: self.pin_necks.clone(),
             ribbons: self.ribbons,
@@ -502,6 +519,18 @@ impl<'a> Env<'a> {
                         hc <= 0 || shape.clearance_ok(&Shape::circle(crate::soft::shape_anchor(s), d / 2), hc)
                     }))
         })
+    }
+
+    /// `true` if a drill of diameter `d` at `p` keeps `min_hole_clearance` from the avoided
+    /// copper on `layer` when that is another net's (a new via's own hole, as DRC
+    /// `HoleClearance` judges it).
+    pub(crate) fn avoid_hole_ok(&self, p: Point, d: Coord, layer: LayerId) -> bool {
+        let hc = self.board.rules.limits.min_hole_clearance;
+        if hc <= 0 || !self.avoid_other_net {
+            return true;
+        }
+        let hole = Shape::circle(p, d / 2);
+        self.avoid.iter().all(|(l, s, _)| *l != layer || hole.clearance_ok(s, hc))
     }
 
     /// Overlaps of `shape` with other nets' tentative copper (soft index + extra).
@@ -596,7 +625,7 @@ impl<'a> Env<'a> {
             }
             soft += self.overlaps(&shape, *l, net);
             if let Some(d) = pad.drill {
-                if !self.board.hole_copper_conflicts(p, d, *l, Some(net)).is_empty() {
+                if !self.board.hole_copper_conflicts(p, d, *l, Some(net)).is_empty() || !self.avoid_hole_ok(p, d, *l) {
                     return None;
                 }
                 soft += self.soft.hole_clashes(self.board, p, d, *l, net).count();
@@ -1027,11 +1056,15 @@ fn search(
         for l in t.layers.iter() {
             let Some(li) = env.layer_index(l) else { continue };
             let nodes = grid.node_at(t.point).map_or_else(|| grid.near(t.point, r), |n| vec![n]);
-            let direct = t.exits.is_empty()
-                || grid.node_at(t.point).is_some()
-                || nodes.iter().any(|&(i, j)| env.landing(net, li, grid.pt(i, j), t.point).is_some());
-            for (i, j) in nodes {
-                goals.entry((i, j, li)).or_default().push(k);
+            let preferred = env.prefer_exits && !t.exits.is_empty();
+            let direct = !preferred
+                && (t.exits.is_empty()
+                    || grid.node_at(t.point).is_some()
+                    || nodes.iter().any(|&(i, j)| env.landing(net, li, grid.pt(i, j), t.point).is_some()));
+            if !preferred {
+                for (i, j) in nodes {
+                    goals.entry((i, j, li)).or_default().push(k);
+                }
             }
             if !direct {
                 for (n, mut poly, c) in env.exit_landings(net, li, t) {
@@ -1086,7 +1119,9 @@ fn search(
     for s in src {
         for l in s.layers.iter() {
             let Some(li) = env.layer_index(l) else { continue };
+            let preferred = env.prefer_exits && !s.exits.is_empty();
             let mut starts: Vec<((i64, i64), Vec<Point>, f64)> = match grid.node_at(s.point) {
+                _ if preferred => Vec::new(),
                 Some(n) => vec![(n, vec![s.point], 0.0)],
                 None => grid
                     .near(s.point, r)

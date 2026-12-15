@@ -195,7 +195,20 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
 - A long pad no lattice node reaches directly (a fine-pitch row off the lattice) is left
   through its exits (`Access::exits`, `Env::exit_landings`): straight along the pad's long
   axis to just past its end, then onto the lattice. Exits are a fallback only, so pads the
-  lattice reaches keep their routes.
+  lattice reaches keep their routes. A pair whose ribbon search is stuck on every layer
+  (no start or no goal end broke out) searches again with breakouts that, when the first
+  leg walls the second in, leave through the exits (`BreakoutCtx::exits`, `Env::prefer_exits`), the first leg keeping
+  clear of the partner's exit stubs: side-by-side long pads leave the same way, at their
+  own pitch.
+- A finished coupled candidate can be checked whole (`pair::legs_clash`: the soft index's
+  clearance between the two nets and each drill's hole clearance) and refused if its legs
+  clash; a breakout via's own drill keeps the hole clearance from the partner's copper
+  (`Env::avoid_hole_ok`, for partner copper only: `Env::avoid_other_net`). The whole-pair
+  check runs only where nothing negotiates afterwards (`Env::strict_legs`, exit-mode
+  retries): elsewhere refusing candidates cost connections. "No ribbon path" says how
+  many ends broke out and how close the search came. Jobs dropped at commit are searched
+  again alone on the committed board (hard obstacles, so clean) and committed if found. Message positions use the source's axes (`Board::at_mm`,
+  `Board::source_y_down`).
 - Search guides (`router_engine::guide`) use only fixed copper and the outline (cached per
   run) plus per-pass history; single-ended searches use them only after failing from both
   ends (they overestimate, so they cost path quality).
@@ -270,7 +283,8 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   arrays, the drills of fixed and tentative vias / pads in clearance probes, and DRC
   `HoleClearance`. The via probe counts tentative copper only the hole reaches (copper
   its pad already overlaps is counted once). Pair breakouts and legs keep it from the
-  partner's vias too (`astar::Avoid` carries each via pad's drill), and pair vias are
+  partner's vias too (`astar::Avoid` carries each via pad's drill; a new via's own drill
+  keeps it from the partner's copper, `Env::avoid_hole_ok`), and pair vias are
   spaced so each drill keeps it from the partner's pad. Inside neck-down
   regions whose clearance plus a via's ring is under it, vias cost `HOLE_NECK_COST` more
   (`Env::hole_binds`). A `.kicad_dru` `AB.isCoupledDiffPair()` clearance is the

@@ -997,6 +997,30 @@ fn the_optimiser_removes_router_copper_that_joins_nothing() {
     assert_eq!(ratsnest(&b).incomplete_nets, 0);
 }
 
+/// A short stub teed onto the middle of a track, whose other end only crosses the net's
+/// copper, carries nothing and goes.
+#[test]
+fn the_optimiser_removes_redundant_tee_stubs() {
+    let mut b = board(2, false);
+    let a = b.add_net("A", None).unwrap();
+    tp(&mut b, "T1", mm(2.0, 2.0), 300 * UM, a);
+    tp(&mut b, "T2", mm(2.0, 12.0), 300 * UM, a);
+    tp(&mut b, "T3", mm(10.0, 7.0), 300 * UM, a);
+    let w = 400 * UM;
+    let l = LayerId(0);
+    // T1 - T2 straight up; a branch from (2, 7) to T3 crossing it nowhere else.
+    b.add_track(a, l, mm(2.0, 2.0), mm(2.0, 12.0), w, FixedState::Unfixed).unwrap();
+    b.add_track(a, l, mm(4.0, 5.0), mm(4.0, 9.0), w, FixedState::Unfixed).unwrap();
+    b.add_track(a, l, mm(2.0, 9.0), mm(10.0, 7.0), w, FixedState::Unfixed).unwrap();
+    // The stub: teed onto the middle of the first track, its other end the start of the
+    // short vertical, which already crosses the branch.
+    b.add_track(a, l, mm(2.0, 5.0), mm(4.0, 5.0), w, FixedState::Unfixed).unwrap();
+    let rep = router_engine::optimize(&mut b, None, 1000);
+    assert!(rep.dangling_removed >= 1, "{rep:?}");
+    assert!(!b.tracks().any(|(_, t)| (t.seg.a, t.seg.b) == (mm(2.0, 5.0), mm(4.0, 5.0))), "the stub stays");
+    assert_eq!(ratsnest(&b).incomplete_nets, 0);
+}
+
 /// A single-ended net over its length window's maximum is re-routed under it by the
 /// length repair, as a pair is: the wall leaves a way round its end on F.Cu, the window a
 /// crossing under it.

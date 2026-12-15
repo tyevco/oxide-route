@@ -841,7 +841,7 @@ fn where_is(board: &Board, net: NetId, ends: &[crate::access::Access]) -> String
             _ => None,
         })
     });
-    let at = format!("({:.3}, {:.3}) mm", a.point.x as f64 / 1e6, a.point.y as f64 / 1e6);
+    let at = board.at_mm(a.point);
     match pad {
         Some(id) => format!("pad {} {at}", board.pad_label(id)),
         None => at,
@@ -916,7 +916,8 @@ fn shed_conflicts(board: &Board, soft: &mut SoftIndex, jobs: &[Job]) -> Vec<(usi
         let mut at = None;
         for (_, it) in soft.items().filter(|(_, it)| it.conn == k) {
             for (_, o) in soft.conflicts(board, &it.shape, it.layer, it.net) {
-                let name = board.net(o.net).name.clone();
+                // A pair job's legs clashing with each other (the message goes to both).
+                let name = if o.conn == k { "its own pair legs".to_owned() } else { board.net(o.net).name.clone() };
                 if !with.contains(&name) {
                     with.push(name);
                 }
@@ -924,13 +925,9 @@ fn shed_conflicts(board: &Board, soft: &mut SoftIndex, jobs: &[Job]) -> Vec<(usi
             }
         }
         let why = match at {
-            Some((l, p)) => format!(
-                " (against {} on {} near ({:.3}, {:.3}) mm)",
-                with.join(", "),
-                board.stackup().layer(l).name,
-                p.x as f64 / 1e6,
-                p.y as f64 / 1e6
-            ),
+            Some((l, p)) => {
+                format!(" (against {} on {} near {})", with.join(", "), board.stackup().layer(l).name, board.at_mm(p))
+            }
             None => String::new(),
         };
         soft.remove_conn(k);
@@ -1218,7 +1215,7 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         }
     }
 
-    let Negotiation { mut routes, mut errors, grid, mut soft, narrow, .. } = neg;
+    let Negotiation { mut routes, mut errors, grid, mut soft, narrow, cong, tune: neg_tune, .. } = neg;
 
     // Commit. Residual conflicts after the last pass are shoved apart; whatever the shove
     // cannot fix is never committed: the board is restored and the most conflicted
@@ -1233,11 +1230,47 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         if left > 0 {
             *board = before;
             report.shoves = 0;
-            for (k, why) in shed_conflicts(board, &mut soft, &jobs) {
-                routes[k] = None;
-                errors[k] = Some(format!("dropped: still in conflict when negotiation stopped{why}"));
+            let dropped = shed_conflicts(board, &mut soft, &jobs);
+            for (k, why) in &dropped {
+                routes[*k] = None;
+                errors[*k] = Some(format!("dropped: still in conflict when negotiation stopped{why}"));
             }
             (report.tracks, report.vias) = commit(board, &routes);
+            // Rescue: each dropped job searched again alone on the committed board, whose
+            // copper is now a hard obstacle; a pair is held to its own clearance whole,
+            // since nothing negotiates it afterwards. Kept only if DRC finds nothing new
+            // (an uncoupled pair's two legs do not see each other).
+            let mut clean = (!dropped.is_empty()).then(|| router_core::drc::check(board).violations.len());
+            for (k, _) in &dropped {
+                let empty = SoftIndex::new(
+                    board.stackup().len(),
+                    board.rules.max_clearance().max(board.rules.limits.min_hole_clearance),
+                );
+                let mut tn = neg_tune;
+                tn.budget = tn.budget.saturating_mul(4);
+                let mut env = Env::new(board, &grid, &empty, &cong, tn);
+                env.narrow = narrow[*k];
+                env.strict_legs = true;
+                let found = match &jobs[*k] {
+                    Job::Single(c) => route(&env, c.net, &c.src, &c.dst).map(|p| JobRoute::Single(c.net, p)),
+                    Job::Pair(pj) => route_pair(&env, pj).ok().map(JobRoute::Pair),
+                };
+                let Some(r) = found else { continue };
+                let one = [Some(r)];
+                let saved = board.clone();
+                let (t, v) = commit(board, &one);
+                let now = router_core::drc::check(board).violations.len();
+                if clean.is_some_and(|c| now > c) {
+                    *board = saved;
+                    continue;
+                }
+                clean = Some(now);
+                report.tracks += t;
+                report.vias += v;
+                let [r] = one;
+                routes[*k] = r;
+                errors[*k] = None;
+            }
         }
         report.converged = left == 0 && errors.iter().all(Option::is_none);
     }
