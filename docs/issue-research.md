@@ -99,6 +99,13 @@ reference pairs' delays and skews. #4 lands before #6 because both move plane vo
   - Saved outside the repo as a patch; it adds about 13 s per synthetic run for no bench
     change, so it is not merged. Next options: tune displaced members as part of the
     acceptance, or let the CLK bump take another layer through pair vias.
+- **#7 pair detours landed (judged after tuning):** a detour is kept only if the board,
+  committed on a copy and tuned, ends less far outside tolerance than before (the
+  measure `bench` reports), and only pairs the tuner leaves outside tolerance are tried
+  (synthetic run time +1.6 s). Every bench board is unchanged with the antipad gate on.
+  With the gate lifted, synthetic-bga goes from 39 to 18 ps outside (the CLK detour is
+  kept; ADDR_CMD 57 → 13.8 ps spread, byte lane 1 3.0 → 23.6 ps). The gate stays until
+  the kvm+planes connection loss under the price is understood.
 - **#11 done (opt-in):** `[board] current_model = "ipc2152"` with the copper, board,
   plane and substrate modifiers; per-class `current_derating`; IPC-2221 stays the
   default. Olson's example lands at about 232 mil² (within 4 % of 224).

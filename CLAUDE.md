@@ -364,6 +364,15 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   are exact whole-net delays (escapes and via spans), and detour corners are pre-chamfered.
   Members further short get priority (lower present-overlap price, `tolerance / shortfall`);
   a member that would overshoot its ceiling takes top priority for its plain route.
+- Coupled pairs short of their group's target (`elongate::pair_detours`) are searched
+  again through waypoints (`pair::ribbon_via`: a stage in the ribbon search state, the
+  centre passing each within `WAYPOINT_REACH` pitches; no waypoints, no change) that
+  make square bumps beside the old centre line, at the first pass's present factor
+  scaled by `tolerance / shortfall`. Only pairs the tuner leaves outside tolerance are
+  tried, only candidates landing in the window count, and a detour is frozen while what
+  it overlaps renegotiates; it is kept only if that converges with nothing lost and the
+  board, committed on a copy and tuned (`tuned_outside`, `bench`'s measure), ends less
+  far outside tolerance. Displaced members are judged after tuning, never by shortfall.
 - A class's `max_via_stub` bounds the unused barrel of every via of its nets
   (`Stackup::via_stub` over `Board::via_layers_used`; DRC `ViaStub`). The search never
   takes a layer change that would exceed it, and a pair leg is checked whole

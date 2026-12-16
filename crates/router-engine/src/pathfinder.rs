@@ -566,6 +566,12 @@ const RIBBON_RETRY_MAX: usize = 4;
 const RECOUPLE_RIBBON_SCALE: usize = 2;
 /// Negotiation passes of the second chance given to jobs lost before the board settled.
 const SECOND_CHANCE_PASSES: usize = 20;
+
+/// Most overlaps with other copper a pair delay detour may bring into renegotiation.
+const PAIR_DETOUR_MAX_OVERLAPS: usize = 64;
+
+/// Least improvement (ps outside tolerance after tuning) a pair delay detour must bring.
+const PAIR_DETOUR_MIN_GAIN_PS: f64 = 1.0;
 /// Rounds of the length repair (each bounds the pairs still over their window) and the
 /// negotiation passes one round may take.
 /// Present factor bounded pairs pay, per round. On the KVM boards with planes kept: 16
@@ -626,11 +632,16 @@ impl Negotiation<'_> {
     /// Re-registers every route with the current reserves.
     fn reregister(&mut self) {
         for k in 0..self.jobs.len() {
-            self.soft.remove_conn(k);
-            if let Some(r) = &self.routes[k] {
-                for (net, p) in r.paths() {
-                    register(self.board, &mut self.soft, k, net, p);
-                }
+            self.reregister_job(k);
+        }
+    }
+
+    /// Puts job `k`'s current route (alone) back in the soft index.
+    fn reregister_job(&mut self, k: usize) {
+        self.soft.remove_conn(k);
+        if let Some(r) = &self.routes[k] {
+            for (net, p) in r.paths() {
+                register(self.board, &mut self.soft, k, net, p);
             }
         }
     }
@@ -864,6 +875,23 @@ fn where_is(board: &Board, net: NetId, ends: &[crate::access::Access]) -> String
 }
 
 /// Adds every route to the board as `Unfixed` copper. Returns (tracks, vias) added.
+/// How far match-group members end outside their tolerance (ps) once `routes` are
+/// committed on a copy of the board and tuned, measured as `bench` does: the sum, and each
+/// member's (a pair by its P net).
+fn tuned_outside(board: &Board, routes: &[Option<JobRoute>], snap: Coord) -> (f64, Vec<(String, f64)>) {
+    let mut b = board.clone();
+    commit(&mut b, routes);
+    let r = crate::tune::tune_match_groups(&mut b, &crate::tune::TuneOptions { snap, ..Default::default() });
+    let per: Vec<(String, f64)> = r
+        .groups
+        .iter()
+        .flat_map(|g| {
+            g.nets.iter().map(|n| (n.net.clone(), ((g.target_ps - n.after_ps).abs() - g.tolerance_ps).max(0.0)))
+        })
+        .collect();
+    (per.iter().map(|x| x.1).sum(), per)
+}
+
 fn commit(board: &mut Board, routes: &[Option<JobRoute>]) -> (usize, usize) {
     let (mut tracks, mut vias) = (0, 0);
     for r in routes.iter().flatten() {
@@ -1261,6 +1289,76 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
             }
             crate::elongate::elongate(&mut neg);
             report.detours = crate::elongate::reports(&neg, &planned);
+        }
+    }
+    // Pairs short of their group's target: ribbons sent round walls (#7). One pair at a
+    // time, transactionally: the detour is frozen while what it overlaps renegotiates, and
+    // it is kept only if that converges with no connection or coupled pair lost and the
+    // groups' total shortfall shrinks.
+    if opts.delay_detours && report.converged {
+        // Outside tolerance after tuning for the routes as they stand (reset when a detour
+        // is kept).
+        let short_pairs = crate::elongate::short_pairs(&neg);
+        let mut settled_outside =
+            if short_pairs.is_empty() { None } else { Some(tuned_outside(board, &neg.routes, opts.snap)) };
+        for k in short_pairs {
+            // Only pairs the tuner leaves outside tolerance need a detour.
+            let Some((_, per)) = &settled_outside else { break };
+            let Job::Pair(pj) = &jobs[k] else { continue };
+            if per.iter().find(|x| x.0 == board.net(pj.p.net).name).is_none_or(|x| x.1 <= PAIR_DETOUR_MIN_GAIN_PS) {
+                continue;
+            }
+            neg.soft.remove_conn(k);
+            let found = crate::elongate::pair_detours(&neg, k, opts.present_factor);
+            neg.reregister_job(k);
+            for (route, overlaps, detour) in found {
+                if overlaps > PAIR_DETOUR_MAX_OVERLAPS {
+                    continue;
+                }
+                let score = |neg: &Negotiation<'_>| {
+                    (neg.routes.iter().filter(|r| r.is_some()).count(), neg.uncoupled.iter().filter(|u| !**u).count())
+                };
+                let before = score(&neg);
+                let Job::Pair(pj) = &jobs[k] else { unreachable!() };
+                let short = crate::elongate::pair_shortfall(board, &neg.routes, pj.p.net);
+                let outside0 = settled_outside.as_ref().map_or(0.0, |x| x.0);
+                let settled = (neg.routes.clone(), neg.errors.clone(), neg.uncoupled.clone(), neg.cong.clone());
+                let retries = (neg.boost.clone(), neg.reverse.clone(), neg.ribbon_memory.clone());
+                let passes = report.iterations.len();
+                neg.soft.remove_conn(k);
+                neg.routes[k] = Some(JobRoute::Pair(route));
+                neg.reregister_job(k);
+                let mut ok = true;
+                if overlaps > 0 {
+                    neg.frozen[k] = true;
+                    neg.max_lost = Some(jobs.len() - before.0);
+                    let (conflicts, _) = neg.soft.conflict_set(board);
+                    let todo: Vec<usize> = conflicts.into_iter().filter(|&c| c != k).collect();
+                    ok = neg.run(todo, SECOND_CHANCE_PASSES, opts, &mut report);
+                    neg.frozen = vec![false; jobs.len()];
+                    neg.max_lost = None;
+                }
+                let after = score(&neg);
+                let kept = ok
+                    && neg.soft.conflict_set(board).0.is_empty()
+                    && after.0 >= before.0
+                    && after.1 >= before.1
+                    && crate::elongate::pair_shortfall(board, &neg.routes, pj.p.net) < short;
+                // Judged after tuning, as the board will be: members the detour displaced
+                // may lose delay the tuner gives back, or may not.
+                let judged = kept.then(|| tuned_outside(board, &neg.routes, opts.snap));
+                let outside = judged.as_ref().map_or(f64::INFINITY, |x| x.0);
+                let kept = kept && outside < outside0 - PAIR_DETOUR_MIN_GAIN_PS;
+                if kept {
+                    settled_outside = judged;
+                    report.detours.push(detour);
+                    break;
+                }
+                (neg.routes, neg.errors, neg.uncoupled, neg.cong) = settled;
+                (neg.boost, neg.reverse, neg.ribbon_memory) = retries;
+                neg.reregister();
+                report.iterations.truncate(passes);
+            }
         }
     }
 
