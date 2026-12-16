@@ -39,9 +39,11 @@ reference pairs' delays and skews. #4 lands before #6 because both move plane vo
 - **#6 done:** capacitors over a pour of their net on the other side drop to it by
   their own vias (a pour node in planning, transactional); caliper slider shared vias
   3 → 1, off-the-end drops 6 → 4; bench_display falls back (its drops left a net open).
-- **#4 part done:** zone clearances are read and shared by fill, antipad DRC and the
-  router's crowding price (`Board::plane_void`); per-layer padstack clearances and a
-  sidecar antipad remain.
+- **#4 done:** zone clearances, a sidecar padstack antipad and KiCad 9 per-layer
+  padstack clearances, shared by fill, antipad DRC and the router's crowding price
+  (`Board::plane_void`).
+- **#7 step 3 tried:** lifting the fab-edge gate alone hurt the kvm-hop boards (length
+  windows, a coupled pair); it stays gated until pair delay detours land.
 - **#11 done (opt-in):** `[board] current_model = "ipc2152"` with the copper, board,
   plane and substrate modifiers; per-class `current_derating`; IPC-2221 stays the
   default. Olson's example lands at about 232 mil² (within 4 % of 224).

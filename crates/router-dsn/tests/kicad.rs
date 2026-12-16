@@ -722,6 +722,59 @@ fn a_pad_clearance_override_becomes_a_ring_only_its_net_may_enter() {
     assert_eq!(kb.board.keepouts().count(), plain.board.keepouts().count() + 1);
 }
 
+/// A KiCad 9 padstack's per-layer clearance rings the pad on that layer only (`Inner`:
+/// every inner layer), over the pad's own clearance.
+#[test]
+fn padstack_layer_clearances_ring_the_pad_on_their_layers() {
+    let src = std::fs::read_to_string(fixture("mini.kicad_pcb")).unwrap();
+    let old = r#"(drill 1.0) (layers "*.Cu" "*.Mask") (net "SIG"))"#;
+    assert_eq!(src.matches(old).count(), 1);
+    let pro = std::fs::read_to_string(fixture("mini.kicad_pro")).unwrap();
+    let rings = |padstack: &str| {
+        let new = format!(r#"(drill 1.0) (layers "*.Cu" "*.Mask") (net "SIG") {padstack})"#);
+        let kb = router_dsn::read_kicad(&src.replace(old, &new), Some(&pro), &KicadOptions::default()).unwrap();
+        let st = kb.board.stackup().clone();
+        let mut out: Vec<(String, router_core::units::Coord)> = kb
+            .board
+            .keepouts()
+            .filter(|(_, k)| k.name.as_deref().is_some_and(|n| n.starts_with("pad clearance:")))
+            .map(|(_, k)| (st.layer(k.layers.iter().next().unwrap()).name.clone(), k.shape.inflate))
+            .collect();
+        out.sort();
+        out
+    };
+    let custom = rings(r#"(padstack (mode custom) (layer "In2.Cu" (clearance 0.8)))"#);
+    assert_eq!(custom.len(), 1, "{custom:?}");
+    assert_eq!(custom[0].0, "In2.Cu");
+    let inner = rings(r#"(padstack (mode front_inner_back) (layer "Inner" (clearance 0.8)))"#);
+    assert_eq!(inner.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["In1.Cu", "In2.Cu"]);
+    assert_eq!(inner[0].1, inner[1].1);
+}
+
+/// A sidecar antipad (`[padstacks.<name>] plane_clearance_nm`) widens the void planes
+/// keep around that padstack's copper; unknown names and values that change nothing warn.
+#[test]
+fn sidecar_padstack_antipads_widen_plane_voids() {
+    let mut kb = read_kicad_file(fixture("mini.kicad_pcb"), &KicadOptions::default()).unwrap();
+    let (vid, via) = kb.board.vias().next().map(|(id, v)| (id, v.clone())).unwrap();
+    let name = kb.board.padstack(via.padstack).name.clone();
+    let plane = kb.board.copper_areas().into_iter().find(|a| a.net != via.net).unwrap();
+    let item = router_core::ItemRef::Via(vid);
+    let before = kb.board.plane_void(&plane, item);
+    assert!(before < 600 * UM);
+    let toml =
+        format!("[padstacks.\"{name}\"]\nplane_clearance_nm = 600000\n[padstacks.NOPE]\nplane_clearance_nm = 1\n");
+    let applied = router_dsn::Constraints::from_toml(&toml).unwrap().apply(&mut kb.board);
+    assert_eq!(kb.board.plane_void(&plane, item), 600 * UM);
+    assert_eq!(applied.warnings.len(), 1, "{:?}", applied.warnings);
+    assert!(applied.warnings[0].to_string().contains("NOPE"));
+    let low = format!("[padstacks.\"{name}\"]\nplane_clearance_nm = 1\n");
+    let applied = router_dsn::Constraints::from_toml(&low).unwrap().apply(&mut kb.board);
+    assert!(applied.warnings.iter().any(|w| w.to_string().contains("not above")), "{:?}", applied.warnings);
+    assert_eq!(kb.board.plane_void(&plane, item), before);
+    assert!(router_dsn::Constraints::from_toml("[padstacks.X]\nantipad = 1\n").is_err());
+}
+
 /// A custom pad's stroked primitives (a ring drawn round a fiducial) are not part of its
 /// shape: the pad is its anchor, and the ring is copper only its own net may cross.
 #[test]

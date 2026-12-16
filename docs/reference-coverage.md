@@ -300,8 +300,11 @@ cheese).** — **Partial.**
   both antipad checks and the router's crowding price (the layer's largest zone
   clearance there). On the bench: dial-me-spinner main 68 → 24 web warnings at the
   zones' true voids, caliper slider 141 → 45.
-- Missing: a padstack's own per-layer antipad (KiCad custom padstack `(clearance)`,
-  a sidecar antipad for DSN designs); the void is still a clearance around copper. The router prices a via whose plane voids would merge with
+- A padstack may declare its antipad (sidecar `[padstacks.<name>] plane_clearance_nm`,
+  for DSN designs): `plane_void` takes it too, largest wins, and the crowding price
+  uses it for fixed and tentative vias. A KiCad 9 padstack's per-layer `(clearance)`
+  (custom, or `Inner` in front/inner/back mode) rings the pad on that layer, like a
+  pad clearance. The router prices a via whose plane voids would merge with
   (or leave less than a trace width beside) another net's (`Env::antipad_crowding`),
   for nets with no delay or impedance to keep, on boards without match groups or length
   windows (there the reshuffle cost a DDR group its delay window and a USB board two

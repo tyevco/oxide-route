@@ -307,7 +307,9 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
 - Zones are copper areas (connectivity, never obstacles); plane layers are whole-board
   areas. A zone's own clearance (`Zone::clearance`, KiCad `connect_pads (clearance …)`)
   sizes its voids with the pour clearance, the larger winning (`Board::plane_void`):
-  fill, antipad DRC and the router's crowding price all use it. Cut-outs live on the area (`Zone::holes`, `Keepout::holes`), never in a `Shape`:
+  fill, antipad DRC and the router's crowding price all use it; so does a padstack's
+  declared antipad (`Padstack::plane_clearance`, sidecar `[padstacks.<name>]`). A KiCad
+  9 padstack layer's `(clearance)` is a pad clearance on that layer (`Inner`: all inner). Cut-outs live on the area (`Zone::holes`, `Keepout::holes`), never in a `Shape`:
   use `CopperArea::contains` / `touches` and `Keepout::blocks`, not the outline alone.
 - A zone joins only what its pour reaches: `connectivity::net_islands` pours each zone
   (`router_core::fill`, a 0.1 mm raster around other nets' copper) and an island holds

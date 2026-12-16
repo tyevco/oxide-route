@@ -144,12 +144,24 @@ pub struct Padstack {
     /// (a through, blind or buried via), `None` by span (see [`Board::is_microvia`]).
     #[serde(default)]
     pub laser: Option<bool>,
+    /// Declared antipad: the clearance planes and pours keep from this padstack's copper
+    /// (sidecar `[padstacks.<name>] plane_clearance_nm`). The void is the larger of it and
+    /// the pour clearance (`Board::plane_void`); `None`: the pour clearance alone.
+    #[serde(default)]
+    pub plane_clearance: Option<Coord>,
 }
 
 impl Padstack {
     /// SMD / single-layer padstack.
     pub fn smd(name: impl Into<String>, layer: LayerId, shape: Shape) -> Self {
-        Padstack { name: name.into(), shapes: vec![(layer, shape)], drill: None, allow_via_in_pad: false, laser: None }
+        Padstack {
+            name: name.into(),
+            shapes: vec![(layer, shape)],
+            drill: None,
+            allow_via_in_pad: false,
+            laser: None,
+            plane_clearance: None,
+        }
     }
 
     /// Through-hole padstack (same shape on every layer of `layers`).
@@ -160,6 +172,7 @@ impl Padstack {
             drill: Some(drill),
             allow_via_in_pad: false,
             laser: None,
+            plane_clearance: None,
         }
     }
 
@@ -1894,7 +1907,22 @@ impl Board {
     /// zone's own clearance when larger (KiCad: the largest clearance wins). Fill and the
     /// antipad checks share it.
     pub fn plane_void(&self, area: &CopperArea, item: ItemRef) -> Coord {
-        self.pour_clearance(area.layer, area.net, item).max(self.area_clearance(area))
+        self.pour_clearance(area.layer, area.net, item).max(self.area_clearance(area)).max(self.item_antipad(item))
+    }
+
+    /// The antipad an item's padstack declares (`Padstack::plane_clearance`; 0: none).
+    pub fn item_antipad(&self, item: ItemRef) -> Coord {
+        let ps = match item {
+            ItemRef::Via(v) => self.vias[v].padstack,
+            ItemRef::Pad(p) => self.pads[p].padstack,
+            _ => return 0,
+        };
+        self.padstacks[ps].plane_clearance.unwrap_or(0)
+    }
+
+    /// Sets a padstack's declared antipad (`Padstack::plane_clearance`).
+    pub fn set_plane_clearance(&mut self, ps: PadstackId, clearance: Option<Coord>) {
+        self.padstacks[ps].plane_clearance = clearance;
     }
 
     /// The zone's own clearance for `area` (0 for plane layers and zones without one).

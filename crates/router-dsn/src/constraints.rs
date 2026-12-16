@@ -65,6 +65,19 @@ pub struct Constraints {
     /// `[[bridges]]`: where a split ground is joined, for crossings between partitions.
     #[serde(default)]
     pub bridges: Vec<BridgeSection>,
+    /// `[padstacks.<name>]`: per-padstack settings.
+    #[serde(default)]
+    pub padstacks: BTreeMap<String, PadstackSection>,
+}
+
+/// `[padstacks.<name>]`: `plane_clearance_nm`, the antipad planes and pours keep from the
+/// padstack's copper, for designs whose source carries none (DSN). The void is the larger
+/// of it and the pour clearance; one below the class clearance changes nothing and warns.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PadstackSection {
+    /// Antipad clearance (nm) around the padstack's copper on plane and pour layers.
+    pub plane_clearance_nm: Option<Coord>,
 }
 
 /// `[[bridges]]`: `name` and `points_mm = [[x, y], …]` (board coordinates): where the
@@ -1404,6 +1417,26 @@ impl Constraints {
                 continue;
             };
             board.bridges.push(router_core::board::Bridge { name: br.name.clone(), outline });
+        }
+        for (name, spec) in &self.padstacks {
+            // Every padstack of that name (a source may give several the same one).
+            let ids: Vec<_> = board.padstacks().filter(|(_, p)| &p.name == name).map(|(id, _)| id).collect();
+            if ids.is_empty() {
+                warn(format!("padstacks.{name}: no such padstack; ignored"));
+                continue;
+            }
+            if let Some(c) = spec.plane_clearance_nm {
+                let dc = board.rules.class(board.rules.default_class());
+                let class = board.stackup().ids().map(|l| dc.rule(l).clearance).min().unwrap_or(0);
+                if c <= class {
+                    warn(format!(
+                        "padstacks.{name}: plane_clearance_nm {c} is not above the default class clearance ({class} nm); the void stays the pour clearance"
+                    ));
+                }
+                for &ps in &ids {
+                    board.set_plane_clearance(ps, Some(c));
+                }
+            }
         }
         if !self.bridges.is_empty() && self.partitions.is_empty() {
             warn("bridges given without [[partitions]]: nothing crosses between sections".into());

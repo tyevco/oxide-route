@@ -342,6 +342,7 @@ pub(crate) fn padstack_from_spec(stackup: &Stackup, spec: &PadstackSpec, warning
         drill: kicad_via_drill(&spec.name),
         allow_via_in_pad: spec.attach,
         laser: None,
+        plane_clearance: None,
     }
 }
 

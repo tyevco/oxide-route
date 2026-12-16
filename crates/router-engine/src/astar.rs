@@ -717,6 +717,7 @@ impl<'a> Env<'a> {
         let b = self.board;
         let pad = b.padstack(ps);
         let web = b.rules.limits.min_trace_width;
+        let max_antipad = b.padstacks().filter_map(|(_, p)| p.plane_clearance).max().unwrap_or(0);
         let mut n = 0;
         for &(l, plane, zone) in &self.planes {
             if plane == Some(net) {
@@ -731,16 +732,18 @@ impl<'a> Env<'a> {
             else {
                 continue;
             };
-            let void = own + b.required_clearance(l, plane, Some(net)).max(zone);
-            let reach = void + web + b.rules.max_clearance().max(zone) + MAX_ANTIPAD_PAD;
-            let crowds = |q: Point, other: NetId, r: Coord| {
+            let antipad = pad.plane_clearance.unwrap_or(0);
+            let void = own + b.required_clearance(l, plane, Some(net)).max(zone).max(antipad);
+            let reach = void + web + b.rules.max_clearance().max(zone).max(max_antipad) + MAX_ANTIPAD_PAD;
+            let crowds = |q: Point, other: NetId, r: Coord, theirs: Coord| {
                 if other == net || Some(other) == plane {
                     return false;
                 }
-                let need = (void + web + r + b.required_clearance(l, plane, Some(other)).max(zone)) as i128;
+                let need = (void + web + r + b.required_clearance(l, plane, Some(other)).max(zone).max(theirs)) as i128;
                 (q - p).norm2() < need * need
             };
             for it in b.query_rect(l, Rect::from_center(p, reach, reach)) {
+                let theirs = b.item_antipad(it);
                 let (q, other, r) = match it {
                     router_core::ItemRef::Via(v) => {
                         let v = b.via(v);
@@ -760,13 +763,22 @@ impl<'a> Env<'a> {
                     _ => continue,
                 };
                 if let (Some(other), Some(r)) = (other, r) {
-                    n += usize::from(crowds(q, other, r));
+                    n += usize::from(crowds(q, other, r, theirs));
                 }
             }
+            // Tentative holes are the router's vias: their nets' class via padstacks.
             n += self
                 .soft
                 .holes_near(l, p, reach)
-                .filter(|it| crowds(it.anchor(), it.net, it.shape.bbox().width() / 2))
+                .filter(|it| {
+                    let theirs = b
+                        .rules
+                        .class(b.net(it.net).class)
+                        .via_padstack
+                        .and_then(|v| b.padstack(v).plane_clearance)
+                        .unwrap_or(0);
+                    crowds(it.anchor(), it.net, it.shape.bbox().width() / 2, theirs)
+                })
                 .count();
         }
         n

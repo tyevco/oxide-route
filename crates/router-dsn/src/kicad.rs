@@ -320,7 +320,8 @@ pub fn read_kicad_with_rules(
         let fp_margin = r.len_child(fp, "solder_mask_margin");
         // Local clearance overrides (footprint, then pad): rings other copper keeps out of.
         let fp_clearance = r.local_clearance(fp);
-        let mut pad_clearances: Vec<Option<Coord>> = Vec::new();
+        // Per pad: its clearance override, and per-layer ones from a KiCad 9 padstack.
+        let mut pad_clearances: Vec<PadClearance> = Vec::new();
         let mut pad_strokes: Vec<(usize, Vec<Point>, Coord, LayerSet)> = Vec::new();
         // Pad numbers with paste per side, paste-only aperture pads included.
         let mut pasted: std::collections::HashSet<(String, char)> = Default::default();
@@ -391,6 +392,7 @@ pub fn read_kicad_with_rules(
                     drill: drill.map(|d| d.0.min(d.1)),
                     allow_via_in_pad: false,
                     laser: None,
+                    plane_clearance: None,
                 };
                 if p.shapes.is_empty() {
                     p.shapes.push((LayerId(0), shape.clone()));
@@ -399,7 +401,13 @@ pub fn read_kicad_with_rules(
             });
             pins.push(FootprintPin { name: pname.text.to_owned(), padstack: ps, offset, rotation_mdeg: prot - frot });
             pad_nets.push(net_name(pad));
-            pad_clearances.push(r.local_clearance(pad).or(fp_clearance).filter(|&c| c > 0));
+            let per_layer: Vec<(String, Coord)> = pad
+                .child("padstack")
+                .into_iter()
+                .flat_map(|ps| ps.children("layer"))
+                .filter_map(|l| Some((l.atom(0)?.text.to_string(), r.len_child(l, "clearance").filter(|&c| c > 0)?)))
+                .collect();
+            pad_clearances.push((r.local_clearance(pad).or(fp_clearance).filter(|&c| c > 0), per_layer));
             pad_thermals.push(r.pad_thermal(pad, fp));
             let mask_layers: Vec<&str> =
                 pad.child("layers").map(|l| l.atoms().map(|a| a.text).collect()).unwrap_or_default();
@@ -513,10 +521,16 @@ pub fn read_kicad_with_rules(
             }
         }
         // A pad clearance above its class's becomes a ring only its own net may enter.
-        for (&pad, cl) in pads.iter().zip(&pad_clearances) {
-            let Some(cl) = *cl else { continue };
+        for (&pad, (cl, per_layer)) in pads.iter().zip(&pad_clearances) {
             let p = board.pad(pad).clone();
-            for (layer, shape) in &p.shapes {
+            let st = board.stackup();
+            let (top, bottom) = (st.top(), st.bottom());
+            let names: Vec<String> = p.shapes.iter().map(|(l, _)| st.layer(*l).name.clone()).collect();
+            for ((layer, shape), name) in p.shapes.iter().zip(&names) {
+                // A padstack layer entry wins on its layer (`Inner`: every inner layer).
+                let inner = *layer != top && *layer != bottom;
+                let own = per_layer.iter().find(|(n, _)| n == name || (inner && n == "Inner")).map(|&(_, c)| c);
+                let Some(cl) = own.or(*cl) else { continue };
                 if cl <= board.rules.class(board.class_of(p.net)).rule(*layer).clearance {
                     continue;
                 }
@@ -1796,3 +1810,6 @@ pub fn write_kicad(board: &Board, ctx: &KicadContext, src: &str) -> Result<Kicad
     out.push_str("\n)\n");
     Ok(KicadWrite { text: out, segments, vias, replaced })
 }
+
+/// A pad's clearance override and its per-layer padstack ones (layer name, clearance).
+type PadClearance = (Option<Coord>, Vec<(String, Coord)>);
