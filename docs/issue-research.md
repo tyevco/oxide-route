@@ -36,6 +36,9 @@ reference pairs' delays and skews. #4 lands before #6 because both move plane vo
   are dropped; `legacy_teardrops yes` warns. Pads wait for #2.
 - **#5 done (option 2):** sidecar `[[bridges]]`, priced crossings off them, DRC
   `BridgeCrossing`. The auto-bridge suggestion is still open.
+- **#6 done:** capacitors over a pour of their net on the other side drop to it by
+  their own vias (a pour node in planning, transactional); caliper slider shared vias
+  3 → 1, off-the-end drops 6 → 4; bench_display falls back (its drops left a net open).
 - **#4 part done:** zone clearances are read and shared by fill, antipad DRC and the
   router's crowding price (`Board::plane_void`); per-layer padstack clearances and a
   sidecar antipad remain.

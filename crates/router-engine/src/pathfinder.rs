@@ -90,6 +90,10 @@ pub struct RouteOptions {
     /// The repair rounds turn it on: they connect what is still open on the board as it
     /// is, pours included.
     pub trust_pours: bool,
+    /// Decoupling capacitors over a pour of their net on the other side drop to it by
+    /// their own vias (`access::net_connections`). Transactional: when the board is left
+    /// open, it is routed again without and the run with fewer open connections is kept.
+    pub decap_drops: bool,
 }
 
 impl Default for RouteOptions {
@@ -118,6 +122,7 @@ impl Default for RouteOptions {
             pair_vias: true,
             pour_repairs: 3,
             trust_pours: false,
+            decap_drops: true,
         }
     }
 }
@@ -952,7 +957,37 @@ fn shed_conflicts(board: &Board, soft: &mut SoftIndex, jobs: &[Job]) -> Vec<(usi
 /// differential pairs, then stitching vias and phase matching.
 pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     let before: std::collections::HashSet<_> = board.vias().map(|(id, _)| id).collect();
-    let report = route_board_unsealed(board, opts);
+    let drops = opts.decap_drops && !opts.trust_pours && {
+        let by_net = items_by_net(board);
+        let nets: Vec<NetId> = match &opts.nets {
+            Some(n) => n.clone(),
+            None => board.nets().map(|(id, _)| id).collect(),
+        };
+        nets.iter().any(|&n| crate::access::plans_decap_drops(board, n, by_net.get(n).map_or(&[][..], |v| &v[..])))
+    };
+    let report = if drops {
+        // Drops lean on a pour the routes may cut up: keep them only if the board is no
+        // more open than without them.
+        let mut with = board.clone();
+        let r = route_board_unsealed(&mut with, opts);
+        let open = router_core::connectivity::ratsnest(&with).airwires.len();
+        if open == 0 {
+            *board = with;
+            r
+        } else {
+            let mut without = board.clone();
+            let r2 = route_board_unsealed(&mut without, &RouteOptions { decap_drops: false, ..opts.clone() });
+            if router_core::connectivity::ratsnest(&without).airwires.len() < open {
+                *board = without;
+                r2
+            } else {
+                *board = with;
+                r
+            }
+        }
+    } else {
+        route_board_unsealed(board, opts)
+    };
     // Vias the router drilled into soldered pads (plane drops at decoupling capacitors)
     // are specified filled and capped.
     router_core::drc::seal_vias_in_pads(board, |id, _| !before.contains(&id));
@@ -990,7 +1025,8 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     let by_net = items_by_net(board);
     let mut conns: Vec<Conn> = Vec::new();
     for &n in &nets {
-        conns.extend(net_connections(board, n, by_net.get(n).map_or(&[][..], |v| &v[..]), opts.trust_pours));
+        let items = by_net.get(n).map_or(&[][..], |v| &v[..]);
+        conns.extend(net_connections(board, n, items, opts.trust_pours, opts.decap_drops));
     }
     let (pairs, singles, skipped_pairs): (Vec<PairJob>, Vec<Conn>, Vec<(DiffPairId, String)>) =
         if opts.diff_pairs { pair_jobs(board, conns) } else { (Vec::new(), conns, Vec::new()) };

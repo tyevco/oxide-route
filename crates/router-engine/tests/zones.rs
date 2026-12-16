@@ -276,3 +276,72 @@ fn pads_reach_a_pour_on_a_routing_layer() {
         .collect();
     assert_eq!(islands(&b, &copper).len(), 1);
 }
+
+/// Two capacitors side by side over a ground pour on the other side of a 2-layer board:
+/// each drops its ground pad to the pour by its own via instead of sharing one.
+#[test]
+fn decoupling_capacitors_over_a_pour_drop_by_their_own_vias() {
+    let mut rules = Rules::new(NetClass::new("default", LayerRule::new(150 * UM, 150 * UM)));
+    let st = Stackup::new(vec![Layer::signal("F.Cu"), Layer::signal("B.Cu")]);
+    let rect = |a: Point, c: Point| Polygon::from_rect(&Rect::new(a, c));
+    let mut b = Board::new(
+        "decap",
+        st,
+        Rules::new(NetClass::new("x", LayerRule::new(1, 1))),
+        rect(Point::ORIGIN, mm(30.0, 20.0)),
+    );
+    let via =
+        b.add_padstack(Padstack::through("via600", LayerSet::all(2), Shape::circle(Point::ORIGIN, 300 * UM), 300 * UM));
+    let d = rules.default_class();
+    rules.class_mut(d).via_padstack = Some(via);
+    b.rules = rules;
+    let (gnd, vcc) = (b.add_net("GND", None).unwrap(), b.add_net("VCC", None).unwrap());
+    let pad = b.add_padstack(Padstack::smd(
+        "c0402",
+        LayerId(0),
+        Shape::rect(Rect::from_center(Point::ORIGIN, 250 * UM, 300 * UM)),
+    ));
+    let cap = b.add_footprint(Footprint {
+        name: "C0402".into(),
+        pins: ["1", "2"]
+            .iter()
+            .zip([-500 * UM, 500 * UM])
+            .map(|(n, x)| FootprintPin { name: (*n).into(), padstack: pad, offset: Point::new(x, 0), rotation_mdeg: 0 })
+            .collect(),
+        courtyard: None,
+    });
+    for (name, y) in [("C1", 10.0), ("C2", 12.0)] {
+        let c = b.place_component(name, cap, Placement::front(mm(15.0, y), 0)).unwrap();
+        let pads = b.component(c).pads.clone();
+        b.connect_pad(pads[0], vcc).unwrap();
+        b.connect_pad(pads[1], gnd).unwrap();
+    }
+    smd(&mut b, "U1", mm(5.0, 11.0), LayerId(0), vcc);
+    smd(&mut b, "U2", mm(25.0, 5.0), LayerId(0), gnd);
+    b.add_zone(Zone {
+        name: Some("GND_BOTTOM".into()),
+        net: gnd,
+        layer: LayerId(1),
+        outline: rect(mm(1.0, 1.0), mm(29.0, 19.0)),
+        priority: 0,
+        holes: Vec::new(),
+        thermal: None,
+        hatched: false,
+        clearance: None,
+    })
+    .unwrap();
+    let rep = route_board(&mut b, &RouteOptions::default());
+    assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+    assert_eq!(ratsnest(&b).incomplete_nets, 0);
+    let report = drc::check(&b);
+    assert!(report.is_clean(), "{report:?}");
+    assert!(drc::shared_decoupling_vias(&b).is_empty(), "{:?}", drc::shared_decoupling_vias(&b));
+    // Each capacitor's ground pad reaches a via of its own.
+    let drops: Vec<_> = b
+        .components()
+        .filter(|(c, _)| drc::is_capacitor(&b, *c))
+        .map(|(_, comp)| drc::pad_drop_vias(&b, comp.pads[1]))
+        .collect();
+    assert!(drops.iter().all(|d| !d.is_empty()), "{drops:?}");
+    assert_ne!(drops[0][0].0, drops[1][0].0);
+}

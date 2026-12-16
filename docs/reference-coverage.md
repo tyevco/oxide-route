@@ -480,10 +480,13 @@ capacitors.** — **Partial.**
   prices moves off the end of a capacitor pad on its way to a plane (`Env::decap`):
   routed from scratch the main board goes from 26 to 5 (and shared vias from 3 to 2),
   the slider from 7 to 4.
-- Missing: the router does not keep capacitor drops apart. On boards whose GND areas are
-  pours on routing layers (two-layer boards), routing plans without them (routing cuts
-  pours), so GND is joined as a track tree and neighbouring capacitors share its tracks
-  and vias (dial-me-spinner bench_display: 2 shared vias, routed from scratch).
+- On boards whose GND areas are pours on routing layers (two-layer boards), routing
+  plans without them (routing cuts pours), so GND is joined as a track tree. A pour on
+  the other side of a capacitor pad is planned back in as a node only capacitors reach
+  at their distance (`access::decap_pours`): each drops by its own via. Transactional:
+  caliper slider 3 → 1 shared vias, 6 → 4 off-the-end drops.
+- Missing: bench_display keeps 2 shared vias, since there the drops' pour is cut off by
+  routes and the stage falls back.
 - No rule widens the pad-to-via stub. Ott (p 429, citing Holloway and Kuester) finds a
   trace's inductance over a plane nearly independent of its width (an order of
   magnitude wider, under 5 % less), while length and loop area set it, which the drop

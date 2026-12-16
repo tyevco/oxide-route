@@ -318,7 +318,12 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   outline's centre. A pad is entered at its centre unless a track end cannot sit there
   (keepout or another net's clearance): then at the free points of the pad itself
   (`access::pad_points`). Nets with areas are routed: islands not touching an area connect to it (via drop
-  on plane layers). Pads linked inside a part (`Board::link_pads`) need no copper.
+  on plane layers). On a net whose areas are all zones, a pour on a routable layer that
+  a capacitor pad sits over from the other side is planned as a node only capacitors
+  reach at their distance (others pay `POUR_JOIN_PENALTY`), so each capacitor drops to
+  it by its own via (`access::decap_pours`); transactional (`RouteOptions::decap_drops`):
+  a board left open is routed again without, and the run with fewer open connections
+  is kept. Pads linked inside a part (`Board::link_pads`) need no copper.
 - Impedance comes from `router_core::impedance` (2D field solution, `docs/algorithms.md`
   §H), never a closed-form formula. A trace's references are the nearest `Plane`/`Mixed`
   layers (or its `reference_plane`); with no planes declared, the adjacent copper. Dk_eff

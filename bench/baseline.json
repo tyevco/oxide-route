@@ -243,8 +243,8 @@
   },
   {
     "name": "dial-me-spinner-base",
-    "routed": 64,
-    "connections": 64,
+    "routed": 65,
+    "connections": 65,
     "open_nets": 0,
     "routable_nets": 15,
     "router_drc": 0,
@@ -262,8 +262,8 @@
     "vias": 63,
     "length_mm": 451.97522666373226,
     "converged": true,
-    "route_s": 0.288803586,
-    "total_s": 0.731111899,
+    "route_s": 0.449830364,
+    "total_s": 0.851120945,
     "error": null
   },
   {
@@ -293,8 +293,8 @@
   },
   {
     "name": "dial-me-spinner-bench_nfc_base",
-    "routed": 20,
-    "connections": 20,
+    "routed": 21,
+    "connections": 21,
     "open_nets": 0,
     "routable_nets": 6,
     "router_drc": 0,
@@ -305,12 +305,14 @@
     "outside_ps": 0.0,
     "window_nets": 0,
     "window_misses": 0,
-    "warnings": {},
-    "vias": 0,
-    "length_mm": 82.99994688046927,
+    "warnings": {
+      "DecouplingViaAtEnd": 1
+    },
+    "vias": 5,
+    "length_mm": 58.16020537017463,
     "converged": true,
-    "route_s": 0.259461455,
-    "total_s": 1.010908172,
+    "route_s": 0.479603887,
+    "total_s": 1.197959727,
     "error": null
   },
   {
@@ -337,8 +339,8 @@
   },
   {
     "name": "dial-me-spinner-main",
-    "routed": 516,
-    "connections": 516,
+    "routed": 518,
+    "connections": 518,
     "open_nets": 0,
     "routable_nets": 120,
     "router_drc": 0,
@@ -356,10 +358,10 @@
       "SharedDecouplingVia": 2
     },
     "vias": 433,
-    "length_mm": 2097.3577256611375,
+    "length_mm": 2097.5577256611377,
     "converged": true,
-    "route_s": 4.169105048,
-    "total_s": 4.919105558,
+    "route_s": 3.982495503,
+    "total_s": 4.664654638,
     "error": null
   },
   {
@@ -386,8 +388,8 @@
   },
   {
     "name": "prettycool-caliper-slider",
-    "routed": 389,
-    "connections": 389,
+    "routed": 397,
+    "connections": 397,
     "open_nets": 0,
     "routable_nets": 82,
     "router_drc": 0,
@@ -399,16 +401,16 @@
     "window_nets": 0,
     "window_misses": 0,
     "warnings": {
-      "AntipadWeb": 45,
-      "DecouplingViaAtEnd": 6,
+      "AntipadWeb": 49,
+      "DecouplingViaAtEnd": 4,
       "FabEdgeClearance": 1,
-      "SharedDecouplingVia": 3
+      "SharedDecouplingVia": 1
     },
-    "vias": 508,
-    "length_mm": 2804.0693957731605,
+    "vias": 502,
+    "length_mm": 2702.9885220308283,
     "converged": true,
-    "route_s": 8.073815505,
-    "total_s": 9.679437902,
+    "route_s": 10.395159149,
+    "total_s": 12.074759106,
     "error": null
   },
   {
