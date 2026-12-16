@@ -314,7 +314,10 @@ cheese).** — **Partial.**
   for nets with no delay or impedance to keep, on boards without match groups or length
   windows (there the reshuffle cost a DDR group its delay window and a USB board two
   connections). Routed from scratch: dial-me-spinner main 26 → 2 warnings, caliper
-  slider 56 → 9, base 3 → 2, all still connected.
+  slider 56 → 9, base 3 → 2, all still connected. Sidecar `[board] antipad_price = true`
+  prices it on any board, `false` never: on the synthetic DDR board it cuts web warnings
+  162 → 113 for 1.4 → 18 ps outside tolerance, on the KVM bridge with planes 489 → 324
+  for a coupled pair or two.
 
 **Remove non-functional pads.** — **Done.**
 - Sources: SC 08 p 46; Bogatin PG p 44; Bogatin SI/PI p 403; Ritchey vol. 1 pp 513, 587.

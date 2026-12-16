@@ -346,6 +346,11 @@ pub struct ManufacturingLimits {
     /// How trace widths are sized for a current (default IPC-2221).
     #[serde(default)]
     pub current_model: crate::current::CurrentModel,
+    /// Whether the router prices vias whose plane voids would merge with other nets'
+    /// (sidecar `[board] antipad_price`). `None`: only on boards without match groups or
+    /// length windows (there it reshuffles routes the delay stages balance).
+    #[serde(default)]
+    pub antipad_price: Option<bool>,
     /// Substrate thermal conductivity (W/m·K) for IPC-2152 sizing.
     #[serde(default = "default_substrate_k")]
     pub substrate_k: f64,
@@ -448,6 +453,7 @@ impl Default for ManufacturingLimits {
             via_plating: default_plating(),
             via_current_model: Default::default(),
             current_model: Default::default(),
+            antipad_price: None,
             substrate_k: default_substrate_k(),
             etch_tolerance: 0.0,
             mask_expansion: 0,

@@ -216,6 +216,10 @@ pub struct BoardSection {
     /// (IPC-2152's chart with plane, board, copper and substrate modifiers; boards smaller
     /// than 76 × 76 mm use IPC-2221's inner relation on every layer).
     pub current_model: Option<router_core::current::CurrentModel>,
+    /// Price vias whose plane voids would merge with other nets' (`true`) or never
+    /// (`false`). Unset: priced only on boards without match groups or length windows,
+    /// where it does not cost delay matching or coupled pairs.
+    pub antipad_price: Option<bool>,
     /// Substrate thermal conductivity (W/m·K, default 0.20), for IPC-2152 sizing.
     pub substrate_k_w_mk: Option<f64>,
     /// How much narrower than drawn a trace may etch (fraction, e.g. 0.2): current widths
@@ -742,6 +746,9 @@ impl Constraints {
         lim.via_plating = b.via_plating_nm.unwrap_or(lim.via_plating);
         lim.via_current_model = b.via_current_model.unwrap_or(lim.via_current_model);
         lim.substrate_k = b.substrate_k_w_mk.unwrap_or(lim.substrate_k);
+        if b.antipad_price.is_some() {
+            lim.antipad_price = b.antipad_price;
+        }
         if let Some(m) = b.current_model {
             // A smaller board takes IPC-2152's conservative chart (IPC-2221's inner
             // relation on every layer).
@@ -1517,5 +1524,19 @@ mod tests {
         let e = Constraints::from_toml("[[stackup.layers]]\nname = \"F.Cu\"\ntype = \"wobble\"\n").unwrap_err();
         assert!(e.to_string().contains("wobble"), "{e}");
         assert_eq!(Constraints::from_toml("").unwrap(), Constraints::default());
+    }
+
+    #[test]
+    fn antipad_price_is_opt_in() {
+        use router_core::rules::{LayerRule, NetClass, Rules};
+        use router_core::{Point, Polygon, Rect, Stackup};
+        let rules = Rules::new(NetClass::new("default", LayerRule::new(100_000, 100_000)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(10_000_000, 10_000_000)));
+        let mut b = Board::new("b", Stackup::kicad_signal(2), rules, outline);
+        assert_eq!(b.rules.limits.antipad_price, None);
+        Constraints::from_toml("[board]\nantipad_price = true\n").unwrap().apply(&mut b);
+        assert_eq!(b.rules.limits.antipad_price, Some(true));
+        Constraints::from_toml("[board]\nantipad_price = false\n").unwrap().apply(&mut b);
+        assert_eq!(b.rules.limits.antipad_price, Some(false));
     }
 }

@@ -431,7 +431,7 @@ impl<'a> Env<'a> {
             .collect();
         let planes = st
             .ids()
-            .filter(|_| quiet && tune.antipad_price)
+            .filter(|_| board.rules.limits.antipad_price.unwrap_or(quiet) && tune.antipad_price)
             .filter(|&l| st.layer(l).kind != router_core::layer::LayerKind::Signal)
             .map(|l| {
                 // Zones on the layer may void wider than the class clearance (their own
@@ -1601,6 +1601,44 @@ mod tests {
         }
         assert_eq!(out.segs.first().unwrap().a, p(2.0, 5.0));
         assert_eq!(out.segs.last().unwrap().b, p(9.0, 8.0));
+    }
+
+    /// The antipad price follows `[board] antipad_price` when it is set, and the board's
+    /// match groups / length windows otherwise.
+    #[test]
+    fn antipad_price_follows_the_board_setting() {
+        use router_core::board::MatchGroup;
+        use router_core::layer::Layer;
+        use router_core::{
+            Polygon, Rect, Stackup,
+            rules::{LayerRule, NetClass, Rules},
+            units::{MM, UM},
+        };
+        let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
+        let st = Stackup::new(vec![Layer::signal("F.Cu"), Layer::plane("In1.Cu", Some("GND")), Layer::signal("B.Cu")]);
+        let mut b = Board::new("antipad", st, rules, outline);
+        let gnd = b.add_net("GND", None).unwrap();
+        let grid = Grid::aligned(b.outline().bbox(), 200 * UM, Point::ORIGIN);
+        let soft = SoftIndex::new(b.stackup().len(), b.rules.max_clearance());
+        let cong = Congestion::default();
+        let tune = crate::pathfinder::tune(&crate::pathfinder::RouteOptions::default());
+        let priced = |b: &Board| !Env::new(b, &grid, &soft, &cong, tune).planes.is_empty();
+        assert!(priced(&b));
+        b.match_groups.push(MatchGroup {
+            name: "G".into(),
+            reference: None,
+            nets: vec![gnd],
+            tolerance_ps: 5.0,
+            meander_gap_multiplier: 3.0,
+            by_length: false,
+        });
+        assert!(!priced(&b));
+        b.rules.limits.antipad_price = Some(true);
+        assert!(priced(&b));
+        b.match_groups.clear();
+        b.rules.limits.antipad_price = Some(false);
+        assert!(!priced(&b));
     }
 
     /// A merged segment keeps the neck-down status (by midpoint) of both its pieces, so it

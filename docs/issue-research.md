@@ -106,6 +106,8 @@ reference pairs' delays and skews. #4 lands before #6 because both move plane vo
   With the gate lifted, synthetic-bga goes from 39 to 18 ps outside (the CLK detour is
   kept; ADDR_CMD 57 → 13.8 ps spread, byte lane 1 3.0 → 23.6 ps). The gate stays until
   the kvm+planes connection loss under the price is understood.
+- **#7 closed as opt-in:** `[board] antipad_price = true | false` overrides the gate per
+  board (unset: today's behaviour), so plane integrity can win where the user wants it.
 - **#7 kvm+planes loss understood:** with the price on, single-ended nets avoid vias
   (258 → 211) and crowd the bridge's channels; the H1_D1 pair and H1_SDA run out of
   retries. The second chance (now run without the price) recovers both, but another

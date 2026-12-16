@@ -272,6 +272,10 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   outer layers is drawn, on every routable layer, at the IPC-2221 width of its outer
   width's current (at most 3× the outer width; logged per net); no current is claimed, so
   a connection that does not fit falls back to the declared minimum.
+- The router's antipad price (`Env::antipad_crowding`, single-ended nets only) runs on
+  boards without match groups or length windows unless the sidecar's `[board]
+  antipad_price` (`ManufacturingLimits::antipad_price`) says otherwise: there it trades
+  delay matching and coupled pairs for plane integrity, so it is the user's call.
 - Teardrops are the EDA tool's to build: a class's `teardrops` (sidecar, or a KiCad source
   via's `(teardrops … (enabled yes))`) puts KiCad's default `(teardrops …)` block on each
   written via of its nets (files from KiCad 8 on); the source's teardrop zones are read as
