@@ -853,6 +853,9 @@ fn commit(board: &mut Board, routes: &[Option<JobRoute>]) -> (usize, usize) {
     let (mut tracks, mut vias) = (0, 0);
     for r in routes.iter().flatten() {
         for (net, p) in r.paths() {
+            if let Some(q) = p.break_point() {
+                tracing::warn!(phase = "route", net = %board.net(net).name, "committed copper falls apart near {}", board.at_mm(q));
+            }
             for s in &p.segs {
                 // A segment exactly on a track the net already has there (a breakout running
                 // back along its own escape) adds nothing.
@@ -1252,16 +1255,32 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
                 env.narrow = narrow[*k];
                 env.strict_legs = true;
                 let found = match &jobs[*k] {
-                    Job::Single(c) => route(&env, c.net, &c.src, &c.dst).map(|p| JobRoute::Single(c.net, p)),
-                    Job::Pair(pj) => route_pair(&env, pj).ok().map(JobRoute::Pair),
+                    Job::Single(c) => route(&env, c.net, &c.src, &c.dst)
+                        .map(|p| JobRoute::Single(c.net, p))
+                        .ok_or("no path".to_owned()),
+                    Job::Pair(pj) => route_pair(&env, pj).map(JobRoute::Pair),
                 };
-                let Some(r) = found else { continue };
+                // The outcome goes into the job's reason (and the log), kept or not.
+                let mut note = |why: String| {
+                    tracing::info!(phase = "route", job = *k, "rescue: {why}");
+                    if let Some(e) = errors[*k].as_mut() {
+                        *e = format!("{e}; rescue: {why}");
+                    }
+                };
+                let r = match found {
+                    Ok(r) => r,
+                    Err(e) => {
+                        note(format!("not routed alone either ({e})"));
+                        continue;
+                    }
+                };
                 let one = [Some(r)];
                 let saved = board.clone();
                 let (t, v) = commit(board, &one);
                 let now = router_core::drc::check(board).violations.len();
-                if clean.is_some_and(|c| now > c) {
+                if let Some(c) = clean.filter(|&c| now > c) {
                     *board = saved;
+                    note(format!("refused, its route would add {} DRC violation(s)", now - c));
                     continue;
                 }
                 clean = Some(now);

@@ -318,6 +318,37 @@ type ViaLeg = (Vec<Point>, Point, Vec<Point>);
 /// The legs (P, N) of a pair via leaving node `a` of ribbon `from` with heading `dir` and
 /// arriving `pv.k` steps ahead on ribbon `to`. `None` for diagonal headings or when the
 /// fan-out does not fit in the steps.
+/// Joins a leg's fan out of a pair via (ending on the via's axis-aligned heading) to the
+/// next run's leg, which starts at the perpendicular offset of the run's first point and may
+/// turn at once: where the two lines meet ahead of the fan's last bend they share that
+/// corner (each end cut or extended to it), otherwise a straight piece links them, so the
+/// leg's copper never falls apart at the turn.
+fn join_fan(fan: &mut Vec<Point>, leg: &mut [Point], snap: Coord) {
+    let (Some(&e), Some(&l0)) = (fan.last(), leg.first()) else { return };
+    if e == l0 {
+        return;
+    }
+    if fan.len() >= 2 && leg.len() >= 2 {
+        let (a, c, d) = (fan[fan.len() - 2], l0, leg[1]);
+        let (u, v) = (e - a, d - c);
+        let den = (u.x as i128) * (v.y as i128) - (u.y as i128) * (v.x as i128);
+        if den != 0 {
+            let w = c - a;
+            let t = ((w.x as i128) * (v.y as i128) - (w.y as i128) * (v.x as i128)) as f64 / den as f64;
+            let s = ((w.x as i128) * (u.y as i128) - (w.y as i128) * (u.x as i128)) as f64 / den as f64;
+            if t > 0.0 && (0.0..1.0).contains(&s) {
+                let snap = snap.max(1) as f64;
+                let r = |x: f64| ((x / snap).round() * snap) as Coord;
+                let x = Point::new(r(a.x as f64 + u.x as f64 * t), r(a.y as f64 + u.y as f64 * t));
+                *fan.last_mut().expect("non-empty") = x;
+                leg[0] = x;
+                return;
+            }
+        }
+    }
+    fan.push(l0);
+}
+
 fn pair_via_legs(
     from: &Ribbon<'_, '_>,
     to: &Ribbon<'_, '_>,
@@ -1223,7 +1254,8 @@ impl<'e, 'a> BreakoutCtx<'e, 'a> {
 }
 
 /// Where P's and N's copper come closer than the soft index allows between them (the
-/// clearance between the two nets, and each drill's hole clearance), if anywhere.
+/// clearance between the two nets, and each drill's hole clearance), if anywhere; with
+/// `strict` false, only where they overlap (a short no negotiation can undo).
 fn legs_clash(
     board: &Board,
     bo: &BreakoutCtx<'_, '_>,
@@ -1231,6 +1263,7 @@ fn legs_clash(
     nn: NetId,
     p: &Path,
     n: &Path,
+    strict: bool,
 ) -> Option<(LayerId, Point)> {
     let hc = board.rules.limits.min_hole_clearance;
     let (pc, nc) = (bo.copper(p), bo.copper(n));
@@ -1241,14 +1274,15 @@ fn legs_clash(
                 continue;
             }
             let ba = shape_anchor(b);
-            let required = board.effective_clearance(*l, Some(pn), Some(nn), aa, ba);
+            let required = if strict { board.effective_clearance(*l, Some(pn), Some(nn), aa, ba) } else { 0 };
             let reach = required.max(hc) + 1;
             if !abox.inflate(reach).intersects(&b.bbox()) {
                 continue;
             }
             let hole = |s: &Shape, at: Point, d: Coord| hc > 0 && !s.clearance_ok(&Shape::circle(at, d / 2), hc);
-            if !a.clearance_ok(b, required) || bd.is_some_and(|d| hole(a, ba, d)) || ad.is_some_and(|d| hole(b, aa, d))
-            {
+            let holes = strict && (bd.is_some_and(|d| hole(a, ba, d)) || ad.is_some_and(|d| hole(b, aa, d)));
+            let close = if strict { !a.clearance_ok(b, required) } else { a.intersects(b) };
+            if close || holes {
                 return Some((*l, aa));
             }
         }
@@ -1310,6 +1344,8 @@ fn finish(
         Ok(())
     };
     let mut via_copper: Vec<(usize, LayerId, Shape, Option<Coord>)> = Vec::new();
+    // Each leg's fan out of the last pair via, joined to the next run's leg there.
+    let mut entry: [Option<Vec<Point>>; 2] = [None, None];
     for (r, (lk, states)) in runs.iter().enumerate() {
         let rib = ribs[*lk].as_ref().ok_or("no pair rule on a ribbon layer")?;
         let centre: Vec<Point> = crate::astar::simplify(&states.iter().map(|s| grid.pt(s.0, s.1)).collect::<Vec<_>>());
@@ -1319,7 +1355,13 @@ fn finish(
         coupled_len += centre.windows(2).map(|w| (w[1] - w[0]).length()).sum::<f64>();
         let side = if p_left { rib.half } else { -rib.half };
         for (k, d) in [(0, side), (1, -side)] {
-            let leg = offset_polyline(&centre, d, env.tune.snap);
+            let mut leg = offset_polyline(&centre, d, env.tune.snap);
+            if let Some(mut fan) = entry[k].take() {
+                join_fan(&mut fan, &mut leg, env.tune.snap);
+                for w in fan.windows(2) {
+                    add_seg(k, rib.layer, w[0], w[1])?;
+                }
+            }
             for w in leg.windows(2) {
                 add_seg(k, rib.layer, w[0], w[1])?;
             }
@@ -1342,9 +1384,7 @@ fn finish(
             for (l, sh) in &board.padstack(pv.ps).shapes {
                 via_copper.push((k, *l, sh.translated(v), board.padstack(pv.ps).drill));
             }
-            for w in new.windows(2) {
-                add_seg(k, to.layer, w[0], w[1])?;
-            }
+            entry[k] = Some(new);
         }
         coupled_len += pv.k as f64 * grid.pitch as f64;
     }
@@ -1445,9 +1485,11 @@ fn finish(
     }
     // The legs, breakouts and vias were built in stages; the finished pair must keep its
     // own clearance whole, as negotiation will judge it.
-    // (Only for the exit-mode retry and where nothing negotiates afterwards: elsewhere
-    // negotiation settles such clashes better than refusing the candidate.)
-    if let Some((l, at)) = legs_clash(board, bo, pn, nn, &p_path, &n_path).filter(|_| bo.exits || env.strict_legs) {
+    // In full only for the exit-mode retry and where nothing negotiates afterwards:
+    // elsewhere negotiation settles near misses better than refusing the candidate, but
+    // legs that overlap (crossed at a pair via) are a short it never undoes within one job.
+    let strict = bo.exits || env.strict_legs;
+    if let Some((l, at)) = legs_clash(board, bo, pn, nn, &p_path, &n_path, strict) {
         return Err(format!("its legs come too close on {} at {}", board.stackup().layer(l).name, board.at_mm(at)));
     }
     // Breakout searches each keep the class's via limit; the whole leg must too.
@@ -1949,6 +1991,22 @@ pub(crate) fn finish_pair(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_fan_out_of_a_pair_via_joins_a_leg_that_turns_at_once() {
+        let pt = |x, y| Point::new(x, y);
+        // Outer leg: the turn's corner lies ahead of the fan's end: both meet there.
+        let mut fan = vec![pt(0, 0), pt(75, 75), pt(100, 75)];
+        let mut leg = vec![pt(259, 159), pt(500, -82)];
+        super::join_fan(&mut fan, &mut leg, 1);
+        assert_eq!(fan.last(), leg.first());
+        assert_eq!(leg[0], pt(343, 75));
+        // Inner leg: the corner lies behind the fan's last bend: a straight link.
+        let mut fan = vec![pt(0, 0), pt(75, 75), pt(100, 75)];
+        let mut leg = vec![pt(-59, 141), pt(200, -118)];
+        super::join_fan(&mut fan, &mut leg, 1);
+        assert_eq!(fan.last(), leg.first());
+    }
+
     use super::*;
 
     #[test]

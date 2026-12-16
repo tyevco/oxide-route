@@ -1021,6 +1021,37 @@ fn the_optimiser_removes_redundant_tee_stubs() {
     assert_eq!(ratsnest(&b).incomplete_nets, 0);
 }
 
+/// A short tee that is the net's only copper link stays, even inside a pour of the net:
+/// the pour's fill is only modelled and may not reach there (KiCad's may leave it out).
+#[test]
+fn the_optimiser_keeps_a_tee_whose_only_other_way_is_a_pour() {
+    use router_core::board::Zone;
+    use router_core::{Polygon, Rect};
+    let mut b = board(2, false);
+    let a = b.add_net("A", None).unwrap();
+    tp(&mut b, "T1", mm(2.0, 2.0), 300 * UM, a);
+    tp(&mut b, "T2", mm(2.0, 12.0), 300 * UM, a);
+    tp(&mut b, "T3", mm(8.0, 7.0), 300 * UM, a);
+    let w = 400 * UM;
+    let l = LayerId(0);
+    b.add_track(a, l, mm(2.0, 2.0), mm(2.0, 12.0), w, FixedState::Unfixed).unwrap();
+    b.add_track(a, l, mm(8.0, 7.0), mm(2.6, 7.0), w, FixedState::Unfixed).unwrap();
+    b.add_track(a, l, mm(2.6, 7.0), mm(2.0, 7.0), w, FixedState::Unfixed).unwrap();
+    b.add_zone(Zone {
+        name: None,
+        net: a,
+        layer: l,
+        outline: Polygon::from_rect(&Rect::new(mm(1.0, 1.0), mm(9.0, 13.0))),
+        priority: 0,
+        holes: Vec::new(),
+        thermal: None,
+        hatched: false,
+    })
+    .unwrap();
+    router_engine::optimize(&mut b, None, 1000);
+    assert!(b.tracks().any(|(_, t)| (t.seg.a, t.seg.b) == (mm(2.6, 7.0), mm(2.0, 7.0))), "the tee went");
+}
+
 /// A single-ended net over its length window's maximum is re-routed under it by the
 /// length repair, as a pair is: the wall leaves a way round its end on F.Cu, the window a
 /// crossing under it.

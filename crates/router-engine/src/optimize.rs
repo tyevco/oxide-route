@@ -57,8 +57,9 @@ fn remove_dangling(board: &mut Board, nets: &[NetId]) -> usize {
 /// Short `Unfixed` segments with an end teed onto the middle of another track of their
 /// net, removed when the net does not need them (a stub whose other end only crosses
 /// copper, which the loop pass's graph does not see). Each attempt also removes what it
-/// leaves dangling, and is kept only if the net's islands do not grow and nothing is left
-/// dangling.
+/// leaves dangling, and is kept only if the net's islands do not grow, judged both with
+/// pours and on copper alone: a pour's fill is only modelled, and a tee whose only other
+/// way is through it stays (the fill may not reach there).
 fn remove_tee_stubs(board: &mut Board, net: NetId) -> usize {
     const SHORT: Coord = 1_000_000;
     let mut removed = 0;
@@ -84,7 +85,7 @@ fn remove_tee_stubs(board: &mut Board, net: NetId) -> usize {
     if candidates.is_empty() {
         return 0;
     }
-    let mut islands = islands_of(board, net);
+    let mut islands = (islands_of(board, net), copper_islands_of(board, net));
     for id in candidates {
         if !board.contains_item(ItemRef::Track(id)) {
             continue;
@@ -92,8 +93,8 @@ fn remove_tee_stubs(board: &mut Board, net: NetId) -> usize {
         let mut scratch = board.clone();
         scratch.remove_track(id);
         let n = 1 + strip_loose(&mut scratch, net);
-        let after = islands_of(&scratch, net);
-        if after <= islands {
+        let after = (islands_of(&scratch, net), copper_islands_of(&scratch, net));
+        if after.0 <= islands.0 && after.1 <= islands.1 {
             *board = scratch;
             islands = after;
             removed += n;
@@ -128,6 +129,19 @@ fn islands_of(board: &Board, net: NetId) -> usize {
         .chain(board.vias().filter(|(_, v)| v.net == net).map(|(id, _)| ItemRef::Via(id)))
         .collect();
     router_core::connectivity::net_islands(board, &items).len()
+}
+
+/// How many islands `net`'s pads, tracks and vias make without zone pours.
+fn copper_islands_of(board: &Board, net: NetId) -> usize {
+    let items: Vec<ItemRef> = board
+        .net(net)
+        .pads
+        .iter()
+        .map(|&p| ItemRef::Pad(p))
+        .chain(board.tracks().filter(|(_, t)| t.net == net).map(|(id, _)| ItemRef::Track(id)))
+        .chain(board.vias().filter(|(_, v)| v.net == net).map(|(id, _)| ItemRef::Via(id)))
+        .collect();
+    router_core::connectivity::copper_islands(board, &items).len()
 }
 
 /// Nets whose length or delay is measured (match groups, length windows).

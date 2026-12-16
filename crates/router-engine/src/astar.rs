@@ -90,6 +90,39 @@ pub(crate) struct Path {
 }
 
 impl Path {
+    /// A point where the path's copper falls apart (its segments, joined end to end on a
+    /// layer and through its vias, form more than one piece), if any: an end of the first
+    /// segment outside the piece of segment 0.
+    pub fn break_point(&self) -> Option<Point> {
+        let n = self.segs.len();
+        if n < 2 {
+            return None;
+        }
+        let mut parent: Vec<usize> = (0..n).collect();
+        fn find(p: &mut [usize], mut i: usize) -> usize {
+            while p[i] != i {
+                p[i] = p[p[i]];
+                i = p[i];
+            }
+            i
+        }
+        let via_at = |q: Point| self.vias.iter().any(|v| v.at == q);
+        for i in 0..n {
+            for j in i + 1..n {
+                let (a, b) = (self.segs[i], self.segs[j]);
+                let shared = [a.a, a.b].into_iter().any(|q| q == b.a || q == b.b);
+                let joined = shared
+                    && (a.layer == b.layer || [a.a, a.b].into_iter().any(|q| (q == b.a || q == b.b) && via_at(q)));
+                if joined {
+                    let (x, y) = (find(&mut parent, i), find(&mut parent, j));
+                    parent[x] = y;
+                }
+            }
+        }
+        let root = find(&mut parent, 0);
+        (1..n).find(|&i| find(&mut parent, i) != root).map(|i| self.segs[i].a)
+    }
+
     /// Longest via stub along the path (nm): each via's barrel beyond the layers the path's
     /// own segments use at it (`Stackup::via_stub`).
     pub fn max_stub(&self, board: &Board) -> Coord {

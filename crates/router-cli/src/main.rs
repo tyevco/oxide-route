@@ -446,6 +446,17 @@ fn analyze_and_render(
         incomplete_nets = rn.incomplete_nets,
         "connectivity analysed"
     );
+    for a in rn.airwires.iter().take(20) {
+        warn!(
+            phase = "ratsnest",
+            net = %board.net(a.net).name,
+            "open: {:?} at {} to {:?} at {}",
+            a.from_item,
+            board.at_mm(a.from),
+            a.to_item,
+            board.at_mm(a.to)
+        );
+    }
 
     std::fs::create_dir_all(&args.out_dir).with_context(|| format!("creating {}", args.out_dir.display()))?;
     let base = args.name.clone().unwrap_or_else(|| board.name.clone());

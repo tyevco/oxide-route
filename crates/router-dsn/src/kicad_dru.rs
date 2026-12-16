@@ -1498,6 +1498,11 @@ pub fn apply_custom_rules_with(board: &mut Board, rules: &CustomRules, infer_cur
                 let id = derive_class(board, base, |class| {
                     // Unscoped gaps go on every signal layer and the default; scoped ones on
                     // their layers only (an outer rule must not set the inner gap).
+                    for (&l, r) in &lim.gap {
+                        let l = l.map(LayerId);
+                        class.pair_gap_limits.retain(|e| e.0 != l);
+                        class.pair_gap_limits.push((l, r.min, r.max));
+                    }
                     if let Some(&r) = lim.gap.get(&None) {
                         for &l in signal {
                             let mut lr = class.rule(l);

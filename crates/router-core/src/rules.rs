@@ -124,6 +124,11 @@ pub struct NetClass {
     /// there (a `(layer outer)` rule says nothing about inner layers).
     #[serde(default)]
     pub min_trace_width_layers: Option<LayerSet>,
+    /// Declared limits of the pair gap (KiCad `diff_pair_gap` min / max), unscoped
+    /// (`None`) or per layer: what a coupled section's gap must lie within when measuring
+    /// uncoupled length. The layer's own entry wins.
+    #[serde(default)]
+    pub pair_gap_limits: Vec<(Option<LayerId>, Option<Coord>, Option<Coord>)>,
     /// Current the class's nets carry (A): no width the router uses is below what it
     /// needs (IPC-2221, `crate::current`).
     #[serde(default)]
@@ -166,6 +171,7 @@ impl NetClass {
             diff_impedance: None,
             min_trace_width: None,
             min_trace_width_layers: None,
+            pair_gap_limits: Vec::new(),
             current_a: None,
             temperature_rise_c: None,
             voltage: None,
@@ -191,6 +197,12 @@ impl NetClass {
     #[inline]
     pub fn rule(&self, layer: LayerId) -> LayerRule {
         self.layer_rules.get(layer.idx()).copied().flatten().unwrap_or(self.default_rule)
+    }
+
+    /// The declared (min, max) of the pair gap on `layer` (see `pair_gap_limits`).
+    pub fn pair_gap_range(&self, layer: LayerId) -> (Option<Coord>, Option<Coord>) {
+        let find = |l: Option<LayerId>| self.pair_gap_limits.iter().find(|e| e.0 == l).map(|e| (e.1, e.2));
+        find(Some(layer)).or_else(|| find(None)).unwrap_or((None, None))
     }
 
     /// Gap a differential pair of this class keeps on `layer`: its `diff_pair_gap`, else

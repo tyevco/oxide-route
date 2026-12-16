@@ -630,10 +630,10 @@ pub fn read_kicad_with_rules(
         let span: Vec<LayerId> = layer_set(&names).iter().collect();
         let (Some(&lo), Some(&hi)) = (span.first(), span.last()) else { continue };
         // KiCad says how the hole is made: `(via micro …)` is laser drilled, `(via blind …)`
-        // mechanical; a plain via is a through via.
+        // and KiCad 10's `(via buried …)` mechanical; a plain via is a through via.
         let laser = v.atoms().find_map(|a| match a.text {
             "micro" => Some(true),
-            "blind" => Some(false),
+            "blind" | "buried" => Some(false),
             _ => None,
         });
         let key = format!("via|{d}|{drill}|{}|{}|{laser:?}", lo.0, hi.0);
@@ -742,6 +742,8 @@ pub fn read_kicad_with_rules(
     Ok(KicadBoard { board, context: ctx, warnings: r.warnings, original_tracks, original_vias })
 }
 
+/// File version of KiCad 10, the first with the `buried` via keyword.
+const KICAD10: u32 = 20250926;
 /// File version of KiCad 9, the first with per-via fill, capping and `(key yes)` flags.
 const KICAD9: u32 = 20241229;
 
@@ -1725,6 +1727,10 @@ pub fn write_kicad(board: &Board, ctx: &KicadContext, src: &str) -> Result<Kicad
             ""
         } else if board.is_microvia(v) {
             " micro"
+        } else if ctx.version >= KICAD10 && lo.idx() != 0 && hi.idx() + 1 != n_layers {
+            // KiCad 10 names a via reaching neither outer layer `buried`; older files call
+            // every such mechanical via `blind`.
+            " buried"
         } else {
             " blind"
         };

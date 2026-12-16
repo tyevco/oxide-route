@@ -200,14 +200,18 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   leg walls the second in, leave through the exits (`BreakoutCtx::exits`, `Env::prefer_exits`), the first leg keeping
   clear of the partner's exit stubs: side-by-side long pads leave the same way, at their
   own pitch.
-- A finished coupled candidate can be checked whole (`pair::legs_clash`: the soft index's
+- A finished coupled candidate whose legs overlap (crossed at a pair via) is always
+  refused; in full it can be checked whole (`pair::legs_clash`: the soft index's
   clearance between the two nets and each drill's hole clearance) and refused if its legs
   clash; a breakout via's own drill keeps the hole clearance from the partner's copper
   (`Env::avoid_hole_ok`, for partner copper only: `Env::avoid_other_net`). The whole-pair
   check runs only where nothing negotiates afterwards (`Env::strict_legs`, exit-mode
   retries): elsewhere refusing candidates cost connections. "No ribbon path" says how
   many ends broke out and how close the search came. Jobs dropped at commit are searched
-  again alone on the committed board (hard obstacles, so clean) and committed if found. Message positions use the source's axes (`Board::at_mm`,
+  again alone on the committed board (hard obstacles), kept only if DRC finds nothing new;
+  the outcome is appended to the job's reason. The optimiser removes a short tee only if
+  the net stays as connected both with pours and without zone pours
+  (`connectivity::copper_islands`: a pour's fill is only modelled). Message positions use the source's axes (`Board::at_mm`,
   `Board::source_y_down`).
 - Search guides (`router_engine::guide`) use only fixed copper and the outline (cached per
   run) plus per-pass history; single-ended searches use them only after failing from both
@@ -376,8 +380,9 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   one coupled job per segment (phase matched once, on its last); others are routed
   single-ended and listed `coupled: false` with the reason. Unequal leg via counts warn.
   A pair's uncoupled length is also measured as KiCad does (`drc::uncoupled_length`:
-  `max(P, N)` length minus, per P segment, its overlap with the closest parallel N segment
-  on its layer at ≥ the board minimum clearance with nothing between; reported per pair
+  `max(P, N)` length minus, from P's side, the clipped length of every parallel N segment
+  on its layer whose gap is within the pair's declared `diff_pair_gap` min / max
+  (`NetClass::pair_gap_limits`) with nothing between; reported per pair
   on the finished board, `uncoupled_total_mm`, and DRC warning `PairUncoupled` above twice
   the per-end limit).
 - A custom pad's shape is its anchor plus filled primitives; stroked primitives (rings,

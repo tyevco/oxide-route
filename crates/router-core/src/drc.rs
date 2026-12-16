@@ -797,13 +797,13 @@ fn point_to_point(board: &Board, pair: &crate::board::DiffPair) -> bool {
 }
 
 /// Uncoupled length of a pair as KiCad measures it (`diff_pair_uncoupled`), in nm:
-/// `max(P length, N length)` minus the coupled length. A P and an N track on one layer
-/// are coupled when they are parallel (KiCad's `ApproxParallel`: N's ends within 1 nm of
-/// the same offset from P's line), over the part of P that N's projection overlaps. Each
-/// P segment counts once, with its closest such N segment, when their edge-to-edge gap
-/// there is at least the board's minimum clearance and no other copper lies between
-/// them; the same is done from N's side and the larger coupled length counts. Returns
-/// (uncoupled, total).
+/// `max(P length, N length)` minus the coupled length. From P's side, every N track on
+/// the same layer that is parallel to a P track (N's ends within 1 nm of one offset from
+/// P's line), does not cross it and whose projection overlaps it adds the length of its
+/// clipped part, when the edge-to-edge gap there is within the pair's declared
+/// `diff_pair_gap` min / max (`NetClass::pair_gap_range`) and no other copper lies between
+/// them (the two tracks, tracks and vias touching the clipped ends, and pads either track
+/// leaves are exempt). Returns (uncoupled, total).
 pub fn uncoupled_length(board: &Board, p: crate::ids::NetId, n: crate::ids::NetId) -> (f64, f64) {
     type Seg = (LayerId, (f64, f64), (f64, f64), f64, crate::ids::TrackId);
     let segs = |net| -> Vec<Seg> {
@@ -819,78 +819,94 @@ pub fn uncoupled_length(board: &Board, p: crate::ids::NetId, n: crate::ids::NetI
     let (ps, ns) = (segs(p), segs(n));
     let len = |s: &Seg| ((s.2.0 - s.1.0).powi(2) + (s.2.1 - s.1.1).powi(2)).sqrt();
     let total = ps.iter().map(len).sum::<f64>().max(ns.iter().map(len).sum::<f64>());
-    let min_gap = board.rules.limits.min_clearance as f64 - DRC_EPSILON as f64;
-    // Coupled length seen from one leg: each of its segments with its closest partner.
-    let coupled_from = |ps: &[Seg], ns: &[Seg]| -> f64 {
-        let mut coupled = 0.0;
-        for sp in ps {
-            let (a, b) = (sp.1, sp.2);
-            let d = (b.0 - a.0, b.1 - a.1);
-            let l2 = d.0 * d.0 + d.1 * d.1;
-            if l2 <= 4.0 {
+    // The pair's declared gap limits per layer (KiCad's diff_pair_gap min / max).
+    let class = board
+        .diff_pair_of(p)
+        .and_then(|id| board.diff_pair(id).class)
+        .map_or_else(|| board.rules.class(board.net(p).class), |c| board.rules.class(c));
+    let eps = DRC_EPSILON as f64;
+    // KiCad's measure: from P's side, every N segment on the layer whose projection
+    // overlaps a P segment (and does not cross it) adds the length of its clipped part,
+    // if the gap between the clipped parts is within the declared limits and nothing
+    // else lies between them.
+    let mut coupled = 0.0;
+    for sp in &ps {
+        let (a, b) = (sp.1, sp.2);
+        let d = (b.0 - a.0, b.1 - a.1);
+        let l2 = d.0 * d.0 + d.1 * d.1;
+        if l2 <= 2.0 {
+            continue;
+        }
+        let (gmin, gmax) = class.pair_gap_range(sp.0);
+        let t = |q: (f64, f64)| ((q.0 - a.0) * d.0 + (q.1 - a.1) * d.1) / l2;
+        let off = |q: (f64, f64)| ((q.0 - a.0) * d.1 - (q.1 - a.1) * d.0) / l2.sqrt();
+        for sn in ns.iter().filter(|sn| sn.0 == sp.0) {
+            let (c, e) = (sn.1, sn.2);
+            if len(sn).powi(2) <= 2.0 || crosses(a, b, c, e) {
                 continue;
             }
-            let t = |q: (f64, f64)| ((q.0 - a.0) * d.0 + (q.1 - a.1) * d.1) / l2;
-            // Signed offset of a point from P's line.
-            let off = |q: (f64, f64)| ((q.0 - a.0) * d.1 - (q.1 - a.1) * d.0) / l2.sqrt();
-            // The closest parallel N segment overlapping P: (edge gap, clipped P, clipped N, id).
-            type Pt = (f64, f64);
-            type Cand = (f64, (Pt, Pt), (Pt, Pt), (Pt, Pt), crate::ids::TrackId);
-            let mut best: Option<Cand> = None;
-            for sn in ns.iter().filter(|sn| sn.0 == sp.0) {
-                let (c, e) = (sn.1, sn.2);
-                let (tc, te) = (t(c), t(e));
-                if (te - tc).abs() < 1e-12 || len(sn) <= 2.0 || (off(c) - off(e)).abs() > 1.0 {
-                    continue;
-                }
-                let (lo, hi) = (tc.min(te).max(0.0), tc.max(te).min(1.0));
-                if hi <= lo {
-                    continue;
-                }
-                // The clipped parts: P over [lo, hi]; N where its projection falls there.
-                let at = |u: f64, q0: (f64, f64), q1: (f64, f64)| (q0.0 + (q1.0 - q0.0) * u, q0.1 + (q1.1 - q0.1) * u);
-                let (p0, p1) = (at(lo, a, b), at(hi, a, b));
-                let s_of = |tt: f64| (tt - tc) / (te - tc);
-                let (n0, n1) = (at(s_of(lo), c, e), at(s_of(hi), c, e));
-                let gap = off(c).abs() - (sp.3 + sn.3) / 2.0;
-                if gap < min_gap || best.as_ref().is_some_and(|x| x.0 <= gap) {
-                    continue;
-                }
-                best = Some((gap, (p0, p1), (n0, n1), (sn.1, sn.2), sn.4));
+            // Parallel partners only (counting every angle matches KiCad's figures far worse).
+            if (off(c) - off(e)).abs() > 1.0 {
+                continue;
             }
-            let Some((_, (p0, p1), (n0, n1), (nc, ne), nid)) = best else { continue };
-            {
-                let (np, nn, _) = nearest(p0, p1, n0, n1);
-                // Nothing else between the legs (KiCad: only the two tracks themselves, tracks
-                // and vias touching the clipped ends, and pads either track leaves are exempt).
-                let pt = |q: (f64, f64)| crate::Point::new(q.0.round() as Coord, q.1.round() as Coord);
-                let probe = crate::Shape::track(pt(np), pt(nn), 0);
-                let ends = [pt(p0), pt(p1), pt(n0), pt(n1)];
-                let parents = [ItemRef::Track(sp.4), ItemRef::Track(nid)];
-                let blocked = board.query_rect(sp.0, probe.bbox()).any(|it| {
-                    if !it.is_copper() || parents.contains(&it) {
-                        return false;
-                    }
-                    let Some(shape) = board.item_shape(it, sp.0) else { return false };
-                    let touches = |q: crate::Point| shape.intersects(&crate::Shape::circle(q, 0));
-                    let exempt = match it {
-                        ItemRef::Track(_) | ItemRef::Via(_) => ends.iter().any(|&q| touches(q)),
-                        ItemRef::Pad(_) => [sp.1, sp.2, nc, ne].iter().any(|&q| touches(pt(q))),
-                        ItemRef::Keepout(_) => true,
-                    };
-                    !exempt && shape.intersects(&probe)
-                });
-                if !blocked {
-                    coupled += ((p1.0 - p0.0).powi(2) + (p1.1 - p0.1).powi(2)).sqrt();
+            let (tc, te) = (t(c), t(e));
+            if (te - tc).abs() < 1e-12 {
+                continue;
+            }
+            let (lo, hi) = (tc.min(te).max(0.0), tc.max(te).min(1.0));
+            if hi <= lo {
+                continue;
+            }
+            let at = |u: f64, q0: (f64, f64), q1: (f64, f64)| (q0.0 + (q1.0 - q0.0) * u, q0.1 + (q1.1 - q0.1) * u);
+            let (p0, p1) = (at(lo, a, b), at(hi, a, b));
+            let s_of = |tt: f64| (tt - tc) / (te - tc);
+            let (n0, n1) = (at(s_of(lo), c, e), at(s_of(hi), c, e));
+            let (np, nn, dist) = nearest(p0, p1, n0, n1);
+            let gap = dist - (sp.3 + sn.3) / 2.0;
+            if gmin.is_some_and(|m| gap < m as f64 - eps) || gmax.is_some_and(|m| gap > m as f64 + eps) {
+                continue;
+            }
+            // Nothing else between the legs (only the two tracks themselves, tracks and vias
+            // touching the clipped ends, and pads either track leaves are exempt).
+            let pt = |q: (f64, f64)| crate::Point::new(q.0.round() as Coord, q.1.round() as Coord);
+            let probe = crate::Shape::track(pt(np), pt(nn), 0);
+            let ends = [pt(p0), pt(p1), pt(n0), pt(n1)];
+            let parents = [ItemRef::Track(sp.4), ItemRef::Track(sn.4)];
+            let blocked = board.query_rect(sp.0, probe.bbox()).any(|it| {
+                if !it.is_copper() || parents.contains(&it) {
+                    return false;
                 }
+                let Some(shape) = board.item_shape(it, sp.0) else { return false };
+                let touches = |q: crate::Point| shape.intersects(&crate::Shape::circle(q, 0));
+                let exempt = match it {
+                    ItemRef::Track(_) | ItemRef::Via(_) => ends.iter().any(|&q| touches(q)),
+                    ItemRef::Pad(_) => {
+                        let exits = |q0: (f64, f64), q1: (f64, f64)| touches(pt(q0)) != touches(pt(q1));
+                        exits(sp.1, sp.2) || exits(c, e)
+                    }
+                    ItemRef::Keepout(_) => true,
+                };
+                !exempt && shape.intersects(&probe)
+            });
+            if !blocked {
+                coupled += ((n1.0 - n0.0).powi(2) + (n1.1 - n0.1).powi(2)).sqrt();
             }
         }
-        coupled
-    };
-    // From both legs: a long segment opposite a partner split by a bump couples with each
-    // piece seen from the partner's side (KiCad finds the larger).
-    let coupled = coupled_from(&ps, &ns).max(coupled_from(&ns, &ps));
+    }
     ((total - coupled).max(0.0), total)
+}
+
+/// `true` if segments a→b and c→e cross or touch.
+fn crosses(a: (f64, f64), b: (f64, f64), c: (f64, f64), e: (f64, f64)) -> bool {
+    let cross = |o: (f64, f64), p: (f64, f64), q: (f64, f64)| (p.0 - o.0) * (q.1 - o.1) - (p.1 - o.1) * (q.0 - o.0);
+    let (d1, d2, d3, d4) = (cross(c, e, a), cross(c, e, b), cross(a, b, c), cross(a, b, e));
+    if ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0)) && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0)) {
+        return true;
+    }
+    let on = |p: (f64, f64), q: (f64, f64), r: (f64, f64)| {
+        r.0 >= p.0.min(q.0) && r.0 <= p.0.max(q.0) && r.1 >= p.1.min(q.1) && r.1 <= p.1.max(q.1)
+    };
+    (d1 == 0.0 && on(c, e, a)) || (d2 == 0.0 && on(c, e, b)) || (d3 == 0.0 && on(a, b, c)) || (d4 == 0.0 && on(a, b, e))
 }
 
 /// Nearest points of segments p0→p1 and n0→n1, and their distance.
@@ -3384,14 +3400,14 @@ mod tests {
     }
 
     #[test]
-    fn uncoupled_length_counts_each_segment_once_with_its_closest_parallel_partner() {
+    fn uncoupled_length_counts_parallel_partners_with_nothing_between() {
         let mut b = board();
         let (p, n) = (b.add_net("D_P", None).unwrap(), b.add_net("D_N", None).unwrap());
         let (l, w, f) = (LayerId(0), 100 * UM, FixedState::Unfixed);
         let pt = |x: f64, y: f64| Point::new((x * MM as f64) as Coord, (y * MM as f64) as Coord);
         // P: 10 mm along y = 5. N: parallel 0.3 mm below over x 2..8 (coupled 6 mm), a
-        // second parallel run further away over the same span (must not count again), and a
-        // perpendicular stub whose projection lands on P (must not count at all).
+        // second parallel run further away over the same span (the first lies between, so
+        // it does not count), and a perpendicular stub (not parallel: no count).
         b.add_track(p, l, pt(1.0, 5.0), pt(11.0, 5.0), w, f).unwrap();
         b.add_track(n, l, pt(2.0, 4.7), pt(8.0, 4.7), w, f).unwrap();
         b.add_track(n, l, pt(2.0, 3.0), pt(8.0, 3.0), w, f).unwrap();
@@ -3408,6 +3424,16 @@ mod tests {
         let (unc, total) = uncoupled_length(&b, p, n);
         assert!((total - 10.0 * MM as f64).abs() < 1.0, "{total}");
         assert!((unc - MM as f64).abs() < 10.0, "{unc}");
+        // A distant parallel partner with nothing between couples unless the declared gap
+        // limits exclude it.
+        let mut b = board();
+        let (p, n) = (b.add_net("F_P", None).unwrap(), b.add_net("F_N", None).unwrap());
+        b.add_track(p, l, pt(1.0, 5.0), pt(11.0, 5.0), w, f).unwrap();
+        b.add_track(n, l, pt(1.0, 7.0), pt(11.0, 7.0), w, f).unwrap();
+        assert!(uncoupled_length(&b, p, n).0 < 10.0);
+        let d = b.rules.default_class();
+        b.rules.class_mut(d).pair_gap_limits.push((None, Some(90 * UM), Some(500 * UM)));
+        assert!((uncoupled_length(&b, p, n).0 - 10.0 * MM as f64).abs() < 10.0);
     }
 
     #[test]
