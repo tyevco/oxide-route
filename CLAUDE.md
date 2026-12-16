@@ -270,6 +270,11 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   outer layers is drawn, on every routable layer, at the IPC-2221 width of its outer
   width's current (at most 3× the outer width; logged per net); no current is claimed, so
   a connection that does not fit falls back to the declared minimum.
+- Teardrops are the EDA tool's to build: a class's `teardrops` (sidecar, or a KiCad source
+  via's `(teardrops … (enabled yes))`) puts KiCad's default `(teardrops …)` block on each
+  written via of its nets (files from KiCad 8 on); the source's teardrop zones are read as
+  nothing and dropped when routing is written (KiCad rebuilds them on refill), and
+  `legacy_teardrops yes` warns. Teardrops never relax annular-ring checks.
 - KiCad courtyards are the outline their graphics close (`close_loops`: lines and arcs
   chained, concave kept); the bounding box only when nothing closes.
 - DRC clearance compares with KiCad's 0.5 µm epsilon (`drc::DRC_EPSILON`); probes do not.
@@ -372,7 +377,12 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   link moves to the layer the second via led to); otherwise the candidate is rejected.
 - The optimiser leaves no acute junction (`drc::acute_angles`, DRC warnings) it can
   reshape: corners of two movable tracks with nothing else at the point, and T-joins or
-  locked-leg corners whose stub is movable; diff-pair nets are never reshaped.
+  locked-leg corners whose stub is movable; diff-pair nets are never reshaped. Coupled
+  pairs clean their own joins instead, once on the settled routes before commit and phase
+  matching (`pair::clean_route` → `astar::clean_joins`: doubled-back segments folded,
+  acute corners cut by a chord or a straight shortcut, the partner kept at the pair
+  clearance); ribbon vertices are never removed and a shortened ribbon segment moves its
+  vertex in `PairRoute::legs`, which phase matching finds tracks by.
 - Return planes come from `Stackup::return_planes` (a layer's `reference_plane`, else the
   nearest planes on each side); a via joining layers that share one keeps its return path
   and gets no stitching via (`stitch`). `--stitch-radius-mm` gives return-sensitive

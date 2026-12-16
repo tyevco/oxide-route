@@ -228,6 +228,26 @@ fn written_board_reads_back_identically() {
     }
 }
 
+/// A via that asks for teardrops keeps asking after a re-route (its class carries it to
+/// every written via of its nets), and the source's teardrop zones, built for the old
+/// tracks, are dropped (KiCad rebuilds them on refill).
+#[test]
+fn teardrop_intent_survives_a_reroute_and_old_teardrop_zones_go() {
+    use router_dsn::write_kicad;
+    let src = std::fs::read_to_string(fixture("mini.kicad_pcb")).unwrap().replace(
+        "(layers \"F.Cu\" \"B.Cu\") (net \"SIG\"))",
+        "(layers \"F.Cu\" \"B.Cu\") (net \"SIG\") (teardrops (best_length_ratio 0.5) (max_length 1) (best_width_ratio 1) (max_width 2) (curved_edges no) (filter_ratio 0.9) (enabled yes) (allow_two_segments yes) (prefer_zone_connections yes)))\n\t(zone (net \"SIG\") (layer \"F.Cu\") (attr (teardrop (type padvia))) (polygon (pts (xy 116 107) (xy 118 107) (xy 118 108) (xy 116 108))))",
+    );
+    assert!(src.contains("(teardrop (type padvia))"));
+    let pro = std::fs::read_to_string(fixture("mini.kicad_pro")).unwrap();
+    let kb = router_dsn::read_kicad(&src, Some(&pro), &KicadOptions::default()).unwrap();
+    let sig = kb.board.net_by_name("SIG").unwrap();
+    assert_eq!(kb.board.rules.class(kb.board.net(sig).class).teardrops, Some(true));
+    let w = write_kicad(&kb.board, &kb.context, &src).unwrap();
+    assert!(!w.text.contains("(teardrop (type padvia))"), "old teardrop zone kept");
+    assert_eq!(w.text.matches("(enabled yes)").count(), kb.board.vias().count());
+}
+
 /// A `signal` inner layer under one board-sized zone, with no tracks while other layers
 /// have some, is a reference plane the design keeps whole: `infer_planes` takes it as one.
 #[test]

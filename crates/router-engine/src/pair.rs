@@ -318,6 +318,38 @@ type ViaLeg = (Vec<Point>, Point, Vec<Point>);
 /// The legs (P, N) of a pair via leaving node `a` of ribbon `from` with heading `dir` and
 /// arriving `pv.k` steps ahead on ribbon `to`. `None` for diagonal headings or when the
 /// fan-out does not fit in the steps.
+/// Cleans the joins of a finished coupled route's legs (`astar::clean_joins`: doubled-back
+/// segments folded, acute corners cut), each leg kept at the pair clearance from the
+/// other. Run once on the routes negotiation settled, before they are committed and phase
+/// matched, so it never changes which candidates negotiation picks.
+pub(crate) fn clean_route(env: &Env<'_>, r: &mut PairRoute) {
+    let Some((leg_p, leg_n)) = r.legs.as_mut() else { return };
+    let board = env.board;
+    let copper = |p: &Path| -> Vec<Avoid> {
+        let mut out: Vec<Avoid> = p.segs.iter().map(|s| (s.layer, Shape::track(s.a, s.b, s.width), None)).collect();
+        for v in &p.vias {
+            let ps = board.padstack(v.padstack);
+            for (l, sh) in &ps.shapes {
+                out.push((*l, sh.translated(v.at), ps.drill));
+            }
+        }
+        out
+    };
+    let gaps: Vec<(LayerId, Coord)> =
+        env.layers.iter().map(|&l| (l, board.required_clearance(l, Some(r.p_net), Some(r.n_net)))).collect();
+    for k in 0..2 {
+        let mut e = env.with_extra(Vec::new());
+        e.avoid = copper(if k == 0 { &r.n } else { &r.p });
+        e.avoid_other_net = true;
+        e.avoid_gaps = gaps.clone();
+        if k == 0 {
+            r.p = crate::astar::clean_joins(&e, r.p_net, std::mem::take(&mut r.p), leg_p);
+        } else {
+            r.n = crate::astar::clean_joins(&e, r.n_net, std::mem::take(&mut r.n), leg_n);
+        }
+    }
+}
+
 /// Joins a leg's fan out of a pair via (ending on the via's axis-aligned heading) to the
 /// next run's leg, which starts at the perpendicular offset of the run's first point and may
 /// turn at once: where the two lines meet ahead of the fan's last bend they share that

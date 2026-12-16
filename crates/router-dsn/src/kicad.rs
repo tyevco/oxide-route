@@ -616,8 +616,16 @@ pub fn read_kicad_with_rules(
         }
     }
     let mut strip_vias = Vec::new();
+    // Classes whose source vias ask for teardrops keep asking after a re-route.
+    let mut teardrop_nets: Vec<NetId> = Vec::new();
     for v in root.children("via") {
         original_vias += 1;
+        let enabled = v.child("teardrops").and_then(|t| t.child("enabled")).and_then(|e| e.atom(0));
+        if enabled.is_some_and(|a| a.text == "yes")
+            && let Some(n) = net_name(v).and_then(|n| net_id(&mut board, &n))
+        {
+            teardrop_nets.push(n);
+        }
         if opts.strip_routing && (fixed(v) == FixedState::Unfixed || opts.strip_locked) {
             continue;
         }
@@ -665,6 +673,18 @@ pub fn read_kicad_with_rules(
             }
             Err(e) => r.warn(Some(v), e.to_string()),
         }
+    }
+    for n in teardrop_nets {
+        let c = board.net(n).class;
+        let class = board.rules.class_mut(c);
+        class.teardrops = class.teardrops.or(Some(true));
+    }
+    let legacy = root.child("general").and_then(|g| g.child("legacy_teardrops")).and_then(|l| l.atom(0));
+    if legacy.is_some_and(|a| a.text == "yes") {
+        r.warn(
+            None,
+            "legacy_teardrops yes: KiCad keeps the old teardrops on refill instead of rebuilding them for new routes",
+        );
     }
 
     // Zones and rule areas.
@@ -742,6 +762,10 @@ pub fn read_kicad_with_rules(
     Ok(KicadBoard { board, context: ctx, warnings: r.warnings, original_tracks, original_vias })
 }
 
+/// File version of KiCad 8, the first with per-item `(teardrops …)` settings.
+const KICAD_TEARDROPS: u32 = 20240108;
+/// KiCad's default teardrop settings, enabled (`teardrop_parameters.h`).
+const TEARDROPS: &str = "\n\t\t(teardrops\n\t\t\t(best_length_ratio 0.5)\n\t\t\t(max_length 1)\n\t\t\t(best_width_ratio 1)\n\t\t\t(max_width 2)\n\t\t\t(curved_edges no)\n\t\t\t(filter_ratio 0.9)\n\t\t\t(enabled yes)\n\t\t\t(allow_two_segments yes)\n\t\t\t(prefer_zone_connections yes)\n\t\t)";
 /// File version of KiCad 10, the first with the `buried` via keyword.
 const KICAD10: u32 = 20250926;
 /// File version of KiCad 9, the first with per-via fill, capping and `(key yes)` flags.
@@ -1657,9 +1681,12 @@ pub struct KicadWrite {
 pub fn write_kicad(board: &Board, ctx: &KicadContext, src: &str) -> Result<KicadWrite, DsnError> {
     let root = sexpr::parse_kicad(src)?;
     // Spans of the routing to drop (with the indentation before them).
+    // Teardrop zones go with the old tracks; KiCad rebuilds them on refill.
+    let teardrop_zone =
+        |l: &sexpr::List<'_>| l.head() == "zone" && l.child("attr").and_then(|a| a.child("teardrop")).is_some();
     let mut cut: Vec<(usize, usize)> = root
         .lists()
-        .filter(|l| matches!(l.head(), "segment" | "arc" | "via"))
+        .filter(|l| matches!(l.head(), "segment" | "arc" | "via") || teardrop_zone(l))
         .map(|l| {
             let start = src[..l.span.start].rfind(|c: char| !c.is_whitespace()).map_or(0, |i| i + 1);
             (start, l.span.end)
@@ -1736,14 +1763,21 @@ pub fn write_kicad(board: &Board, ctx: &KicadContext, src: &str) -> Result<Kicad
         };
         let size = v.shapes.iter().map(|(_, s)| s.bbox().width()).max().unwrap_or(0);
         let drill = v.drill.or(board.padstack(v.padstack).drill).unwrap_or(size / 2);
+        let teardrops =
+            if ctx.version >= KICAD_TEARDROPS && board.rules.class(board.net(v.net).class).teardrops == Some(true) {
+                TEARDROPS
+            } else {
+                ""
+            };
         out.push_str(&format!(
-            "\n\t(via{kind}\n\t\t(at {})\n\t\t(size {})\n\t\t(drill {})\n\t\t(layers \"{}\" \"{}\"){}{}\n\t\t{}\n\t\t(uuid \"{}\")\n\t)",
+            "\n\t(via{kind}\n\t\t(at {})\n\t\t(size {})\n\t\t(drill {})\n\t\t(layers \"{}\" \"{}\"){}{}{}\n\t\t{}\n\t\t(uuid \"{}\")\n\t)",
             pt(v.position),
             mm(size),
             mm(drill),
             layer_name(lo),
             layer_name(hi),
             locked(v.fixed),
+            teardrops,
             // KiCad 9 (file version 20241229) spells these as `(key yes)`; older files
             // keep the pads, which the routes were made around anyway.
             if ctx.version < KICAD9 { String::new() } else { format!(

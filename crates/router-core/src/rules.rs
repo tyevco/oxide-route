@@ -56,6 +56,11 @@ pub struct NetClass {
     /// in FR-4. `None`: unchecked (longer stubs need backdrilling).
     #[serde(default)]
     pub max_via_stub: Option<Coord>,
+    /// Teardrops on the class's vias: `Some(true)` asks the EDA tool to generate them
+    /// (KiCad: a `(teardrops …)` block on each written via; KiCad builds the copper on
+    /// refill). Teardrops never relax annular-ring checks. `None`: no opinion.
+    #[serde(default)]
+    pub teardrops: Option<bool>,
     /// Crosstalk: longest total run (nm) a net of the class may share side by side with any
     /// one other net, counting segments within `parallel_gap` edge to edge. Coupled noise
     /// grows with that length until it saturates near half a rise time of travel; DRC warns
@@ -154,6 +159,7 @@ impl NetClass {
             max_vias: None,
             max_uncoupled_length: None,
             max_via_stub: None,
+            teardrops: None,
             max_parallel_length: None,
             max_weave_run: None,
             edge_margin: None,

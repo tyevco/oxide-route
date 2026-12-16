@@ -953,6 +953,102 @@ enum Step {
     Via(PadstackId),
 }
 
+/// Cleans a pair leg's joins before chamfering (the optimiser never reshapes pair nets):
+/// two segments meeting at a point with no via that double back along one line become
+/// one, and a corner sharper than 90° is cut by a chord between points on its two
+/// segments (each turn then obtuse), as far out as is clear (up to 3 widths, under 45 % of
+/// either segment, halved until clear, as `chamfer`). Leaves acute corners it cannot cut.
+/// Phase matching finds the ribbon's tracks by the leg's polyline (`ribbon`): a ribbon
+/// vertex is never removed, and a cut that shortens a ribbon segment along its own line
+/// moves that vertex in `ribbon` too.
+pub(crate) fn clean_joins(env: &Env<'_>, net: NetId, path: Path, ribbon: &mut [Point]) -> Path {
+    let board = env.board;
+    let snap = env.tune.snap.max(1);
+    let step = |v: Point| dir_of(v).map(|d| Point::new(DIRS[d].0, DIRS[d].1));
+    let vias: Vec<Point> = path.vias.iter().map(|v| v.at).collect();
+    let mut segs = path.segs;
+    // Reversals: a→b then b→c back along the same line is a→c.
+    let mut i = 0;
+    while i + 1 < segs.len() {
+        let (a, b) = (segs[i], segs[i + 1]);
+        let joint =
+            a.b == b.a && a.layer == b.layer && a.width == b.width && !vias.contains(&a.b) && !ribbon.contains(&a.b);
+        let (ua, ub) = (step(a.a - a.b), step(b.b - a.b));
+        if joint && ua.is_some() && ua == ub {
+            if a.a == b.b {
+                segs.drain(i..i + 2);
+            } else {
+                segs[i].b = b.b;
+                segs.remove(i + 1);
+            }
+            i = i.saturating_sub(1);
+            continue;
+        }
+        i += 1;
+    }
+    // Acute corners: a chord from b + ua·c to b + ub·c.
+    let mut i = 0;
+    while i + 1 < segs.len() {
+        let (a, b) = (segs[i], segs[i + 1]);
+        let corner = a.b;
+        let (fa, fb) =
+            (ribbon.contains(&a.a) && ribbon.contains(&corner), ribbon.contains(&corner) && ribbon.contains(&b.b));
+        let joint = a.b == b.a && a.layer == b.layer && a.width == b.width && !vias.contains(&corner) && !(fa && fb);
+        if let (true, Some(ua), Some(ub)) = (joint, step(a.a - corner), step(b.b - corner))
+            && ua.x * ub.x + ua.y * ub.y > 0
+            && ua != ub
+        {
+            let la = (a.a - corner).x.abs().max((a.a - corner).y.abs());
+            let lb = (b.b - corner).x.abs().max((b.b - corner).y.abs());
+            let clear = |pa: Point, pb: Point| {
+                let shape = Shape::track(pa, pb, a.width);
+                !board.has_conflict(&shape, a.layer, Some(net), ProbeKind::Track)
+                    && env.avoid_ok(&shape, a.layer)
+                    && env.overlaps(&shape, a.layer, net) == 0
+                    && crate::grid::edge_ok(board, pa, board.edge_clearance(a.layer) + a.width / 2)
+                    && crate::grid::edge_ok(board, pb, board.edge_clearance(a.layer) + a.width / 2)
+            };
+            let mut c = (3 * a.width).min(la * 9 / 20).min(lb * 9 / 20) / snap * snap;
+            let mut cut = false;
+            while c >= (a.width / 2).max(snap) {
+                let (pa, pb) = (corner + ua * c, corner + ub * c);
+                if clear(pa, pb) {
+                    if let Some(v) = ribbon.iter_mut().find(|v| **v == corner) {
+                        *v = if fb { pb } else { pa };
+                    }
+                    segs[i].b = pa;
+                    segs[i + 1].a = pb;
+                    segs.insert(i + 1, Seg { layer: a.layer, a: pa, b: pb, width: a.width });
+                    i += 1;
+                    cut = true;
+                    break;
+                }
+                c = c / 2 / snap * snap;
+            }
+            // Too short to cut: one straight segment from a's start to b's end, if neither
+            // of its ends turns sharper than 90° into the segments beyond.
+            if !cut && a.a != b.b && !ribbon.contains(&corner) {
+                let obtuse = |o: Option<&Seg>, at: Point, away: Point| {
+                    o.is_none_or(|o| {
+                        let joined = o.layer == a.layer && (o.a == at || o.b == at) && !vias.contains(&at);
+                        let other = if o.a == at { o.b } else { o.a };
+                        !joined || (other - at).dot(away - at) <= 0
+                    })
+                };
+                let before = i.checked_sub(1).map(|k| &segs[k]);
+                if obtuse(before, a.a, b.b) && obtuse(segs.get(i + 2), b.b, a.a) && clear(a.a, b.b) {
+                    segs[i].b = b.b;
+                    segs.remove(i + 1);
+                    i = i.saturating_sub(1);
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    Path { segs, vias: path.vias }
+}
+
 /// Chamfers the path's 90° corners with 45° cuts, as the post-route optimiser would (up to
 /// 3 widths, under 45 % of either segment, halved until clear of fixed copper, the avoid
 /// list and other nets' tentative copper), so delays measured on the path (detours, pair
@@ -1427,6 +1523,40 @@ mod tests {
     use super::*;
     use crate::soft::SoftIndex;
     use router_core::fixtures::{self, BgaFixtureSpec};
+
+    #[test]
+    fn clean_joins_folds_reversals_and_cuts_acute_corners() {
+        use router_core::{
+            Polygon, Rect, Stackup,
+            rules::{LayerRule, NetClass, Rules},
+            units::{MM, UM},
+        };
+        let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
+        let mut b = Board::new("joins", Stackup::kicad_signal(2), rules, outline);
+        let net = b.add_net("D_P", None).unwrap();
+        let grid = Grid::aligned(b.outline().bbox(), 200 * UM, Point::ORIGIN);
+        let soft = SoftIndex::new(b.stackup().len(), b.rules.max_clearance());
+        let cong = Congestion::default();
+        let env =
+            Env::new(&b, &grid, &soft, &cong, crate::pathfinder::tune(&crate::pathfinder::RouteOptions::default()));
+        let p = |x: f64, y: f64| Point::new((x * MM as f64) as Coord, (y * MM as f64) as Coord);
+        let seg = |a: Point, c: Point| Seg { layer: LayerId(0), a, b: c, width: 100 * UM };
+        // East, doubling back west part of the way, then up-left at 45° to the west run
+        // (a 45° corner): the reversal folds and the corner is cut.
+        let path = Path {
+            segs: vec![seg(p(2.0, 5.0), p(8.0, 5.0)), seg(p(8.0, 5.0), p(6.0, 5.0)), seg(p(6.0, 5.0), p(9.0, 8.0))],
+            vias: vec![],
+        };
+        let out = clean_joins(&env, net, path, &mut []);
+        assert!(out.break_point().is_none(), "{:?}", out.segs);
+        for w in out.segs.windows(2) {
+            let (u, v) = (w[0].a - w[0].b, w[1].b - w[1].a);
+            assert!(u.dot(v) <= 0, "acute join in {:?}", out.segs);
+        }
+        assert_eq!(out.segs.first().unwrap().a, p(2.0, 5.0));
+        assert_eq!(out.segs.last().unwrap().b, p(9.0, 8.0));
+    }
 
     /// A merged segment keeps the neck-down status (by midpoint) of both its pieces, so it
     /// never needs more clearance than they were checked with.

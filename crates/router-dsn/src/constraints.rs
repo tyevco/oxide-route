@@ -318,6 +318,8 @@ pub struct NetClassSection {
     pub max_uncoupled_length_nm: Option<Coord>,
     /// Longest via stub allowed (nm).
     pub max_via_stub_nm: Option<Coord>,
+    /// Teardrops on the class's vias (written for the EDA tool to generate).
+    pub teardrops: Option<bool>,
     /// Longest total run beside any one other net within `parallel_gap_nm` (nm): crosstalk,
     /// warned by DRC.
     pub max_parallel_length_nm: Option<Coord>,
@@ -906,6 +908,7 @@ impl Constraints {
                 class.max_vias = spec.max_vias.or(class.max_vias);
                 class.max_uncoupled_length = spec.max_uncoupled_length_nm.or(class.max_uncoupled_length);
                 class.max_via_stub = spec.max_via_stub_nm.or(class.max_via_stub);
+                class.teardrops = spec.teardrops.or(class.teardrops);
                 class.max_parallel_length = spec.max_parallel_length_nm.or(class.max_parallel_length);
                 class.max_weave_run = spec.max_weave_run_nm.or(class.max_weave_run);
                 class.parallel_gap = spec.parallel_gap_nm.or(class.parallel_gap);

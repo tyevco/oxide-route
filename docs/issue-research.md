@@ -24,6 +24,18 @@ Suggested order: #8 → #12 → #9 → #10 (vias) → #5 → #11 → #4 → #6 �
 Small and local changes come first. #12 and #9 come before #7 because they change the
 reference pairs' delays and skews. #4 lands before #6 because both move plane voids and vias.
 
+**Status (2026-12-16).**
+- **#8 done:** vias are rated from the IPC-2152 universal-chart fit; `[board]
+  via_current_model = "ipc2221_inner"` keeps the old rating.
+- **#12 done for pair nets:** `pair::clean_route` cleans each coupled route once before
+  commit. Running it inside negotiation changed how congested boards settled, so it runs
+  only on settled routes. Bench: `AcuteAngle` drops on synthetic-bga, dsn-fixture and
+  three kvm variants; skews hold. The single-ended T-joins that remain are routes running
+  back over their own escape past its bend (a separate issue).
+- **#10 done for vias:** written vias carry the class's teardrop intent; old teardrop zones
+  are dropped; `legacy_teardrops yes` warns. Pads wait for #2.
+- **Writer bug and reader gap below: fixed** (`buried` vias for KiCad 10 files).
+
 Found along the way:
 
 - **Writer bug.** `write_kicad` (`kicad.rs` ~1586) writes `via blind` for every via that is
