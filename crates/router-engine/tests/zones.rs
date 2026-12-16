@@ -70,6 +70,7 @@ fn cut_outs_in_zones_and_rule_areas() {
         holes: vec![hole],
         thermal: None,
         hatched: false,
+        clearance: None,
     })
     .unwrap();
     let items: Vec<_> = b.net(gnd).pads.iter().map(|&p| router_core::ItemRef::Pad(p)).collect();
@@ -128,6 +129,7 @@ fn a_pour_cut_by_a_route_is_repaired() {
             holes: Vec::new(),
             thermal: None,
             hatched: false,
+            clearance: None,
         })
         .unwrap();
         (b, gnd)
@@ -183,6 +185,7 @@ fn pads_touching_a_zone_are_one_island() {
         holes: Vec::new(),
         thermal: None,
         hatched: false,
+        clearance: None,
     })
     .unwrap();
     let isl = net_islands(&b, &items);
@@ -214,6 +217,7 @@ fn pads_drop_vias_into_a_plane_zone() {
         holes: Vec::new(),
         thermal: None,
         hatched: false,
+        clearance: None,
     })
     .unwrap();
     let rep = route_board(&mut b, &RouteOptions::default());
@@ -245,6 +249,7 @@ fn pads_reach_a_pour_on_a_routing_layer() {
         holes: Vec::new(),
         thermal: None,
         hatched: false,
+        clearance: None,
     })
     .unwrap();
     // Planned on the pours as they stand (`trust_pours`): the pads are joined through the

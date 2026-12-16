@@ -441,6 +441,7 @@ fn slotted_plane(impedance: Option<f64>) -> (Board, router_engine::RouteReport) 
         holes: vec![Polygon::from_rect(&Rect::new(mm(9.5, 0.0), mm(10.5, 8.0)))],
         thermal: None,
         hatched: false,
+        clearance: None,
     })
     .unwrap();
     let a = b.add_net("A", None).unwrap();
@@ -960,6 +961,7 @@ fn decoupling_drops_land_beside_the_pads() {
         holes: vec![],
         thermal: None,
         hatched: false,
+        clearance: None,
     })
     .unwrap();
     let ps = b.add_padstack(Padstack::smd(
@@ -1085,6 +1087,7 @@ fn the_optimiser_keeps_a_tee_whose_only_other_way_is_a_pour() {
         holes: Vec::new(),
         thermal: None,
         hatched: false,
+        clearance: None,
     })
     .unwrap();
     router_engine::optimize(&mut b, None, 1000);

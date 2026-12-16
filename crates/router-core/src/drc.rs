@@ -1416,7 +1416,7 @@ pub fn antipad_sizes(board: &Board) -> Vec<Violation> {
                 continue;
             }
             let reach = shape.map_or(drill as f64 / 2.0, |s| s.depth_of(at).max(drill as f64 / 2.0));
-            let ring = reach + board.required_clearance(area.layer, Some(area.net), net) as f64 - drill as f64 / 2.0;
+            let ring = reach + board.plane_void(&area, it) as f64 - drill as f64 / 2.0;
             if ring >= ANTIPAD_RING as f64 {
                 continue;
             }
@@ -1486,12 +1486,14 @@ pub fn antipad_webs(board: &Board) -> Vec<Violation> {
                 return None;
             }
             let shape = shape.unwrap_or_else(|| Shape::circle(at, drill / 2));
-            Some((shape, board.required_clearance(area.layer, Some(area.net), net)))
+            Some((shape, board.plane_void(&area, item)))
         };
         let mut seen: std::collections::BTreeSet<(ItemRef, ItemRef)> = Default::default();
         for a in board.query_rect(area.layer, area.outline.bbox()) {
             let Some((sa, ca)) = void(a) else { continue };
-            let reach = sa.bbox().inflate(ca + web + max_reach + sa.bbox().width().max(sa.bbox().height()));
+            let reach = sa.bbox().inflate(
+                ca + web + max_reach.max(board.area_clearance(&area)) + sa.bbox().width().max(sa.bbox().height()),
+            );
             for b in board.query_rect(area.layer, reach) {
                 if b <= a || seen.contains(&(a, b)) {
                     continue;
@@ -3985,6 +3987,7 @@ mod tests {
             holes: Vec::new(),
             thermal: None,
             hatched: false,
+            clearance: None,
         })
         .unwrap();
         let smd = b.add_padstack(Padstack::smd(
@@ -4120,6 +4123,7 @@ mod tests {
             holes: Vec::new(),
             thermal: None,
             hatched: false,
+            clearance: None,
         })
         .unwrap();
         let w = flex_bends(&b);
@@ -4502,6 +4506,7 @@ mod tests {
             holes: Vec::new(),
             thermal: Some(relief),
             hatched: false,
+            clearance: None,
         })
         .unwrap();
         let reliefs = |b: &Board| thermal_reliefs(b);
@@ -4861,6 +4866,7 @@ mod tests {
                 holes: vec![],
                 thermal: None,
                 hatched: false,
+                clearance: None,
             })
             .unwrap();
         }

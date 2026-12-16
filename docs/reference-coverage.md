@@ -295,8 +295,13 @@ cheese).** — **Partial.**
   drill + 16 mil (SC 20 p 43, SC 04 p 38, Ritchey v1 p 592) taken at its metric round
   figure. The real boards pass (0.2 mm drills in 0.6 mm holes). The synthetic board's
   0.15 mm drills in 0.54 mm holes fall 5 µm short on both planes.
-- Missing: the antipad is still the pour clearance around the item's copper, not a
-  padstack's own antipad. The router prices a via whose plane voids would merge with
+- A zone's own clearance (KiCad `(connect_pads (clearance …))`) widens its voids:
+  `Board::plane_void` is the larger of it and the pour clearance, shared by the fill,
+  both antipad checks and the router's crowding price (the layer's largest zone
+  clearance there). On the bench: dial-me-spinner main 68 → 24 web warnings at the
+  zones' true voids, caliper slider 141 → 45.
+- Missing: a padstack's own per-layer antipad (KiCad custom padstack `(clearance)`,
+  a sidecar antipad for DSN designs); the void is still a clearance around copper. The router prices a via whose plane voids would merge with
   (or leave less than a trace width beside) another net's (`Env::antipad_crowding`),
   for nets with no delay or impedance to keep, on boards without match groups or length
   windows (there the reshuffle cost a DDR group its delay window and a USB board two

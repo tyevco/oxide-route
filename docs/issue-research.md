@@ -36,6 +36,9 @@ reference pairs' delays and skews. #4 lands before #6 because both move plane vo
   are dropped; `legacy_teardrops yes` warns. Pads wait for #2.
 - **#5 done (option 2):** sidecar `[[bridges]]`, priced crossings off them, DRC
   `BridgeCrossing`. The auto-bridge suggestion is still open.
+- **#4 part done:** zone clearances are read and shared by fill, antipad DRC and the
+  router's crowding price (`Board::plane_void`); per-layer padstack clearances and a
+  sidecar antipad remain.
 - **#11 done (opt-in):** `[board] current_model = "ipc2152"` with the copper, board,
   plane and substrate modifiers; per-class `current_derating`; IPC-2221 stays the
   default. Olson's example lands at about 232 mil² (within 4 % of 224).

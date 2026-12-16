@@ -57,7 +57,7 @@ impl Fill {
         }
         // Other nets' copper, and regions where no copper may be at all, cut it back.
         let half = board.rules.limits.min_trace_width / 2;
-        let reach = bb.inflate(board.rules.max_clearance() + half);
+        let reach = bb.inflate(board.rules.max_clearance().max(board.area_clearance(area)) + half);
         let mut block = |shape: &Shape, d: Coord| {
             let b = shape.bbox().inflate(d);
             let (i0, i1) = (((b.min.x - origin.x) / CELL - 1).max(0), ((b.max.x - origin.x) / CELL + 1).min(nx - 1));
@@ -85,7 +85,7 @@ impl Fill {
                     if net == Some(area.net) {
                         continue;
                     }
-                    board.pour_clearance(area.layer, area.net, item) + half
+                    board.plane_void(area, item) + half
                 }
             };
             // Long tracks are cut into pieces so the cells tested stay near the copper.
@@ -264,6 +264,7 @@ mod tests {
                 holes: vec![Polygon::from_rect(&Rect::new(mm(20.0, 8.0), mm(24.0, 12.0)))],
                 thermal: None,
                 hatched: false,
+                clearance: None,
             })
             .unwrap();
         let area = b.copper_areas().into_iter().find(|a| a.zone == Some(zone)).unwrap();

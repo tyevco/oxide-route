@@ -363,7 +363,7 @@ pub(crate) struct Env<'a> {
     pub decap: Option<(Point, Point)>,
     /// Plane layers (`Plane` / `Mixed`) and their nets, for the antipad price of vias;
     /// empty on boards with match groups or length windows.
-    planes: Vec<(LayerId, Option<NetId>)>,
+    planes: Vec<(LayerId, Option<NetId>, Coord)>,
 }
 
 /// A job's nets and, per routable layer, the layers a move there couples to with their
@@ -430,7 +430,12 @@ impl<'a> Env<'a> {
             .ids()
             .filter(|_| quiet)
             .filter(|&l| st.layer(l).kind != router_core::layer::LayerKind::Signal)
-            .map(|l| (l, st.layer(l).plane_net.as_deref().and_then(|n| board.net_by_name(n))))
+            .map(|l| {
+                // Zones on the layer may void wider than the class clearance (their own
+                // clearance, `Board::plane_void`): the price takes the layer's largest.
+                let zone = board.zones().filter(|(_, z)| z.layer == l).filter_map(|(_, z)| z.clearance).max();
+                (l, st.layer(l).plane_net.as_deref().and_then(|n| board.net_by_name(n)), zone.unwrap_or(0))
+            })
             .collect();
         Env {
             board,
@@ -713,7 +718,7 @@ impl<'a> Env<'a> {
         let pad = b.padstack(ps);
         let web = b.rules.limits.min_trace_width;
         let mut n = 0;
-        for &(l, plane) in &self.planes {
+        for &(l, plane, zone) in &self.planes {
             if plane == Some(net) {
                 continue;
             }
@@ -726,13 +731,13 @@ impl<'a> Env<'a> {
             else {
                 continue;
             };
-            let void = own + b.required_clearance(l, plane, Some(net));
-            let reach = void + web + b.rules.max_clearance() + MAX_ANTIPAD_PAD;
+            let void = own + b.required_clearance(l, plane, Some(net)).max(zone);
+            let reach = void + web + b.rules.max_clearance().max(zone) + MAX_ANTIPAD_PAD;
             let crowds = |q: Point, other: NetId, r: Coord| {
                 if other == net || Some(other) == plane {
                     return false;
                 }
-                let need = (void + web + r + b.required_clearance(l, plane, Some(other))) as i128;
+                let need = (void + web + r + b.required_clearance(l, plane, Some(other)).max(zone)) as i128;
                 (q - p).norm2() < need * need
             };
             for it in b.query_rect(l, Rect::from_center(p, reach, reach)) {

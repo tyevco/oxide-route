@@ -412,6 +412,11 @@ pub struct Zone {
     /// Poured as a cross-hatch rather than solid (KiCad `(fill (mode hatch))`).
     #[serde(default)]
     pub hatched: bool,
+    /// The zone's own clearance to other nets' copper (KiCad `(connect_pads (clearance
+    /// …))`): the void around an item is the larger of it and the pour clearance
+    /// (`Board::plane_void`).
+    #[serde(default)]
+    pub clearance: Option<Coord>,
 }
 
 /// A section of a mixed-signal board (sidecar `[[partitions]]`): the signals of its
@@ -1885,6 +1890,18 @@ impl Board {
     /// The clearance a pour of `zone_net` on `layer` keeps from `item` of another net: the
     /// nets' clearance, unless a pour rule (`Rules::pour_clearances`, the last that
     /// matches) says otherwise.
+    /// The void `area` leaves around `item` of another net: the pour clearance, or the
+    /// zone's own clearance when larger (KiCad: the largest clearance wins). Fill and the
+    /// antipad checks share it.
+    pub fn plane_void(&self, area: &CopperArea, item: ItemRef) -> Coord {
+        self.pour_clearance(area.layer, area.net, item).max(self.area_clearance(area))
+    }
+
+    /// The zone's own clearance for `area` (0 for plane layers and zones without one).
+    pub fn area_clearance(&self, area: &CopperArea) -> Coord {
+        area.zone.and_then(|z| self.zones[z].clearance).unwrap_or(0)
+    }
+
     pub fn pour_clearance(&self, layer: LayerId, zone_net: NetId, item: ItemRef) -> Coord {
         let comp = match item {
             ItemRef::Pad(p) => Some(self.pads[p].component),

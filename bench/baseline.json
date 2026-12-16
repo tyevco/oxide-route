@@ -259,11 +259,11 @@
       "AntipadWeb": 2,
       "DecouplingViaAtEnd": 1
     },
-    "vias": 64,
-    "length_mm": 453.35519783561796,
+    "vias": 63,
+    "length_mm": 451.97522666373226,
     "converged": true,
-    "route_s": 0.308159868,
-    "total_s": 0.723627361,
+    "route_s": 0.288803586,
+    "total_s": 0.731111899,
     "error": null
   },
   {
@@ -344,22 +344,22 @@
     "router_drc": 0,
     "pairs_coupled": 0,
     "pairs": 1,
-    "worst_skew_ps": 24.58097548764914,
+    "worst_skew_ps": 20.8663634181392,
     "groups": [],
     "outside_ps": 0.0,
     "window_nets": 0,
     "window_misses": 0,
     "warnings": {
       "AcuteAngle": 1,
-      "AntipadWeb": 2,
-      "DecouplingViaAtEnd": 3,
+      "AntipadWeb": 24,
+      "DecouplingViaAtEnd": 6,
       "SharedDecouplingVia": 2
     },
-    "vias": 445,
-    "length_mm": 2075.760671775982,
+    "vias": 433,
+    "length_mm": 2097.3577256611375,
     "converged": true,
-    "route_s": 3.012711877,
-    "total_s": 3.743162935,
+    "route_s": 4.169105048,
+    "total_s": 4.919105558,
     "error": null
   },
   {
@@ -399,16 +399,16 @@
     "window_nets": 0,
     "window_misses": 0,
     "warnings": {
-      "AntipadWeb": 9,
-      "DecouplingViaAtEnd": 4,
+      "AntipadWeb": 45,
+      "DecouplingViaAtEnd": 6,
       "FabEdgeClearance": 1,
       "SharedDecouplingVia": 3
     },
-    "vias": 518,
-    "length_mm": 2816.9931246291485,
+    "vias": 508,
+    "length_mm": 2804.0693957731605,
     "converged": true,
-    "route_s": 10.409249562,
-    "total_s": 12.035686263,
+    "route_s": 8.073815505,
+    "total_s": 9.679437902,
     "error": null
   },
   {

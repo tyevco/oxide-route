@@ -522,6 +522,16 @@ fn zone_and_pad_thermal_settings_are_read() {
     let pad = b.pads().find(|(_, p)| p.drill.is_some() && p.net.is_some_and(|n| b.net(n).name == "GND")).unwrap().1;
     assert_eq!(pad.thermal.connection, Some(ZoneConnection::Solid));
     assert_eq!(pad.thermal.spoke_width, Some(600 * UM));
+    // The zone's own clearance: the void around another net's item is at least it.
+    let zone = |name: &str| b.zones().find(|(_, z)| z.name.as_deref() == Some(name)).unwrap();
+    assert_eq!(zone("GND_POUR").1.clearance, Some(300 * UM));
+    assert_eq!(zone("GND_PLANE").1.clearance, None);
+    let (zid, z) = zone("GND_POUR");
+    let area = b.copper_areas().into_iter().find(|a| a.zone == Some(zid)).unwrap();
+    let other = b.pads().find(|(_, p)| p.net.is_some_and(|n| n != z.net)).unwrap().0;
+    let item = router_core::ItemRef::Pad(other);
+    assert_eq!(b.plane_void(&area, item), b.pour_clearance(area.layer, area.net, item).max(300 * UM));
+    assert!(b.plane_void(&area, item) >= 300 * UM);
 }
 
 #[test]

@@ -1571,6 +1571,8 @@ impl Reader<'_> {
         // `(fill yes (mode hatch) …)`: a cross-hatched pour.
         let hatched =
             z.child("fill").and_then(|f| f.child("mode")).and_then(|m| m.atom(0)).is_some_and(|a| a.text == "hatch");
+        // `(connect_pads … (clearance X))`: the zone's own clearance.
+        let clearance = z.child("connect_pads").and_then(|c| self.len_child(c, "clearance")).filter(|&c| c > 0);
         for layer in layers.iter() {
             let zone = Zone {
                 name: name.clone(),
@@ -1581,6 +1583,7 @@ impl Reader<'_> {
                 holes: holes.clone(),
                 thermal,
                 hatched,
+                clearance,
             };
             if let Err(e) = board.add_zone(zone) {
                 self.warn(Some(z), e.to_string());
