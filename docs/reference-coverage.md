@@ -439,7 +439,13 @@ or 10H (Russ).** — **Done.**
 - DRC `SplitGround` (`drc::split_grounds`) warns where a mixed-signal design (sections
   declared, or a ground named `AGND` / `DGND` / `GNDA` / `GNDD`) has more than one ground
   net with pads.
-- Missing: the router does not plan the single crossing point a split ground needs.
+- Bridges: sidecar `[[bridges]]` (name, outline in board mm) become `Board::bridges`.
+  A job whose ends lie in different partitions pays `BRIDGE_COST` (50 mm of track) for
+  a move that crosses between partitions off every bridge (sampled along the move), a
+  price, not an obstacle, so nets stay routable; DRC `BridgeCrossing`
+  (`drc::bridge_crossings`) reports crossings off the bridges.
+- Missing: choosing the bridge automatically (under the converter that straddles the
+  boundary); it is the designer's, given in the sidecar.
 
 ## 7. Power delivery and thermal
 

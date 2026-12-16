@@ -426,6 +426,33 @@ pub struct Partition {
     pub classes: Vec<crate::ids::NetClassId>,
 }
 
+/// Where a split ground is joined (sidecar `[[bridges]]`): signals crossing between
+/// partitions go over it; a crossing elsewhere is priced by the router and warned by DRC
+/// (`drc::bridge_crossings`). Ott, *EMC Engineering* pp 684–688.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Bridge {
+    /// Name, for reports.
+    pub name: String,
+    /// Outline.
+    pub outline: Polygon,
+}
+
+impl Board {
+    /// The partitions containing `p` (indices into `partitions`, as a bit set).
+    pub fn partition_set(&self, p: Point) -> u64 {
+        self.partitions
+            .iter()
+            .enumerate()
+            .take(64)
+            .fold(0, |m, (k, pt)| if pt.outline.contains(p) { m | 1 << k } else { m })
+    }
+
+    /// `true` if `p` lies on a declared bridge.
+    pub fn on_bridge(&self, p: Point) -> bool {
+        self.bridges.iter().any(|b| b.outline.contains(p))
+    }
+}
+
 /// Where a flex circuit bends (sidecar `[[bend_areas]]`): no holes, conductors across it
 /// at right angles to the bend axis, planes cross-hatched (`drc::flex_bends`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -732,6 +759,8 @@ pub struct Board {
     pub bend_areas: Vec<BendArea>,
     /// Mixed-signal sections.
     pub partitions: Vec<Partition>,
+    /// Bridges of a split ground (sidecar `[[bridges]]`).
+    pub bridges: Vec<Bridge>,
     /// Named regions custom rules refer to (they constrain nothing by themselves).
     pub rule_areas: Vec<RuleArea>,
     /// Plain (non-plated) footprint holes.
@@ -780,6 +809,7 @@ impl Board {
             plain_holes: Vec::new(),
             neck_regions: Vec::new(),
             partitions: Vec::new(),
+            bridges: Vec::new(),
             stackup,
             outline_index: std::sync::Arc::new(crate::geom::EdgeIndex::new(&outline)),
             outline,

@@ -34,6 +34,8 @@ reference pairs' delays and skews. #4 lands before #6 because both move plane vo
   back over their own escape past its bend (a separate issue).
 - **#10 done for vias:** written vias carry the class's teardrop intent; old teardrop zones
   are dropped; `legacy_teardrops yes` warns. Pads wait for #2.
+- **#5 done (option 2):** sidecar `[[bridges]]`, priced crossings off them, DRC
+  `BridgeCrossing`. The auto-bridge suggestion is still open.
 - **Writer bug and reader gap below: fixed** (`buried` vias for KiCad 10 files).
 
 Found along the way:

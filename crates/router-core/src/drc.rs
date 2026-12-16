@@ -67,6 +67,9 @@ pub enum ViolationKind {
     /// A return-sensitive track crosses a split in its reference plane (two nets' copper)
     /// with no capacitor bridging the split near the crossing.
     SplitCrossing,
+    /// A signal track crosses between partitions of a split ground off every declared
+    /// bridge (sidecar `[[bridges]]`). A warning.
+    BridgeCrossing,
     /// A net loses more than its class's `loss_budget_db` at the budget frequency. A
     /// warning.
     LossBudget,
@@ -213,6 +216,7 @@ pub fn check(board: &Board) -> DrcReport {
     warnings.extend(edge_margins(board));
     warnings.extend(stitching_capacitors(board));
     warnings.extend(split_crossings(board));
+    warnings.extend(bridge_crossings(board));
     warnings.extend(loss_budgets(board));
     warnings.extend(topology_stubs(board));
     warnings.extend(between_pair_legs(board));
@@ -2106,6 +2110,47 @@ fn bridging_parts(board: &Board) -> Vec<(Point, crate::ids::NetId, crate::ids::N
 
 /// Step along a track when looking for the plane nets under it.
 const SPLIT_STEP: Coord = 100_000;
+
+/// Signal tracks crossing between partitions (sidecar `[[partitions]]`) off every declared
+/// bridge (`[[bridges]]`): the return current of such a crossing has no way over the split
+/// (Ott, *EMC Engineering* pp 684–688). Only when bridges are declared; one warning per
+/// track.
+pub fn bridge_crossings(board: &Board) -> Vec<Violation> {
+    let mut out = Vec::new();
+    if board.bridges.is_empty() || board.partitions.is_empty() {
+        return out;
+    }
+    for (id, t) in board.tracks() {
+        if board.net(t.net).kind != crate::board::NetKind::Signal {
+            continue;
+        }
+        let len = (t.seg.b - t.seg.a).length();
+        let n = ((len / SPLIT_STEP as f64).ceil() as i64).max(1);
+        let d = t.seg.b - t.seg.a;
+        let at = |k: i64| t.seg.a + Point::new(d.x * k / n, d.y * k / n);
+        let hit = (1..=n).map(|k| (at(k - 1), at(k))).find(|&(p, q)| {
+            board.partition_set(p) != board.partition_set(q) && !board.on_bridge(p) && !board.on_bridge(q)
+        });
+        let Some((p, q)) = hit else { continue };
+        let mid = Point::new((p.x + q.x) / 2, (p.y + q.y) / 2);
+        out.push(Violation {
+            kind: ViolationKind::BridgeCrossing,
+            layer: Some(t.layer),
+            a: ItemRef::Track(id),
+            b: None,
+            location: mid,
+            required: 0,
+            actual: 0.0,
+            message: format!(
+                "bridge crossing: {} crosses between partitions off every bridge at ({:.3}, {:.3}) mm",
+                board.net(t.net).name,
+                to_mm(mid.x),
+                board.report_y(mid.y)
+            ),
+        });
+    }
+    out
+}
 
 /// Tracks of return-sensitive nets that cross a split in their reference plane: along the
 /// track, the copper of the nearest return plane changes from one net to another (a split

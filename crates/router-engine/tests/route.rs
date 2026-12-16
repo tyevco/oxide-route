@@ -730,6 +730,45 @@ fn digital_nets_go_around_the_analog_section() {
     assert!(w.is_empty(), "the clock crosses the analog section: {w:#?}");
 }
 
+/// Three nets cross from an analog section to the digital side of a split ground: with a
+/// bridge declared at the middle of the boundary every crossing goes over it, where the
+/// same nets routed without one cross straight (DRC flags those against the bridge).
+#[test]
+fn crossings_of_a_split_ground_go_over_its_bridge() {
+    let build = || {
+        let mut b = board(2, true);
+        let analog = b.rules.add_class(NetClass::new("ANALOG", LayerRule::new(150 * UM, 150 * UM)));
+        let section = Polygon::from_rect(&Rect::new(mm(0.0, 0.0), mm(10.0, 20.0)));
+        b.partitions.push(router_core::board::Partition {
+            name: "ANALOG".into(),
+            outline: section,
+            classes: vec![analog],
+        });
+        for (k, y) in [4.0, 10.0, 16.0].into_iter().enumerate() {
+            let net = b.add_net(format!("D{k}"), None).unwrap();
+            tp(&mut b, &format!("TA{k}"), mm(4.0, y), 300 * UM, net);
+            tp(&mut b, &format!("TD{k}"), mm(16.0, y), 300 * UM, net);
+        }
+        b
+    };
+    let bridge = router_core::board::Bridge {
+        name: "ADC".into(),
+        outline: Polygon::from_rect(&Rect::new(mm(9.0, 8.0), mm(11.0, 12.0))),
+    };
+    let mut plain = build();
+    route_board(&mut plain, &RouteOptions::default());
+    assert_clean_and_connected(&plain);
+    plain.bridges.push(bridge.clone());
+    assert!(!drc::bridge_crossings(&plain).is_empty(), "straight routes should cross off the bridge");
+    let mut b = build();
+    b.bridges.push(bridge);
+    let rep = route_board(&mut b, &RouteOptions::default());
+    assert!(rep.converged && rep.failed.is_empty(), "{:?}", rep.failed);
+    assert_clean_and_connected(&b);
+    let w = drc::bridge_crossings(&b);
+    assert!(w.is_empty(), "{w:#?}");
+}
+
 #[test]
 fn pins_sit_in_their_section() {
     let mut b = board(2, true);

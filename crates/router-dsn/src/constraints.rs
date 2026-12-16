@@ -62,6 +62,21 @@ pub struct Constraints {
     /// `[[partitions]]`: sections of a mixed-signal board.
     #[serde(default)]
     pub partitions: Vec<PartitionSection>,
+    /// `[[bridges]]`: where a split ground is joined, for crossings between partitions.
+    #[serde(default)]
+    pub bridges: Vec<BridgeSection>,
+}
+
+/// `[[bridges]]`: `name` and `points_mm = [[x, y], …]` (board coordinates): where the
+/// sections of a split ground are joined. Signals crossing between partitions are routed
+/// over a bridge where they can; DRC warns of crossings elsewhere.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BridgeSection {
+    /// Name, for reports.
+    pub name: String,
+    /// Outline vertices (mm).
+    pub points_mm: Vec<[f64; 2]>,
 }
 
 /// `[[partitions]]`: `name`, `points_mm = [[x, y], …]` (board coordinates, as for bend
@@ -1345,6 +1360,22 @@ impl Constraints {
                 classes.extend(ids);
             }
             board.partitions.push(router_core::board::Partition { name: pt.name.clone(), outline, classes });
+        }
+        // [[bridges]]
+        for (k, br) in self.bridges.iter().enumerate() {
+            let pts: Vec<Point> = br
+                .points_mm
+                .iter()
+                .map(|&[x, y]| Point::new((x * 1e6).round() as Coord, (y * 1e6).round() as Coord))
+                .collect();
+            let Some(outline) = Polygon::try_new(pts) else {
+                warn(format!("bridges[{k}]: needs three or more points enclosing an area; ignored"));
+                continue;
+            };
+            board.bridges.push(router_core::board::Bridge { name: br.name.clone(), outline });
+        }
+        if !self.bridges.is_empty() && self.partitions.is_empty() {
+            warn("bridges given without [[partitions]]: nothing crosses between sections".into());
         }
         // [neckdown]: after [bga.*], which may set the neck-down rule.
         if let Some(nd) = &self.neckdown {

@@ -367,6 +367,10 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   for the difference (`router_core::voltage`: internal column inside the board, outer
   column by `[board] coating` / `above_3050_m`), inside `Board::required_clearance`, so
   router and DRC share it; neck-down never relaxes it, and `max_clearance` covers it.
+- Split-ground bridges come from the sidecar (`[[bridges]]`, `Board::bridges`): jobs
+  whose ends are in different partitions pay `BRIDGE_COST` per crossing between
+  partitions off every bridge (sampled along each move; a price, never an obstacle), and
+  DRC `BridgeCrossing` reports such crossings. Nothing changes without declared bridges.
 - Reference-plane gaps come from `router_core::reference::ReferenceMap` (per routable
   layer: where its nearest return plane has no copper, widened by 3 dielectric heights).
   Only return-sensitive jobs (pairs, match-group members, classes with an impedance

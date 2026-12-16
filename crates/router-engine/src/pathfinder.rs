@@ -456,6 +456,16 @@ fn sections<'a>(board: &'a Board, job: &Job) -> crate::astar::Sections<'a> {
     if out.home.is_empty() {
         out.away = board.partitions.iter().map(|p| &p.outline).collect();
     }
+    if !board.bridges.is_empty() {
+        let conns: Vec<&crate::access::Conn> = match job {
+            Job::Single(c) => vec![c],
+            Job::Pair(pj) => vec![&pj.p, &pj.n],
+        };
+        out.crosser = conns.iter().any(|c| {
+            let set = |a: &[crate::access::Access]| a.first().map(|x| board.partition_set(x.point));
+            set(&c.src) != set(&c.dst)
+        });
+    }
     out
 }
 

@@ -375,6 +375,9 @@ pub(crate) type Coupling = ([NetId; 2], Vec<Vec<(LayerId, Coord)>>);
 pub(crate) struct Sections<'a> {
     pub home: Vec<&'a router_core::Polygon>,
     pub away: Vec<&'a router_core::Polygon>,
+    /// The job's ends lie in different partitions and the board declares bridges: a move
+    /// between partitions off every bridge costs `BRIDGE_COST`.
+    pub crosser: bool,
 }
 
 impl Sections<'_> {
@@ -849,12 +852,31 @@ impl<'a> Env<'a> {
         };
         let d = b - a;
         let edge = if self.weave && (d.x == 0 || d.y == 0) { edge * (1.0 + WEAVE_COST) } else { edge };
+        // Between sections of a split ground off its bridge: a flat price, so the crossing
+        // moves onto the bridge where there is a way, and stays routable where there is not.
+        // Sampled along the move as DRC does (`drc::bridge_crossings`), so a diagonal leaving
+        // a bridge's corner does not cross just off it.
+        let cross = if self.sections.crosser && self.board.partition_set(a) != self.board.partition_set(b) {
+            let n = ((len / 100_000.0).ceil() as i64).clamp(1, 32);
+            let d = b - a;
+            let at = |k: i64| a + Point::new(d.x * k / n, d.y * k / n);
+            let off = (1..=n).any(|k| {
+                let (p, q) = (at(k - 1), at(k));
+                self.board.partition_set(p) != self.board.partition_set(q)
+                    && !self.board.on_bridge(p)
+                    && !self.board.on_bridge(q)
+            });
+            if off { BRIDGE_COST } else { 0.0 }
+        } else {
+            0.0
+        };
         len * self.delay[li]
             * bias
             * reference
             * edge
             * (1.0 + self.cong.hist(li, node.0, node.1))
             * (1.0 + self.cong.pf * self.tune.pf_scale * overlaps as f64)
+            + cross
     }
 
     /// Cheapest valid dogleg from `a` to `b` on a layer: (points, cost, overlaps).
@@ -1099,6 +1121,9 @@ pub(crate) const GUIDE_MIN_SPAN: Coord = Coord::MAX;
 /// Extra cost per unit length of a move over a gap in its reference plane (a crossing
 /// costs as much as this many times its length elsewhere, plus one).
 pub(crate) const REF_GAP_COST: f64 = 10.0;
+/// Price of crossing between sections of a split ground off its bridges (nm of track):
+/// a detour up to this long to reach a bridge is preferred.
+pub(crate) const BRIDGE_COST: f64 = 50_000_000.0;
 /// Extra cost per unit length of a move ending inside its class's edge margin.
 pub(crate) const EDGE_COST: f64 = 4.0;
 /// Extra cost per unit length of a move running beside another net's track within the
