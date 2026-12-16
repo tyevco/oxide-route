@@ -266,6 +266,7 @@ pub(crate) fn tune(opts: &RouteOptions) -> Tune {
         landing_radius: 2,
         snap: opts.snap.max(1),
         pf_scale: 1.0,
+        antipad_price: true,
     }
 }
 
@@ -634,6 +635,15 @@ impl Negotiation<'_> {
         for k in 0..self.jobs.len() {
             self.reregister_job(k);
         }
+    }
+
+    /// Connections routed, and coupled pairs among them (a pair given up is not a coupled
+    /// pair; counting jobs not marked uncoupled said it was, so a second chance that
+    /// brought it back routed single-ended looked like losing one).
+    fn routed_and_coupled(&self) -> (usize, usize) {
+        let routed = self.routes.iter().filter(|r| r.is_some()).count();
+        let coupled = self.routes.iter().filter(|r| matches!(r, Some(JobRoute::Pair(p)) if p.coupled)).count();
+        (routed, coupled)
     }
 
     /// Puts job `k`'s current route (alone) back in the soft index.
@@ -1120,9 +1130,7 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     if report.converged {
         let lost: Vec<usize> = (0..jobs.len()).filter(|&k| neg.routes[k].is_none()).collect();
         if !lost.is_empty() {
-            let score = |neg: &Negotiation<'_>| {
-                (neg.routes.iter().filter(|r| r.is_some()).count(), neg.uncoupled.iter().filter(|u| !**u).count())
-            };
+            let score = |neg: &Negotiation<'_>| neg.routed_and_coupled();
             let before = score(&neg);
             let settled = (neg.routes.clone(), neg.errors.clone(), neg.uncoupled.clone(), neg.cong.clone());
             let retries = (neg.boost.clone(), neg.reverse.clone(), neg.ribbon_memory.clone());
@@ -1131,7 +1139,11 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
                 neg.boost[k] = 1;
                 neg.reverse[k] = false;
             }
+            // Vias that keep plane voids apart are a preference: where single-ended nets
+            // that avoided vias crowded a connection out, they may take vias again.
+            neg.tune.antipad_price = false;
             let ok = neg.run(lost, SECOND_CHANCE_PASSES, opts, &mut report);
+            neg.tune.antipad_price = true;
             let after = score(&neg);
             if !ok || after.0 <= before.0 || after.1 < before.1 {
                 (neg.routes, neg.errors, neg.uncoupled, neg.cong) = settled;
@@ -1232,9 +1244,7 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
             .filter(|&k| matches!(jobs[k], Job::Pair(_)) && neg.uncoupled[k] && neg.routes[k].is_some())
             .collect();
         if !todo.is_empty() {
-            let score = |neg: &Negotiation<'_>| {
-                (neg.routes.iter().filter(|r| r.is_some()).count(), neg.uncoupled.iter().filter(|u| !**u).count())
-            };
+            let score = |neg: &Negotiation<'_>| neg.routed_and_coupled();
             let before = score(&neg);
             let settled = (neg.routes.clone(), neg.errors.clone(), neg.uncoupled.clone(), neg.cong.clone());
             let retries = (neg.boost.clone(), neg.reverse.clone(), neg.ribbon_memory.clone());
@@ -1315,9 +1325,7 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
                 if overlaps > PAIR_DETOUR_MAX_OVERLAPS {
                     continue;
                 }
-                let score = |neg: &Negotiation<'_>| {
-                    (neg.routes.iter().filter(|r| r.is_some()).count(), neg.uncoupled.iter().filter(|u| !**u).count())
-                };
+                let score = |neg: &Negotiation<'_>| neg.routed_and_coupled();
                 let before = score(&neg);
                 let Job::Pair(pj) = &jobs[k] else { unreachable!() };
                 let short = crate::elongate::pair_shortfall(board, &neg.routes, pj.p.net);

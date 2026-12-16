@@ -187,8 +187,10 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   present factor (`FALLBACK_PF`), so it holds a route and its blockers see a conflict; it
   still steps the retry ladder (other end, more budget), which bounds the fallback.
   A pair's ribbon budget grows with the ladder too (`RIBBON_RETRY_MAX`). Jobs given up
-  before convergence get one transactional second chance on the settled board, kept only
-  if it converges with more connections and no fewer coupled pairs. Pairs still uncoupled
+  before convergence get one transactional second chance on the settled board (without
+  the antipad price), kept only if it converges with more connections and no fewer
+  coupled pairs (`Negotiation::routed_and_coupled`: routed pairs that are coupled; a
+  given-up pair is not one). Pairs still uncoupled
   at the end search again with a larger ribbon budget (`RECOUPLE_RIBBON_SCALE`) and the
   board renegotiates around them, kept only if it converges with no connection lost and
   more pairs coupled.

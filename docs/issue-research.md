@@ -106,6 +106,13 @@ reference pairs' delays and skews. #4 lands before #6 because both move plane vo
   With the gate lifted, synthetic-bga goes from 39 to 18 ps outside (the CLK detour is
   kept; ADDR_CMD 57 → 13.8 ps spread, byte lane 1 3.0 → 23.6 ps). The gate stays until
   the kvm+planes connection loss under the price is understood.
+- **#7 kvm+planes loss understood:** with the price on, single-ended nets avoid vias
+  (258 → 211) and crowd the bridge's channels; the H1_D1 pair and H1_SDA run out of
+  retries. The second chance (now run without the price) recovers both, but another
+  pair loses its coupling (9 → 8), so it is rolled back; allowing it would still leave
+  the board a coupled pair short of the gated run. The gate stays. Found on the way:
+  the transactional stages counted a given-up pair as coupled, so a second chance that
+  brought one back single-ended looked like losing a pair (fixed; bench unchanged).
 - **#11 done (opt-in):** `[board] current_model = "ipc2152"` with the copper, board,
   plane and substrate modifiers; per-class `current_derating`; IPC-2221 stays the
   default. Olson's example lands at about 232 mil² (within 4 % of 224).

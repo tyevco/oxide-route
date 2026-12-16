@@ -242,6 +242,9 @@ pub(crate) struct Tune {
     pub snap: Coord,
     /// Scale of the present-overlap term for this job (< 1 gives it priority).
     pub pf_scale: f64,
+    /// Vias pay for plane voids they merge with (`Env::antipad_crowding`, where the board
+    /// allows it); off for the second chance of connections given up.
+    pub antipad_price: bool,
 }
 
 /// Price of each other-net hole a via's plane void would merge with, in vias.
@@ -428,7 +431,7 @@ impl<'a> Env<'a> {
             .collect();
         let planes = st
             .ids()
-            .filter(|_| quiet)
+            .filter(|_| quiet && tune.antipad_price)
             .filter(|&l| st.layer(l).kind != router_core::layer::LayerKind::Signal)
             .map(|l| {
                 // Zones on the layer may void wider than the class clearance (their own
