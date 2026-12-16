@@ -49,6 +49,30 @@ reference pairs' delays and skews. #4 lands before #6 because both move plane vo
   (`Board::plane_void`).
 - **#7 step 3 tried:** lifting the fab-edge gate alone hurt the kvm-hop boards (length
   windows, a coupled pair); it stays gated until pair delay detours land.
+- **#7 antipad gate re-tested** after #4, #6 and #9: web warnings fall (synthetic-bga
+  162 → 118, kvm+planes 489 → 324), but synthetic ADDR_CMD again goes 1 → 39 ps outside
+  and kvm+planes loses 3 connections and a coupled pair. With the price on, the address
+  lines lengthen round antipads, the group target rises 184 → 193 ps, and the CLK pair
+  ends at 140 ps: the tuner cannot add the last 53 ps. The CLK pair is what a pair
+  detour has to fix (about 94 ps, some 14 mm, before tuning).
+- **#7 pair detours, first attempt (not landed):** after the single-ended detours, each
+  short coupled pair is searched again with a wall across the middle of its ribbon
+  (shapes no track may cross), the board renegotiating around the frozen detour
+  (transactional). Findings:
+  - Unbounded, the ribbon takes whole other corridors, so its delay jumps (DQS0:
+    109 → 125 ps around a 117–122 ps window; CLK: 650 ps for 180).
+  - A partial detour is worse than none: it takes the room the tuner would have
+    meandered in (byte lane 0 spread 1.6 → 14 ps). Only detours landing in the
+    window can be kept.
+  - Kept to a corridor (old route widened by three lattice pitches plus a bump box)
+    with the wall reaching into the box, the short pair (DQS0) gets clean in-window
+    candidates. With the gate lifted one is kept, but the group spreads end the same.
+  - The CLK pair's candidates stay at 110–125 ps whatever the wall height. Either it
+    gets past the wall cheaply, or the DDR area has no room for a 7 mm bump. It probably
+    needs several bumps along the ribbon, or a ribbon search through waypoints (a stage
+    index in the search state).
+  - A U-turn round the wall's tip can bring the legs too close: candidates need the
+    whole-pair leg check (`Env::strict_legs`).
 - **#11 done (opt-in):** `[board] current_model = "ipc2152"` with the copper, board,
   plane and substrate modifiers; per-class `current_derating`; IPC-2221 stays the
   default. Olson's example lands at about 232 mil² (within 4 % of 224).
