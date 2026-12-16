@@ -9,6 +9,11 @@
 //! traces), so a width sized here is safe where IPC-2152 would also allow it. The relation
 //! is fitted for currents up to about 35 A, outer widths up to about 10 mm and rises of
 //! 10–100 °C.
+//!
+//! Via barrels are rated from IPC-2152's universal chart by default: a barrel is heat-sunk
+//! by the traces it joins and runs cooler than an equal-area trace, so IPC-2221's inner
+//! constant (about 0.55× IPC-2152) is kept only as a selectable, conservative model
+//! (`ViaCurrentModel`).
 
 use crate::layer::{LayerId, Stackup};
 use crate::units::Coord;
@@ -45,16 +50,63 @@ pub fn current_for_width(width: Coord, copper: Coord, rise_c: f64, external: boo
     k(external) * rise_c.max(0.0).powf(0.44) * area_mil2.powf(0.725)
 }
 
+/// How a via barrel's current capacity is rated.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViaCurrentModel {
+    /// IPC-2152's universal chart for the barrel's cross-section, without modifiers (the
+    /// copper and board-thickness modifiers roughly cancel at 1 oz / 1.6 mm, and the
+    /// barrel is heat-sunk by its traces, so the free-air chart bounds its rise).
+    #[default]
+    Ipc2152,
+    /// IPC-2221's inner-layer relation (conservative: about 0.55× IPC-2152).
+    Ipc2221Inner,
+}
+
+/// IPC-2152 universal chart (Fig 5-2) as fitted by G. Hunter (mbedded.ninja, CC BY 4.0):
+/// current (A) of a conductor of `area_mil2` square mils at a rise of `rise_c` °C, or
+/// `None` outside the fit's range (1–100 °C, up to 26 A).
+pub fn ipc2152_universal_current(area_mil2: f64, rise_c: f64) -> Option<f64> {
+    if !(1.0..=100.0).contains(&rise_c) || area_mil2 <= 0.0 {
+        return None;
+    }
+    let i = 0.089_710_902_134
+        * rise_c.powf(0.393_792_538_98)
+        * area_mil2.powf(0.503_820_536_98 * rise_c.powf(0.038_495_772_461));
+    (i <= 26.0).then_some(i)
+}
+
+/// Inverse of `ipc2152_universal_current`: square mils for `amps` at `rise_c` °C.
+pub fn ipc2152_universal_area(amps: f64, rise_c: f64) -> Option<f64> {
+    if !(1.0..=100.0).contains(&rise_c) || amps <= 0.0 || amps > 26.0 {
+        return None;
+    }
+    Some(
+        (amps / (0.089_710_902_134 * rise_c.powf(0.393_792_538_98)))
+            .powf(1.0 / (0.503_820_536_98 * rise_c.powf(0.038_495_772_461))),
+    )
+}
+
 /// Current (A) a via barrel of `drill` (nm) plated `plating` (nm) thick carries at a rise
-/// of `rise_c` °C: the barrel is a copper tube of cross-section π·t·(d + t), rated with the
-/// inner-layer constant (it runs through the board; Sierra Circuits via guide p 40).
+/// of `rise_c` °C under the default model (`ViaCurrentModel::Ipc2152`).
 pub fn via_current(drill: Coord, plating: Coord, rise_c: f64) -> f64 {
+    via_current_by(ViaCurrentModel::default(), drill, plating, rise_c)
+}
+
+/// Current (A) a via barrel carries under `model`: the barrel is a copper tube of
+/// cross-section π·t·(d + t). Outside IPC-2152's fitted range the IPC-2221 inner rating
+/// is used.
+pub fn via_current_by(model: ViaCurrentModel, drill: Coord, plating: Coord, rise_c: f64) -> f64 {
     if drill <= 0 || plating <= 0 {
         return 0.0;
     }
     let (d, t) = (drill as f64 / NM_PER_MIL, plating as f64 / NM_PER_MIL);
     let area_mil2 = std::f64::consts::PI * t * (d + t);
-    k(false) * rise_c.max(0.0).powf(0.44) * area_mil2.powf(0.725)
+    let inner = || k(false) * rise_c.max(0.0).powf(0.44) * area_mil2.powf(0.725);
+    match model {
+        ViaCurrentModel::Ipc2152 => ipc2152_universal_current(area_mil2, rise_c).unwrap_or_else(inner),
+        ViaCurrentModel::Ipc2221Inner => inner(),
+    }
 }
 
 /// Width (nm) for `amps` on `layer` of `stackup` (its copper thickness, 35 µm when not
@@ -71,9 +123,16 @@ mod tests {
 
     #[test]
     fn a_small_via_carries_about_an_ampere() {
-        // 0.3 mm drill, 25 µm plating, 10 °C: about 0.95 A (the usual "1 A per via").
+        // 0.3 mm drill, 25 µm plating, 10 °C: about 1.68 A from IPC-2152's chart; the
+        // IPC-2221 inner model keeps the old 0.95 A (the usual "1 A per via").
         let i = via_current(300_000, 25_000, 10.0);
-        assert!((i - 0.95).abs() < 0.03, "{i}");
+        assert!((i - 1.68).abs() < 0.05, "{i}");
+        let old = via_current_by(ViaCurrentModel::Ipc2221Inner, 300_000, 25_000, 10.0);
+        assert!((old - 0.95).abs() < 0.03, "{old}");
+        // The chart's fit and its inverse agree.
+        let a = ipc2152_universal_area(2.0, 20.0).unwrap();
+        assert!((ipc2152_universal_current(a, 20.0).unwrap() - 2.0).abs() < 1e-9);
+        assert_eq!(ipc2152_universal_current(40.0, 150.0), None);
         // A thicker barrel carries more; no plating, nothing.
         assert!(via_current(300_000, 35_000, 10.0) > i);
         assert_eq!(via_current(300_000, 0, 10.0), 0.0);
@@ -99,8 +158,8 @@ mod tests {
     /// Design* pp 129–133: a calculator implementing IPC-2152, 1 oz outer copper, 40 °C
     /// rise, and his bench tests, which found IPC-2152 conservative): a 6 mil trace carries
     /// about 1 A, a 20 mil trace about 3 A, a 13 mil through-hole via about 3 A. IPC-2221
-    /// lands within a fifth of the traces' widths. Its via rating, with the inner-layer
-    /// constant for a barrel buried in the board, is lower: about 0.6 of IPC-2152's.
+    /// lands within a fifth of the traces' widths. The via is rated from IPC-2152's chart
+    /// (IPC-2221's inner constant gives only about 0.6 of it).
     #[test]
     fn ipc2221_against_ipc2152_reference_points() {
         let mil = |m: f64| (m * NM_PER_MIL) as Coord;
@@ -110,6 +169,8 @@ mod tests {
             assert!((0.8..1.2).contains(&r), "{amps} A: {w} nm against {mils} mil ({r:.2})");
         }
         let via = via_current(mil(13.0), 25_000, 40.0);
-        assert!((0.5..0.7).contains(&(via / 3.2)), "13 mil via: {via:.2} A against 3.2 A");
+        assert!((0.9..1.2).contains(&(via / 3.2)), "13 mil via: {via:.2} A against 3.2 A");
+        let old = via_current_by(ViaCurrentModel::Ipc2221Inner, mil(13.0), 25_000, 40.0);
+        assert!((0.5..0.7).contains(&(old / 3.2)), "13 mil via (IPC-2221 inner): {old:.2} A");
     }
 }

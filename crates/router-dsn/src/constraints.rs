@@ -181,6 +181,9 @@ pub struct BoardSection {
     pub weave_rotated: Option<bool>,
     /// Copper plated on via barrels (nm, default 25 µm), for via current capacity.
     pub via_plating_nm: Option<Coord>,
+    /// How via barrels are rated for current: `"ipc2152"` (default, IPC-2152's chart) or
+    /// `"ipc2221_inner"` (IPC-2221's inner constant, about 0.55× as much).
+    pub via_current_model: Option<router_core::current::ViaCurrentModel>,
     /// How much narrower than drawn a trace may etch (fraction, e.g. 0.2): current widths
     /// are sized for the least-material width. Default 0.
     pub etch_tolerance: Option<f64>,
@@ -688,6 +691,7 @@ impl Constraints {
             lim.vias_open_bottom = !t;
         }
         lim.via_plating = b.via_plating_nm.unwrap_or(lim.via_plating);
+        lim.via_current_model = b.via_current_model.unwrap_or(lim.via_current_model);
         lim.mask_expansion = b.mask_expansion_nm.unwrap_or(lim.mask_expansion);
         lim.min_mask_web = b.min_mask_web_nm.unwrap_or(lim.min_mask_web);
         lim.min_drill_to_copper = b.min_drill_to_copper_nm.unwrap_or(lim.min_drill_to_copper);

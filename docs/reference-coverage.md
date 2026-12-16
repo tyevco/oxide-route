@@ -61,9 +61,9 @@ approximations are 10–25 % off. — **Done.**
 - Bogatin gives IPC-2152 reference points (1 oz outer copper, 40 °C rise: a 6 mil trace
   about 1 A, a 20 mil trace about 3 A, a 13 mil through-hole via about 3 A), and bench
   tests that found IPC-2152 conservative. Our IPC-2221 trace widths land within a fifth
-  of them; our via rating (inner-layer constant) is about 0.6 of IPC-2152's, so via
-  arrays may add more vias than IPC-2152 would ask (`current` test
-  `ipc2221_against_ipc2152_reference_points`).
+  of them. Vias are rated from IPC-2152's universal chart (G. Hunter's published fit),
+  within 0.9–1.2× of the 13 mil reference; IPC-2221's inner constant (about 0.6 of it)
+  stays selectable (`current` test `ipc2221_against_ipc2152_reference_points`).
 
 **Size current widths at the least-material width (etch tolerance ±20 %).** — **Done.**
 - Sources: SC 04 p 77; EMA Hitchhiker p 89.
@@ -72,8 +72,10 @@ approximations are 10–25 % off. — **Done.**
 
 **Via current capacity: several vias for high current.** — **Done.**
 - Source: SC 20 p 40.
-- Have: `current::via_current` rates a barrel by IPC-2221 (inner constant, plating from
-  `[board] via_plating_nm`, default 25 µm). DRC warns (`drc::via_currents`) where the vias of
+- Have: `current::via_current` rates a barrel's cross-section from IPC-2152's universal
+  chart without modifiers (a barrel is heat-sunk by its traces; IPC-2221 inner outside the
+  chart's range), plating from `[board] via_plating_nm` (default 25 µm); `[board]
+  via_current_model = "ipc2221_inner"` selects the conservative IPC-2221 inner rating. DRC warns (`drc::via_currents`) where the vias of
   a `current_a` net without copper areas, grouped within 1 mm, carry less than the class
   current, and says how many are needed.
 - The router builds via arrays (`via_array::reinforce`, after commit): each of its vias on

@@ -329,7 +329,10 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   its IPC-2221 width on every routable layer (`router_core::current`), over impedance.
 - Router vias of a `current_a` net without copper areas get parallel vias after commit
   (`via_array::reinforce`: same padstack and span, joined on every layer the net uses,
-  only where clear) until each group carries the current (`drc::via_currents`).
+  only where clear) until each group carries the current (`drc::via_currents`). Barrels
+  are rated from IPC-2152's universal chart (`current::ipc2152_universal_current`, no
+  modifiers; IPC-2221 inner outside its range); sidecar `[board] via_current_model =
+  "ipc2221_inner"` selects the conservative IPC-2221 inner rating (`ViaCurrentModel`).
 - A class's `max_vias` is a hard limit on the router vias of one connection (escape vias
   are the fanout's; a pair counts per leg, breakouts and pair vias included; a detour
   counts all its legs). `astar::route_search` searches without counting first and counts

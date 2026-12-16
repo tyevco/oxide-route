@@ -2633,7 +2633,11 @@ pub fn via_currents(board: &Board) -> Vec<Violation> {
             .filter(|(_, v)| v.net == net_id)
             .map(|(id, v)| {
                 let drill = v.drill.or(board.padstack(v.padstack).drill).unwrap_or(0);
-                (id, v.position, crate::current::via_current(drill, plating, rise))
+                (
+                    id,
+                    v.position,
+                    crate::current::via_current_by(board.rules.limits.via_current_model, drill, plating, rise),
+                )
             })
             .collect();
         // Groups: vias within VIA_GROUP of one another, transitively.
@@ -4685,7 +4689,8 @@ mod tests {
         let mut b = board();
         let d = b.rules.default_class();
         b.rules.class_mut(d).current_a = Some(3.0);
-        // 0.3 mm drill, 25 µm plating: about 0.95 A each.
+        // 0.3 mm drill, 25 µm plating: about 0.95 A each under IPC-2221's inner model.
+        b.rules.limits.via_current_model = crate::current::ViaCurrentModel::Ipc2221Inner;
         let ps = b.add_padstack(crate::board::Padstack::through(
             "V",
             b.stackup().all(),
@@ -4705,7 +4710,14 @@ mod tests {
         assert_eq!(w.len(), 1, "{w:#?}");
         assert_eq!(w[0].location, Point::new(3 * MM, 3 * MM));
         assert!(w[0].message.contains("(4 needed"), "{}", w[0].message);
-        // Thinner plating: the array of four falls short too.
+        // IPC-2152's chart (the default) rates each at about 1.68 A: two are needed.
+        b.rules.limits.via_current_model = crate::current::ViaCurrentModel::Ipc2152;
+        let r = check(&b);
+        let w: Vec<&Violation> = r.warnings.iter().filter(|w| w.kind == ViolationKind::ViaCurrent).collect();
+        assert_eq!(w.len(), 1, "{w:#?}");
+        assert!(w[0].message.contains("(2 needed"), "{}", w[0].message);
+        // Thinner plating under IPC-2221: the array of four falls short too.
+        b.rules.limits.via_current_model = crate::current::ViaCurrentModel::Ipc2221Inner;
         b.rules.limits.via_plating = 15_000;
         assert_eq!(check(&b).warnings.iter().filter(|w| w.kind == ViolationKind::ViaCurrent).count(), 2);
     }

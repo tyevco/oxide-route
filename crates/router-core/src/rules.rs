@@ -324,6 +324,9 @@ pub struct ManufacturingLimits {
     /// asks for 25 µm on average, class 2 for 20 µm).
     #[serde(default = "default_plating")]
     pub via_plating: Coord,
+    /// How via barrels are rated for current (default IPC-2152's chart).
+    #[serde(default)]
+    pub via_current_model: crate::current::ViaCurrentModel,
     /// How much narrower than drawn an etched trace may come out (fraction, e.g. 0.2 for
     /// ±20 %): current-carrying widths are sized for the least-material width. Default 0.
     #[serde(default)]
@@ -417,6 +420,7 @@ impl Default for ManufacturingLimits {
             max_microvia_aspect_ratio: default_micro_aspect(),
             max_stacked_microvias: 0,
             via_plating: default_plating(),
+            via_current_model: Default::default(),
             etch_tolerance: 0.0,
             mask_expansion: 0,
             min_mask_web: default_mask_web(),
