@@ -199,6 +199,12 @@ pub struct BoardSection {
     /// How via barrels are rated for current: `"ipc2152"` (default, IPC-2152's chart) or
     /// `"ipc2221_inner"` (IPC-2221's inner constant, about 0.55× as much).
     pub via_current_model: Option<router_core::current::ViaCurrentModel>,
+    /// How trace widths are sized for a current: `"ipc2221"` (default) or `"ipc2152"`
+    /// (IPC-2152's chart with plane, board, copper and substrate modifiers; boards smaller
+    /// than 76 × 76 mm use IPC-2221's inner relation on every layer).
+    pub current_model: Option<router_core::current::CurrentModel>,
+    /// Substrate thermal conductivity (W/m·K, default 0.20), for IPC-2152 sizing.
+    pub substrate_k_w_mk: Option<f64>,
     /// How much narrower than drawn a trace may etch (fraction, e.g. 0.2): current widths
     /// are sized for the least-material width. Default 0.
     pub etch_tolerance: Option<f64>,
@@ -377,6 +383,8 @@ pub struct NetClassSection {
     pub current_a: Option<f64>,
     /// Allowed temperature rise for `current_a` (°C, default 10).
     pub temperature_rise_c: Option<f64>,
+    /// Cross-section multiplier (≥ 1) on current widths, under every model.
+    pub current_derating: Option<f64>,
     /// Working voltage (V, DC or AC peak): IPC-2221B spacing to nets at other voltages.
     pub voltage_v: Option<f64>,
     /// Crosstalk spacing as a multiple of the trace width (edge to edge): the class
@@ -530,6 +538,9 @@ impl Constraints {
                 return bad(format!("board.{name} must be in (0, 100]"));
             }
         }
+        if b.substrate_k_w_mk.is_some_and(|k| !(0.05..=5.0).contains(&k)) {
+            return bad("board.substrate_k_w_mk must be between 0.05 and 5 W/m·K".into());
+        }
         if b.etch_tolerance.is_some_and(|t| t.is_nan() || !(0.0..=0.5).contains(&t)) {
             return bad("board.etch_tolerance must be between 0 and 0.5".into());
         }
@@ -617,6 +628,9 @@ impl Constraints {
             if c.voltage_v.is_some_and(|v| v.is_nan() || v.abs() > 100_000.0) {
                 return bad(format!("net_classes.{name}.voltage_v must be within ±100 kV"));
             }
+            if c.current_derating.is_some_and(|d| !(1.0..=10.0).contains(&d)) {
+                return bad(format!("net_classes.{name}.current_derating must be between 1 and 10"));
+            }
             if c.temperature_rise_c.is_some_and(|t| !(t > 0.0 && t <= 200.0)) {
                 return bad(format!("net_classes.{name}.temperature_rise_c must be above 0 and at most 200 °C"));
             }
@@ -690,6 +704,11 @@ impl Constraints {
         board.rules.emc_frequency_ghz = b.emc_frequency_ghz.or(board.rules.emc_frequency_ghz);
         board.rules.allow_via_in_pad = b.allow_via_in_pad.unwrap_or(board.rules.allow_via_in_pad);
         board.rules.limits.min_hole_to_hole = b.min_hole_to_hole_nm.unwrap_or(board.rules.limits.min_hole_to_hole);
+        // IPC-2152's charts come from boards of 3 × 3 in and more.
+        let small_board = {
+            let bb = board.outline().bbox();
+            bb.width().min(bb.height()) < 76_200_000
+        };
         let lim = &mut board.rules.limits;
         lim.min_annular_ring = b.min_annular_ring_nm.unwrap_or(lim.min_annular_ring);
         lim.min_pad_annular_ring = b.min_pad_annular_ring_nm.unwrap_or(lim.min_pad_annular_ring);
@@ -709,6 +728,17 @@ impl Constraints {
         }
         lim.via_plating = b.via_plating_nm.unwrap_or(lim.via_plating);
         lim.via_current_model = b.via_current_model.unwrap_or(lim.via_current_model);
+        lim.substrate_k = b.substrate_k_w_mk.unwrap_or(lim.substrate_k);
+        if let Some(m) = b.current_model {
+            // A smaller board takes IPC-2152's conservative chart (IPC-2221's inner
+            // relation on every layer).
+            lim.current_model = if m == router_core::current::CurrentModel::Ipc2152 && small_board {
+                warn("board.current_model = \"ipc2152\": the board is smaller than 76 × 76 mm, so current widths use IPC-2221's inner relation on every layer (IPC-2152's conservative chart)".into());
+                router_core::current::CurrentModel::Ipc2221Internal
+            } else {
+                m
+            };
+        }
         lim.mask_expansion = b.mask_expansion_nm.unwrap_or(lim.mask_expansion);
         lim.min_mask_web = b.min_mask_web_nm.unwrap_or(lim.min_mask_web);
         lim.min_drill_to_copper = b.min_drill_to_copper_nm.unwrap_or(lim.min_drill_to_copper);
@@ -1008,6 +1038,7 @@ impl Constraints {
                 class.min_trace_width = spec.min_trace_width_nm.or(class.min_trace_width);
                 class.current_a = spec.current_a.or(class.current_a);
                 class.temperature_rise_c = spec.temperature_rise_c.or(class.temperature_rise_c);
+                class.current_derating = spec.current_derating.or(class.current_derating);
                 class.voltage = spec.voltage_v.or(class.voltage);
                 // Current: no layer narrower than IPC-2221 asks for (it wins over impedance).
                 let current = class.current_a.is_some();

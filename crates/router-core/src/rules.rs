@@ -141,6 +141,10 @@ pub struct NetClass {
     /// Allowed temperature rise for `current_a` (°C; default `current::DEFAULT_RISE_C`).
     #[serde(default)]
     pub temperature_rise_c: Option<f64>,
+    /// Cross-section multiplier (≥ 1) on the class's current widths, under every model
+    /// (`current::Sizing::derate`); `None`: 1.
+    #[serde(default)]
+    pub current_derating: Option<f64>,
     /// Working voltage of the class's nets (V, DC or AC peak, to ground). Nets of classes
     /// that differ by ΔV keep at least the IPC-2221B spacing for ΔV ([`crate::voltage`]);
     /// classes without one count as 0 V when the other has one.
@@ -180,6 +184,7 @@ impl NetClass {
             pair_gap_limits: Vec::new(),
             current_a: None,
             temperature_rise_c: None,
+            current_derating: None,
             voltage: None,
         }
     }
@@ -236,7 +241,12 @@ impl NetClass {
     ) -> Coord {
         self.current_a.map_or(0, |a| {
             let rise = self.temperature_rise_c.unwrap_or(crate::current::DEFAULT_RISE_C);
-            let w = crate::current::layer_width_for_current(stackup, layer, a, rise);
+            let sizing = crate::current::Sizing {
+                model: limits.current_model,
+                substrate_k: limits.substrate_k,
+                derate: self.current_derating.unwrap_or(1.0),
+            };
+            let w = crate::current::layer_width_by(stackup, layer, a, rise, &sizing);
             let tol = limits.etch_tolerance.clamp(0.0, 0.5);
             ((w as f64 / (1.0 - tol) / 1000.0).ceil() as Coord) * 1000
         })
@@ -333,6 +343,12 @@ pub struct ManufacturingLimits {
     /// How via barrels are rated for current (default IPC-2152's chart).
     #[serde(default)]
     pub via_current_model: crate::current::ViaCurrentModel,
+    /// How trace widths are sized for a current (default IPC-2221).
+    #[serde(default)]
+    pub current_model: crate::current::CurrentModel,
+    /// Substrate thermal conductivity (W/m·K) for IPC-2152 sizing.
+    #[serde(default = "default_substrate_k")]
+    pub substrate_k: f64,
     /// How much narrower than drawn an etched trace may come out (fraction, e.g. 0.2 for
     /// ±20 %): current-carrying widths are sized for the least-material width. Default 0.
     #[serde(default)]
@@ -396,6 +412,10 @@ fn default_mask_web() -> Coord {
     101_600
 }
 
+fn default_substrate_k() -> f64 {
+    crate::current::DEFAULT_SUBSTRATE_K
+}
+
 fn default_plating() -> Coord {
     25_000
 }
@@ -427,6 +447,8 @@ impl Default for ManufacturingLimits {
             max_stacked_microvias: 0,
             via_plating: default_plating(),
             via_current_model: Default::default(),
+            current_model: Default::default(),
+            substrate_k: default_substrate_k(),
             etch_tolerance: 0.0,
             mask_expansion: 0,
             min_mask_web: default_mask_web(),

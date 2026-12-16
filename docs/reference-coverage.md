@@ -54,10 +54,18 @@ approximations are 10–25 % off. — **Done.**
 - Source: SC 21.
 - Implementation: `router_core::current`; sidecar `current_a`.
 
-**IPC-2152 corrections (nearby planes, board thickness).** — **Open.**
+**IPC-2152 corrections (nearby planes, board thickness).** — **Done (opt-in).**
 - Sources: SC 21 pp 43–44; SC 25 pp 22–23; Bogatin, *Prototype Breadboard and PCB
   Design* pp 129–133.
-- Blocked: the library gives the method but not the correction tables.
+- The library gives the method but not the correction tables; G. Hunter's published fit
+  to the charts (CC BY 4.0) supplies them. `[board] current_model = "ipc2152"` sizes
+  widths from the universal chart times the copper, board-thickness, plane (nearest
+  return plane) and substrate (`substrate_k_w_mk`, default 0.20) modifiers
+  (`current::ipc2152_area`), each clamped toward the conservative side; outside the
+  charts IPC-2221 applies, and a board under 76 × 76 mm takes the conservative chart
+  (IPC-2221 inner on every layer). Checked against J. Olson's worked example (about
+  224 mil²). Per-class `current_derating` (≥ 1) multiplies the cross-section under
+  every model. IPC-2221 stays the default.
 - Bogatin gives IPC-2152 reference points (1 oz outer copper, 40 °C rise: a 6 mil trace
   about 1 A, a 20 mil trace about 3 A, a 13 mil through-hole via about 3 A), and bench
   tests that found IPC-2152 conservative. Our IPC-2221 trace widths land within a fifth

@@ -331,7 +331,11 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   connection that fails at its class width retries at once at `NetClass::narrow_width`
   (declared minimum, never below the IPC-2221 width for the class's `current_a`, nor the
   fab minimum) and keeps it; pairs never narrow. A sidecar `current_a` widens the class to
-  its IPC-2221 width on every routable layer (`router_core::current`), over impedance.
+  its IPC-2221 width on every routable layer (`router_core::current`), over impedance;
+  `[board] current_model = "ipc2152"` sizes it from IPC-2152's chart and modifiers
+  instead (opt-in, clamped conservative, IPC-2221 outside the charts, the conservative
+  chart on boards under 76 × 76 mm), and a class's `current_derating` multiplies the
+  cross-section under either model.
 - Router vias of a `current_a` net without copper areas get parallel vias after commit
   (`via_array::reinforce`: same padstack and span, joined on every layer the net uses,
   only where clear) until each group carries the current (`drc::via_currents`). Barrels
