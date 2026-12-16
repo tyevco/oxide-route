@@ -1272,12 +1272,16 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     // router never leaves shorts or clearance violations (an open net can be finished by
     // hand, a short makes the board unusable).
     // Pair legs' joins are cleaned once, on the settled routes (before phase matching).
-    for r in routes.iter_mut().flatten() {
-        if let JobRoute::Pair(pr) = r
+    // Then the leg with fewer vias at a crossed end gets a layer change of its own (#9).
+    for (k, r) in routes.iter_mut().enumerate() {
+        if let Some(JobRoute::Pair(pr)) = r
             && pr.coupled
         {
             let env = Env::new(board, &grid, &soft, &cong, neg_tune);
             crate::pair::clean_route(&env, pr);
+            if let Job::Pair(pj) = &jobs[k] {
+                crate::pair::balance_route(&env, pj, pr);
+            }
         }
     }
     let before = (!report.converged).then(|| board.clone());

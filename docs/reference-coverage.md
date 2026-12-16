@@ -173,9 +173,14 @@ centre-to-centre).** — **Done.**
   compared, as only they are routed coupled: the dial-me-spinner main board's buzzer
   drive, named `BZ_P` / `BZ_N` but four pads a net, is not. The routed synthetic board
   has one (DQS0, 4 against 2: crossed ends).
-- Missing: enforcement in the router. Rejecting uneven legs left the crossed DQS pairs skewed (0 → 6.7 ps).
-  Pricing uneven breakouts changed no leg counts on the synthetic board: the asymmetry
-  comes from crossed ends, where one leg must hop a layer.
+- Rejecting uneven legs left the crossed DQS pairs skewed (0 → 6.7 ps), and pricing
+  uneven breakouts changed no leg counts: the asymmetry comes from crossed ends, where
+  one leg must hop a layer. On the settled routes (`pair::balance_route`) the other leg
+  takes a layer change of its own beside the partner's vias where that fits without
+  more skew than phase matching absorbs or more crowded plane voids than the partner's
+  hop: kvm-bridge 3 → 2.
+- Missing: a mirrored split end where no such detour fits (synthetic DQS0, whose
+  candidates all crowd the BGA's voids).
 
 **Return (GND) vias next to pair vias.** — **Done.**
 - Sources: SC 20 p 55; SC 10 p 39.

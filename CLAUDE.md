@@ -396,7 +396,12 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   reshape: corners of two movable tracks with nothing else at the point, and T-joins or
   locked-leg corners whose stub is movable; diff-pair nets are never reshaped. Coupled
   pairs clean their own joins instead, once on the settled routes before commit and phase
-  matching (`pair::clean_route` → `astar::clean_joins`: doubled-back segments folded,
+  matching (`pair::clean_route` → `astar::clean_joins`; then `pair::balance_route`: at an
+  end where one leg's breakout hops a layer and the other's does not, the other leaves
+  through a layer change of its own beside the partner's vias, kept only with equal
+  counts, no acute corner, the via / stub / hole limits, clear of other copper, its
+  delay within `BALANCE_SLACK_PS` of the partner's breakout and no more plane voids
+  crowded than the partner's hop; `clean_joins`: doubled-back segments folded,
   acute corners cut by a chord or a straight shortcut, the partner kept at the pair
   clearance); ribbon vertices are never removed and a shortened ribbon segment moves its
   vertex in `PairRoute::legs`, which phase matching finds tracks by.

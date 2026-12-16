@@ -431,13 +431,13 @@
       "AcuteAngle": 2,
       "FabEdgeClearance": 22,
       "LayerSkew": 7,
-      "PairViaCount": 3
+      "PairViaCount": 2
     },
-    "vias": 167,
-    "length_mm": 2805.687443370065,
+    "vias": 168,
+    "length_mm": 2805.690526893704,
     "converged": true,
-    "route_s": 331.756135103,
-    "total_s": 332.053181169,
+    "route_s": 287.117036876,
+    "total_s": 287.498152955,
     "error": null
   },
   {
