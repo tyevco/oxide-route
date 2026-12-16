@@ -73,6 +73,32 @@ reference pairs' delays and skews. #4 lands before #6 because both move plane vo
     index in the search state).
   - A U-turn round the wall's tip can bring the legs too close: candidates need the
     whole-pair leg check (`Env::strict_legs`).
+- **#7 pair detours, waypoint ribbon search (not landed):** the ribbon search takes
+  waypoints as a stage in its state (it passes each within two pitches; goals count once
+  all are passed; the cost-to-go runs through the rest). With none the search is
+  unchanged (bench identical). A detour is one to three square bumps beside the old centre
+  line (feet and corners as waypoints; corners alone are cut diagonally and add only
+  about 0.4 h a side). Findings on the synthetic board:
+  - Searched at the settled present factor, every bump search floods (other DDR nets fill
+    the room beside the ribbon). At the first pass's factor, scaled like single-ended
+    members (`tolerance / shortfall`), delays come out smooth and many candidates land in
+    the window (CLK: about ten between 171 and 182 ps).
+  - The candidates cross 18–50 pieces of other copper; renegotiating round the frozen
+    detour converges. But crossed nets go round the bump, and when they are other
+    groups' members they raise those groups' targets (ADDR_CMD 184 → 217 ps, byte
+    lane 0 122 → 218 ps). Re-routed single-ended members also lose their own delay
+    detours, so total shortfall is the wrong measure. What works as acceptance: the
+    pair's shortfall drops, no group target rises by more than a tenth of its
+    tolerance, and no other group falls further short by more than its tolerance.
+  - With the antipad gate lifted, one CLK detour converges with targets steady:
+    ADDR_CMD lands inside tolerance (57 → 13.8 ps spread, outside 39 → 18 ps) but
+    byte lane 1 goes 3.0 → 23.6 ps (its members were re-routed). The other-group
+    guard rejects that detour. With other groups' copper kept as obstacles in the
+    search, no CLK candidate lands in the window with breakouts inside the class's
+    uncoupled limit. On this board the CLK bump fits only by moving byte lane 1.
+  - Saved outside the repo as a patch; it adds about 13 s per synthetic run for no bench
+    change, so it is not merged. Next options: tune displaced members as part of the
+    acceptance, or let the CLK bump take another layer through pair vias.
 - **#11 done (opt-in):** `[board] current_model = "ipc2152"` with the copper, board,
   plane and substrate modifiers; per-class `current_derating`; IPC-2221 stays the
   default. Olson's example lands at about 232 mil² (within 4 % of 224).
