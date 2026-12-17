@@ -915,7 +915,85 @@ fn add_stack(
 }
 
 fn fanout_array(board: &mut Board, a: &BgaArray, opts: &FanoutOptions) -> ArrayFanout {
-    let mut out = ArrayFanout {
+    let mut p = Progress { out: empty_report(a), via_escapes: Vec::new(), taken: HashSet::new(), ends: HashMap::new() };
+    if !a.axis_aligned() {
+        p.out.diagnostics.push(format!("{}: rotation is not a multiple of 90°; fanout skipped", a.refdes));
+        for e in p.out.escapes.iter_mut().filter(|e| e.role != BallRole::NoConnect) {
+            e.kind = EscapeKind::Failed("array not axis-aligned".into());
+        }
+        return p.out;
+    }
+
+    // 1. Neck-down.
+    let neck = apply_neckdown(board, a, opts, &mut p.out);
+    let surface = a.surface;
+    let mut layers: Vec<LayerId> = board.stackup().routable().iter().filter(|&l| l != surface).collect();
+    layers.sort_by_key(|l| ((l.0 as i32 - surface.0 as i32).abs(), l.0));
+    let via_ps = escape_via(board, opts);
+    let (resolved, vippo) = resolve_style(board, a, opts, via_ps, neck, &mut p.out);
+    let opts = &resolved;
+    let mut ctx = Ctx {
+        a,
+        lat: Lattice::new(a),
+        lat_out: None,
+        surface,
+        neck,
+        opts,
+        sides: a.balls.iter().map(|b| b.side).collect(),
+        partner: pair_partners(board, a),
+    };
+    pair_sides(board, &mut ctx);
+    let balls = Balls::classify(&ctx);
+
+    // 2–3. Power drops and inner signals' vias.
+    if vippo {
+        via_in_pad_stacks(board, &ctx, &layers, &balls, &mut p);
+    } else if let Some(via_ps) = via_ps {
+        dog_bones(board, &ctx, via_ps, &balls, &mut p);
+    } else {
+        p.out.diagnostics.push(format!("{}: no via padstack; only surface escapes are possible", a.refdes));
+        for &k in balls.power.iter().chain(&balls.inner) {
+            p.out.escapes[k].kind = EscapeKind::Failed("no via padstack".into());
+        }
+    }
+    fence(&mut ctx, &p.taken);
+    let ctx = ctx;
+
+    // 4. Surface escapes; failures fall back to dog-bones (or stacks).
+    let fallback = surface_escapes(board, &ctx, &balls.surf, &mut p);
+    if !fallback.is_empty() {
+        fall_back(board, &ctx, &layers, vippo, via_ps, &fallback, &mut p);
+    }
+    // 5–6. Layer assignment and inner escapes.
+    if !layers.is_empty() && !p.via_escapes.is_empty() {
+        inner_escapes(board, &ctx, &layers, vippo, &mut p);
+    }
+    let mut out = p.out;
+    for (k, e) in out.escapes.iter_mut().enumerate() {
+        e.side = ctx.side(k);
+    }
+    let failed =
+        out.escapes.iter().filter(|e| matches!(e.kind, EscapeKind::Failed(_) | EscapeKind::ViaOnly { .. })).count();
+    if failed > 0 {
+        out.diagnostics.push(format!("{}: {failed} ball(s) without a complete escape", a.refdes));
+    }
+    out
+}
+
+/// What the phases of one array's fanout build up.
+struct Progress {
+    out: ArrayFanout,
+    /// Via escapes: (ball, start node, vias, exact start point).
+    via_escapes: Vec<ViaEscape>,
+    /// Lattice sites holding a dog-bone via.
+    taken: HashSet<(i64, i64)>,
+    /// End node of each finished escape (a pair's second escape ends beside the first).
+    ends: HashMap<usize, (i64, i64)>,
+}
+
+/// Every ball not attempted yet (no-connects excepted).
+fn empty_report(a: &BgaArray) -> ArrayFanout {
+    ArrayFanout {
         component: a.component,
         refdes: a.refdes.clone(),
         escapes: a
@@ -938,16 +1016,12 @@ fn fanout_array(board: &mut Board, a: &BgaArray, opts: &FanoutOptions) -> ArrayF
             })
             .collect(),
         diagnostics: Vec::new(),
-    };
-    if !a.axis_aligned() {
-        out.diagnostics.push(format!("{}: rotation is not a multiple of 90°; fanout skipped", a.refdes));
-        for e in out.escapes.iter_mut().filter(|e| e.role != BallRole::NoConnect) {
-            e.kind = EscapeKind::Failed("array not axis-aligned".into());
-        }
-        return out;
     }
+}
 
-    // 1. Neck-down.
+/// Marks the component a neck-down courtyard when asked (and it has one); whether
+/// neck-down rules apply under it.
+fn apply_neckdown(board: &mut Board, a: &BgaArray, opts: &FanoutOptions, out: &mut ArrayFanout) -> bool {
     let has_courtyard = board.component(a.component).courtyard.is_some();
     if opts.enable_neckdown && board.rules.neckdown.is_some() {
         if has_courtyard {
@@ -956,19 +1030,31 @@ fn fanout_array(board: &mut Board, a: &BgaArray, opts: &FanoutOptions) -> ArrayF
             out.diagnostics.push(format!("{}: no courtyard, so neck-down cannot apply", a.refdes));
         }
     }
-    let neck = board.rules.neckdown.is_some() && has_courtyard && board.component(a.component).neckdown;
+    board.rules.neckdown.is_some() && has_courtyard && board.component(a.component).neckdown
+}
 
-    let surface = a.surface;
-    let mut layers: Vec<LayerId> = board.stackup().routable().iter().filter(|&l| l != surface).collect();
-    layers.sort_by_key(|l| ((l.0 as i32 - surface.0 as i32).abs(), l.0));
-    let via_ps = opts.via_padstack.or(board.rules.class(board.rules.default_class()).via_padstack).or_else(|| {
+/// The via padstack for escapes: the options', the default class's, else any padstack
+/// named like a via.
+fn escape_via(board: &Board, opts: &FanoutOptions) -> Option<PadstackId> {
+    opts.via_padstack.or(board.rules.class(board.rules.default_class()).via_padstack).or_else(|| {
         board
             .padstacks()
             .find(|(_, p)| p.drill.is_some() && p.layers().count() > 1 && p.name.to_ascii_lowercase().contains("via"))
             .map(|(id, _)| id)
-    });
-    // Style and surface rings from what the geometry leaves room for: with no channel
-    // between balls only the perimeter can escape on the surface.
+    })
+}
+
+/// Style and surface rings from what the geometry leaves room for (with no channel
+/// between balls only the perimeter can escape on the surface), and whether the array
+/// gets via-in-pad stacks.
+fn resolve_style(
+    board: &Board,
+    a: &BgaArray,
+    opts: &FanoutOptions,
+    via_ps: Option<PadstackId>,
+    neck: bool,
+    out: &mut ArrayFanout,
+) -> (FanoutOptions, bool) {
     let fits = room(board, a, via_ps, neck);
     let mut resolved = opts.clone();
     if !fits.channel && resolved.surface_rings > 1 {
@@ -985,16 +1071,15 @@ fn fanout_array(board: &mut Board, a: &BgaArray, opts: &FanoutOptions) -> ArrayF
         resolved.style = style;
         out.diagnostics.extend(note);
     }
-    let opts = &resolved;
-    let mut vippo = opts.style == FanoutStyle::ViaInPad;
+    let mut vippo = resolved.style == FanoutStyle::ViaInPad;
     // An explicit via-in-pad request is limited to fine pitch; one chosen automatically is
     // already justified by the geometry.
-    if vippo && !auto && a.pitch_x.max(a.pitch_y) > opts.vippo_max_pitch {
+    if vippo && !auto && a.pitch_x.max(a.pitch_y) > resolved.vippo_max_pitch {
         out.diagnostics.push(format!(
             "{}: pitch {} µm is above the via-in-pad limit {} µm; using dog-bones",
             a.refdes,
             a.pitch_x.max(a.pitch_y) / UM,
-            opts.vippo_max_pitch / UM
+            resolved.vippo_max_pitch / UM
         ));
         vippo = false;
     }
@@ -1005,18 +1090,13 @@ fn fanout_array(board: &mut Board, a: &BgaArray, opts: &FanoutOptions) -> ArrayF
             vippo = false;
         }
     }
-    let mut ctx = Ctx {
-        a,
-        lat: Lattice::new(a),
-        lat_out: None,
-        surface,
-        neck,
-        opts,
-        sides: a.balls.iter().map(|b| b.side).collect(),
-        partner: pair_partners(board, a),
-    };
-    // Both balls of a differential pair escape to one side: of the two balls' sides, the
-    // one facing where the pair goes (its pads on other parts), else the one closer for both.
+    (resolved, vippo)
+}
+
+/// Both balls of a differential pair escape to one side: of the two balls' sides, the
+/// one facing where the pair goes (its pads on other parts), else the one closer for both.
+fn pair_sides(board: &Board, ctx: &mut Ctx<'_>) {
+    let a = ctx.a;
     for k in 0..a.balls.len() {
         let Some(m) = ctx.partner[k].filter(|&m| m > k) else { continue };
         let (sk, sm) = (ctx.sides[k], ctx.sides[m]);
@@ -1034,93 +1114,120 @@ fn fanout_array(board: &mut Board, a: &BgaArray, opts: &FanoutOptions) -> ArrayF
             ctx.sides[m] = s;
         }
     }
-    let idx = |pred: &dyn Fn(usize, &crate::detect::Ball) -> bool| -> Vec<usize> {
-        a.balls.iter().enumerate().filter(|&(k, b)| pred(k, b)).map(|(k, _)| k).collect()
-    };
-    // A pair escapes the same way: through vias when either ball is past the surface rings.
-    let deep = |k: usize| {
-        let ring = |k: usize| a.balls[k].ring;
-        ring(k) >= opts.surface_rings || ctx.partner[k].is_some_and(|m| ring(m) >= opts.surface_rings)
-    };
-    let power = idx(&|_, b| matches!(b.role, BallRole::Ground | BallRole::Power));
-    let inner = idx(&|k, b| b.role == BallRole::Signal && deep(k));
-    let mut surf = idx(&|k, b| b.role == BallRole::Signal && !deep(k));
-    surf.sort_by_key(|&k| {
+}
+
+/// Balls by how they escape.
+struct Balls {
+    /// Ground and power: dropped to their plane.
+    power: Vec<usize>,
+    /// Signals past the surface rings (a pair goes through vias when either ball is).
+    inner: Vec<usize>,
+    /// Signals escaping on the surface, ring by ring, pairs together.
+    surf: Vec<usize>,
+}
+
+impl Balls {
+    fn classify(ctx: &Ctx<'_>) -> Balls {
+        let (a, opts) = (ctx.a, ctx.opts);
+        let idx = |pred: &dyn Fn(usize, &crate::detect::Ball) -> bool| -> Vec<usize> {
+            a.balls.iter().enumerate().filter(|&(k, b)| pred(k, b)).map(|(k, _)| k).collect()
+        };
+        // A pair escapes the same way: through vias when either ball is past the surface rings.
+        let deep = |k: usize| {
+            let ring = |k: usize| a.balls[k].ring;
+            ring(k) >= opts.surface_rings || ctx.partner[k].is_some_and(|m| ring(m) >= opts.surface_rings)
+        };
+        let power = idx(&|_, b| matches!(b.role, BallRole::Ground | BallRole::Power));
+        let inner = idx(&|k, b| b.role == BallRole::Signal && deep(k));
+        let mut surf = idx(&|k, b| b.role == BallRole::Signal && !deep(k));
+        surf.sort_by_key(|&k| {
+            let b = &a.balls[k];
+            (b.ring, ctx.lateral(k), b.row, b.col)
+        });
+        Balls { power, inner, surf: ctx.pairs_together(surf) }
+    }
+}
+
+/// Via-in-pad: power balls get stacked microvias down to their plane (or one layer if
+/// there is none); inner signals get layers first, then all stacks, so escapes see every
+/// stack.
+fn via_in_pad_stacks(board: &mut Board, ctx: &Ctx<'_>, layers: &[LayerId], balls: &Balls, p: &mut Progress) {
+    let (a, surface) = (ctx.a, ctx.surface);
+    let micro = ctx.opts.microvia_padstack.unwrap_or_else(|| ensure_microvia(board, a.ball_size));
+    for &k in &balls.power {
         let b = &a.balls[k];
-        (b.ring, ctx.lateral(k), b.row, b.col)
-    });
-    let surf = ctx.pairs_together(surf);
-
-    // Via escapes: (ball, start node, vias, exact start point).
-    let mut via_escapes: Vec<ViaEscape> = Vec::new();
-    let mut taken: HashSet<(i64, i64)> = HashSet::new();
-
-    if vippo {
-        let micro = opts.microvia_padstack.unwrap_or_else(|| ensure_microvia(board, a.ball_size));
-        // 2–3. Power: stacked microvias down to the plane (or one layer if there is none).
-        for &k in &power {
-            let b = &a.balls[k];
-            let Some(net) = b.net else { continue };
-            let plane = plane_layer(board, net);
-            let target = plane.unwrap_or_else(|| layers.first().copied().unwrap_or(surface));
-            out.escapes[k].kind = match add_stack(board, micro, b.position, surface, target, net) {
-                Some(vias) => EscapeKind::PlaneDrop { vias, plane },
-                None => EscapeKind::Failed("microvia stack blocked".into()),
-            };
-        }
-        // 5. Layers first, then all stacks, so escapes see every stack.
-        let ranks = ctx.assign_layers_paired(&inner, layers.len().max(1));
-        for (&k, rank) in inner.iter().zip(ranks) {
-            let b = &a.balls[k];
-            let (Some(net), Some(&layer)) = (b.net, layers.get(rank)) else { continue };
-            match add_stack(board, micro, b.position, surface, layer, net) {
-                Some(vias) => {
-                    via_escapes.push(ViaEscape { ball: k, start: ctx.node(k), vias, origin: Some(b.position) })
-                }
-                None => out.escapes[k].kind = EscapeKind::Failed("microvia stack blocked".into()),
-            }
-        }
-    } else if let Some(via_ps) = via_ps {
-        // 2. Sites for power first, then inner signals.
-        let needs: Vec<usize> = power.iter().chain(&inner).copied().collect();
-        let mut sites = ctx.assign_sites(board, &needs, &surf, via_ps, &taken);
-        ctx.pair_sites(board, &needs, &mut sites, via_ps, &taken);
-        // 3. Plane drops, then signal dog-bones.
-        for (&k, site) in needs.iter().zip(sites) {
-            let b = &a.balls[k];
-            let Some(net) = b.net else { continue };
-            let Some(site) = site else {
-                out.escapes[k].kind = EscapeKind::Failed("no free via site".into());
-                continue;
-            };
-            let p = ctx.lat.pt(site.0, site.1);
-            let widths = Widths::for_net(board, net, surface, neck);
-            if !via_clear(board, via_ps, None, p, net) || !segment_clear(board, surface, net, &widths, b.position, p) {
-                out.escapes[k].kind = EscapeKind::Failed("via site blocked".into());
-                continue;
-            }
-            let w = widths.of(board, b.position, p);
-            let (Ok(t), Ok(v)) =
-                (board.add_track(net, surface, b.position, p, w, LOCK), board.add_via(net, p, via_ps, None, LOCK))
-            else {
-                continue;
-            };
-            taken.insert(site);
-            out.escapes[k].tracks.push(t);
-            if b.role == BallRole::Signal {
-                via_escapes.push(ViaEscape { ball: k, start: site, vias: vec![v], origin: None });
-            } else {
-                out.escapes[k].kind = EscapeKind::PlaneDrop { vias: vec![v], plane: plane_layer(board, net) };
-            }
-        }
-    } else {
-        out.diagnostics.push(format!("{}: no via padstack; only surface escapes are possible", a.refdes));
-        for &k in power.iter().chain(&inner) {
-            out.escapes[k].kind = EscapeKind::Failed("no via padstack".into());
+        let Some(net) = b.net else { continue };
+        let plane = plane_layer(board, net);
+        let target = plane.unwrap_or_else(|| layers.first().copied().unwrap_or(surface));
+        p.out.escapes[k].kind = match add_stack(board, micro, b.position, surface, target, net) {
+            Some(vias) => EscapeKind::PlaneDrop { vias, plane },
+            None => EscapeKind::Failed("microvia stack blocked".into()),
+        };
+    }
+    let ranks = ctx.assign_layers_paired(&balls.inner, layers.len().max(1));
+    for (&k, rank) in balls.inner.iter().zip(ranks) {
+        let b = &a.balls[k];
+        let (Some(net), Some(&layer)) = (b.net, layers.get(rank)) else { continue };
+        match add_stack(board, micro, b.position, surface, layer, net) {
+            Some(vias) => p.via_escapes.push(ViaEscape { ball: k, start: ctx.node(k), vias, origin: Some(b.position) }),
+            None => p.out.escapes[k].kind = EscapeKind::Failed("microvia stack blocked".into()),
         }
     }
+}
 
-    // Sides with a via beyond the outside line: escapes there try to end past it.
+/// Dog-bones: via sites for power first, then inner signals (pairs side by side); power
+/// vias are plane drops, signal vias start inner escapes.
+fn dog_bones(board: &mut Board, ctx: &Ctx<'_>, via_ps: PadstackId, balls: &Balls, p: &mut Progress) {
+    let needs: Vec<usize> = balls.power.iter().chain(&balls.inner).copied().collect();
+    let mut sites = ctx.assign_sites(board, &needs, &balls.surf, via_ps, &p.taken);
+    ctx.pair_sites(board, &needs, &mut sites, via_ps, &p.taken);
+    for (&k, site) in needs.iter().zip(sites) {
+        let b = &ctx.a.balls[k];
+        let Some(net) = b.net else { continue };
+        let Some(site) = site else {
+            p.out.escapes[k].kind = EscapeKind::Failed("no free via site".into());
+            continue;
+        };
+        let Ok(placed) = dog_bone(board, ctx, k, net, site, via_ps) else {
+            p.out.escapes[k].kind = EscapeKind::Failed("via site blocked".into());
+            continue;
+        };
+        let Some((t, v)) = placed else { continue };
+        p.taken.insert(site);
+        p.out.escapes[k].tracks.push(t);
+        if b.role == BallRole::Signal {
+            p.via_escapes.push(ViaEscape { ball: k, start: site, vias: vec![v], origin: None });
+        } else {
+            p.out.escapes[k].kind = EscapeKind::PlaneDrop { vias: vec![v], plane: plane_layer(board, net) };
+        }
+    }
+}
+
+/// Places one dog-bone (pad-to-site track and via) for ball `k`: `Err` if the site or
+/// the track to it is blocked, `Ok(None)` if the board refused the copper.
+fn dog_bone(
+    board: &mut Board,
+    ctx: &Ctx<'_>,
+    k: usize,
+    net: NetId,
+    site: (i64, i64),
+    via_ps: PadstackId,
+) -> Result<Option<(TrackId, ViaId)>, ()> {
+    let (b, surface) = (&ctx.a.balls[k], ctx.surface);
+    let p = ctx.lat.pt(site.0, site.1);
+    let widths = Widths::for_net(board, net, surface, ctx.neck);
+    if !via_clear(board, via_ps, None, p, net) || !segment_clear(board, surface, net, &widths, b.position, p) {
+        return Err(());
+    }
+    let w = widths.of(board, b.position, p);
+    match (board.add_track(net, surface, b.position, p, w, LOCK), board.add_via(net, p, via_ps, None, LOCK)) {
+        (Ok(t), Ok(v)) => Ok(Some((t, v))),
+        _ => Ok(None),
+    }
+}
+
+/// Sides with a via beyond the outside line: escapes there try to end past it.
+fn fence(ctx: &mut Ctx<'_>, taken: &HashSet<(i64, i64)>) {
     let fenced: Vec<Side> = Side::ALL
         .into_iter()
         .filter(|&s| {
@@ -1132,163 +1239,165 @@ fn fanout_array(board: &mut Board, a: &BgaArray, opts: &FanoutOptions) -> ArrayF
     if !fenced.is_empty() {
         ctx.lat_out = Some(ctx.lat.extended(&fenced, 2));
     }
-    let ctx = ctx;
+}
 
-    // 4. Surface escapes; failures fall back to dog-bones. A pair's second escape ends
-    // beside the first.
-    let mut ends: HashMap<usize, (i64, i64)> = HashMap::new();
+/// Surface escapes in order (a pair's second ends beside the first); returns the balls
+/// that could not escape on the surface.
+fn surface_escapes(board: &mut Board, ctx: &Ctx<'_>, surf: &[usize], p: &mut Progress) -> Vec<usize> {
     let mut fallback = Vec::new();
-    for &k in &surf {
-        let near = ctx.partner[k].and_then(|m| ends.get(&m).copied());
-        match ctx.escape(board, k, ctx.node(k), &[surface], None, near) {
+    for &k in surf {
+        let near = ctx.partner[k].and_then(|m| p.ends.get(&m).copied());
+        match ctx.escape(board, k, ctx.node(k), &[ctx.surface], None, near) {
             Some(e) => {
-                ends.insert(k, e.end);
-                out.escapes[k].kind = EscapeKind::Surface;
-                out.escapes[k].tracks = e.tracks;
-                out.escapes[k].terminal = e.terminal;
+                p.ends.insert(k, e.end);
+                p.out.escapes[k].kind = EscapeKind::Surface;
+                p.out.escapes[k].tracks = e.tracks;
+                p.out.escapes[k].terminal = e.terminal;
             }
             None => fallback.push(k),
         }
     }
-    if !fallback.is_empty() {
-        match (vippo, via_ps) {
-            (false, Some(via_ps)) => {
-                let sites = ctx.assign_sites(board, &fallback, &[], via_ps, &taken);
-                for (&k, site) in fallback.iter().zip(sites) {
-                    let b = &a.balls[k];
-                    let (Some(net), Some(site)) = (b.net, site) else {
-                        out.escapes[k].kind = EscapeKind::Failed("surface escape blocked and no free via site".into());
-                        continue;
-                    };
-                    let p = ctx.lat.pt(site.0, site.1);
-                    let widths = Widths::for_net(board, net, surface, neck);
-                    if !via_clear(board, via_ps, None, p, net)
-                        || !segment_clear(board, surface, net, &widths, b.position, p)
-                    {
-                        out.escapes[k].kind = EscapeKind::Failed("surface escape blocked and via site blocked".into());
-                        continue;
-                    }
-                    let w = widths.of(board, b.position, p);
-                    if let (Ok(t), Ok(v)) = (
-                        board.add_track(net, surface, b.position, p, w, LOCK),
-                        board.add_via(net, p, via_ps, None, LOCK),
-                    ) {
-                        taken.insert(site);
-                        out.escapes[k].tracks.push(t);
-                        via_escapes.push(ViaEscape { ball: k, start: site, vias: vec![v], origin: None });
-                    }
-                }
-            }
-            (true, _) => {
-                // Via-in-pad: a microvia stack in the pad down to the inner layer its ring
-                // would get, then an inner escape like any other stack.
-                let micro = opts.microvia_padstack.unwrap_or_else(|| ensure_microvia(board, a.ball_size));
-                let ranks = ctx.assign_layers_paired(&fallback, layers.len().max(1));
-                for (&k, rank) in fallback.iter().zip(ranks) {
-                    let b = &a.balls[k];
-                    let (Some(net), Some(&layer)) = (b.net, layers.get(rank)) else {
-                        out.escapes[k].kind = EscapeKind::Failed("surface escape blocked".into());
-                        continue;
-                    };
-                    match add_stack(board, micro, b.position, surface, layer, net) {
-                        Some(vias) => {
-                            via_escapes.push(ViaEscape { ball: k, start: ctx.node(k), vias, origin: Some(b.position) })
-                        }
-                        None => {
-                            out.escapes[k].kind =
-                                EscapeKind::Failed("surface escape blocked and microvia stack blocked".into())
-                        }
-                    }
-                }
-            }
-            _ => {
-                for &k in &fallback {
-                    out.escapes[k].kind = EscapeKind::Failed("surface escape blocked".into());
-                }
-            }
-        }
-    }
+    fallback
+}
 
-    // 5–6. Layer assignment and inner escapes.
-    if !layers.is_empty() && !via_escapes.is_empty() {
-        let entries: Vec<usize> = via_escapes.iter().map(|e| e.ball).collect();
-        let ranks = if vippo {
-            // Stacks already end on their layer; recover the rank from it.
-            via_escapes
-                .iter()
-                .map(|e| {
-                    let last = e.vias.last().map(|&v| board.via(v).layers.last().unwrap_or(surface)).unwrap_or(surface);
-                    layers.iter().position(|&l| l == last).unwrap_or(0)
-                })
-                .collect()
-        } else {
-            // Both balls of a pair escape on one layer (the shallower of their two).
-            ctx.assign_layers_paired(&entries, layers.len())
-        };
-        let mut by_ball: Vec<usize> = via_escapes.iter().map(|e| e.ball).collect();
-        let rank_of: HashMap<usize, usize> = via_escapes.iter().zip(&ranks).map(|(e, &r)| (e.ball, r)).collect();
-        by_ball.sort_by_key(|&k| {
-            let b = &a.balls[k];
-            (rank_of[&k], b.ring, ctx.lateral(k), b.row, b.col)
-        });
-        let index: HashMap<usize, usize> = via_escapes.iter().enumerate().map(|(n, e)| (e.ball, n)).collect();
-        let order: Vec<usize> = ctx.pairs_together(by_ball).into_iter().map(|k| index[&k]).collect();
-        // Layer each pair's first escape actually took, so the second follows it.
-        let mut escaped_on: HashMap<usize, LayerId> = HashMap::new();
-        for n in order {
-            let ViaEscape { ball: k, start, ref vias, origin } = via_escapes[n];
-            let mut try_layers: Vec<LayerId> = Vec::new();
-            if vippo {
-                // Only layers the stack reaches.
-                let deepest = ranks[n];
-                try_layers.push(layers[deepest]);
-                try_layers.extend(layers[..deepest].iter().rev());
-            } else {
-                let pref = ranks[n];
-                let mut others: Vec<usize> = (0..layers.len()).filter(|&r| r != pref).collect();
-                others.sort_by_key(|&r| ((r as i64 - pref as i64).abs(), r));
-                try_layers.push(layers[pref]);
-                try_layers.extend(others.into_iter().map(|r| layers[r]));
-            }
-            let partner = ctx.partner[k];
-            if let Some(l) = partner.and_then(|m| escaped_on.get(&m).copied()) {
-                if let Some(pos) = try_layers.iter().position(|&x| x == l) {
-                    try_layers.remove(pos);
-                    try_layers.insert(0, l);
-                }
-            }
-            let near = partner.and_then(|m| ends.get(&m).copied());
-            match ctx.escape(board, k, start, &try_layers, origin, near) {
-                Some(Escaped { layer, tracks, terminal, end }) => {
-                    ends.insert(k, end);
-                    escaped_on.insert(k, layer);
-                    out.escapes[k].tracks.extend(tracks);
-                    out.escapes[k].terminal = terminal;
-                    out.escapes[k].kind = if vippo {
-                        EscapeKind::ViaInPad { vias: vias.clone(), layer }
-                    } else {
-                        EscapeKind::DogBone { via: vias[0], layer }
-                    };
-                }
-                None => {
-                    out.escapes[k].kind = EscapeKind::ViaOnly { vias: vias.clone() };
-                    out.escapes[k].terminal = vias.last().map(|&v| Terminal {
-                        point: board.via(v).position,
-                        layer: board.via(v).layers.last().unwrap_or(surface),
-                    });
+/// Surface escapes that failed go through a via instead: a dog-bone, or with via-in-pad a
+/// microvia stack in the pad down to the inner layer its ring would get.
+fn fall_back(
+    board: &mut Board,
+    ctx: &Ctx<'_>,
+    layers: &[LayerId],
+    vippo: bool,
+    via_ps: Option<PadstackId>,
+    fallback: &[usize],
+    p: &mut Progress,
+) {
+    let a = ctx.a;
+    match (vippo, via_ps) {
+        (false, Some(via_ps)) => {
+            let sites = ctx.assign_sites(board, fallback, &[], via_ps, &p.taken);
+            for (&k, site) in fallback.iter().zip(sites) {
+                let (Some(net), Some(site)) = (a.balls[k].net, site) else {
+                    p.out.escapes[k].kind = EscapeKind::Failed("surface escape blocked and no free via site".into());
+                    continue;
+                };
+                match dog_bone(board, ctx, k, net, site, via_ps) {
+                    Err(()) => {
+                        p.out.escapes[k].kind =
+                            EscapeKind::Failed("surface escape blocked and via site blocked".into());
+                    }
+                    Ok(Some((t, v))) => {
+                        p.taken.insert(site);
+                        p.out.escapes[k].tracks.push(t);
+                        p.via_escapes.push(ViaEscape { ball: k, start: site, vias: vec![v], origin: None });
+                    }
+                    Ok(None) => {}
                 }
             }
         }
+        (true, _) => {
+            // Then an inner escape like any other stack.
+            let micro = ctx.opts.microvia_padstack.unwrap_or_else(|| ensure_microvia(board, a.ball_size));
+            let ranks = ctx.assign_layers_paired(fallback, layers.len().max(1));
+            for (&k, rank) in fallback.iter().zip(ranks) {
+                let b = &a.balls[k];
+                let (Some(net), Some(&layer)) = (b.net, layers.get(rank)) else {
+                    p.out.escapes[k].kind = EscapeKind::Failed("surface escape blocked".into());
+                    continue;
+                };
+                match add_stack(board, micro, b.position, ctx.surface, layer, net) {
+                    Some(vias) => {
+                        p.via_escapes.push(ViaEscape { ball: k, start: ctx.node(k), vias, origin: Some(b.position) })
+                    }
+                    None => {
+                        p.out.escapes[k].kind =
+                            EscapeKind::Failed("surface escape blocked and microvia stack blocked".into())
+                    }
+                }
+            }
+        }
+        _ => {
+            for &k in fallback {
+                p.out.escapes[k].kind = EscapeKind::Failed("surface escape blocked".into());
+            }
+        }
     }
-    for (k, e) in out.escapes.iter_mut().enumerate() {
-        e.side = ctx.side(k);
+}
+
+/// Inner escapes from the vias: each gets a preferred layer (by ring; with via-in-pad the
+/// layer its stack ends on), tried first, then the others nearest first; a pair's second
+/// escape follows the first's layer. An escape that finds no way out ends at its via.
+fn inner_escapes(board: &mut Board, ctx: &Ctx<'_>, layers: &[LayerId], vippo: bool, p: &mut Progress) {
+    let (a, surface) = (ctx.a, ctx.surface);
+    let via_escapes = &p.via_escapes;
+    let entries: Vec<usize> = via_escapes.iter().map(|e| e.ball).collect();
+    let ranks = if vippo {
+        // Stacks already end on their layer; recover the rank from it.
+        via_escapes
+            .iter()
+            .map(|e| {
+                let last = e.vias.last().map(|&v| board.via(v).layers.last().unwrap_or(surface)).unwrap_or(surface);
+                layers.iter().position(|&l| l == last).unwrap_or(0)
+            })
+            .collect()
+    } else {
+        // Both balls of a pair escape on one layer (the shallower of their two).
+        ctx.assign_layers_paired(&entries, layers.len())
+    };
+    let mut by_ball: Vec<usize> = via_escapes.iter().map(|e| e.ball).collect();
+    let rank_of: HashMap<usize, usize> = via_escapes.iter().zip(&ranks).map(|(e, &r)| (e.ball, r)).collect();
+    by_ball.sort_by_key(|&k| {
+        let b = &a.balls[k];
+        (rank_of[&k], b.ring, ctx.lateral(k), b.row, b.col)
+    });
+    let index: HashMap<usize, usize> = via_escapes.iter().enumerate().map(|(n, e)| (e.ball, n)).collect();
+    let order: Vec<usize> = ctx.pairs_together(by_ball).into_iter().map(|k| index[&k]).collect();
+    // Layer each pair's first escape actually took, so the second follows it.
+    let mut escaped_on: HashMap<usize, LayerId> = HashMap::new();
+    for n in order {
+        let ViaEscape { ball: k, start, ref vias, origin } = p.via_escapes[n];
+        let mut try_layers: Vec<LayerId> = Vec::new();
+        if vippo {
+            // Only layers the stack reaches.
+            let deepest = ranks[n];
+            try_layers.push(layers[deepest]);
+            try_layers.extend(layers[..deepest].iter().rev());
+        } else {
+            let pref = ranks[n];
+            let mut others: Vec<usize> = (0..layers.len()).filter(|&r| r != pref).collect();
+            others.sort_by_key(|&r| ((r as i64 - pref as i64).abs(), r));
+            try_layers.push(layers[pref]);
+            try_layers.extend(others.into_iter().map(|r| layers[r]));
+        }
+        let partner = ctx.partner[k];
+        if let Some(l) = partner.and_then(|m| escaped_on.get(&m).copied()) {
+            if let Some(pos) = try_layers.iter().position(|&x| x == l) {
+                try_layers.remove(pos);
+                try_layers.insert(0, l);
+            }
+        }
+        let near = partner.and_then(|m| p.ends.get(&m).copied());
+        let escape = &mut p.out.escapes[k];
+        match ctx.escape(board, k, start, &try_layers, origin, near) {
+            Some(Escaped { layer, tracks, terminal, end }) => {
+                p.ends.insert(k, end);
+                escaped_on.insert(k, layer);
+                escape.tracks.extend(tracks);
+                escape.terminal = terminal;
+                escape.kind = if vippo {
+                    EscapeKind::ViaInPad { vias: vias.clone(), layer }
+                } else {
+                    EscapeKind::DogBone { via: vias[0], layer }
+                };
+            }
+            None => {
+                escape.kind = EscapeKind::ViaOnly { vias: vias.clone() };
+                escape.terminal = vias.last().map(|&v| Terminal {
+                    point: board.via(v).position,
+                    layer: board.via(v).layers.last().unwrap_or(surface),
+                });
+            }
+        }
     }
-    let failed =
-        out.escapes.iter().filter(|e| matches!(e.kind, EscapeKind::Failed(_) | EscapeKind::ViaOnly { .. })).count();
-    if failed > 0 {
-        out.diagnostics.push(format!("{}: {failed} ball(s) without a complete escape", a.refdes));
-    }
-    out
 }
 
 /// Fans out every array in `arrays` (in order), mutating the board.
