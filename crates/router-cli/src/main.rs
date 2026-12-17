@@ -274,6 +274,14 @@ struct RenderArgs {
     /// Output directory.
     #[arg(long, default_value = "out")]
     out_dir: PathBuf,
+    /// Write every DRC violation and warning to this file, one per line (`error` or
+    /// `warning`, kind, message; positions in the source tool's coordinates).
+    #[arg(long)]
+    drc_out: Option<PathBuf>,
+    /// Fail the run (non-zero exit, after the outputs are written) if any DRC violation or
+    /// warning of these kinds is left unwaived, e.g. `AngleGrid,SelfCrossing,Dangling,MidTrackTee`.
+    #[arg(long, value_delimiter = ',')]
+    fail_on: Vec<String>,
     /// Base file name (defaults to the board name).
     #[arg(long)]
     name: Option<String>,
@@ -438,6 +446,19 @@ fn analyze_and_render(
     for v in report.violations.iter().take(20) {
         warn!(phase = "drc", kind = ?v.kind, "{}", v.message);
     }
+    if let Some(path) = &args.drc_out {
+        let mut text = String::new();
+        for (sev, list) in [("error", &report.violations), ("warning", &report.warnings)] {
+            for v in list {
+                text.push_str(&format!("{sev}\t{:?}\t{}\n", v.kind, v.message));
+            }
+        }
+        for (v, why) in &report.waived {
+            text.push_str(&format!("waived\t{:?}\t{} (waived: {why})\n", v.kind, v.message));
+        }
+        std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
+        info!(phase = "drc", file = %path.display(), "wrote DRC report");
+    }
     let rn = ratsnest(board);
     info!(
         phase = "ratsnest",
@@ -473,6 +494,21 @@ fn analyze_and_render(
         summary.outputs.push(write_svg(&args.out_dir.join(format!("{base}_{suffix}.svg")), board, &zoom)?);
     }
     summary.elapsed_ms = t.elapsed().as_secs_f64() * 1e3;
+    if !args.fail_on.is_empty() {
+        let names: Vec<String> = args.fail_on.iter().map(|s| s.trim().to_owned()).collect();
+        let failing: Vec<&drc::Violation> = report
+            .violations
+            .iter()
+            .chain(&report.warnings)
+            .filter(|v| names.contains(&format!("{:?}", v.kind)))
+            .collect();
+        if !failing.is_empty() {
+            for v in failing.iter().take(50) {
+                tracing::error!(phase = "drc", kind = ?v.kind, "{}", v.message);
+            }
+            bail!("{} unwaived DRC item(s) of a --fail-on kind ({})", failing.len(), names.join(", "));
+        }
+    }
     Ok(summary)
 }
 

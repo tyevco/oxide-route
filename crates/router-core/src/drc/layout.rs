@@ -1,0 +1,966 @@
+//! Layout-quality review rules: copper a reviewer sends back even when it is DRC-clean.
+//!
+//! Each rule is its own warning kind, located in the source tool's coordinates
+//! (`Board::at_mm`) with net and layer, so a position can be pasted into the EDA tool:
+//!
+//! - `AngleGrid`: a track not at 0 / 45 / 90 / 135° (within 0.5°); `AngleDrift` when it is
+//!   within 10° of one of those (a run left slightly tilted instead of snapped).
+//! - `SelfCrossing`: two tracks of one net cross on a layer without sharing an end.
+//! - `Hairpin`: a chain (tracks between pads, vias and branch points) turns by 150° or more
+//!   within 4 mm of its length. Nets of match groups and length windows are exempt (the
+//!   tuner's meanders).
+//! - `ExtraBends`: a chain of a net without delay or impedance to keep has more than one
+//!   bend beyond the geometric minimum (0 when its ends line up at 0/45/90°, else 1), or is
+//!   over 3 % longer than the octilinear distance between its ends.
+//! - `Corner90`: two tracks meet at a right angle away from pads and vias.
+//! - `MidTrackTee`: a track ends on the inside of another track of its net.
+//! - `BranchOffPad`: a signal net branches at a free point or at a via.
+//! - `PowerBranch`: a supply net branches at a free point, or two of its tracks leave a pad
+//!   or via less than 45° apart.
+//! - `DuplicateSegment`: a zero-length track, or two collinear tracks of a net that overlap.
+//! - `ViaBudget`: a signal net without delay or impedance to keep uses more than two vias
+//!   per pad-to-pad connection.
+//! - `Dangling`: a track end or via that connects to nothing more.
+//! - `PourEdgeWrap`: a supply zone's outer edge passes within a via's radius plus 0.45 mm
+//!   of another net's via (the outline wraps around it).
+//! - `PourSliver`: a zone's pour has a piece narrower than 0.4 mm, a neck under 0.4 mm, or
+//!   an island touching nothing of its net.
+//!
+//! Acute corners are `AcuteAngle` (`drc::acute_angles`).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use super::{Violation, ViolationKind};
+use crate::board::Board;
+use crate::geom::{Point, Rect, Shape};
+use crate::ids::{ItemRef, NetId, TrackId};
+use crate::layer::LayerId;
+use crate::units::Coord;
+
+/// Window of chain length a hairpin's turns are summed over.
+pub const HAIRPIN_WINDOW: Coord = 4_000_000;
+/// Total turn within the window that makes a hairpin (degrees).
+pub const HAIRPIN_TURN_DEG: f64 = 150.0;
+/// Length over the octilinear distance a chain may take (fraction).
+pub const EXTRA_LENGTH: f64 = 0.03;
+/// Vias a pad-to-pad connection of a low-speed signal may use.
+pub const VIA_BUDGET: usize = 2;
+/// Margin beyond a via's radius within which a pour's edge wraps around it.
+pub const POUR_EDGE_MARGIN: Coord = 450_000;
+/// Narrowest pour piece or neck.
+pub const POUR_MIN_WIDTH: Coord = 400_000;
+
+/// Off-grid angle a track may have (degrees).
+pub const ANGLE_TOLERANCE_DEG: f64 = 0.5;
+/// Off-grid angle under which a track counts as drifting off an axis or diagonal.
+pub const ANGLE_DRIFT_DEG: f64 = 10.0;
+
+/// All layout-quality warnings.
+pub fn layout_rules(board: &Board) -> Vec<Violation> {
+    let nets = NetTracks::new(board);
+    let mut out = Vec::new();
+    out.extend(angles(board));
+    out.extend(self_crossings(board, &nets));
+    out.extend(duplicates(board, &nets));
+    out.extend(tees(board, &nets));
+    out.extend(junctions(board, &nets));
+    out.extend(chain_rules(board, &nets));
+    out.extend(via_budgets(board, &nets));
+    out.extend(dangling(board, &nets));
+    out.extend(pours(board));
+    out
+}
+
+/// A net's tracks on one layer.
+struct NetTracks {
+    groups: BTreeMap<(NetId, LayerId), Vec<TrackId>>,
+}
+
+impl NetTracks {
+    fn new(board: &Board) -> Self {
+        let mut groups: BTreeMap<(NetId, LayerId), Vec<TrackId>> = BTreeMap::new();
+        for (id, t) in board.tracks() {
+            groups.entry((t.net, t.layer)).or_default().push(id);
+        }
+        NetTracks { groups }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn warn(
+    board: &Board,
+    kind: ViolationKind,
+    layer: Option<LayerId>,
+    a: ItemRef,
+    b: Option<ItemRef>,
+    at: Point,
+    actual: f64,
+    what: String,
+) -> Violation {
+    let on = layer.map(|l| format!(" on {}", board.stackup().layer(l).name)).unwrap_or_default();
+    Violation {
+        kind,
+        layer,
+        a,
+        b,
+        location: at,
+        required: 0,
+        actual,
+        message: format!("{kind:?}: {what}{on} at {}", board.at_mm(at)),
+    }
+}
+
+/// The pad or via of `net` whose copper on `layer` covers `p`.
+fn covered(board: &Board, net: NetId, layer: LayerId, p: Point) -> Option<ItemRef> {
+    board.query_rect(layer, Rect::from_center(p, 1, 1)).find(|&it| {
+        matches!(it, ItemRef::Pad(_) | ItemRef::Via(_))
+            && board.item_net(it) == Some(net)
+            && board.item_shape(it, layer).is_some_and(|sh| sh.intersects(&Shape::circle(p, 0)))
+    })
+}
+
+/// `p` lies on the inside of segment `s` (not at an end).
+fn inside(s: &crate::geom::Segment, p: Point) -> bool {
+    p != s.a && p != s.b && s.contains_point(p)
+}
+
+fn net_name(board: &Board, net: NetId) -> &str {
+    &board.net(net).name
+}
+
+/// A net that keeps a delay, an impedance or a length (exempt from the shape rules that
+/// would forbid what the tuner and coupled routing do).
+fn high_speed(board: &Board, net: NetId) -> bool {
+    board.return_sensitive(net) || board.length_windows.iter().any(|w| w.nets.contains(&net))
+}
+
+/// A net the tuner or phase matching may meander (match groups, length windows, pairs).
+fn tuned(board: &Board, net: NetId) -> bool {
+    board.diff_pairs().any(|(_, p)| p.p == net || p.n == net)
+        || board.match_groups.iter().any(|g| g.nets.contains(&net) || g.reference == Some(net))
+        || board.length_windows.iter().any(|w| w.nets.contains(&net))
+}
+
+/// `AngleGrid` / `AngleDrift`: tracks off the octilinear directions.
+fn angles(board: &Board) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for (id, t) in board.tracks() {
+        let v = t.seg.b - t.seg.a;
+        if v.x == 0 && v.y == 0 {
+            continue;
+        }
+        let deg = (v.y as f64).atan2(v.x as f64).to_degrees().rem_euclid(45.0);
+        let off = deg.min(45.0 - deg);
+        if off <= ANGLE_TOLERANCE_DEG {
+            continue;
+        }
+        let kind = if off < ANGLE_DRIFT_DEG { ViolationKind::AngleDrift } else { ViolationKind::AngleGrid };
+        let len = t.seg.length();
+        out.push(warn(
+            board,
+            kind,
+            Some(t.layer),
+            ItemRef::Track(id),
+            None,
+            t.seg.a.midpoint(t.seg.b),
+            off,
+            format!("a {:.3} mm track of {} is {off:.1}° off 0/45/90°", len / 1e6, net_name(board, t.net)),
+        ));
+    }
+    out
+}
+
+fn self_crossings(board: &Board, nets: &NetTracks) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for (&(net, layer), ids) in &nets.groups {
+        for (i, &ta) in ids.iter().enumerate() {
+            let a = board.track(ta).seg;
+            for &tb in &ids[i + 1..] {
+                let b = board.track(tb).seg;
+                if !a.bbox().intersects(&b.bbox()) || !a.intersects(&b) {
+                    continue;
+                }
+                let shared = a.a == b.a || a.a == b.b || a.b == b.a || a.b == b.b;
+                let tee = inside(&a, b.a) || inside(&a, b.b) || inside(&b, a.a) || inside(&b, a.b);
+                if shared || tee || a.vector().cross(b.vector()) == 0 {
+                    continue;
+                }
+                // Where they cross.
+                let (u, v) = (a.vector(), b.vector());
+                let t = (b.a - a.a).cross(v) as f64 / u.cross(v) as f64;
+                let at = Point::new(a.a.x + (u.x as f64 * t) as Coord, a.a.y + (u.y as f64 * t) as Coord);
+                out.push(warn(
+                    board,
+                    ViolationKind::SelfCrossing,
+                    Some(layer),
+                    ItemRef::Track(ta),
+                    Some(ItemRef::Track(tb)),
+                    at,
+                    0.0,
+                    format!("tracks of {} cross", net_name(board, net)),
+                ));
+            }
+        }
+    }
+    out
+}
+
+fn duplicates(board: &Board, nets: &NetTracks) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for (&(net, layer), ids) in &nets.groups {
+        for (i, &ta) in ids.iter().enumerate() {
+            let a = board.track(ta).seg;
+            if a.a == a.b {
+                out.push(warn(
+                    board,
+                    ViolationKind::DuplicateSegment,
+                    Some(layer),
+                    ItemRef::Track(ta),
+                    None,
+                    a.a,
+                    0.0,
+                    format!("zero-length track of {}", net_name(board, net)),
+                ));
+                continue;
+            }
+            for &tb in &ids[i + 1..] {
+                let b = board.track(tb).seg;
+                if b.a == b.b || !a.bbox().intersects(&b.bbox()) {
+                    continue;
+                }
+                let u = a.vector();
+                if u.cross(b.vector()) != 0 || u.cross(b.a - a.a) != 0 {
+                    continue;
+                }
+                let len = a.length();
+                let along = |p: Point| (p - a.a).dot(u) as f64 / len;
+                let (oa, ob) = (along(b.a), along(b.b));
+                let overlap = len.min(oa.max(ob)) - 0f64.max(oa.min(ob));
+                if overlap > 0.5 {
+                    let mid = if oa.min(ob) > 0.0 { if oa < ob { b.a } else { b.b } } else { a.a };
+                    out.push(warn(
+                        board,
+                        ViolationKind::DuplicateSegment,
+                        Some(layer),
+                        ItemRef::Track(ta),
+                        Some(ItemRef::Track(tb)),
+                        mid,
+                        overlap,
+                        format!("tracks of {} overlap for {:.3} mm", net_name(board, net), overlap / 1e6),
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn tees(board: &Board, nets: &NetTracks) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for (&(net, layer), ids) in &nets.groups {
+        for &ta in ids {
+            let a = board.track(ta).seg;
+            for p in [a.a, a.b] {
+                let Some(&tb) = ids.iter().find(|&&tb| tb != ta && inside(&board.track(tb).seg, p)) else {
+                    continue;
+                };
+                if covered(board, net, layer, p).is_some() {
+                    continue;
+                }
+                out.push(warn(
+                    board,
+                    ViolationKind::MidTrackTee,
+                    Some(layer),
+                    ItemRef::Track(ta),
+                    Some(ItemRef::Track(tb)),
+                    p,
+                    0.0,
+                    format!("a track of {} ends on the inside of another", net_name(board, net)),
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Directions away from `p` along each track of the group touching it (two for a track
+/// `p` lies inside of), with the track.
+fn rays(board: &Board, ids: &[TrackId], p: Point) -> Vec<(TrackId, Point)> {
+    let mut out = Vec::new();
+    for &t in ids {
+        let s = board.track(t).seg;
+        if s.a == s.b {
+            continue;
+        }
+        if p == s.a {
+            out.push((t, s.b - s.a));
+        } else if p == s.b {
+            out.push((t, s.a - s.b));
+        } else if s.contains_point(p) {
+            out.push((t, s.b - s.a));
+            out.push((t, s.a - s.b));
+        }
+    }
+    out
+}
+
+fn angle_deg(u: Point, v: Point) -> f64 {
+    (u.cross(v) as f64).atan2(u.dot(v) as f64).abs().to_degrees()
+}
+
+/// Branch rules (`BranchOffPad`, `PowerBranch`) and right-angle corners (`Corner90`).
+fn junctions(board: &Board, nets: &NetTracks) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for (&(net, layer), ids) in &nets.groups {
+        let supply = board.net(net).kind.is_supply();
+        let mut points: Vec<Point> = ids
+            .iter()
+            .flat_map(|&t| {
+                let s = board.track(t).seg;
+                [s.a, s.b]
+            })
+            .collect();
+        points.sort_by_key(|p| (p.x, p.y));
+        points.dedup();
+        for p in points {
+            let r = rays(board, ids, p);
+            if r.len() < 2 {
+                continue;
+            }
+            let cover = covered(board, net, layer, p);
+            if r.len() == 2 && cover.is_none() && r[0].1.dot(r[1].1) == 0 {
+                out.push(warn(
+                    board,
+                    ViolationKind::Corner90,
+                    Some(layer),
+                    ItemRef::Track(r[0].0),
+                    Some(ItemRef::Track(r[1].0)),
+                    p,
+                    90.0,
+                    format!("tracks of {} turn by 90°", net_name(board, net)),
+                ));
+            }
+            if r.len() >= 3 && cover.is_none() {
+                let kind = if supply { ViolationKind::PowerBranch } else { ViolationKind::BranchOffPad };
+                out.push(warn(
+                    board,
+                    kind,
+                    Some(layer),
+                    ItemRef::Track(r[0].0),
+                    None,
+                    p,
+                    r.len() as f64,
+                    format!("{} branches {} ways at a free point", net_name(board, net), r.len()),
+                ));
+            }
+        }
+    }
+    // At pads and vias: signal nets may not branch at a via; supply branches keep 45°.
+    for (vid, v) in board.vias() {
+        let net = v.net;
+        let supply = board.net(net).kind.is_supply();
+        let mut ends = 0usize;
+        let mut on_pad = false;
+        for l in v.layers.iter() {
+            let Some(shape) = board.item_shape(ItemRef::Via(vid), l) else { continue };
+            on_pad |= board.query_rect(l, Rect::from_center(v.position, 1, 1)).any(|it| {
+                matches!(it, ItemRef::Pad(_))
+                    && board.item_net(it) == Some(net)
+                    && board.item_shape(it, l).is_some_and(|s| s.intersects(&Shape::circle(v.position, 0)))
+            });
+            let Some(ids) = nets.groups.get(&(net, l)) else { continue };
+            let here = leaving(board, ids, &shape);
+            ends += here.len();
+            if supply {
+                out.extend(narrow_branches(board, net, l, ItemRef::Via(vid), v.position, &here));
+            }
+        }
+        if !supply && !on_pad && ends >= 3 && !high_speed(board, net) {
+            out.push(warn(
+                board,
+                ViolationKind::BranchOffPad,
+                None,
+                ItemRef::Via(vid),
+                None,
+                v.position,
+                ends as f64,
+                format!("{} branches {ends} ways at a via", net_name(board, net)),
+            ));
+        }
+    }
+    for (pid, pad) in board.pads() {
+        let Some(net) = pad.net else { continue };
+        if !board.net(net).kind.is_supply() {
+            continue;
+        }
+        for (l, _) in &pad.shapes {
+            let Some(shape) = board.item_shape(ItemRef::Pad(pid), *l) else { continue };
+            let Some(ids) = nets.groups.get(&(net, *l)) else { continue };
+            let here = leaving(board, ids, &shape);
+            out.extend(narrow_branches(board, net, *l, ItemRef::Pad(pid), pad.position, &here));
+        }
+    }
+    out
+}
+
+/// Directions in which tracks of `ids` leave `shape` (from an end inside it).
+fn leaving(board: &Board, ids: &[TrackId], shape: &Shape) -> Vec<(TrackId, Point)> {
+    let mut out = Vec::new();
+    let bb = shape.bbox();
+    for &t in ids {
+        let s = board.track(t).seg;
+        for (p, q) in [(s.a, s.b), (s.b, s.a)] {
+            if p != q
+                && bb.contains(p)
+                && shape.intersects(&Shape::circle(p, 0))
+                && !shape.intersects(&Shape::circle(q, 0))
+            {
+                out.push((t, q - p));
+            }
+        }
+    }
+    out
+}
+
+fn narrow_branches(
+    board: &Board,
+    net: NetId,
+    layer: LayerId,
+    item: ItemRef,
+    at: Point,
+    here: &[(TrackId, Point)],
+) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for (i, &(ta, u)) in here.iter().enumerate() {
+        for &(tb, v) in &here[i + 1..] {
+            let deg = angle_deg(u, v);
+            if deg < 45.0 - 1e-6 {
+                out.push(warn(
+                    board,
+                    ViolationKind::PowerBranch,
+                    Some(layer),
+                    item,
+                    Some(ItemRef::Track(ta.min(tb))),
+                    at,
+                    deg,
+                    format!("tracks of {} leave {deg:.0}° apart (45° at least)", net_name(board, net)),
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Polylines of one net on one layer between stop points (pads, vias, track ends where
+/// other than two tracks meet, tees).
+struct Chain {
+    net: NetId,
+    layer: LayerId,
+    first: TrackId,
+    pts: Vec<Point>,
+}
+
+fn chains(board: &Board, nets: &NetTracks) -> Vec<Chain> {
+    let mut out = Vec::new();
+    for (&(net, layer), ids) in &nets.groups {
+        let mut at: HashMap<Point, Vec<TrackId>> = HashMap::new();
+        for &t in ids {
+            let s = board.track(t).seg;
+            if s.a != s.b {
+                at.entry(s.a).or_default().push(t);
+                at.entry(s.b).or_default().push(t);
+            }
+        }
+        let stop = |p: Point| {
+            at.get(&p).map_or(0, Vec::len) != 2
+                || ids.iter().any(|&t| inside(&board.track(t).seg, p))
+                || covered(board, net, layer, p).is_some()
+        };
+        let mut seen: HashSet<TrackId> = HashSet::new();
+        for &t0 in ids {
+            let s0 = board.track(t0).seg;
+            if s0.a == s0.b || seen.contains(&t0) {
+                continue;
+            }
+            let start = if stop(s0.a) {
+                s0.a
+            } else if stop(s0.b) {
+                s0.b
+            } else {
+                continue; // inside a chain, reached from its stop (or a loop)
+            };
+            let mut pts = vec![start];
+            let (mut cur, mut t) = (start, t0);
+            loop {
+                seen.insert(t);
+                let s = board.track(t).seg;
+                let next = if s.a == cur { s.b } else { s.a };
+                pts.push(next);
+                if stop(next) {
+                    break;
+                }
+                let Some(&n) = at[&next].iter().find(|&&o| o != t) else { break };
+                if seen.contains(&n) {
+                    break;
+                }
+                cur = next;
+                t = n;
+            }
+            out.push(Chain { net, layer, first: t0, pts });
+        }
+    }
+    out
+}
+
+/// `Hairpin` and `ExtraBends`.
+fn chain_rules(board: &Board, nets: &NetTracks) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for c in chains(board, nets) {
+        let pts = &c.pts;
+        if pts.len() < 2 {
+            continue;
+        }
+        let name = net_name(board, c.net);
+        // Arc length at each vertex, signed turn at each inner vertex.
+        let mut s = vec![0.0f64; pts.len()];
+        for i in 1..pts.len() {
+            s[i] = s[i - 1] + pts[i - 1].dist(pts[i]);
+        }
+        let turn = |i: usize| {
+            let (u, v) = (pts[i] - pts[i - 1], pts[i + 1] - pts[i]);
+            (u.cross(v) as f64).atan2(u.dot(v) as f64).to_degrees()
+        };
+        if !tuned(board, c.net) {
+            let mut i = 1;
+            while i + 1 < pts.len() {
+                let mut sum = 0.0;
+                let mut hit = None;
+                let mut j = i;
+                while j + 1 < pts.len() && s[j] - s[i] <= HAIRPIN_WINDOW as f64 {
+                    sum += turn(j);
+                    if sum.abs() >= HAIRPIN_TURN_DEG - 1e-6 {
+                        hit = Some(j);
+                        break;
+                    }
+                    j += 1;
+                }
+                if let Some(j) = hit {
+                    out.push(warn(
+                        board,
+                        ViolationKind::Hairpin,
+                        Some(c.layer),
+                        ItemRef::Track(c.first),
+                        None,
+                        pts[i],
+                        sum.abs(),
+                        format!("{name} turns by {:.0}° within {:.1} mm", sum.abs(), (s[j] - s[i]) / 1e6),
+                    ));
+                    i = j + 1;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        if high_speed(board, c.net) {
+            continue;
+        }
+        let (a, b) = (pts[0], pts[pts.len() - 1]);
+        let (dx, dy) = ((b.x - a.x).abs(), (b.y - a.y).abs());
+        let octile = dx.max(dy) as f64 + (std::f64::consts::SQRT_2 - 1.0) * dx.min(dy) as f64;
+        let least = usize::from(!(dx == 0 || dy == 0 || dx == dy));
+        let bends = (1..pts.len() - 1)
+            .filter(|&i| {
+                let (u, v) = (pts[i] - pts[i - 1], pts[i + 1] - pts[i]);
+                u.cross(v) != 0 || u.dot(v) < 0
+            })
+            .count();
+        let len = s[pts.len() - 1];
+        let extra = len - octile;
+        if bends > least + 1 || extra > EXTRA_LENGTH * octile + 1_000.0 {
+            out.push(warn(
+                board,
+                ViolationKind::ExtraBends,
+                Some(c.layer),
+                ItemRef::Track(c.first),
+                None,
+                a,
+                extra,
+                format!(
+                    "{name} bends {bends} times ({least} needed) over {:.3} mm, {:.3} mm more than the octilinear {:.3} mm",
+                    len / 1e6,
+                    extra / 1e6,
+                    octile / 1e6
+                ),
+            ));
+        }
+    }
+    out
+}
+
+/// Disjoint sets over item indices.
+struct Dsu(Vec<usize>);
+
+impl Dsu {
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.0[x] != x {
+            self.0[x] = self.0[self.0[x]];
+            x = self.0[x];
+        }
+        x
+    }
+    fn join(&mut self, a: usize, b: usize) {
+        let (a, b) = (self.find(a), self.find(b));
+        if a != b {
+            self.0[a.max(b)] = a.min(b);
+        }
+    }
+}
+
+/// `ViaBudget`: per piece of a net's copper (tracks and vias, pads not joining), the vias
+/// against the pads it joins.
+fn via_budgets(board: &Board, nets: &NetTracks) -> Vec<Violation> {
+    let mut by_net: BTreeMap<NetId, (Vec<TrackId>, Vec<crate::ids::ViaId>)> = BTreeMap::new();
+    for (&(net, _), ids) in &nets.groups {
+        by_net.entry(net).or_default().0.extend(ids);
+    }
+    for (vid, v) in board.vias() {
+        by_net.entry(v.net).or_default().1.push(vid);
+    }
+    let mut out = Vec::new();
+    for (net, (tracks, vias)) in by_net {
+        if vias.is_empty() || board.net(net).kind.is_supply() || high_speed(board, net) {
+            continue;
+        }
+        let nt = tracks.len();
+        let mut dsu = Dsu((0..nt + vias.len()).collect());
+        let mut ends: HashMap<(LayerId, Point), usize> = HashMap::new();
+        for (i, &t) in tracks.iter().enumerate() {
+            let tr = board.track(t);
+            for p in [tr.seg.a, tr.seg.b] {
+                match ends.get(&(tr.layer, p)) {
+                    Some(&j) => dsu.join(i, j),
+                    None => {
+                        ends.insert((tr.layer, p), i);
+                    }
+                }
+            }
+        }
+        for (i, &t) in tracks.iter().enumerate() {
+            let tr = board.track(t);
+            for (j, &o) in tracks.iter().enumerate() {
+                let ot = board.track(o);
+                if i != j && ot.layer == tr.layer && (inside(&ot.seg, tr.seg.a) || inside(&ot.seg, tr.seg.b)) {
+                    dsu.join(i, j);
+                }
+            }
+        }
+        for (k, &vid) in vias.iter().enumerate() {
+            let v = board.via(vid);
+            for (i, &t) in tracks.iter().enumerate() {
+                let tr = board.track(t);
+                if !v.layers.contains(tr.layer) {
+                    continue;
+                }
+                let Some(sh) = board.item_shape(ItemRef::Via(vid), tr.layer) else { continue };
+                if [tr.seg.a, tr.seg.b].iter().any(|&p| sh.intersects(&Shape::circle(p, 0))) {
+                    dsu.join(i, nt + k);
+                }
+            }
+            for (k2, &o) in vias.iter().enumerate().skip(k + 1) {
+                if board.via(o).position == v.position {
+                    dsu.join(nt + k, nt + k2);
+                }
+            }
+        }
+        // Pads each piece reaches.
+        let mut pads: HashMap<usize, HashSet<crate::ids::PadId>> = HashMap::new();
+        for &pid in &board.net(net).pads {
+            let pad = board.pad(pid);
+            for (l, _) in &pad.shapes {
+                let Some(sh) = board.item_shape(ItemRef::Pad(pid), *l) else { continue };
+                for (i, &t) in tracks.iter().enumerate() {
+                    let tr = board.track(t);
+                    if tr.layer == *l && [tr.seg.a, tr.seg.b].iter().any(|&p| sh.intersects(&Shape::circle(p, 0))) {
+                        let r = dsu.find(i);
+                        pads.entry(r).or_default().insert(pid);
+                    }
+                }
+                for (k, &vid) in vias.iter().enumerate() {
+                    let v = board.via(vid);
+                    if v.layers.contains(*l) && sh.intersects(&Shape::circle(v.position, 0)) {
+                        let r = dsu.find(nt + k);
+                        pads.entry(r).or_default().insert(pid);
+                    }
+                }
+            }
+        }
+        let mut count: BTreeMap<usize, Vec<crate::ids::ViaId>> = BTreeMap::new();
+        for (k, &vid) in vias.iter().enumerate() {
+            count.entry(dsu.find(nt + k)).or_default().push(vid);
+        }
+        for (root, vs) in count {
+            let k = pads.get(&root).map_or(0, HashSet::len);
+            if k < 2 || vs.len() <= VIA_BUDGET * (k - 1) {
+                continue;
+            }
+            let at = board.via(vs[0]).position;
+            out.push(warn(
+                board,
+                ViolationKind::ViaBudget,
+                None,
+                ItemRef::Via(vs[0]),
+                None,
+                at,
+                vs.len() as f64,
+                format!(
+                    "{} uses {} vias to join {k} pads ({} allowed)",
+                    net_name(board, net),
+                    vs.len(),
+                    VIA_BUDGET * (k - 1)
+                ),
+            ));
+        }
+    }
+    out
+}
+
+/// `Dangling`: track ends and vias that connect to nothing more.
+fn dangling(board: &Board, nets: &NetTracks) -> Vec<Violation> {
+    let mut areas: HashMap<NetId, Vec<crate::board::CopperArea>> = HashMap::new();
+    let mut in_area = |net: NetId, layer: LayerId, p: Point| {
+        areas.entry(net).or_insert_with(|| board.areas_of(net)).iter().any(|a| a.layer == layer && a.contains(p))
+    };
+    let mut out = Vec::new();
+    for (&(net, layer), ids) in &nets.groups {
+        for &t in ids {
+            let s = board.track(t).seg;
+            for p in [s.a, s.b] {
+                let joined = ids.iter().any(|&o| {
+                    let os = board.track(o).seg;
+                    o != t && (os.a == p || os.b == p || os.contains_point(p))
+                }) || covered(board, net, layer, p).is_some()
+                    || in_area(net, layer, p);
+                if !joined {
+                    out.push(warn(
+                        board,
+                        ViolationKind::Dangling,
+                        Some(layer),
+                        ItemRef::Track(t),
+                        None,
+                        p,
+                        0.0,
+                        format!("a track end of {} connects to nothing", net_name(board, net)),
+                    ));
+                }
+            }
+        }
+    }
+    for (vid, v) in board.vias() {
+        let net = v.net;
+        let mut layers = 0usize;
+        for l in v.layers.iter() {
+            let Some(sh) = board.item_shape(ItemRef::Via(vid), l) else { continue };
+            let track = nets.groups.get(&(net, l)).is_some_and(|ids| {
+                ids.iter().any(|&t| {
+                    let s = board.track(t).seg;
+                    sh.intersects(&Shape::circle(s.a, 0)) || sh.intersects(&Shape::circle(s.b, 0))
+                })
+            });
+            let pad = board.query_rect(l, sh.bbox()).any(|it| {
+                matches!(it, ItemRef::Pad(_) | ItemRef::Via(_))
+                    && it != ItemRef::Via(vid)
+                    && board.item_net(it) == Some(net)
+                    && board.item_shape(it, l).is_some_and(|o| o.intersects(&sh))
+            });
+            if track || pad || in_area(net, l, v.position) {
+                layers += 1;
+            }
+        }
+        if layers < 2 {
+            out.push(warn(
+                board,
+                ViolationKind::Dangling,
+                None,
+                ItemRef::Via(vid),
+                None,
+                v.position,
+                layers as f64,
+                format!("a via of {} connects on {layers} layer(s)", net_name(board, net)),
+            ));
+        }
+    }
+    out
+}
+
+/// `PourEdgeWrap` (supply zones) and `PourSliver` (every zone).
+fn pours(board: &Board) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for area in board.copper_areas() {
+        let Some(zone) = area.zone else { continue };
+        let fill = crate::fill::Fill::of(board, &area);
+        let name = net_name(board, area.net).to_owned();
+        let _ = zone;
+        // Zones are not indexed items: name a pad of the net.
+        let Some(&pad) = board.net(area.net).pads.first() else { continue };
+        let item = ItemRef::Pad(pad);
+        for (_, parts, at) in fill.slivers(POUR_MIN_WIDTH / 2) {
+            let what = if parts == 0 {
+                format!("a piece of {name}'s pour is narrower than {:.1} mm", POUR_MIN_WIDTH as f64 / 1e6)
+            } else {
+                format!("{name}'s pour necks under {:.1} mm ({parts} parts)", POUR_MIN_WIDTH as f64 / 1e6)
+            };
+            out.push(warn(board, ViolationKind::PourSliver, Some(area.layer), item, None, at, parts as f64, what));
+        }
+        // Islands: pieces nothing of the net touches.
+        let mut reached: HashSet<u32> = HashSet::new();
+        for it in board.query_rect(area.layer, area.outline.bbox()) {
+            if board.item_net(it) != Some(area.net) {
+                continue;
+            }
+            if let Some(sh) = board.item_shape(it, area.layer) {
+                reached.extend(fill.pieces_touching(&sh));
+            }
+        }
+        for id in 1..=fill.pieces() as u32 {
+            if !reached.contains(&id) {
+                if let Some(at) = fill.anchor(id) {
+                    out.push(warn(
+                        board,
+                        ViolationKind::PourSliver,
+                        Some(area.layer),
+                        item,
+                        None,
+                        at,
+                        0.0,
+                        format!("an island of {name}'s pour touches nothing of its net"),
+                    ));
+                }
+            }
+        }
+        if !board.net(area.net).kind.is_supply() {
+            continue;
+        }
+        let outside = fill.outside();
+        let bb = area.outline.bbox().inflate(POUR_EDGE_MARGIN * 4);
+        for (vid, v) in board.vias() {
+            if v.net == area.net || !v.layers.contains(area.layer) || !bb.contains(v.position) {
+                continue;
+            }
+            let Some(sh) = board.item_shape(ItemRef::Via(vid), area.layer) else { continue };
+            let r = sh.bbox().width() / 2 + POUR_EDGE_MARGIN;
+            if fill.edge_near(&outside, v.position, r) {
+                out.push(warn(
+                    board,
+                    ViolationKind::PourEdgeWrap,
+                    Some(area.layer),
+                    ItemRef::Via(vid),
+                    Some(item),
+                    v.position,
+                    0.0,
+                    format!("{name}'s pour edge wraps around a via of {}", net_name(board, v.net)),
+                ));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::{CopperArea, FixedState};
+    use crate::geom::Polygon;
+    use crate::layer::Stackup;
+    use crate::rules::{LayerRule, NetClass, Rules};
+    use crate::units::{MM, UM};
+
+    fn board() -> (Board, NetId) {
+        let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
+        let mut b = Board::new("layout", Stackup::kicad_signal(2), rules, outline);
+        let n = b.add_net("SIG", None).unwrap();
+        (b, n)
+    }
+
+    fn pt(x: f64, y: f64) -> Point {
+        Point::new((x * MM as f64) as Coord, (y * MM as f64) as Coord)
+    }
+
+    /// Counts of each kind for a net drawn as the given polylines on layer 0.
+    fn count(lines: &[&[(f64, f64)]], kind: ViolationKind) -> usize {
+        let (mut b, n) = board();
+        for line in lines {
+            for w in line.windows(2) {
+                b.add_track(n, LayerId(0), pt(w[0].0, w[0].1), pt(w[1].0, w[1].1), 100 * UM, FixedState::Unfixed)
+                    .unwrap();
+            }
+        }
+        layout_rules(&b).iter().filter(|v| v.kind == kind).count()
+    }
+
+    #[test]
+    fn track_shapes() {
+        use ViolationKind::*;
+        let cross: &[&[(f64, f64)]] = &[&[(1.0, 1.0), (5.0, 5.0)], &[(1.0, 5.0), (5.0, 1.0)]];
+        assert_eq!(count(cross, SelfCrossing), 1);
+        let square: &[&[(f64, f64)]] = &[&[(1.0, 1.0), (5.0, 1.0), (5.0, 5.0)]];
+        assert_eq!(count(square, Corner90), 1);
+        assert_eq!(count(square, ExtraBends), 1, "8 mm for a 5.66 mm diagonal");
+        let chamfer: &[&[(f64, f64)]] = &[&[(1.0, 1.0), (4.0, 1.0), (5.0, 2.0), (5.0, 5.0)]];
+        assert_eq!(count(chamfer, Corner90), 0);
+        let jog: &[&[(f64, f64)]] = &[&[(1.0, 1.0), (4.0, 1.0), (5.0, 2.0)]];
+        assert_eq!(count(jog, ExtraBends), 0, "one 45° bend to an offset end");
+        let hairpin: &[&[(f64, f64)]] = &[&[(1.0, 1.0), (3.0, 1.0), (3.0, 2.0), (1.0, 2.0)]];
+        assert_eq!(count(hairpin, Hairpin), 1);
+        let tee: &[&[(f64, f64)]] = &[&[(1.0, 1.0), (5.0, 1.0)], &[(3.0, 1.0), (3.0, 4.0)]];
+        assert_eq!(count(tee, MidTrackTee), 1);
+        assert_eq!(count(tee, BranchOffPad), 1);
+        let doubled: &[&[(f64, f64)]] = &[&[(1.0, 1.0), (4.0, 1.0)], &[(3.0, 1.0), (6.0, 1.0)]];
+        assert_eq!(count(doubled, DuplicateSegment), 1);
+        let tilted: &[&[(f64, f64)]] = &[&[(1.0, 1.0), (6.0, 1.3)], &[(1.0, 5.0), (3.0, 9.0)]];
+        assert_eq!(count(tilted, AngleDrift), 1, "3.4° off the axis");
+        assert_eq!(count(tilted, AngleGrid), 1, "63° is 18° off the diagonal");
+        let straight: &[&[(f64, f64)]] = &[&[(1.0, 1.0), (3.0, 1.0), (6.0, 1.0)]];
+        for k in [SelfCrossing, Corner90, ExtraBends, Hairpin, MidTrackTee, DuplicateSegment, BranchOffPad, AngleGrid] {
+            assert_eq!(count(straight, k), 0, "{k:?}");
+        }
+        assert_eq!(count(straight, Dangling), 2, "both ends lead nowhere");
+    }
+
+    #[test]
+    fn pour_slivers_and_necks() {
+        let (b, n) = board();
+        let poly = |pts: &[(f64, f64)]| Polygon::new(pts.iter().map(|&(x, y)| pt(x, y)).collect());
+        let area = |outline| CopperArea { zone: None, net: n, layer: LayerId(0), outline, holes: vec![], piece: None };
+        // Two 3 mm squares joined by a 0.3 mm neck.
+        let dumbbell = poly(&[
+            (1.0, 1.0),
+            (4.0, 1.0),
+            (4.0, 2.35),
+            (7.0, 2.35),
+            (7.0, 1.0),
+            (10.0, 1.0),
+            (10.0, 4.0),
+            (7.0, 4.0),
+            (7.0, 2.65),
+            (4.0, 2.65),
+            (4.0, 4.0),
+            (1.0, 4.0),
+        ]);
+        let f = crate::fill::Fill::of(&b, &area(dumbbell));
+        let s = f.slivers(POUR_MIN_WIDTH / 2);
+        assert_eq!(s.len(), 1, "{s:?}");
+        assert_eq!(s[0].1, 2);
+        assert!(s[0].2.x > pt(3.5, 0.0).x && s[0].2.x < pt(7.5, 0.0).x, "{:?}", s[0].2);
+        // A 0.3 mm strip on its own vanishes; a 1 mm one is fine.
+        let strip =
+            |w: f64| crate::fill::Fill::of(&b, &area(poly(&[(1.0, 1.0), (9.0, 1.0), (9.0, 1.0 + w), (1.0, 1.0 + w)])));
+        assert_eq!(strip(0.3).slivers(POUR_MIN_WIDTH / 2).first().map(|s| s.1), Some(0));
+        assert!(strip(1.0).slivers(POUR_MIN_WIDTH / 2).is_empty());
+        // The edge passes near a point beside the strip, not one deep inside a large pour.
+        let big = crate::fill::Fill::of(&b, &area(poly(&[(1.0, 1.0), (9.0, 1.0), (9.0, 9.0), (1.0, 9.0)])));
+        let out = big.outside();
+        assert!(big.edge_near(&out, pt(9.2, 5.0), 600 * UM));
+        assert!(!big.edge_near(&out, pt(5.0, 5.0), 600 * UM));
+    }
+}

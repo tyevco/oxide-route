@@ -1009,13 +1009,81 @@ pub(crate) fn clean_joins(env: &Env<'_>, net: NetId, path: Path, ribbon: &mut [P
     let step = |v: Point| dir_of(v).map(|d| Point::new(DIRS[d].0, DIRS[d].1));
     let vias: Vec<Point> = path.vias.iter().map(|v| v.at).collect();
     let mut segs = path.segs;
+    // Loops: two segments of the path on one layer, with no via between them, crossing
+    // at a point exactly on the grid (a breakout overshooting its ribbon's end and the
+    // ribbon running back across it). Both are cut at the crossing and the loop between
+    // goes; ribbon vertices in it slide to the crossing (the leg keeps its vertex count).
+    // The copper left is part of the old, so nothing new can conflict.
+    'cut: loop {
+        for i in 0..segs.len() {
+            for j in i + 2..segs.len() {
+                let (a, b) = (segs[i], segs[j]);
+                if segs[i..=j].iter().any(|s| s.layer != a.layer) || segs[i + 1..=j].iter().any(|s| vias.contains(&s.a))
+                {
+                    break;
+                }
+                let (u, v) = (a.b - a.a, b.b - b.a);
+                let den = u.cross(v);
+                if den == 0 {
+                    continue;
+                }
+                let (sa, sb) = (router_core::Segment::new(a.a, a.b), router_core::Segment::new(b.a, b.b));
+                if !sa.intersects(&sb) {
+                    continue;
+                }
+                let num = (b.a - a.a).cross(v);
+                let (x, y) = (u.x as i128 * num, u.y as i128 * num);
+                if x % den != 0 || y % den != 0 {
+                    continue;
+                }
+                let at = Point::new(a.a.x + (x / den) as Coord, a.a.y + (y / den) as Coord);
+                if at == a.a || at == b.b {
+                    continue;
+                }
+                let doomed: Vec<Point> = segs[i..j].iter().map(|s| s.b).collect();
+                for r in ribbon.iter_mut() {
+                    if doomed.contains(r) {
+                        *r = at;
+                    }
+                }
+                segs[i].b = at;
+                segs[j].a = at;
+                segs.drain(i + 1..j);
+                continue 'cut;
+            }
+        }
+        break;
+    }
     // Reversals: a→b then b→c back along the same line is a→c.
     let mut i = 0;
     while i + 1 < segs.len() {
         let (a, b) = (segs[i], segs[i + 1]);
-        let joint =
-            a.b == b.a && a.layer == b.layer && a.width == b.width && !vias.contains(&a.b) && !ribbon.contains(&a.b);
+        let joint = a.b == b.a && a.layer == b.layer && a.width == b.width && !vias.contains(&a.b);
         let (ua, ub) = (step(a.a - a.b), step(b.b - a.b));
+        if joint && ua.is_some() && ua == ub && ribbon.contains(&a.b) {
+            // At a ribbon vertex: a breakout overshooting the ribbon's end and coming back
+            // along the ribbon's segment. The vertex slides back along that segment to the
+            // breakout's far end (the leg keeps its vertex count); only when the breakout
+            // is the shorter of the two, so the ribbon segment is not used up.
+            let ribbon_seg = |s: &Seg| ribbon.contains(&s.a) && ribbon.contains(&s.b);
+            let len = |s: &Seg| (s.b - s.a).x.abs().max((s.b - s.a).y.abs());
+            let fold = match (ribbon_seg(&a), ribbon_seg(&b)) {
+                (false, true) if len(&a) < len(&b) => Some(a.a),
+                (true, false) if len(&b) < len(&a) => Some(b.b),
+                _ => None,
+            };
+            if let Some(to) = fold {
+                if let Some(v) = ribbon.iter_mut().find(|v| **v == a.b) {
+                    *v = to;
+                }
+                segs[i].b = b.b;
+                segs.remove(i + 1);
+                i = i.saturating_sub(1);
+                continue;
+            }
+            i += 1;
+            continue;
+        }
         if joint && ua.is_some() && ua == ub {
             if a.a == b.b {
                 segs.drain(i..i + 2);

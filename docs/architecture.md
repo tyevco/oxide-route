@@ -327,6 +327,22 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
     again alone on the committed board with the whole-pair check. During negotiation
     candidates are not checked whole (refusing them cost connections on other boards),
     so clashes are still settled by negotiation, or dropped and rescued.
+17. **Layout-review rules are checked, partly enforced.** `drc::layout` reports the review
+    rules (self crossings, hairpins, extra bends, 90° corners, mid-track tees, branches off
+    pads, power branches, duplicates, via budgets, dangling copper, pour edges and slivers)
+    and the optimiser's tidy pass fixes what it can after routing: doubled copper, self
+    crossings, tees and escape stubs, with mitres on corners at escape ends. What is left:
+    *  Extra bends (`ExtraBends`): the router does not try straight, one-bend and two-bend
+       routes before a lattice search, so low-speed routes keep their jogs. *Plan:* a
+       post-route straightening pass per chain (straight, then one 45° bend both ways,
+       then two), kept when clearance-clean.
+    *  Topology (`BranchOffPad`): multi-pad signal nets are routed as a spanning tree of
+       connections, which can branch at a free point or a via. *Plan:* order the pads into
+       a daisy chain (driver, loads, then pull-ups and test points) before routing.
+    *  Pair legs are left out of the tidy (their skew is matched), so a pair can keep a tee
+       or a square corner; hairpins skip pairs and tuned nets (meanders are not tagged).
+    *  `PourEdgeWrap` looks only at vias near a pour's outer edge, not at the outline's own
+       angles; `PourSliver` works on the 0.1 mm fill raster.
 
 ## Closed
 

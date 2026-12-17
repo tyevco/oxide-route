@@ -27,6 +27,339 @@ pub struct OptimizeReport {
     pub loop_tracks_removed: usize,
     /// Dangling router copper removed: track ends and vias that join nothing.
     pub dangling_removed: usize,
+    /// Copper laid twice or crossing itself, tidied (see [`tidy`]): tracks removed.
+    pub doubled_removed: usize,
+}
+
+/// Where segment `b` crosses segment `a` at a single point inside both, when that point
+/// has integer coordinates (exactly on the grid: splitting there moves no copper).
+fn exact_crossing(a: &router_core::Segment, b: &router_core::Segment) -> Option<Point> {
+    let (u, v) = (a.b - a.a, b.b - b.a);
+    let den = u.cross(v);
+    if den == 0 || !a.intersects(b) {
+        return None;
+    }
+    let num = (b.a - a.a).cross(v);
+    let (x, y) = (u.x as i128 * num, u.y as i128 * num);
+    if x % den != 0 || y % den != 0 {
+        return None;
+    }
+    let p = Point::new(a.a.x + (x / den) as Coord, a.a.y + (y / den) as Coord);
+    (p != a.a && p != a.b && p != b.a && p != b.b).then_some(p)
+}
+
+/// Rank of a fixed state when two copies of one segment are merged: the more locked one
+/// stays.
+fn lock_rank(f: FixedState) -> u8 {
+    match f {
+        FixedState::Unfixed => 0,
+        FixedState::EscapeLocked => 1,
+        FixedState::UserFixed => 2,
+        FixedState::System => 3,
+    }
+}
+
+/// Splits the tracks of `net` wherever another track of the net ends on their inside or
+/// crosses them exactly on the grid (the halves keep the track's width and state; no
+/// copper moves), so that every join is at track ends. Returns the splits made.
+fn split_at_joins(board: &mut Board, net: NetId) -> usize {
+    let cuts = join_cuts(board, net);
+    let n = cuts.len();
+    for (id, points) in cuts {
+        let Some(t) = board.remove_track(id) else { continue };
+        let mut prev = t.seg.a;
+        for p in points.into_iter().chain([t.seg.b]) {
+            let _ = board.add_track(t.net, t.layer, prev, p, t.width, t.fixed);
+            prev = p;
+        }
+    }
+    n
+}
+
+/// Where [`split_at_joins`] would cut each track of `net`: the points, ordered from the
+/// track's first end.
+fn join_cuts(board: &Board, net: NetId) -> Vec<(TrackId, Vec<Point>)> {
+    let tracks: Vec<(TrackId, &router_core::board::Track)> =
+        board.tracks().filter(|(_, t)| t.net == net && t.seg.a != t.seg.b).collect();
+    let mut out = Vec::new();
+    for (id, t) in &tracks {
+        let mut cuts: Vec<Point> = Vec::new();
+        for (o, ot) in &tracks {
+            if o == id || ot.layer != t.layer || !t.seg.bbox().intersects(&ot.seg.bbox()) {
+                continue;
+            }
+            for p in [ot.seg.a, ot.seg.b] {
+                if p != t.seg.a && p != t.seg.b && t.seg.contains_point(p) {
+                    cuts.push(p);
+                }
+            }
+            cuts.extend(exact_crossing(&t.seg, &ot.seg));
+        }
+        if !cuts.is_empty() {
+            cuts.sort_by_key(|p| p.dist2(t.seg.a));
+            cuts.dedup();
+            out.push((*id, cuts));
+        }
+    }
+    out
+}
+
+/// `true` when `net` has anything [`tidy`] would change (without cloning the board).
+fn needs_tidy(board: &Board, net: NetId, keep_loops: bool) -> bool {
+    if !join_cuts(board, net).is_empty() || !escape_stubs(board, net).is_empty() || loose_copper(board, net).is_some() {
+        return true;
+    }
+    let mut seen: std::collections::HashSet<(LayerId, Point, Point)> = std::collections::HashSet::new();
+    for (_, t) in board.tracks().filter(|(_, t)| t.net == net) {
+        if t.seg.a == t.seg.b && t.fixed == FixedState::Unfixed {
+            return true;
+        }
+        let (a, b) =
+            if (t.seg.a.x, t.seg.a.y) <= (t.seg.b.x, t.seg.b.y) { (t.seg.a, t.seg.b) } else { (t.seg.b, t.seg.a) };
+        if !seen.insert((t.layer, a, b)) {
+            return true;
+        }
+    }
+    !keep_loops && !net_loops(board, net).is_empty()
+}
+
+/// Joins tracks of `net` that continue each other straight on at a point where nothing
+/// else of the net is (same layer, width and state; no pad or via there): what
+/// [`split_at_joins`] cut and nothing ended up joining.
+fn merge_straight(board: &mut Board, net: NetId) {
+    loop {
+        let mut ends: HashMap<(LayerId, Point), Vec<TrackId>> = HashMap::new();
+        for (id, t) in board.tracks().filter(|(_, t)| t.net == net && t.seg.a != t.seg.b) {
+            ends.entry((t.layer, t.seg.a)).or_default().push(id);
+            ends.entry((t.layer, t.seg.b)).or_default().push(id);
+        }
+        let mut keys: Vec<(LayerId, Point)> = ends.keys().copied().collect();
+        keys.sort_by_key(|&(l, p)| (l, p.x, p.y));
+        let dot = |p: Point| Shape::circle(p, 0);
+        let pick = keys.into_iter().find_map(|(l, p)| {
+            let [ta, tb] = ends[&(l, p)][..] else { return None };
+            let (a, b) = (board.track(ta), board.track(tb));
+            let far_a = if a.seg.a == p { a.seg.b } else { a.seg.a };
+            let far_b = if b.seg.a == p { b.seg.b } else { b.seg.a };
+            let (u, v) = (far_a - p, far_b - p);
+            let straight = u.cross(v) == 0 && u.dot(v) < 0;
+            let same = a.width == b.width && a.fixed == b.fixed;
+            let bare = !board
+                .tracks()
+                .any(|(o, ot)| o != ta && o != tb && ot.net == net && ot.layer == l && ot.seg.contains_point(p))
+                && !board.vias().any(|(_, vv)| {
+                    vv.net == net && vv.shapes.iter().any(|(vl, sh)| *vl == l && sh.intersects(&dot(p)))
+                })
+                && !board
+                    .net(net)
+                    .pads
+                    .iter()
+                    .any(|&q| board.pad(q).shape_on(l).is_some_and(|sh| sh.intersects(&dot(p))));
+            (straight && same && bare).then_some((ta, tb, far_a, far_b))
+        });
+        let Some((ta, tb, far_a, far_b)) = pick else { return };
+        let Some(t) = board.remove_track(ta) else { return };
+        board.remove_track(tb);
+        let _ = board.add_track(t.net, t.layer, far_a, far_b, t.width, t.fixed);
+    }
+}
+
+/// Removes every copy but one of a segment `net` has twice on a layer (the most locked
+/// copy, then the widest, stays) and its zero-length `Unfixed` tracks.
+fn drop_duplicates(board: &mut Board, net: NetId) -> usize {
+    let mut best: HashMap<(LayerId, Point, Point), (TrackId, u8, Coord)> = HashMap::new();
+    let mut doomed = Vec::new();
+    let mut tracks: Vec<(TrackId, router_core::board::Track)> =
+        board.tracks().filter(|(_, t)| t.net == net).map(|(id, t)| (id, t.clone())).collect();
+    tracks.sort_by_key(|(id, _)| *id);
+    for (id, t) in tracks {
+        if t.seg.a == t.seg.b {
+            if t.fixed == FixedState::Unfixed {
+                doomed.push(id);
+            }
+            continue;
+        }
+        let (a, b) =
+            if (t.seg.a.x, t.seg.a.y) <= (t.seg.b.x, t.seg.b.y) { (t.seg.a, t.seg.b) } else { (t.seg.b, t.seg.a) };
+        let key = (t.layer, a, b);
+        let mine = (id, lock_rank(t.fixed), t.width);
+        match best.get(&key).copied() {
+            None => {
+                best.insert(key, mine);
+            }
+            Some(old) => {
+                // The copy that goes must be movable.
+                let (keep, go) = if (mine.1, mine.2) > (old.1, old.2) { (mine, old) } else { (old, mine) };
+                if go.1 == 0 {
+                    best.insert(key, keep);
+                    doomed.push(go.0);
+                }
+            }
+        }
+    }
+    for &id in &doomed {
+        board.remove_track(id);
+    }
+    doomed.len()
+}
+
+/// Locked escape copper of `net` left dangling past a branch: a chain of `EscapeLocked`
+/// tracks from an end joining nothing back to a point where two other things of the net
+/// join it (track ends, a via or pad over it): the route left the escape before its end.
+/// A chain that reaches its pad or via with nothing else there is an escape not routed
+/// yet, and stays.
+fn escape_stubs(board: &Board, net: NetId) -> Vec<TrackId> {
+    let tracks: Vec<(TrackId, &router_core::board::Track)> = board.tracks().filter(|(_, t)| t.net == net).collect();
+    let areas = board.areas_of(net);
+    let pads = &board.net(net).pads;
+    let vias: Vec<&router_core::board::Via> = board.vias().filter(|(_, v)| v.net == net).map(|(_, v)| v).collect();
+    let covered = |l: LayerId, p: Point| {
+        let dot = Shape::circle(p, 0);
+        vias.iter().any(|v| v.shapes.iter().any(|(vl, s)| *vl == l && s.intersects(&dot)))
+            || pads.iter().any(|&q| board.pad(q).shape_on(l).is_some_and(|s| s.intersects(&dot)))
+            || areas.iter().any(|a| a.layer == l && a.contains(p))
+    };
+    let ends_at = |l: LayerId, p: Point, skip: TrackId| -> Vec<TrackId> {
+        tracks
+            .iter()
+            .filter(|(id, o)| *id != skip && o.layer == l && (o.seg.a == p || o.seg.b == p))
+            .map(|(id, _)| *id)
+            .collect()
+    };
+    let touches = |l: LayerId, p: Point, skip: TrackId| {
+        tracks.iter().any(|(id, o)| *id != skip && o.layer == l && o.shape().contains_point(p))
+    };
+    let mut out: Vec<TrackId> = Vec::new();
+    for (id, t) in &tracks {
+        if t.fixed != FixedState::EscapeLocked {
+            continue;
+        }
+        for (free, first_next) in [(t.seg.a, t.seg.b), (t.seg.b, t.seg.a)] {
+            if touches(t.layer, free, *id) || covered(t.layer, free) {
+                continue;
+            }
+            // Walk the chain of locked pieces while exactly one other piece continues it.
+            let (mut chain, mut cur, mut at) = (vec![*id], *id, first_next);
+            let trimmed = loop {
+                let others = ends_at(t.layer, at, cur);
+                let joins = others.len() + usize::from(covered(t.layer, at));
+                if joins >= 2 {
+                    break true;
+                }
+                let [next] = others[..] else { break false };
+                let nt = board.track(next);
+                if nt.fixed != FixedState::EscapeLocked || covered(t.layer, at) || chain.contains(&next) {
+                    break false;
+                }
+                chain.push(next);
+                cur = next;
+                at = if nt.seg.a == at { nt.seg.b } else { nt.seg.a };
+            };
+            if trimmed {
+                for c in chain {
+                    if !out.contains(&c) {
+                        out.push(c);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Copper a net has laid twice or that crosses itself, tidied: tracks are split where
+/// copper of their net lands on or crosses them, duplicate segments are dropped (a locked
+/// copy stays), loops of `Unfixed` tracks are broken, and what that leaves dangling is
+/// removed, including a locked escape's stub past the point where the route left it; then
+/// straight pieces nothing else joins are merged again.
+///
+/// Nets whose delay or length is measured (match groups, length windows) and pair nets
+/// keep their loops: a delay detour can close one with the escape, and breaking it would
+/// throw the detour away. A pair is tidied as one unit, kept only if its skew (the two
+/// nets' whole delays) stays within the class's intra-pair tolerance or does not grow.
+/// Every unit is transactional: kept only if no net's islands, with pours and on copper
+/// alone, grow.
+pub fn tidy(board: &mut Board, nets: &[NetId]) -> usize {
+    tidy_nets(board, nets, true)
+}
+
+/// [`tidy`], with pair nets left out when `pairs` is false (their legs are found again by
+/// geometry before phase matching).
+pub(crate) fn tidy_nets(board: &mut Board, nets: &[NetId], pairs: bool) -> usize {
+    let measured = measured_nets(board);
+    let mut removed = 0;
+    let mut done: std::collections::HashSet<NetId> = std::collections::HashSet::new();
+    for &net in nets {
+        if !done.insert(net) {
+            continue;
+        }
+        let pair = board.diff_pair_of(net).map(|id| board.diff_pair(id).clone());
+        if pair.is_some() && !pairs {
+            continue;
+        }
+        let unit: Vec<NetId> = match &pair {
+            Some(p) => {
+                done.insert(p.p);
+                done.insert(p.n);
+                vec![p.p, p.n]
+            }
+            None => vec![net],
+        };
+        let keep_loops = pair.is_some() || unit.iter().any(|n| measured.contains(n));
+        if !unit.iter().any(|&u| needs_tidy(board, u, keep_loops)) {
+            continue;
+        }
+        let mut scratch = board.clone();
+        let mut changed = 0;
+        let mut n = 0;
+        for &u in &unit {
+            changed += split_at_joins(&mut scratch, u);
+            n += drop_duplicates(&mut scratch, u);
+            if !keep_loops {
+                let loops = net_loops(&scratch, u);
+                for &t in &loops {
+                    scratch.remove_track(t);
+                }
+                n += loops.len();
+            }
+            loop {
+                let stubs = escape_stubs(&scratch, u);
+                let loose = strip_loose(&mut scratch, u);
+                n += loose + stubs.len();
+                if stubs.is_empty() && loose == 0 {
+                    break;
+                }
+                for t in stubs {
+                    scratch.remove_track(t);
+                }
+            }
+            merge_straight(&mut scratch, u);
+        }
+        if changed + n == 0 {
+            continue;
+        }
+        let connected = unit.iter().all(|&u| {
+            islands_of(&scratch, u) <= islands_of(board, u)
+                && copper_islands_of(&scratch, u) <= copper_islands_of(board, u)
+        });
+        let skew_ok = match &pair {
+            None => true,
+            Some(p) => {
+                let skew = |b: &Board| {
+                    let (dp, dn) = (crate::delay::net_delay(b, p.p), crate::delay::net_delay(b, p.n));
+                    ((dp.trace_ps + dp.via_ps) - (dn.trace_ps + dn.via_ps)).abs()
+                };
+                let tol = board.rules.class(board.net(p.p).class).intra_pair_skew_tolerance_ps.unwrap_or(1.0);
+                let after = skew(&scratch);
+                after <= tol || after <= skew(board) + 1e-9
+            }
+        };
+        if connected && skew_ok {
+            *board = scratch;
+            removed += n;
+        }
+    }
+    removed
 }
 
 /// Removes `Unfixed` copper that joins nothing (KiCad `track_dangling` / `via_dangling`):
@@ -438,7 +771,9 @@ fn away(corner: Point, other: Point) -> Option<Point> {
     Some(Point::new(dx, dy))
 }
 
-/// Chamfers 90° corners between two unfixed tracks of the same net, layer and width.
+/// Chamfers 90° corners between two tracks of the same net, layer and width: both
+/// unfixed, or one of them the end of a locked escape (the fanout's own copper, which
+/// keeps its state and loses the chamfer's length at that end; never user-locked copper).
 fn mitre(board: &mut Board, nets: &[NetId], snap: Coord) -> (usize, usize) {
     let mut ends: HashMap<(NetId, LayerId, Point), Vec<TrackId>> = HashMap::new();
     for (id, t) in board.tracks() {
@@ -457,7 +792,12 @@ fn mitre(board: &mut Board, nets: &[NetId], snap: Coord) -> (usize, usize) {
     let (mut done, mut kept) = (0, 0);
     for (v, ta, tb) in corners {
         let (Some(a), Some(b)) = (board.get_track(ta).cloned(), board.get_track(tb).cloned()) else { continue };
-        if a.fixed != FixedState::Unfixed || b.fixed != FixedState::Unfixed || a.width != b.width {
+        let movable = |f: FixedState| matches!(f, FixedState::Unfixed | FixedState::EscapeLocked);
+        if !movable(a.fixed)
+            || !movable(b.fixed)
+            || (a.fixed == FixedState::EscapeLocked && b.fixed == FixedState::EscapeLocked)
+            || a.width != b.width
+        {
             continue;
         }
         if vias.contains(&(a.net, v))
@@ -491,9 +831,9 @@ fn mitre(board: &mut Board, nets: &[NetId], snap: Coord) -> (usize, usize) {
             if !blocked {
                 board.remove_track(ta);
                 board.remove_track(tb);
-                let _ = board.add_track(a.net, a.layer, far_a, pa, a.width, FixedState::Unfixed);
+                let _ = board.add_track(a.net, a.layer, far_a, pa, a.width, a.fixed);
                 let _ = board.add_track(a.net, a.layer, pa, pb, a.width, FixedState::Unfixed);
-                let _ = board.add_track(a.net, a.layer, pb, far_b, a.width, FixedState::Unfixed);
+                let _ = board.add_track(a.net, a.layer, pb, far_b, a.width, b.fixed);
                 placed = true;
                 break;
             }
@@ -603,11 +943,23 @@ pub fn optimize(board: &mut Board, nets: Option<&[NetId]>, snap: Coord) -> Optim
         None => board.nets().map(|(id, _)| id).collect(),
     };
     let vias_removed = remove_redundant_vias(board, &all);
+    let doubled_removed = tidy(board, &all);
     // After the via pass: a loop's removal can leave a via with track ends on one layer
     // that still joins copper by overlap, which that pass would take for redundant.
     let loop_tracks_removed = remove_loops(board, &all);
-    let (corners_mitred, corners_kept) = mitre(board, &all, snap.max(1));
     let acute_fixed = fix_acute(board, &all, snap.max(1));
+    // A reshaped acute corner can leave a T-join on locked escape copper and the escape's
+    // end past it dangling; trimming that leaves corners to mitre.
+    let doubled_removed = doubled_removed + tidy(board, &all);
+    let (corners_mitred, corners_kept) = mitre(board, &all, snap.max(1));
     let dangling_removed = remove_dangling(board, &all);
-    OptimizeReport { corners_mitred, corners_kept, vias_removed, acute_fixed, loop_tracks_removed, dangling_removed }
+    OptimizeReport {
+        corners_mitred,
+        corners_kept,
+        vias_removed,
+        acute_fixed,
+        loop_tracks_removed,
+        dangling_removed,
+        doubled_removed,
+    }
 }

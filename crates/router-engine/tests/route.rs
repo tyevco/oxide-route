@@ -471,6 +471,55 @@ fn impedance_controlled_nets_go_around_a_slot_in_their_reference_plane() {
     assert!(rep.reference_gaps.is_empty(), "{:?}", rep.reference_gaps);
 }
 
+/// Copper laid back over a locked escape, and a route crossing itself, are tidied: the
+/// doubled stretch and the escape's stub past the join go, the loop is broken, and the
+/// layout checks find no duplicate, tee, crossing or dangling end.
+#[test]
+fn the_optimiser_tidies_doubled_and_crossing_copper() {
+    let mut b = board(2, false);
+    let a = b.add_net("A", None).unwrap();
+    let c = b.add_net("B", None).unwrap();
+    let (l, w, u) = (LayerId(0), 150 * UM, FixedState::Unfixed);
+    tp(&mut b, "A1", mm(2.0, 5.0), 300 * UM, a);
+    tp(&mut b, "A2", mm(10.0, 5.0), 300 * UM, a);
+    b.add_track(a, l, mm(2.0, 5.0), mm(4.0, 5.0), w, FixedState::EscapeLocked).unwrap();
+    for (p, q) in
+        [((4.0, 5.0), (3.0, 5.0)), ((3.0, 5.0), (3.0, 8.0)), ((3.0, 8.0), (10.0, 8.0)), ((10.0, 8.0), (10.0, 5.0))]
+    {
+        b.add_track(a, l, mm(p.0, p.1), mm(q.0, q.1), w, u).unwrap();
+    }
+    tp(&mut b, "B1", mm(2.0, 12.0), 300 * UM, c);
+    tp(&mut b, "B2", mm(10.0, 12.0), 300 * UM, c);
+    for (p, q) in [
+        ((2.0, 12.0), (8.0, 12.0)),
+        ((8.0, 12.0), (8.0, 14.0)),
+        ((8.0, 14.0), (6.0, 14.0)),
+        ((6.0, 14.0), (6.0, 10.0)),
+        ((6.0, 10.0), (10.0, 10.0)),
+        ((10.0, 10.0), (10.0, 12.0)),
+    ] {
+        b.add_track(c, l, mm(p.0, p.1), mm(q.0, q.1), w, u).unwrap();
+    }
+    let kinds = [
+        drc::ViolationKind::DuplicateSegment,
+        drc::ViolationKind::MidTrackTee,
+        drc::ViolationKind::SelfCrossing,
+        drc::ViolationKind::Dangling,
+    ];
+    let count = |b: &router_core::Board| drc::check(b).warnings.iter().filter(|w| kinds.contains(&w.kind)).count();
+    assert!(count(&b) >= 3);
+    let r = router_engine::optimize(&mut b, None, 10 * UM);
+    assert!(r.doubled_removed >= 2, "{r:?}");
+    let left: Vec<String> =
+        drc::check(&b).warnings.into_iter().filter(|w| kinds.contains(&w.kind)).map(|w| w.message).collect();
+    assert!(left.is_empty(), "{left:#?}");
+    // The escape now ends where the route joins it (less the corner's chamfer).
+    let esc: Vec<_> = b.tracks().filter(|(_, t)| t.fixed == FixedState::EscapeLocked).map(|(_, t)| t.seg).collect();
+    assert_eq!(esc.len(), 1);
+    assert!(esc[0].length() > 0.4e6 && esc[0].length() <= 1e6, "{esc:?}");
+    assert_clean_and_connected(&b);
+}
+
 #[test]
 fn the_optimiser_reshapes_acute_junctions() {
     let mut b = board(2, false);
@@ -490,11 +539,14 @@ fn the_optimiser_reshapes_acute_junctions() {
     b.add_track(c, l, mm(10.0, 12.0), mm(18.0, 12.0), w, FixedState::Unfixed).unwrap();
     b.add_track(c, l, mm(18.0, 16.0), mm(17.0, 16.0), w, FixedState::Unfixed).unwrap();
     b.add_track(c, l, mm(17.0, 16.0), mm(13.0, 12.0), w, FixedState::Unfixed).unwrap();
-    assert_eq!(drc::check(&b).warnings.len(), 2);
+    let acute = |b: &router_core::Board| {
+        drc::check(b).warnings.into_iter().filter(|w| w.kind == drc::ViolationKind::AcuteAngle).collect::<Vec<_>>()
+    };
+    assert_eq!(acute(&b).len(), 2);
     let r = router_engine::optimize(&mut b, None, 10 * UM);
     assert_eq!(r.acute_fixed, 2, "{r:?}");
-    let rep = drc::check(&b);
-    assert!(rep.warnings.is_empty(), "{:#?}", rep.warnings);
+    let left = acute(&b);
+    assert!(left.is_empty(), "{left:#?}");
     assert_clean_and_connected(&b);
 }
 
@@ -1004,8 +1056,9 @@ fn the_optimiser_breaks_sliver_loops_in_a_net() {
     b.add_track(a, LayerId(0), mm(5.9, 5.1), mm(6.0, 5.0), w, FixedState::Unfixed).unwrap();
     assert!(!drc::acute_angles(&b).is_empty());
     let rep = router_engine::optimize(&mut b, None, 1000);
-    assert_eq!(rep.loop_tracks_removed, 2, "{rep:?}");
-    assert_eq!(b.tracks().count(), 2);
+    // The tidy or the loop pass breaks it (whichever sees it first): the sliver route goes.
+    assert!(rep.loop_tracks_removed + rep.doubled_removed >= 1, "{rep:?}");
+    assert!(!b.tracks().any(|(_, t)| t.seg.a.y == mm(0.0, 5.1).y || t.seg.b.y == mm(0.0, 5.1).y), "{rep:?}");
     assert!(drc::acute_angles(&b).is_empty());
     assert_eq!(ratsnest(&b).incomplete_nets, 0);
 }
@@ -1031,8 +1084,9 @@ fn the_optimiser_removes_router_copper_that_joins_nothing() {
     // A locked stub stays.
     b.add_track(a, LayerId(0), mm(8.0, 5.0), mm(8.0, 9.0), w, FixedState::UserFixed).unwrap();
     let rep = router_engine::optimize(&mut b, None, 1000);
-    // The via pass takes the one-layer via; the stub tracks are then bare.
-    assert_eq!((rep.vias_removed, rep.dangling_removed), (1, 2), "{rep:?}");
+    // The one-layer via and the stub tracks it leaves bare go (in the tidy, or in the via
+    // and dangling passes).
+    assert_eq!(rep.vias_removed + rep.dangling_removed + rep.doubled_removed, 3, "{rep:?}");
     assert_eq!(b.tracks().count(), 2);
     assert_eq!(b.vias().count(), 0);
     assert_eq!(ratsnest(&b).incomplete_nets, 0);
@@ -1057,7 +1111,7 @@ fn the_optimiser_removes_redundant_tee_stubs() {
     // short vertical, which already crosses the branch.
     b.add_track(a, l, mm(2.0, 5.0), mm(4.0, 5.0), w, FixedState::Unfixed).unwrap();
     let rep = router_engine::optimize(&mut b, None, 1000);
-    assert!(rep.dangling_removed >= 1, "{rep:?}");
+    assert!(rep.dangling_removed + rep.doubled_removed >= 1, "{rep:?}");
     assert!(!b.tracks().any(|(_, t)| (t.seg.a, t.seg.b) == (mm(2.0, 5.0), mm(4.0, 5.0))), "the stub stays");
     assert_eq!(ratsnest(&b).incomplete_nets, 0);
 }
@@ -1091,7 +1145,9 @@ fn the_optimiser_keeps_a_tee_whose_only_other_way_is_a_pour() {
     })
     .unwrap();
     router_engine::optimize(&mut b, None, 1000);
-    assert!(b.tracks().any(|(_, t)| (t.seg.a, t.seg.b) == (mm(2.6, 7.0), mm(2.0, 7.0))), "the tee went");
+    // The tee's copper still reaches the vertical (the two pieces may be merged into one).
+    let tee = |t: &router_core::board::Track| t.seg.contains_point(mm(2.0, 7.0)) && t.seg.contains_point(mm(2.6, 7.0));
+    assert!(b.tracks().any(|(_, t)| tee(t)), "the tee went");
 }
 
 /// A single-ended net over its length window's maximum is re-routed under it by the

@@ -8,41 +8,47 @@
     "router_drc": 0,
     "pairs_coupled": 4,
     "pairs": 4,
-    "worst_skew_ps": 0.08737747082088942,
+    "worst_skew_ps": 0.06350979132267298,
     "groups": [
       {
         "name": "DDR_BYTE_LANE_0",
-        "spread_ps": 1.6261518039104033,
-        "within": true
+        "spread_ps": 7.121382305657775,
+        "within": false
       },
       {
         "name": "DDR_BYTE_LANE_1",
-        "spread_ps": 4.683859171989042,
+        "spread_ps": 3.008276210250642,
         "within": true
       },
       {
         "name": "DDR_ADDR_CMD",
-        "spread_ps": 17.87101024537216,
-        "within": false
+        "spread_ps": 2.9008673949193735,
+        "within": true
       }
     ],
-    "outside_ps": 1.423845035863451,
+    "outside_ps": 0.3499824494651591,
     "window_nets": 0,
     "window_misses": 0,
     "warnings": {
-      "AcuteAngle": 7,
+      "AcuteAngle": 1,
       "AntipadSize": 2,
-      "AntipadWeb": 162,
+      "AntipadWeb": 160,
+      "BranchOffPad": 4,
+      "Corner90": 18,
+      "Dangling": 9,
+      "ExtraBends": 139,
+      "Hairpin": 3,
       "LayerSkew": 3,
       "PairUncoupled": 3,
       "PairViaCount": 1,
-      "StitchingCapacitor": 82
+      "StitchingCapacitor": 74,
+      "ViaBudget": 7
     },
-    "vias": 182,
-    "length_mm": 2524.149099964615,
+    "vias": 168,
+    "length_mm": 2442.0749328546917,
     "converged": true,
-    "route_s": 43.05295353,
-    "total_s": 43.113410377,
+    "route_s": 23.294103158,
+    "total_s": 23.368523373,
     "error": null
   },
   {
@@ -58,7 +64,7 @@
     "groups": [
       {
         "name": "DDR_BYTE_LANE_0",
-        "spread_ps": 3.1784186868902253,
+        "spread_ps": 3.0119328967265915,
         "within": true
       }
     ],
@@ -67,17 +73,19 @@
     "window_misses": 0,
     "warnings": {
       "AntipadSize": 2,
-      "AntipadWeb": 13,
+      "AntipadWeb": 15,
+      "Corner90": 2,
+      "Dangling": 207,
       "LayerSkew": 2,
       "PairUncoupled": 1,
       "PairViaCount": 1,
-      "StitchingCapacitor": 14
+      "StitchingCapacitor": 18
     },
-    "vias": 13,
-    "length_mm": 161.55835848575504,
+    "vias": 16,
+    "length_mm": 158.95724669493018,
     "converged": true,
-    "route_s": 1.147043799,
-    "total_s": 1.164313179,
+    "route_s": 0.830309968,
+    "total_s": 0.851533451,
     "error": null
   },
   {
@@ -93,7 +101,7 @@
     "groups": [
       {
         "name": "DDR_BYTE_LANE_0",
-        "spread_ps": 2.7756953573704237,
+        "spread_ps": 2.9679480916003342,
         "within": true
       }
     ],
@@ -103,16 +111,18 @@
     "warnings": {
       "AntipadSize": 2,
       "AntipadWeb": 50,
+      "Corner90": 4,
+      "Dangling": 208,
       "LayerSkew": 2,
       "PairUncoupled": 1,
       "PairViaCount": 1,
       "StitchingCapacitor": 16
     },
     "vias": 14,
-    "length_mm": 173.31850292940135,
+    "length_mm": 172.22465749727345,
     "converged": true,
-    "route_s": 4.525563797,
-    "total_s": 4.544465714,
+    "route_s": 4.147974749,
+    "total_s": 4.170525572,
     "error": null
   },
   {
@@ -128,7 +138,7 @@
     "groups": [
       {
         "name": "DDR_BYTE_LANE_0",
-        "spread_ps": 3.505056038462641,
+        "spread_ps": 3.762205889852922,
         "within": true
       }
     ],
@@ -136,19 +146,20 @@
     "window_nets": 0,
     "window_misses": 0,
     "warnings": {
-      "AcuteAngle": 2,
       "AntipadSize": 2,
-      "AntipadWeb": 553,
-      "DrillToCopper": 2,
+      "AntipadWeb": 550,
+      "Corner90": 9,
+      "Dangling": 207,
+      "DrillToCopper": 5,
       "LayerSkew": 2,
       "PairUncoupled": 1,
       "StitchingCapacitor": 9
     },
-    "vias": 17,
-    "length_mm": 169.63399107742998,
+    "vias": 13,
+    "length_mm": 173.93387172912935,
     "converged": true,
-    "route_s": 5.767056266,
-    "total_s": 5.783438477,
+    "route_s": 5.69058191,
+    "total_s": 5.709895281,
     "error": null
   },
   {
@@ -164,7 +175,7 @@
     "groups": [
       {
         "name": "DDR_BYTE_LANE_0",
-        "spread_ps": 3.332527159791013,
+        "spread_ps": 2.4166213906597136,
         "within": true
       }
     ],
@@ -173,16 +184,18 @@
     "window_misses": 0,
     "warnings": {
       "AntipadSize": 2,
-      "AntipadWeb": 1208,
+      "AntipadWeb": 1217,
+      "Corner90": 3,
+      "Dangling": 207,
       "LayerSkew": 2,
       "PairUncoupled": 1,
-      "StitchingCapacitor": 12
+      "StitchingCapacitor": 14
     },
-    "vias": 15,
-    "length_mm": 163.22326850758253,
+    "vias": 18,
+    "length_mm": 163.08063949850518,
     "converged": true,
-    "route_s": 1.8684321050000001,
-    "total_s": 1.888272527,
+    "route_s": 1.6193092,
+    "total_s": 1.6421346319999999,
     "error": null
   },
   {
@@ -208,15 +221,17 @@
     "warnings": {
       "AntipadSize": 2,
       "AntipadWeb": 4,
+      "Corner90": 1,
+      "DuplicateSegment": 1,
       "LayerSkew": 2,
       "PairUncoupled": 2,
       "StitchingCapacitor": 4
     },
     "vias": 23,
-    "length_mm": 255.54978599469112,
+    "length_mm": 256.03907612365344,
     "converged": true,
-    "route_s": 1.481585515,
-    "total_s": 1.486685082,
+    "route_s": 1.307846302,
+    "total_s": 1.3141162579999999,
     "error": null
   },
   {
@@ -233,12 +248,17 @@
     "outside_ps": 0.0,
     "window_nets": 0,
     "window_misses": 0,
-    "warnings": {},
+    "warnings": {
+      "AngleDrift": 4,
+      "AngleGrid": 8,
+      "ExtraBends": 1,
+      "PourSliver": 2
+    },
     "vias": 2,
     "length_mm": 8.435533905932738,
     "converged": true,
-    "route_s": 0.00521247,
-    "total_s": 0.289667255,
+    "route_s": 0.007976322,
+    "total_s": 0.257936492,
     "error": null
   },
   {
@@ -257,13 +277,19 @@
     "window_misses": 0,
     "warnings": {
       "AntipadWeb": 2,
-      "DecouplingViaAtEnd": 1
+      "BranchOffPad": 2,
+      "DecouplingViaAtEnd": 1,
+      "ExtraBends": 31,
+      "PourEdgeWrap": 1,
+      "PourSliver": 33,
+      "PowerBranch": 1,
+      "ViaBudget": 1
     },
     "vias": 63,
-    "length_mm": 451.97522666373226,
+    "length_mm": 451.5836266637322,
     "converged": true,
-    "route_s": 0.449830364,
-    "total_s": 0.851120945,
+    "route_s": 0.700187935,
+    "total_s": 0.994957697,
     "error": null
   },
   {
@@ -281,14 +307,21 @@
     "window_nets": 0,
     "window_misses": 0,
     "warnings": {
+      "BranchOffPad": 7,
+      "Corner90": 4,
       "DecouplingViaAtEnd": 2,
-      "SharedDecouplingVia": 2
+      "ExtraBends": 97,
+      "Hairpin": 4,
+      "PourSliver": 142,
+      "PowerBranch": 4,
+      "SharedDecouplingVia": 2,
+      "ViaBudget": 2
     },
     "vias": 130,
-    "length_mm": 1154.324801280419,
+    "length_mm": 1153.5915703305284,
     "converged": true,
-    "route_s": 1.7406783030000001,
-    "total_s": 1.846497781,
+    "route_s": 43.563702325,
+    "total_s": 43.756050575,
     "error": null
   },
   {
@@ -306,13 +339,16 @@
     "window_nets": 0,
     "window_misses": 0,
     "warnings": {
-      "DecouplingViaAtEnd": 1
+      "Corner90": 2,
+      "DecouplingViaAtEnd": 1,
+      "ExtraBends": 13,
+      "PourSliver": 3
     },
     "vias": 5,
-    "length_mm": 58.16020537017463,
+    "length_mm": 58.11480911482246,
     "converged": true,
-    "route_s": 0.479603887,
-    "total_s": 1.197959727,
+    "route_s": 0.937021503,
+    "total_s": 1.427861433,
     "error": null
   },
   {
@@ -333,8 +369,8 @@
     "vias": 0,
     "length_mm": 0.0,
     "converged": true,
-    "route_s": 0.000387974,
-    "total_s": 0.007827177,
+    "route_s": 0.000375961,
+    "total_s": 0.006071341,
     "error": null
   },
   {
@@ -354,14 +390,22 @@
     "warnings": {
       "AcuteAngle": 1,
       "AntipadWeb": 24,
+      "BranchOffPad": 3,
+      "Corner90": 14,
       "DecouplingViaAtEnd": 6,
-      "SharedDecouplingVia": 2
+      "ExtraBends": 271,
+      "Hairpin": 8,
+      "PourEdgeWrap": 131,
+      "PourSliver": 436,
+      "PowerBranch": 4,
+      "SharedDecouplingVia": 2,
+      "ViaBudget": 13
     },
     "vias": 433,
-    "length_mm": 2097.5577256611377,
+    "length_mm": 2096.7530470681368,
     "converged": true,
-    "route_s": 3.982495503,
-    "total_s": 4.664654638,
+    "route_s": 4.262553341,
+    "total_s": 5.08950028,
     "error": null
   },
   {
@@ -382,8 +426,8 @@
     "vias": 0,
     "length_mm": 0.0,
     "converged": true,
-    "route_s": 5.295e-05,
-    "total_s": 0.001350735,
+    "route_s": 0.000056076,
+    "total_s": 0.002888502,
     "error": null
   },
   {
@@ -401,16 +445,25 @@
     "window_nets": 0,
     "window_misses": 0,
     "warnings": {
-      "AntipadWeb": 49,
+      "AcuteAngle": 1,
+      "AntipadWeb": 50,
+      "BranchOffPad": 12,
+      "Corner90": 6,
       "DecouplingViaAtEnd": 4,
+      "ExtraBends": 285,
       "FabEdgeClearance": 1,
-      "SharedDecouplingVia": 1
+      "Hairpin": 12,
+      "PourEdgeWrap": 1005,
+      "PourSliver": 997,
+      "PowerBranch": 5,
+      "SharedDecouplingVia": 1,
+      "ViaBudget": 31
     },
-    "vias": 502,
-    "length_mm": 2702.9885220308283,
+    "vias": 503,
+    "length_mm": 2686.968524094147,
     "converged": true,
-    "route_s": 10.395159149,
-    "total_s": 12.074759106,
+    "route_s": 10.57691862,
+    "total_s": 11.948940023,
     "error": null
   },
   {
@@ -428,16 +481,21 @@
     "window_nets": 16,
     "window_misses": 2,
     "warnings": {
-      "AcuteAngle": 2,
+      "Corner90": 9,
+      "ExtraBends": 29,
       "FabEdgeClearance": 22,
+      "Hairpin": 2,
       "LayerSkew": 7,
-      "PairViaCount": 2
+      "PairViaCount": 2,
+      "PourEdgeWrap": 334,
+      "PourSliver": 455,
+      "ViaBudget": 2
     },
     "vias": 168,
-    "length_mm": 2805.690526893704,
+    "length_mm": 2805.0543812077667,
     "converged": true,
-    "route_s": 287.117036876,
-    "total_s": 287.498152955,
+    "route_s": 219.507341773,
+    "total_s": 220.385780399,
     "error": null
   },
   {
@@ -449,23 +507,34 @@
     "router_drc": 0,
     "pairs_coupled": 11,
     "pairs": 11,
-    "worst_skew_ps": 0.2684708882229343,
+    "worst_skew_ps": 0.0035696501933806246,
     "groups": [],
     "outside_ps": 0.0,
     "window_nets": 16,
     "window_misses": 6,
     "warnings": {
-      "AcuteAngle": 13,
+      "AcuteAngle": 6,
+      "AngleGrid": 3,
       "AntipadWeb": 489,
+      "BranchOffPad": 1,
+      "Corner90": 7,
+      "DuplicateSegment": 1,
+      "ExtraBends": 52,
       "FabEdgeClearance": 9,
+      "Hairpin": 1,
       "LayerSkew": 11,
-      "PairViaCount": 7
+      "MidTrackTee": 2,
+      "PairViaCount": 7,
+      "PourEdgeWrap": 503,
+      "PourSliver": 803,
+      "SelfCrossing": 1,
+      "ViaBudget": 10
     },
     "vias": 258,
-    "length_mm": 2959.730682387916,
+    "length_mm": 2959.7481078934306,
     "converged": true,
-    "route_s": 560.295053434,
-    "total_s": 560.549623953,
+    "route_s": 429.670883648,
+    "total_s": 430.905024301,
     "error": null
   },
   {
@@ -477,22 +546,28 @@
     "router_drc": 0,
     "pairs_coupled": 11,
     "pairs": 11,
-    "worst_skew_ps": 0.4179331289994934,
+    "worst_skew_ps": 0.4182920256203033,
     "groups": [],
     "outside_ps": 0.0,
     "window_nets": 16,
     "window_misses": 0,
     "warnings": {
-      "AcuteAngle": 12,
+      "AcuteAngle": 7,
+      "Corner90": 7,
+      "ExtraBends": 40,
       "FabEdgeClearance": 15,
+      "Hairpin": 2,
       "LayerSkew": 6,
-      "PairViaCount": 4
+      "PairViaCount": 4,
+      "PourEdgeWrap": 298,
+      "PourSliver": 478,
+      "ViaBudget": 5
     },
     "vias": 185,
-    "length_mm": 9579.824091615264,
+    "length_mm": 9577.588252892094,
     "converged": true,
-    "route_s": 161.882530644,
-    "total_s": 162.376522362,
+    "route_s": 187.561723582,
+    "total_s": 189.7899668,
     "error": null
   },
   {
@@ -504,24 +579,32 @@
     "router_drc": 0,
     "pairs_coupled": 10,
     "pairs": 11,
-    "worst_skew_ps": 0.0023919207474136783,
+    "worst_skew_ps": 0.024715290618955166,
     "groups": [],
     "outside_ps": 0.0,
     "window_nets": 16,
     "window_misses": 12,
     "warnings": {
-      "AcuteAngle": 5,
+      "AcuteAngle": 1,
+      "AngleDrift": 1,
       "AntipadWeb": 444,
+      "Corner90": 4,
+      "ExtraBends": 39,
       "FabEdgeClearance": 12,
+      "Hairpin": 4,
       "LayerSkew": 7,
       "PairUncoupled": 1,
-      "PairViaCount": 4
+      "PairViaCount": 4,
+      "PourEdgeWrap": 450,
+      "PourSliver": 665,
+      "SelfCrossing": 1,
+      "ViaBudget": 8
     },
     "vias": 238,
-    "length_mm": 9429.903835290625,
+    "length_mm": 9426.851460200998,
     "converged": true,
-    "route_s": 386.952612035,
-    "total_s": 387.801678691,
+    "route_s": 457.5766486,
+    "total_s": 460.50317963,
     "error": null
   }
 ]

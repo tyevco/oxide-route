@@ -65,6 +65,9 @@ pub struct Constraints {
     /// `[[bridges]]`: where a split ground is joined, for crossings between partitions.
     #[serde(default)]
     pub bridges: Vec<BridgeSection>,
+    /// `[[waivers]]`: reviewed exceptions to DRC items.
+    #[serde(default)]
+    pub waivers: Vec<WaiverSection>,
     /// `[padstacks.<name>]`: per-padstack settings.
     #[serde(default)]
     pub padstacks: BTreeMap<String, PadstackSection>,
@@ -78,6 +81,25 @@ pub struct Constraints {
 pub struct PadstackSection {
     /// Antipad clearance (nm) around the padstack's copper on plane and pour layers.
     pub plane_clearance_nm: Option<Coord>,
+}
+
+/// `[[waivers]]`: a reviewed exception. DRC items of `rule` (a warning or violation kind,
+/// e.g. `"Corner90"`) on `net` within `radius_mm` (default 0.5) of `at_mm` are listed as
+/// waived with `reason` instead of reported. `at_mm` is in the source tool's coordinates,
+/// as DRC messages print them (KiCad: y down).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WaiverSection {
+    /// Rule waived.
+    pub rule: router_core::drc::ViolationKind,
+    /// Net name.
+    pub net: String,
+    /// Position (mm, source coordinates).
+    pub at_mm: [f64; 2],
+    /// Radius around it (mm).
+    pub radius_mm: Option<f64>,
+    /// Why the item is accepted (required).
+    pub reason: String,
 }
 
 /// `[[bridges]]`: `name` and `points_mm = [[x, y], …]` (board coordinates): where the
@@ -1425,6 +1447,25 @@ impl Constraints {
             };
             board.bridges.push(router_core::board::Bridge { name: br.name.clone(), outline });
         }
+        // [[waivers]]
+        for (k, w) in self.waivers.iter().enumerate() {
+            if w.reason.trim().is_empty() {
+                warn(format!("waivers[{k}]: a waiver needs a reason; ignored"));
+                continue;
+            }
+            if board.net_by_name(&w.net).is_none() {
+                warn(format!("waivers[{k}]: no net named {}; it waives nothing", w.net));
+            }
+            let [x, y] = w.at_mm;
+            let y = if board.source_y_down { -y } else { y };
+            board.waivers.push(router_core::board::Waiver {
+                kind: w.rule,
+                net: w.net.clone(),
+                at: Point::new((x * 1e6).round() as Coord, (y * 1e6).round() as Coord),
+                radius: (w.radius_mm.unwrap_or(0.5).max(0.0) * 1e6).round() as Coord,
+                reason: w.reason.clone(),
+            });
+        }
         for (name, spec) in &self.padstacks {
             // Every padstack of that name (a source may give several the same one).
             let ids: Vec<_> = board.padstacks().filter(|(_, p)| &p.name == name).map(|(id, _)| id).collect();
@@ -1524,6 +1565,44 @@ mod tests {
         let e = Constraints::from_toml("[[stackup.layers]]\nname = \"F.Cu\"\ntype = \"wobble\"\n").unwrap_err();
         assert!(e.to_string().contains("wobble"), "{e}");
         assert_eq!(Constraints::from_toml("").unwrap(), Constraints::default());
+    }
+
+    /// A waiver moves the DRC item it names (rule, net, place in the source's axes) into
+    /// the waived list with its reason; others stay reported.
+    #[test]
+    fn waivers_accept_named_items() {
+        use router_core::board::FixedState;
+        use router_core::drc::ViolationKind;
+        use router_core::rules::{LayerRule, NetClass, Rules};
+        use router_core::{LayerId, Point, Polygon, Rect, Stackup};
+        let rules = Rules::new(NetClass::new("default", LayerRule::new(100_000, 100_000)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20_000_000, 20_000_000)));
+        let mut b = Board::new("b", Stackup::kicad_signal(2), rules, outline);
+        b.source_y_down = true;
+        let n = b.add_net("SIG", None).unwrap();
+        let mm = |x: i64, y: i64| Point::new(x * 1_000_000, y * 1_000_000);
+        // Two square corners: (5, 5) and (5, 9) in board axes; (5, -5) and (5, -9) in the source's.
+        for (a, c) in [(mm(1, 5), mm(5, 5)), (mm(5, 5), mm(5, 9)), (mm(5, 9), mm(9, 9))] {
+            b.add_track(n, LayerId(0), a, c, 100_000, FixedState::Unfixed).unwrap();
+        }
+        let corners = |b: &Board| {
+            router_core::drc::check(b).warnings.iter().filter(|w| w.kind == ViolationKind::Corner90).count()
+        };
+        assert_eq!(corners(&b), 2);
+        let toml =
+            "[[waivers]]\nrule = \"Corner90\"\nnet = \"SIG\"\nat_mm = [5.1, -5.0]\nreason = \"connector entry\"\n";
+        let applied = Constraints::from_toml(toml).unwrap().apply(&mut b);
+        assert!(applied.warnings.is_empty(), "{:?}", applied.warnings);
+        let r = router_core::drc::check(&b);
+        assert_eq!(r.warnings.iter().filter(|w| w.kind == ViolationKind::Corner90).count(), 1);
+        assert_eq!(r.waived.len(), 1);
+        assert_eq!(r.waived[0].1, "connector entry");
+        assert!(
+            Constraints::from_toml(
+                "[[waivers]]\nrule = \"NoSuchRule\"\nnet = \"SIG\"\nat_mm = [0, 0]\nreason = \"x\"\n"
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -455,6 +455,22 @@ pub struct Bridge {
     pub outline: Polygon,
 }
 
+/// A reviewed exception (sidecar `[[waivers]]`): DRC items of `kind` on `net` within
+/// `radius` of `at` are listed as waived, with the reason, instead of reported.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Waiver {
+    /// Rule waived.
+    pub kind: crate::drc::ViolationKind,
+    /// Net name.
+    pub net: String,
+    /// Where (board coordinates).
+    pub at: Point,
+    /// How far from `at` an item may be.
+    pub radius: Coord,
+    /// Why it is accepted.
+    pub reason: String,
+}
+
 impl Board {
     /// The partitions containing `p` (indices into `partitions`, as a bit set).
     pub fn partition_set(&self, p: Point) -> u64 {
@@ -779,6 +795,8 @@ pub struct Board {
     pub partitions: Vec<Partition>,
     /// Bridges of a split ground (sidecar `[[bridges]]`).
     pub bridges: Vec<Bridge>,
+    /// Reviewed exceptions to DRC items (sidecar `[[waivers]]`).
+    pub waivers: Vec<Waiver>,
     /// Named regions custom rules refer to (they constrain nothing by themselves).
     pub rule_areas: Vec<RuleArea>,
     /// Plain (non-plated) footprint holes.
@@ -828,6 +846,7 @@ impl Board {
             neck_regions: Vec::new(),
             partitions: Vec::new(),
             bridges: Vec::new(),
+            waivers: Vec::new(),
             stackup,
             outline_index: std::sync::Arc::new(crate::geom::EdgeIndex::new(&outline)),
             outline,

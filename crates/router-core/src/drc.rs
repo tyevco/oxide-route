@@ -16,6 +16,8 @@ use crate::ids::{ItemRef, ViaId};
 use crate::layer::{LayerId, LayerSet};
 use crate::units::{Coord, to_mm};
 
+pub mod layout;
+
 /// Category of a rule violation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ViolationKind {
@@ -134,6 +136,34 @@ pub enum ViolationKind {
     /// A pair's legs differ in delay on one layer by more than its skew allowance (the
     /// difference is made up, if at all, somewhere else).
     LayerSkew,
+    /// A track not at 0 / 45 / 90 / 135° (`drc::layout`).
+    AngleGrid,
+    /// A track within 10° of an axis or diagonal but not on it (left tilted).
+    AngleDrift,
+    /// Two tracks of one net cross on a layer without sharing an end (`drc::layout`).
+    SelfCrossing,
+    /// A chain of tracks turns by 150° or more within 4 mm.
+    Hairpin,
+    /// A low-speed chain bends more than needed or runs long.
+    ExtraBends,
+    /// Two tracks meet at a right angle away from pads and vias.
+    Corner90,
+    /// A track ends on the inside of another track of its net.
+    MidTrackTee,
+    /// A signal net branches at a free point or a via.
+    BranchOffPad,
+    /// A supply net branches at a free point, or leaves a pad or via at under 45°.
+    PowerBranch,
+    /// A zero-length track, or overlapping collinear tracks of one net.
+    DuplicateSegment,
+    /// A low-speed connection uses more than two vias per pad-to-pad connection.
+    ViaBudget,
+    /// A track end or via connects to nothing more.
+    Dangling,
+    /// A supply pour's outer edge wraps around another net's via.
+    PourEdgeWrap,
+    /// A pour piece narrower than 0.4 mm, a neck under it, or an island.
+    PourSliver,
 }
 
 /// One rule violation.
@@ -169,6 +199,9 @@ pub struct DrcReport {
     /// Manufacturability warnings that do not make the board unclean (acute angles).
     #[serde(default)]
     pub warnings: Vec<Violation>,
+    /// Violations and warnings a `Board::waivers` entry accepts, with its reason.
+    #[serde(default)]
+    pub waived: Vec<(Violation, String)>,
 }
 
 impl DrcReport {
@@ -242,7 +275,11 @@ pub fn check(board: &Board) -> DrcReport {
     warnings.extend(pair_via_counts(board));
     warnings.extend(pair_uncoupled(board));
     warnings.extend(layer_skews(board));
-    DrcReport { violations, items_checked: occurrences.len(), pairs_checked, warnings }
+    warnings.extend(layout::layout_rules(board));
+    let mut report =
+        DrcReport { violations, items_checked: occurrences.len(), pairs_checked, warnings, waived: Vec::new() };
+    apply_waivers(board, &mut report);
+    report
 }
 
 /// Heat one thermal via carries at a 10–20 °C rise: 150 mW for a 10 mil drill plated with
@@ -2401,6 +2438,38 @@ pub fn between_pair_legs(board: &Board) -> Vec<Violation> {
         }
     }
     out
+}
+
+/// Moves the items a waiver accepts (its kind, an item of its net, within its radius of
+/// its point) from the violations and warnings into `waived`.
+fn apply_waivers(board: &Board, report: &mut DrcReport) {
+    if board.waivers.is_empty() {
+        return;
+    }
+    let reason = |v: &Violation| {
+        board
+            .waivers
+            .iter()
+            .find(|w| {
+                w.kind == v.kind
+                    && v.location.dist(w.at) <= w.radius as f64
+                    && [Some(v.a), v.b]
+                        .into_iter()
+                        .flatten()
+                        .any(|it| board.item_net(it).is_some_and(|n| board.net(n).name == w.net))
+            })
+            .map(|w| w.reason.clone())
+    };
+    for list in [&mut report.violations, &mut report.warnings] {
+        let mut kept = Vec::with_capacity(list.len());
+        for v in list.drain(..) {
+            match reason(&v) {
+                Some(r) => report.waived.push((v, r)),
+                None => kept.push(v),
+            }
+        }
+        *list = kept;
+    }
 }
 
 /// Fraction of the rise time a stub's delay may reach (Bogatin, *SI/PI Simplified* p 352:
@@ -4695,10 +4764,8 @@ mod tests {
         let nets: Vec<String> = r
             .warnings
             .iter()
-            .map(|w| {
-                assert_eq!(w.kind, ViolationKind::AcuteAngle);
-                b.net(b.item_net(w.a).unwrap()).name.clone()
-            })
+            .filter(|w| w.kind == ViolationKind::AcuteAngle)
+            .map(|w| b.net(b.item_net(w.a).unwrap()).name.clone())
             .collect();
         assert_eq!(nets, ["A", "D"], "{:#?}", r.warnings);
         assert!((r.warnings[0].actual - 21.8).abs() < 0.1 && (r.warnings[1].actual - 45.0).abs() < 1e-6);

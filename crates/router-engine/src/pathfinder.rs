@@ -902,10 +902,16 @@ fn tuned_outside(board: &Board, routes: &[Option<JobRoute>], snap: Coord) -> (f6
     (per.iter().map(|x| x.1).sum(), per)
 }
 
-fn commit(board: &mut Board, routes: &[Option<JobRoute>]) -> (usize, usize) {
+/// Single-ended nets are then tidied (`optimize::tidy`: copper laid back over the net's own,
+/// escape stubs past the join), so delays measured on the result count only real copper.
+pub(crate) fn commit(board: &mut Board, routes: &[Option<JobRoute>]) -> (usize, usize) {
     let (mut tracks, mut vias) = (0, 0);
+    let mut nets: Vec<NetId> = Vec::new();
     for r in routes.iter().flatten() {
         for (net, p) in r.paths() {
+            if !nets.contains(&net) {
+                nets.push(net);
+            }
             if let Some(q) = p.break_point() {
                 tracing::warn!(phase = "route", net = %board.net(net).name, "committed copper falls apart near {}", board.at_mm(q));
             }
@@ -944,6 +950,7 @@ fn commit(board: &mut Board, routes: &[Option<JobRoute>]) -> (usize, usize) {
             }
         }
     }
+    crate::optimize::tidy_nets(board, &nets, false);
     (tracks, vias)
 }
 

@@ -36,7 +36,7 @@ use rayon::prelude::*;
 use router_core::board::ProbeKind;
 use router_core::ids::NetId;
 use router_core::units::{Coord, MM};
-use router_core::{Board, FixedState, LayerId, LayerSet, Point, Rect, Shape};
+use router_core::{Board, LayerId, LayerSet, Point, Rect, Shape};
 
 use crate::access::Access;
 use crate::astar::{Env, Path, merge, route_with_cost};
@@ -87,16 +87,7 @@ fn unit_shortfalls(board: &Board, routes: &[Option<JobRoute>], frac: f64, pairs:
         return Vec::new();
     }
     let mut b = board.clone();
-    for r in routes.iter().flatten() {
-        for (net, p) in r.paths() {
-            for s in &p.segs {
-                let _ = b.add_track(net, s.layer, s.a, s.b, s.width, FixedState::Unfixed);
-            }
-            for v in &p.vias {
-                let _ = b.add_via(net, v.at, v.padstack, None, FixedState::Unfixed);
-            }
-        }
-    }
+    crate::pathfinder::commit(&mut b, routes);
     let mut out = Vec::new();
     for (gi, g) in board.match_groups.iter().enumerate() {
         let mut units: Vec<Vec<NetId>> = Vec::new();
@@ -164,7 +155,27 @@ impl NetCopper {
         let st = board.stackup();
         let tracks: Vec<(LayerId, Point, Point)> =
             self.tracks.iter().copied().chain(path.segs.iter().map(|s| (s.layer, s.a, s.b))).collect();
-        let trace: f64 = tracks.iter().map(|&(l, a, b)| st.trace_delay_ps(l, (b - a).length())).sum();
+        let mut trace: f64 = tracks.iter().map(|&(l, a, b)| st.trace_delay_ps(l, (b - a).length())).sum();
+        // Where the path runs back over the net's own copper (a breakout along its escape),
+        // commit's tidy removes the doubled stretch and the escape's stub past the join.
+        for s in &path.segs {
+            let u = s.b - s.a;
+            let len = u.length();
+            if len == 0.0 {
+                continue;
+            }
+            for &(l, a, b) in &self.tracks {
+                if l != s.layer || u.cross(b - a) != 0 || u.cross(a - s.a) != 0 {
+                    continue;
+                }
+                let along = |p: Point| (p - s.a).dot(u) as f64 / len;
+                let (oa, ob) = (along(a), along(b));
+                let overlap = len.min(oa.max(ob)) - 0f64.max(oa.min(ob));
+                if overlap > 0.0 {
+                    trace -= 2.0 * st.trace_delay_ps(l, overlap);
+                }
+            }
+        }
         let vias: f64 = self
             .vias
             .iter()

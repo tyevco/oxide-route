@@ -173,6 +173,163 @@ impl Fill {
         Some(Point::new(self.origin.x + i * CELL + CELL / 2, self.origin.y + j * CELL + CELL / 2))
     }
 
+    /// Pieces narrower than `2 · erode` everywhere (no cell survives an erosion by
+    /// `erode`: 0 parts left) and pieces with a neck under `2 · erode` (they fall apart into
+    /// several parts when eroded), at the raster's resolution: `(piece, parts left, a point
+    /// on the piece or at the neck)`. A cell survives when every cell whose centre is within
+    /// `erode` plus half a cell of its own is copper of the same piece.
+    pub fn slivers(&self, erode: Coord) -> Vec<(u32, usize, Point)> {
+        let r = erode as f64 / CELL as f64 + 0.5;
+        let ri = r.ceil() as i64;
+        let offs: Vec<(i64, i64)> = (-ri..=ri)
+            .flat_map(|dj| (-ri..=ri).map(move |di| (di, dj)))
+            .filter(|&(di, dj)| ((di * di + dj * dj) as f64) < r * r)
+            .collect();
+        let (nx, ny) = (self.nx, self.ny);
+        let at = |i: i64, j: i64| -> u32 {
+            if i < 0 || j < 0 || i >= nx || j >= ny { 0 } else { self.piece[(j * nx + i) as usize] }
+        };
+        let mut keep = vec![false; self.piece.len()];
+        for j in 0..ny {
+            for i in 0..nx {
+                let id = at(i, j);
+                if id != 0 && offs.iter().all(|&(di, dj)| at(i + di, j + dj) == id) {
+                    keep[(j * nx + i) as usize] = true;
+                }
+            }
+        }
+        // Label what survived (4-connected), counting parts per piece.
+        let mut part = vec![0u32; self.piece.len()];
+        let mut parts = vec![0usize; self.sizes.len()];
+        let mut next = 0u32;
+        let mut stack = Vec::new();
+        for start in 0..keep.len() {
+            if !keep[start] || part[start] != 0 {
+                continue;
+            }
+            next += 1;
+            parts[self.piece[start] as usize] += 1;
+            part[start] = next;
+            stack.push(start as i64);
+            while let Some(k) = stack.pop() {
+                let (i, j) = (k % nx, k / nx);
+                for (di, dj) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let (a, b) = (i + di, j + dj);
+                    if a < 0 || b < 0 || a >= nx || b >= ny {
+                        continue;
+                    }
+                    let nk = (b * nx + a) as usize;
+                    if keep[nk] && part[nk] == 0 {
+                        part[nk] = next;
+                        stack.push(nk as i64);
+                    }
+                }
+            }
+        }
+        let centre = |k: usize| {
+            let (i, j) = (k as i64 % nx, k as i64 / nx);
+            Point::new(self.origin.x + i * CELL + CELL / 2, self.origin.y + j * CELL + CELL / 2)
+        };
+        let mut out = Vec::new();
+        for (id, &n) in parts.iter().enumerate().skip(1) {
+            if n == 1 {
+                continue;
+            }
+            let mut where_ = None;
+            if n > 1 {
+                // A cell the erosion took with surviving cells of two parts around it.
+                let reach = ri + 2;
+                'cells: for k in 0..self.piece.len() {
+                    if self.piece[k] as usize != id || keep[k] {
+                        continue;
+                    }
+                    let (i, j) = (k as i64 % nx, k as i64 / nx);
+                    let mut seen = 0u32;
+                    for dj in -reach..=reach {
+                        for di in -reach..=reach {
+                            let (a, b) = (i + di, j + dj);
+                            if a < 0 || b < 0 || a >= nx || b >= ny {
+                                continue;
+                            }
+                            let q = part[(b * nx + a) as usize];
+                            if q != 0 && self.piece[(b * nx + a) as usize] as usize == id {
+                                if seen == 0 {
+                                    seen = q;
+                                } else if q != seen {
+                                    where_ = Some(centre(k));
+                                    break 'cells;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(p) = where_.or_else(|| self.anchor(id as u32)) {
+                out.push((id as u32, n, p));
+            }
+        }
+        out
+    }
+
+    /// Cells without copper joined (4-connected) to the raster's border: outside the pour,
+    /// as opposed to the voids it surrounds.
+    pub fn outside(&self) -> Vec<bool> {
+        let (nx, ny) = (self.nx, self.ny);
+        let mut out = vec![false; self.piece.len()];
+        let mut stack: Vec<i64> = Vec::new();
+        for j in 0..ny {
+            for i in 0..nx {
+                if (i == 0 || j == 0 || i == nx - 1 || j == ny - 1) && self.piece[(j * nx + i) as usize] == 0 {
+                    out[(j * nx + i) as usize] = true;
+                    stack.push(j * nx + i);
+                }
+            }
+        }
+        while let Some(k) = stack.pop() {
+            let (i, j) = (k % nx, k / nx);
+            for (di, dj) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let (a, b) = (i + di, j + dj);
+                if a < 0 || b < 0 || a >= nx || b >= ny {
+                    continue;
+                }
+                let nk = (b * nx + a) as usize;
+                if !out[nk] && self.piece[nk] == 0 {
+                    out[nk] = true;
+                    stack.push(nk as i64);
+                }
+            }
+        }
+        out
+    }
+
+    /// `true` when the disc of `radius` around `c` holds both copper and cells `outside`
+    /// (from [`Fill::outside`]; the raster's surroundings count as outside): the pour's
+    /// outer edge passes within `radius` of `c`.
+    pub fn edge_near(&self, outside: &[bool], c: Point, radius: Coord) -> bool {
+        let (mut copper, mut out) = (false, false);
+        let r = radius / CELL + 1;
+        let (ci, cj) = ((c.x - self.origin.x).div_euclid(CELL), (c.y - self.origin.y).div_euclid(CELL));
+        for j in cj - r..=cj + r {
+            for i in ci - r..=ci + r {
+                let q = Point::new(self.origin.x + i * CELL + CELL / 2, self.origin.y + j * CELL + CELL / 2);
+                if q.dist2(c) > (radius as i128) * (radius as i128) {
+                    continue;
+                }
+                if i < 0 || j < 0 || i >= self.nx || j >= self.ny {
+                    out = true;
+                    continue;
+                }
+                let k = (j * self.nx + i) as usize;
+                if self.piece[k] != 0 {
+                    copper = true;
+                } else if outside[k] {
+                    out = true;
+                }
+            }
+        }
+        copper && out
+    }
+
     /// The piece under `p`, if there is copper there.
     pub fn piece_at(&self, p: Point) -> Option<u32> {
         let (i, j) = ((p.x - self.origin.x).div_euclid(CELL), (p.y - self.origin.y).div_euclid(CELL));

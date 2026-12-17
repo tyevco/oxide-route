@@ -93,6 +93,8 @@ cargo run -p router-cli --release -- fixture bga --fanout --route --optimize --t
 cargo run -p router-cli --release -- fixture bga --fanout --route --optimize --tune \
     --route-nets DDR_DQ0,DDR_DQ1,DDR_DQ2,DDR_DQ3,DDR_DQ4,DDR_DQ5,DDR_DQ6,DDR_DQ7,DDR_DM0,DDR_DQS0_P,DDR_DQS0_N \
     --tune-groups DDR_BYTE_LANE_0 --out-dir out
+# Every DRC violation and warning (layout-review rules included), one per line:
+cargo run -p router-cli --release -- fixture bga --fanout --route --optimize --drc-out out/drc.txt --out-dir out
 # Whole-board routing benchmark (slow in debug):
 cargo test --release -p router-engine --test fixture -- --ignored
 # Per-board quality table against the committed baseline (fixtures, plus real KiCad boards
@@ -126,7 +128,10 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   sync. `Board` is `Clone` for speculative / parallel evaluation.
 - Design rules are looked up per `(NetClass, LayerId)` via `NetClass::rule(layer)`; never cache a
   single width per net.
-- Routing code may only move items whose `FixedState` is `Unfixed`.
+- Routing code may only move items whose `FixedState` is `Unfixed`. The one exception is
+  the optimiser's tidy and mitre (below), which may split `EscapeLocked` tracks, trim an
+  escape's stub left dangling past the point where the route joined it, and shorten an
+  escape's free end for a mitre; never user-locked or system copper.
 - DSN/SES numbers are converted with exact rational arithmetic (`router_dsn::units`), never
   `f64`. `.ses` output must use the input DSN's `(resolution …)` (`DsnContext`) and declare
   every via padstack it references in `(library_out …)`.
@@ -407,6 +412,19 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
 - A pair leg whose breakout via and ribbon via clash hole-to-hole (a drop, then a hop) is
   merged into one via when both are the same padstack (`Path::merge_clashing_vias`: the
   link moves to the layer the second via led to); otherwise the candidate is rejected.
+- Layout-review rules are DRC warnings (`drc::layout`): `AngleGrid` / `AngleDrift`
+  (off 0/45/90° by over 0.5°; drift under 10°), `SelfCrossing`, `Hairpin`,
+  `ExtraBends`, `Corner90`, `MidTrackTee`, `BranchOffPad`, `PowerBranch`,
+  `DuplicateSegment`, `ViaBudget`, `Dangling`, `PourEdgeWrap`, `PourSliver` (acute corners
+  stay `AcuteAngle`), each with net, layer and a source-axis position. The optimiser's
+  tidy (`optimize::tidy`, before and after the acute fix, transactional per net, pair nets
+  excluded) splits tracks at same-net joins and exact crossings, drops duplicates (the
+  locked copy stays), breaks loops, strips what dangles (escape stubs included) and merges
+  straight pieces again. `--drc-out FILE` writes every violation and warning (waived
+  ones with their reason). Sidecar `[[waivers]]` (`rule`, `net`, `at_mm` in the source's
+  axes, `radius_mm` default 0.5, `reason` required) move matching items to
+  `DrcReport::waived` (`Board::waivers`, applied in `drc::check`); `--fail-on KINDS`
+  makes a run exit non-zero when an unwaived item of those kinds is left (opt-in).
 - The optimiser leaves no acute junction (`drc::acute_angles`, DRC warnings) it can
   reshape: corners of two movable tracks with nothing else at the point, and T-joins or
   locked-leg corners whose stub is movable; diff-pair nets are never reshaped. Coupled
