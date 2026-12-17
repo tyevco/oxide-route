@@ -1170,6 +1170,64 @@ pub(crate) fn clean_joins(env: &Env<'_>, net: NetId, path: Path, ribbon: &mut [P
         }
         i += 1;
     }
+    // U-turns: an axis-aligned run, then (after one or two short segments) a run back the
+    // other way beside it, at most four widths off its line (a leg overshooting its via
+    // and turning back into it: near-overlapping copper, a hairpin). When the return run
+    // reaches back past where the outgoing run starts, one 45° step from that start across
+    // to the return run replaces the excursion, if it is clear and no corner turns acute.
+    // Ribbon vertices on the excursion slide to the new corner (never removed).
+    let mut i = 0;
+    'uturn: while i + 2 < segs.len() {
+        let k = segs[i];
+        for j in i + 2..(i + 4).min(segs.len()) {
+            let m = segs[j];
+            let run = &segs[i..=j];
+            let contiguous = run.windows(2).all(|w| w[0].b == w[1].a && w[0].layer == w[1].layer)
+                && run.iter().all(|s| s.width == k.width)
+                && run[..run.len() - 1].iter().all(|s| !vias.contains(&s.b));
+            let (Some(d), Some(dm)) = (step(k.b - k.a), step(m.b - m.a)) else { continue };
+            if d.x * d.y != 0 || dm != Point::new(-d.x, -d.y) {
+                continue;
+            }
+            if !contiguous {
+                continue;
+            }
+            // Offset of the return run's line from the outgoing run's, and the side.
+            let w = m.a - k.a;
+            let off = d.x * w.y - d.y * w.x; // cross(d, w): signed perpendicular distance
+            let delta = off.abs();
+            if delta == 0 || delta > 4 * k.width {
+                continue;
+            }
+            let n = if off > 0 { Point::new(-d.y, d.x) } else { Point::new(d.y, -d.x) };
+            // Where the return run ends, measured along d from the outgoing run's start.
+            let along = |p: Point| (p - k.a).dot(d);
+            let between: Coord = segs[i + 1..j].iter().map(|s| (s.b - s.a).x.abs().max((s.b - s.a).y.abs())).sum();
+            if along(m.b) > -(delta as i128) || between > 2 * delta + 2 * k.width {
+                continue;
+            }
+            let q = k.a + Point::new((n.x - d.x) * delta, (n.y - d.y) * delta);
+            // Not acute where the step leaves the segment before the run.
+            let before_ok = i.checked_sub(1).is_none_or(|p| {
+                let s = segs[p];
+                s.b != k.a || s.layer != k.layer || vias.contains(&k.a) || (s.a - k.a).dot(q - k.a) <= 0
+            });
+            if !before_ok || !free(k.a, q, k.layer, k.width) {
+                continue;
+            }
+            // Ribbon vertices on the excursion slide to the new corner (zero-length ribbon
+            // segments: the leg keeps its vertex count).
+            let gone: Vec<Point> = segs[i..j].iter().map(|s| s.b).collect();
+            for v in ribbon.iter_mut().filter(|v| gone.contains(v)) {
+                *v = q;
+            }
+            segs[i] = Seg { layer: k.layer, a: k.a, b: q, width: k.width };
+            segs[i + 1] = Seg { layer: k.layer, a: q, b: m.b, width: k.width };
+            segs.drain(i + 2..=j);
+            continue 'uturn;
+        }
+        i += 1;
+    }
     cut_loops(&mut segs, &vias, ribbon, snap, &free);
     // Acute corners: a chord from b + ua·c to b + ub·c.
     let mut i = 0;
@@ -1819,6 +1877,25 @@ mod tests {
         let out = clean_joins(&env, net, path, &mut []);
         assert_eq!(out.segs.len(), 2, "{:?}", out.segs);
         assert_eq!((out.segs[0].b, out.segs[0].width), (p(4.0, 4.0), 100 * UM));
+        // A leg coming in at 45°, running down past its via, turning back up beside
+        // itself 0.2 mm over and into the via: one 45° step across replaces the U.
+        let path = Path {
+            segs: vec![
+                seg(p(4.0, 4.0), p(5.0, 5.0)),
+                seg(p(5.0, 5.0), p(5.0, 6.0)),
+                seg(p(5.0, 6.0), p(5.2, 6.0)),
+                seg(p(5.2, 6.0), p(5.2, 4.5)),
+            ],
+            vias: vec![],
+        };
+        let out = clean_joins(&env, net, path, &mut []);
+        assert_eq!(out.segs.len(), 3, "{:?}", out.segs);
+        assert_eq!(out.segs[1].a, p(5.0, 5.0));
+        assert_eq!(out.segs[1].b, p(5.2, 4.8));
+        assert_eq!(out.segs.last().unwrap().b, p(5.2, 4.5));
+        for w in out.segs.windows(2) {
+            assert!((w[0].a - w[0].b).dot(w[1].b - w[1].a) <= 0, "acute join in {:?}", out.segs);
+        }
     }
 
     /// The antipad price follows `[board] antipad_price` when it is set, and the board's
