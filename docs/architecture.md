@@ -353,8 +353,11 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        and routed 4× slower. *Plan:* fix such branches after routing (re-join the shorter
        branch at the nearest pad of its net when clear) rather than in the search.
     *  Hairpins skip pairs and tuned nets (meanders are not tagged).
-    *  `PourEdgeWrap` looks only at vias near a pour's outer edge, not at the outline's own
-       angles; `PourSliver` works on the 0.1 mm fill raster.
+    *  `PourEdgeWrap` measures other nets' vias to the zone outline and cut-outs as drawn,
+       not the outline's own angles (straight / 45° edges are not checked). `PourSliver`
+       works on the 0.1 mm fill raster, judged as KiCad's refill leaves it (pieces under
+       the zone's `min_thickness` and, unless the zone keeps them, islands are dropped);
+       thermal spokes are not checked (KiCad's `starved_thermal`).
 
 ## Closed
 

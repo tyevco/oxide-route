@@ -631,6 +631,8 @@ pub fn load_board(d: &Design, opts: &LoadOptions) -> Result<LoadedBoard, DsnErro
                     thermal: None,
                     hatched: false,
                     clearance: None,
+                    min_thickness: None,
+                    remove_islands: None,
                 };
                 board.add_zone(zone).map_err(|e| board_error(p.shape.loc, e))?;
             }

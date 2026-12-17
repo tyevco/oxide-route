@@ -265,6 +265,8 @@ mod tests {
             thermal: None,
             hatched: false,
             clearance: None,
+            min_thickness: None,
+            remove_islands: None,
         })
         .unwrap();
         b.add_zone(Zone {
@@ -277,6 +279,8 @@ mod tests {
             thermal: None,
             hatched: false,
             clearance: None,
+            min_thickness: None,
+            remove_islands: None,
         })
         .unwrap();
         b

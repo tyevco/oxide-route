@@ -416,7 +416,10 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   (off 0/45/90° by over 0.5°; drift under 10°), `SelfCrossing`, `Hairpin`,
   `ExtraBends`, `Corner90`, `MidTrackTee`, `BranchOffPad`, `PowerBranch`,
   `DuplicateSegment`, `ViaBudget`, `Dangling`, `PourEdgeWrap`, `PourSliver` (acute corners
-  stay `AcuteAngle`), each with net, layer and a source-axis position. The optimiser's
+  stay `AcuteAngle`), each with net, layer and a source-axis position. Pours are judged
+  as the EDA tool refills them: `PourSliver` skips pieces under `Zone::min_thickness`
+  and, when `Zone::remove_islands` (KiCad `island_removal_mode` 0 / absent: yes; 1: no),
+  islands; `PourEdgeWrap` measures to the zone outline and cut-outs, not the fill. The optimiser's
   tidy (`optimize::tidy`, before and after the acute fix, transactional per net, pair nets
   excluded) splits tracks at same-net joins and exact crossings, drops duplicates (the
   locked copy stays), breaks loops, strips what dangles (escape stubs included) and merges

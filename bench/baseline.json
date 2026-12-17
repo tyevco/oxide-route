@@ -47,8 +47,8 @@
     "vias": 168,
     "length_mm": 2441.626404717267,
     "converged": true,
-    "route_s": 23.16671468,
-    "total_s": 23.24607707,
+    "route_s": 23.424892956,
+    "total_s": 23.504474003,
     "error": null
   },
   {
@@ -84,8 +84,8 @@
     "vias": 16,
     "length_mm": 158.95724669493018,
     "converged": true,
-    "route_s": 0.824775602,
-    "total_s": 0.8467756,
+    "route_s": 0.827608567,
+    "total_s": 0.849259759,
     "error": null
   },
   {
@@ -121,8 +121,8 @@
     "vias": 14,
     "length_mm": 172.22465749727345,
     "converged": true,
-    "route_s": 4.071672904,
-    "total_s": 4.094404043,
+    "route_s": 4.082560021,
+    "total_s": 4.105345497,
     "error": null
   },
   {
@@ -158,8 +158,8 @@
     "vias": 13,
     "length_mm": 173.93387172912935,
     "converged": true,
-    "route_s": 5.5858331979999996,
-    "total_s": 5.605255579,
+    "route_s": 5.70225307,
+    "total_s": 5.721975234,
     "error": null
   },
   {
@@ -194,8 +194,8 @@
     "vias": 18,
     "length_mm": 163.08063949850518,
     "converged": true,
-    "route_s": 1.6082086389999999,
-    "total_s": 1.631637156,
+    "route_s": 1.639904881,
+    "total_s": 1.663052784,
     "error": null
   },
   {
@@ -230,8 +230,8 @@
     "vias": 23,
     "length_mm": 256.03907612365344,
     "converged": true,
-    "route_s": 1.305110096,
-    "total_s": 1.311343515,
+    "route_s": 1.292245915,
+    "total_s": 1.298718404,
     "error": null
   },
   {
@@ -251,14 +251,13 @@
     "warnings": {
       "AngleDrift": 4,
       "AngleGrid": 8,
-      "ExtraBends": 1,
-      "PourSliver": 2
+      "ExtraBends": 1
     },
     "vias": 2,
     "length_mm": 8.435533905932738,
     "converged": true,
-    "route_s": 0.008006262,
-    "total_s": 0.255693189,
+    "route_s": 0.008084147,
+    "total_s": 0.257356936,
     "error": null
   },
   {
@@ -280,16 +279,15 @@
       "BranchOffPad": 2,
       "DecouplingViaAtEnd": 1,
       "ExtraBends": 24,
-      "PourEdgeWrap": 1,
-      "PourSliver": 31,
+      "PourSliver": 8,
       "PowerBranch": 1,
       "ViaBudget": 1
     },
     "vias": 63,
     "length_mm": 450.87825619379737,
     "converged": true,
-    "route_s": 0.695925501,
-    "total_s": 0.98939318,
+    "route_s": 0.698302623,
+    "total_s": 0.996087166,
     "error": null
   },
   {
@@ -312,7 +310,7 @@
       "DecouplingViaAtEnd": 2,
       "ExtraBends": 60,
       "Hairpin": 4,
-      "PourSliver": 171,
+      "PourSliver": 18,
       "PowerBranch": 4,
       "SharedDecouplingVia": 2,
       "ViaBudget": 2
@@ -320,8 +318,8 @@
     "vias": 130,
     "length_mm": 1150.1134064689072,
     "converged": true,
-    "route_s": 44.139013971,
-    "total_s": 44.600363238,
+    "route_s": 43.753620471,
+    "total_s": 44.209762835,
     "error": null
   },
   {
@@ -342,13 +340,13 @@
       "Corner90": 1,
       "DecouplingViaAtEnd": 1,
       "ExtraBends": 3,
-      "PourSliver": 3
+      "PourSliver": 1
     },
     "vias": 5,
     "length_mm": 57.886320874855386,
     "converged": true,
-    "route_s": 0.934639169,
-    "total_s": 2.357097684,
+    "route_s": 0.9446443,
+    "total_s": 2.381164343,
     "error": null
   },
   {
@@ -369,8 +367,8 @@
     "vias": 0,
     "length_mm": 0.0,
     "converged": true,
-    "route_s": 0.000362095,
-    "total_s": 0.005980752,
+    "route_s": 0.000364659,
+    "total_s": 0.006427835,
     "error": null
   },
   {
@@ -394,8 +392,8 @@
       "DecouplingViaAtEnd": 6,
       "ExtraBends": 138,
       "Hairpin": 7,
-      "PourEdgeWrap": 131,
-      "PourSliver": 424,
+      "PourEdgeWrap": 4,
+      "PourSliver": 63,
       "PowerBranch": 4,
       "SharedDecouplingVia": 2,
       "ViaBudget": 13
@@ -403,8 +401,8 @@
     "vias": 433,
     "length_mm": 2083.283912338284,
     "converged": true,
-    "route_s": 4.250826481,
-    "total_s": 7.941387473,
+    "route_s": 4.283665887,
+    "total_s": 7.967893911,
     "error": null
   },
   {
@@ -425,8 +423,8 @@
     "vias": 0,
     "length_mm": 0.0,
     "converged": true,
-    "route_s": 0.000050054,
-    "total_s": 0.002849659,
+    "route_s": 0.000050596,
+    "total_s": 0.002957012,
     "error": null
   },
   {
@@ -452,8 +450,8 @@
       "ExtraBends": 204,
       "FabEdgeClearance": 1,
       "Hairpin": 12,
-      "PourEdgeWrap": 1002,
-      "PourSliver": 982,
+      "PourEdgeWrap": 105,
+      "PourSliver": 151,
       "PowerBranch": 5,
       "SharedDecouplingVia": 1,
       "ViaBudget": 31
@@ -461,8 +459,8 @@
     "vias": 503,
     "length_mm": 2675.6755583784134,
     "converged": true,
-    "route_s": 10.558375244,
-    "total_s": 13.516849157,
+    "route_s": 10.557537363,
+    "total_s": 13.454574851,
     "error": null
   },
   {
@@ -486,15 +484,15 @@
       "Hairpin": 2,
       "LayerSkew": 7,
       "PairViaCount": 2,
-      "PourEdgeWrap": 334,
-      "PourSliver": 457,
+      "PourEdgeWrap": 80,
+      "PourSliver": 62,
       "ViaBudget": 2
     },
     "vias": 168,
     "length_mm": 2802.003414408579,
     "converged": true,
-    "route_s": 212.348249921,
-    "total_s": 213.229951293,
+    "route_s": 217.146821125,
+    "total_s": 217.942759474,
     "error": null
   },
   {
@@ -520,15 +518,15 @@
       "Hairpin": 1,
       "LayerSkew": 11,
       "PairViaCount": 7,
-      "PourEdgeWrap": 508,
-      "PourSliver": 790,
+      "PourEdgeWrap": 78,
+      "PourSliver": 114,
       "ViaBudget": 10
     },
     "vias": 258,
     "length_mm": 2958.1623512572,
     "converged": true,
-    "route_s": 418.982901423,
-    "total_s": 420.240261764,
+    "route_s": 425.642208992,
+    "total_s": 426.721975009,
     "error": null
   },
   {
@@ -553,15 +551,15 @@
       "Hairpin": 2,
       "LayerSkew": 6,
       "PairViaCount": 4,
-      "PourEdgeWrap": 298,
-      "PourSliver": 484,
+      "PourEdgeWrap": 76,
+      "PourSliver": 58,
       "ViaBudget": 5
     },
     "vias": 185,
     "length_mm": 9575.075343239947,
     "converged": true,
-    "route_s": 179.967072367,
-    "total_s": 182.228739612,
+    "route_s": 181.513493432,
+    "total_s": 183.550271718,
     "error": null
   },
   {
@@ -588,15 +586,15 @@
       "LayerSkew": 7,
       "PairUncoupled": 1,
       "PairViaCount": 4,
-      "PourEdgeWrap": 448,
-      "PourSliver": 655,
+      "PourEdgeWrap": 68,
+      "PourSliver": 105,
       "ViaBudget": 8
     },
     "vias": 238,
     "length_mm": 9424.253556398678,
     "converged": true,
-    "route_s": 441.518076523,
-    "total_s": 444.486078608,
+    "route_s": 436.603369703,
+    "total_s": 439.128487717,
     "error": null
   }
 ]

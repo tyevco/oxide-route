@@ -430,6 +430,15 @@ pub struct Zone {
     /// (`Board::plane_void`).
     #[serde(default)]
     pub clearance: Option<Coord>,
+    /// Narrowest copper the EDA tool's fill keeps (KiCad `(min_thickness …)`): thinner
+    /// pieces vanish when it refills. `None`: not given.
+    #[serde(default)]
+    pub min_thickness: Option<Coord>,
+    /// Whether the EDA tool's fill removes islands (KiCad `island_removal_mode`: 0, the
+    /// default, removes them; 1 keeps them; 2 removes those under an area). `None`: not
+    /// given.
+    #[serde(default)]
+    pub remove_islands: Option<bool>,
 }
 
 /// A section of a mixed-signal board (sidecar `[[partitions]]`): the signals of its

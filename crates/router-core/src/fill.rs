@@ -271,65 +271,6 @@ impl Fill {
         out
     }
 
-    /// Cells without copper joined (4-connected) to the raster's border: outside the pour,
-    /// as opposed to the voids it surrounds.
-    pub fn outside(&self) -> Vec<bool> {
-        let (nx, ny) = (self.nx, self.ny);
-        let mut out = vec![false; self.piece.len()];
-        let mut stack: Vec<i64> = Vec::new();
-        for j in 0..ny {
-            for i in 0..nx {
-                if (i == 0 || j == 0 || i == nx - 1 || j == ny - 1) && self.piece[(j * nx + i) as usize] == 0 {
-                    out[(j * nx + i) as usize] = true;
-                    stack.push(j * nx + i);
-                }
-            }
-        }
-        while let Some(k) = stack.pop() {
-            let (i, j) = (k % nx, k / nx);
-            for (di, dj) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                let (a, b) = (i + di, j + dj);
-                if a < 0 || b < 0 || a >= nx || b >= ny {
-                    continue;
-                }
-                let nk = (b * nx + a) as usize;
-                if !out[nk] && self.piece[nk] == 0 {
-                    out[nk] = true;
-                    stack.push(nk as i64);
-                }
-            }
-        }
-        out
-    }
-
-    /// `true` when the disc of `radius` around `c` holds both copper and cells `outside`
-    /// (from [`Fill::outside`]; the raster's surroundings count as outside): the pour's
-    /// outer edge passes within `radius` of `c`.
-    pub fn edge_near(&self, outside: &[bool], c: Point, radius: Coord) -> bool {
-        let (mut copper, mut out) = (false, false);
-        let r = radius / CELL + 1;
-        let (ci, cj) = ((c.x - self.origin.x).div_euclid(CELL), (c.y - self.origin.y).div_euclid(CELL));
-        for j in cj - r..=cj + r {
-            for i in ci - r..=ci + r {
-                let q = Point::new(self.origin.x + i * CELL + CELL / 2, self.origin.y + j * CELL + CELL / 2);
-                if q.dist2(c) > (radius as i128) * (radius as i128) {
-                    continue;
-                }
-                if i < 0 || j < 0 || i >= self.nx || j >= self.ny {
-                    out = true;
-                    continue;
-                }
-                let k = (j * self.nx + i) as usize;
-                if self.piece[k] != 0 {
-                    copper = true;
-                } else if outside[k] {
-                    out = true;
-                }
-            }
-        }
-        copper && out
-    }
-
     /// The piece under `p`, if there is copper there.
     pub fn piece_at(&self, p: Point) -> Option<u32> {
         let (i, j) = ((p.x - self.origin.x).div_euclid(CELL), (p.y - self.origin.y).div_euclid(CELL));
@@ -422,6 +363,8 @@ mod tests {
                 thermal: None,
                 hatched: false,
                 clearance: None,
+                min_thickness: None,
+                remove_islands: None,
             })
             .unwrap();
         let area = b.copper_areas().into_iter().find(|a| a.zone == Some(zone)).unwrap();

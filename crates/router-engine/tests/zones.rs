@@ -71,6 +71,8 @@ fn cut_outs_in_zones_and_rule_areas() {
         thermal: None,
         hatched: false,
         clearance: None,
+        min_thickness: None,
+        remove_islands: None,
     })
     .unwrap();
     let items: Vec<_> = b.net(gnd).pads.iter().map(|&p| router_core::ItemRef::Pad(p)).collect();
@@ -130,6 +132,8 @@ fn a_pour_cut_by_a_route_is_repaired() {
             thermal: None,
             hatched: false,
             clearance: None,
+            min_thickness: None,
+            remove_islands: None,
         })
         .unwrap();
         (b, gnd)
@@ -186,6 +190,8 @@ fn pads_touching_a_zone_are_one_island() {
         thermal: None,
         hatched: false,
         clearance: None,
+        min_thickness: None,
+        remove_islands: None,
     })
     .unwrap();
     let isl = net_islands(&b, &items);
@@ -218,6 +224,8 @@ fn pads_drop_vias_into_a_plane_zone() {
         thermal: None,
         hatched: false,
         clearance: None,
+        min_thickness: None,
+        remove_islands: None,
     })
     .unwrap();
     let rep = route_board(&mut b, &RouteOptions::default());
@@ -250,6 +258,8 @@ fn pads_reach_a_pour_on_a_routing_layer() {
         thermal: None,
         hatched: false,
         clearance: None,
+        min_thickness: None,
+        remove_islands: None,
     })
     .unwrap();
     // Planned on the pours as they stand (`trust_pours`): the pads are joined through the
@@ -328,6 +338,8 @@ fn decoupling_capacitors_over_a_pour_drop_by_their_own_vias() {
         thermal: None,
         hatched: false,
         clearance: None,
+        min_thickness: None,
+        remove_islands: None,
     })
     .unwrap();
     let rep = route_board(&mut b, &RouteOptions::default());

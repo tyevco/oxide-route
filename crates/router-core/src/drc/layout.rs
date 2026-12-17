@@ -21,7 +21,7 @@
 //! - `ViaBudget`: a signal net without delay or impedance to keep uses more than two vias
 //!   per pad-to-pad connection.
 //! - `Dangling`: a track end or via that connects to nothing more.
-//! - `PourEdgeWrap`: a supply zone's outer edge passes within a via's radius plus 0.45 mm
+//! - `PourEdgeWrap`: a supply zone's outline (or a cut-out) passes within a via's radius plus 0.45 mm
 //!   of another net's via (the outline wraps around it).
 //! - `PourSliver`: a zone's pour has a piece narrower than 0.4 mm, a neck under 0.4 mm, or
 //!   an island touching nothing of its net.
@@ -822,11 +822,20 @@ fn pours(board: &Board) -> Vec<Violation> {
         let Some(zone) = area.zone else { continue };
         let fill = crate::fill::Fill::of(board, &area);
         let name = net_name(board, area.net).to_owned();
-        let _ = zone;
+        let zone = board.zone(zone);
         // Zones are not indexed items: name a pad of the net.
         let Some(&pad) = board.net(area.net).pads.first() else { continue };
         let item = ItemRef::Pad(pad);
-        for (_, parts, at) in fill.slivers(POUR_MIN_WIDTH / 2) {
+        // Judged as the EDA tool's refill leaves the pour: pieces under its minimum width
+        // vanish there (narrower than `min_thickness` everywhere), and so do islands when
+        // it removes them.
+        let vanish: HashSet<u32> = zone.min_thickness.map_or_else(HashSet::new, |t| {
+            fill.slivers(t / 2).into_iter().filter(|&(_, parts, _)| parts == 0).map(|(id, _, _)| id).collect()
+        });
+        for (id, parts, at) in fill.slivers(POUR_MIN_WIDTH / 2) {
+            if parts == 0 && vanish.contains(&id) {
+                continue;
+            }
             let what = if parts == 0 {
                 format!("a piece of {name}'s pour is narrower than {:.1} mm", POUR_MIN_WIDTH as f64 / 1e6)
             } else {
@@ -834,8 +843,11 @@ fn pours(board: &Board) -> Vec<Violation> {
             };
             out.push(warn(board, ViolationKind::PourSliver, Some(area.layer), item, None, at, parts as f64, what));
         }
-        // Islands: pieces nothing of the net touches.
+        // Islands: pieces nothing of the net touches (unless the refill removes them).
         let mut reached: HashSet<u32> = HashSet::new();
+        if zone.remove_islands == Some(true) {
+            reached.extend(1..=fill.pieces() as u32);
+        }
         for it in board.query_rect(area.layer, area.outline.bbox()) {
             if board.item_net(it) != Some(area.net) {
                 continue;
@@ -863,7 +875,15 @@ fn pours(board: &Board) -> Vec<Violation> {
         if !board.net(area.net).kind.is_supply() {
             continue;
         }
-        let outside = fill.outside();
+        // The outline the designer drew (and its cut-outs), not the fill's boundary: the
+        // fill is voided round every other net's track, so its edge passes near any via.
+        let edges: Vec<crate::geom::Segment> = std::iter::once(&zone.outline)
+            .chain(zone.holes.iter())
+            .flat_map(|poly| {
+                let v = poly.points();
+                (0..v.len()).map(move |i| crate::geom::Segment::new(v[i], v[(i + 1) % v.len()]))
+            })
+            .collect();
         let bb = area.outline.bbox().inflate(POUR_EDGE_MARGIN * 4);
         for (vid, v) in board.vias() {
             if v.net == area.net || !v.layers.contains(area.layer) || !bb.contains(v.position) {
@@ -871,7 +891,7 @@ fn pours(board: &Board) -> Vec<Violation> {
             }
             let Some(sh) = board.item_shape(ItemRef::Via(vid), area.layer) else { continue };
             let r = sh.bbox().width() / 2 + POUR_EDGE_MARGIN;
-            if fill.edge_near(&outside, v.position, r) {
+            if edges.iter().any(|e| e.dist_to_point(v.position) < r as f64) {
                 out.push(warn(
                     board,
                     ViolationKind::PourEdgeWrap,
@@ -980,10 +1000,85 @@ mod tests {
             |w: f64| crate::fill::Fill::of(&b, &area(poly(&[(1.0, 1.0), (9.0, 1.0), (9.0, 1.0 + w), (1.0, 1.0 + w)])));
         assert_eq!(strip(0.3).slivers(POUR_MIN_WIDTH / 2).first().map(|s| s.1), Some(0));
         assert!(strip(1.0).slivers(POUR_MIN_WIDTH / 2).is_empty());
-        // The edge passes near a point beside the strip, not one deep inside a large pour.
-        let big = crate::fill::Fill::of(&b, &area(poly(&[(1.0, 1.0), (9.0, 1.0), (9.0, 9.0), (1.0, 9.0)])));
-        let out = big.outside();
-        assert!(big.edge_near(&out, pt(9.2, 5.0), 600 * UM));
-        assert!(!big.edge_near(&out, pt(5.0, 5.0), 600 * UM));
+    }
+
+    /// A pour is judged as the EDA tool's refill leaves it: a piece under the zone's
+    /// `min_thickness` vanishes, and islands go when the zone removes them.
+    #[test]
+    fn pour_checks_follow_the_zone_fill_settings() {
+        let slivers = |min_thickness: Option<f64>, remove_islands: Option<bool>| {
+            let (mut b, n) = board();
+            // A pad of the net far from the pour (warnings name one).
+            use crate::board::{Footprint, FootprintPin, Padstack, Placement};
+            let smd = b.add_padstack(Padstack::smd("P", LayerId(0), Shape::circle(Point::ORIGIN, 200 * UM)));
+            let fp = b.add_footprint(Footprint {
+                name: "P".into(),
+                pins: vec![FootprintPin { name: "1".into(), padstack: smd, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+                courtyard: None,
+            });
+            b.place_component("J1", fp, Placement::front(pt(15.0, 15.0), 0)).unwrap();
+            let pad = b.pad_by_pin("J1", "1").unwrap();
+            b.connect_pad(pad, n).unwrap();
+            // A 0.3 mm strip touching nothing of its net: a sliver and an island.
+            let outline = Polygon::new(vec![pt(1.0, 1.0), pt(9.0, 1.0), pt(9.0, 1.3), pt(1.0, 1.3)]);
+            b.add_zone(crate::board::Zone {
+                name: None,
+                net: n,
+                layer: LayerId(0),
+                outline,
+                priority: 0,
+                holes: vec![],
+                thermal: None,
+                hatched: false,
+                clearance: None,
+                min_thickness: min_thickness.map(|t| (t * 1e6) as Coord),
+                remove_islands,
+            })
+            .unwrap();
+            pours(&b).iter().filter(|v| v.kind == ViolationKind::PourSliver).count()
+        };
+        assert_eq!(slivers(None, None), 2, "settings unknown: sliver and island");
+        assert_eq!(slivers(Some(0.35), Some(true)), 0, "the refill drops both");
+        assert_eq!(slivers(Some(0.2), Some(true)), 1, "kept by the refill, under 0.4 mm");
+        assert_eq!(slivers(Some(0.2), Some(false)), 2, "islands kept");
+    }
+
+    /// `PourEdgeWrap` measures to the zone outline the designer drew, not to the fill's
+    /// voids: a via beside the outline counts, one deep inside the pour does not.
+    #[test]
+    fn pour_edge_wrap_follows_the_zone_outline() {
+        let (mut b, sig) = board();
+        let gnd = b.add_net("GND", None).unwrap();
+        b.add_zone(crate::board::Zone {
+            name: None,
+            net: gnd,
+            layer: LayerId(0),
+            outline: Polygon::new(vec![pt(1.0, 1.0), pt(9.0, 1.0), pt(9.0, 9.0), pt(1.0, 9.0)]),
+            priority: 0,
+            holes: vec![],
+            thermal: None,
+            hatched: false,
+            clearance: None,
+            min_thickness: None,
+            remove_islands: Some(true),
+        })
+        .unwrap();
+        use crate::board::{Footprint, FootprintPin, Padstack, Placement};
+        let smd = b.add_padstack(Padstack::smd("P", LayerId(0), Shape::circle(Point::ORIGIN, 200 * UM)));
+        let fp = b.add_footprint(Footprint {
+            name: "P".into(),
+            pins: vec![FootprintPin { name: "1".into(), padstack: smd, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+            courtyard: None,
+        });
+        b.place_component("J1", fp, Placement::front(pt(5.0, 3.0), 0)).unwrap();
+        let pad = b.pad_by_pin("J1", "1").unwrap();
+        b.connect_pad(pad, gnd).unwrap();
+        let all = b.stackup().all();
+        let ps = b.add_padstack(Padstack::through("V", all, Shape::circle(Point::ORIGIN, 150 * UM), 150 * UM));
+        b.add_via(sig, pt(8.6, 5.0), ps, None, FixedState::Unfixed).unwrap();
+        b.add_via(sig, pt(5.0, 6.0), ps, None, FixedState::Unfixed).unwrap();
+        let wraps: Vec<_> = pours(&b).into_iter().filter(|v| v.kind == ViolationKind::PourEdgeWrap).collect();
+        assert_eq!(wraps.len(), 1, "{wraps:?}");
+        assert_eq!(wraps[0].location, pt(8.6, 5.0));
     }
 }

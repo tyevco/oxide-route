@@ -1587,6 +1587,12 @@ impl Reader<'_> {
             z.child("fill").and_then(|f| f.child("mode")).and_then(|m| m.atom(0)).is_some_and(|a| a.text == "hatch");
         // `(connect_pads … (clearance X))`: the zone's own clearance.
         let clearance = z.child("connect_pads").and_then(|c| self.len_child(c, "clearance")).filter(|&c| c > 0);
+        // What KiCad's own fill drops when it refills: copper under `min_thickness`, and
+        // islands unless `island_removal_mode` is 1 (0, the default, removes them all; 2
+        // those under `island_area_min`, taken as removing).
+        let min_thickness = self.len_child(z, "min_thickness").filter(|&c| c > 0);
+        let mode = z.child("island_removal_mode").and_then(|m| m.atom(0)).map(|a| a.text.to_string());
+        let remove_islands = Some(mode.as_deref() != Some("1"));
         for layer in layers.iter() {
             let zone = Zone {
                 name: name.clone(),
@@ -1598,6 +1604,8 @@ impl Reader<'_> {
                 thermal,
                 hatched,
                 clearance,
+                min_thickness,
+                remove_islands,
             };
             if let Err(e) = board.add_zone(zone) {
                 self.warn(Some(z), e.to_string());

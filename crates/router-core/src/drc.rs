@@ -4057,6 +4057,8 @@ mod tests {
             thermal: None,
             hatched: false,
             clearance: None,
+            min_thickness: None,
+            remove_islands: None,
         })
         .unwrap();
         let smd = b.add_padstack(Padstack::smd(
@@ -4193,6 +4195,8 @@ mod tests {
             thermal: None,
             hatched: false,
             clearance: None,
+            min_thickness: None,
+            remove_islands: None,
         })
         .unwrap();
         let w = flex_bends(&b);
@@ -4576,6 +4580,8 @@ mod tests {
             thermal: Some(relief),
             hatched: false,
             clearance: None,
+            min_thickness: None,
+            remove_islands: None,
         })
         .unwrap();
         let reliefs = |b: &Board| thermal_reliefs(b);
@@ -4934,6 +4940,8 @@ mod tests {
                 thermal: None,
                 hatched: false,
                 clearance: None,
+                min_thickness: None,
+                remove_islands: None,
             })
             .unwrap();
         }
