@@ -512,6 +512,35 @@ fn chains(board: &Board, nets: &NetTracks) -> Vec<Chain> {
     out
 }
 
+/// The chains `ExtraBends` judges (nets with no delay, length or return path to keep),
+/// as `(net, layer, points)` from one stop point to the next, for a straightening pass.
+pub fn plain_chains(board: &Board) -> Vec<(NetId, LayerId, Vec<Point>)> {
+    let nets = NetTracks::new(board);
+    chains(board, &nets)
+        .into_iter()
+        .filter(|c| !high_speed(board, c.net) && !tuned(board, c.net))
+        .map(|c| (c.net, c.layer, c.pts))
+        .collect()
+}
+
+/// Bends of a polyline (turns and reversals at inner vertices), and the fewest an
+/// octilinear route between its ends needs (0 straight, else 1).
+pub fn bends(pts: &[Point]) -> (usize, usize) {
+    if pts.len() < 2 {
+        return (0, 0);
+    }
+    let (a, b) = (pts[0], pts[pts.len() - 1]);
+    let (dx, dy) = ((b.x - a.x).abs(), (b.y - a.y).abs());
+    let least = usize::from(!(dx == 0 || dy == 0 || dx == dy));
+    let n = (1..pts.len() - 1)
+        .filter(|&i| {
+            let (u, v) = (pts[i] - pts[i - 1], pts[i + 1] - pts[i]);
+            u.cross(v) != 0 || u.dot(v) < 0
+        })
+        .count();
+    (n, least)
+}
+
 /// `Hairpin` and `ExtraBends`.
 fn chain_rules(board: &Board, nets: &NetTracks) -> Vec<Violation> {
     let mut out = Vec::new();
@@ -567,13 +596,7 @@ fn chain_rules(board: &Board, nets: &NetTracks) -> Vec<Violation> {
         let (a, b) = (pts[0], pts[pts.len() - 1]);
         let (dx, dy) = ((b.x - a.x).abs(), (b.y - a.y).abs());
         let octile = dx.max(dy) as f64 + (std::f64::consts::SQRT_2 - 1.0) * dx.min(dy) as f64;
-        let least = usize::from(!(dx == 0 || dy == 0 || dx == dy));
-        let bends = (1..pts.len() - 1)
-            .filter(|&i| {
-                let (u, v) = (pts[i] - pts[i - 1], pts[i + 1] - pts[i]);
-                u.cross(v) != 0 || u.dot(v) < 0
-            })
-            .count();
+        let (bends, least) = bends(pts);
         let len = s[pts.len() - 1];
         let extra = len - octile;
         if bends > least + 1 || extra > EXTRA_LENGTH * octile + 1_000.0 {

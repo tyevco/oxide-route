@@ -474,6 +474,50 @@ fn impedance_controlled_nets_go_around_a_slot_in_their_reference_plane() {
 /// Copper laid back over a locked escape, and a route crossing itself, are tidied: the
 /// doubled stretch and the escape's stub past the join go, the loop is broken, and the
 /// layout checks find no duplicate, tee, crossing or dangling end.
+/// Jogs (layout rule 7): a chain with needless bends is rebuilt by the simplest legal
+/// route (here straight), and kept as it is when the simpler routes are blocked.
+#[test]
+fn the_optimiser_straightens_jogs() {
+    let build = |blocked: bool| {
+        let mut b = board(2, false);
+        let a = b.add_net("A", None).unwrap();
+        let (l, w, u) = (LayerId(0), 150 * UM, FixedState::Unfixed);
+        tp(&mut b, "A1", mm(2.0, 5.0), 300 * UM, a);
+        tp(&mut b, "A2", mm(10.0, 5.0), 300 * UM, a);
+        for (p, q) in [
+            ((2.0, 5.0), (4.0, 5.0)),
+            ((4.0, 5.0), (5.0, 6.0)),
+            ((5.0, 6.0), (7.0, 6.0)),
+            ((7.0, 6.0), (8.0, 5.0)),
+            ((8.0, 5.0), (10.0, 5.0)),
+        ] {
+            b.add_track(a, l, mm(p.0, p.1), mm(q.0, q.1), w, u).unwrap();
+        }
+        if blocked {
+            let o = b.add_net("O", None).unwrap();
+            tp(&mut b, "O1", mm(6.0, 3.0), 300 * UM, o);
+            tp(&mut b, "O2", mm(6.0, 5.2), 300 * UM, o);
+            b.add_track(o, l, mm(6.0, 3.0), mm(6.0, 5.2), w, u).unwrap();
+        }
+        b
+    };
+    let bends = |b: &router_core::Board| {
+        drc::check(b).warnings.iter().filter(|w| w.kind == drc::ViolationKind::ExtraBends).count()
+    };
+    let mut b = build(false);
+    assert_eq!(bends(&b), 1);
+    let r = router_engine::optimize(&mut b, None, 10 * UM);
+    assert_eq!(r.straightened, 1, "{r:?}");
+    assert_eq!(bends(&b), 0);
+    assert_eq!(b.tracks().count(), 1);
+    assert_clean_and_connected(&b);
+    // Another net's copper on the straight line: the bump stays (no simpler legal route).
+    let mut b = build(true);
+    let r = router_engine::optimize(&mut b, None, 10 * UM);
+    assert_eq!(r.straightened, 0, "{r:?}");
+    assert_clean_and_connected(&b);
+}
+
 #[test]
 fn the_optimiser_tidies_doubled_and_crossing_copper() {
     let mut b = board(2, false);

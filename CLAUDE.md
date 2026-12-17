@@ -420,7 +420,12 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   tidy (`optimize::tidy`, before and after the acute fix, transactional per net, pair nets
   excluded) splits tracks at same-net joins and exact crossings, drops duplicates (the
   locked copy stays), breaks loops, strips what dangles (escape stubs included) and merges
-  straight pieces again. `--drc-out FILE` writes every violation and warning (waived
+  straight pieces again. `optimize::straighten` (rule 7, after the tidy, before mitres)
+  rebuilds `drc::layout::plain_chains` with more bends than their ends need by the first
+  legal simpler route (straight, one 45° bend, two): unfixed chains of one width at least
+  the class width, no partitions, clearance-probed, off the edge, crossing no copper of
+  the net, ends meeting other copper at 90° (45° anywhere on a pad / via), net
+  connectivity kept. `--drc-out FILE` writes every violation and warning (waived
   ones with their reason). Sidecar `[[waivers]]` (`rule`, `net`, `at_mm` in the source's
   axes, `radius_mm` default 0.5, `reason` required) move matching items to
   `DrcReport::waived` (`Board::waivers`, applied in `drc::check`); `--fail-on KINDS`
