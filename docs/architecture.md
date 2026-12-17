@@ -341,8 +341,15 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        an acute or square corner at a width step (two corner fixes were tried and cost
        phase-matching room on the synthetic DDR board).
     *  Topology (`BranchOffPad`): multi-pad signal nets are routed as a spanning tree of
-       connections, which can branch at a free point or a via. *Plan:* order the pads into
-       a daisy chain (driver, loads, then pull-ups and test points) before routing.
+       connections, which can branch at a free point or a via. Planning every plain signal
+       net as a daisy chain (pull-ups and test points last) was tried and made it worse:
+       on the caliper slider 8 connections lost, +70 vias, +10 % copper, 4× the routing
+       time, and branches off pads 12 → 24. Connections already end only at pads, vias
+       and free track ends; the branches come from two connections of one net sharing a
+       corridor (the search prices only other nets' copper), merged by the tidy into a
+       junction off any pad. *Plan:* price a step over another connection's copper of
+       the same net (outside the pads they share) for plain signal nets, then revisit the
+       order.
     *  Hairpins skip pairs and tuned nets (meanders are not tagged).
     *  `PourEdgeWrap` looks only at vias near a pour's outer edge, not at the outline's own
        angles; `PourSliver` works on the 0.1 mm fill raster.
