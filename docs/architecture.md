@@ -347,9 +347,11 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        time, and branches off pads 12 → 24. Connections already end only at pads, vias
        and free track ends; the branches come from two connections of one net sharing a
        corridor (the search prices only other nets' copper), merged by the tidy into a
-       junction off any pad. *Plan:* price a step over another connection's copper of
-       the same net (outside the pads they share) for plain signal nets, then revisit the
-       order.
+       junction off any pad. Pricing a step over another connection's copper of the same
+       net (off its pads, ×2 length, plain multi-pad signal nets) was tried too: branches
+       off pads 12 → 10 and 3 → 2, but the caliper slider lost the same 8 connections
+       and routed 4× slower. *Plan:* fix such branches after routing (re-join the shorter
+       branch at the nearest pad of its net when clear) rather than in the search.
     *  Hairpins skip pairs and tuned nets (meanders are not tagged).
     *  `PourEdgeWrap` looks only at vias near a pour's outer edge, not at the outline's own
        angles; `PourSliver` works on the 0.1 mm fill raster.
