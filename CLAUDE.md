@@ -247,8 +247,10 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
 - Push-and-shove only moves `Unfixed` single-ended tracks (never diff-pair legs, pads, vias
   or locked copper), stays octilinear, and runs on a board clone (transactional).
 - Meanders keep ≥ `meander_gap_multiplier` widths between parallel legs, never enter
-  neck-down courtyards, and a shove made for a meander may not push another group member
-  past `target + tolerance/2`.
+  neck-down courtyards, never cross themselves or a track of their net (or the partner)
+  except at a shared end, and a shove made for a meander may not push another group
+  member past `target + tolerance/2` nor leave a shoved net with a new self-crossing or
+  acute junction.
 - Front ends (DSN, KiCad) only build a `Board`; stages and back ends never depend on the
   source format. KiCad input: y negated, copper layers in physical order, `power` layers
   are planes, pad angles absolute, class widths are defaults (`class_width_is_minimum =
@@ -456,11 +458,13 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   the nearest pad of its net by a simple route (plain nets, unfixed copper, ≤ 1.5× the
   branch + 0.5 mm), kept only with connectivity unchanged, fewer branch warnings and no
   other layout warning up but jogs. `pathfinder::cleanup_reroute` (`RouteOptions::cleanup`,
-  on by default, at the end of `route_board`) routes each plain net without copper areas
-  that has a `Hairpin`, `BranchOffPad`, `PowerBranch` or `ViaBudget` warning again alone
-  on the finished board, kept only with connectivity kept, those warnings down (no other
-  net's up), the board's `FabEdgeClearance` / `AntipadWeb` counts not up, no more vias
-  and ≤ 10 % + 1 mm more copper; it judges with
+  on by default, at the end of `route_board`) routes each net without copper areas (not
+  pairs or length-window nets) that has a `Hairpin`, `BranchOffPad`, `PowerBranch` or
+  `ViaBudget` warning again alone on the finished board, kept only with connectivity
+  kept, those warnings down (no other net's up), the board's `FabEdgeClearance` /
+  `AntipadWeb` counts not up, no more vias and ≤ 10 % + 1 mm more copper; a match-group
+  member (whose detour it may drop) instead only if the board, tuned on a copy, ends no
+  further outside tolerance (the tuner then lays tagged meanders); it judges with
   `drc::layout::route_shape_rules` (no pours, no `ExtraBends` search) to stay cheap.
   `--drc-out FILE` writes every violation and warning (waived
   ones with their reason). Sidecar `[[waivers]]` (`rule`, `net`, `at_mm` in the source's

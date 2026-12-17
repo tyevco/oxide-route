@@ -291,6 +291,48 @@ fn poly_clear(
             return false;
         }
     }
+    // The meander itself: pieces that are not neighbours never touch (overlapping bumps).
+    let pieces: Vec<router_core::Segment> =
+        pts.windows(2).filter(|s| s[0] != s[1]).map(|s| router_core::Segment::new(s[0], s[1])).collect();
+    for i in 0..pieces.len() {
+        for j in i + 2..pieces.len() {
+            if pieces[i].intersects(&pieces[j]) {
+                return false;
+            }
+        }
+    }
+    // No piece of the meander may cross a track of the net (or the partner) on this layer
+    // other than at a shared end: ordinary clearance asks nothing of the net's own copper,
+    // and a meander laid over its neighbour (another meander on the next piece, or the
+    // track it hangs off) is a self-crossing with acute corners.
+    for s in pts.windows(2).filter(|s| s[0] != s[1]) {
+        let core = router_core::Segment::new(s[0], s[1]);
+        let bb = core.bbox().inflate(1);
+        for it in board.query_rect(layer, bb) {
+            let ItemRef::Track(t) = it else { continue };
+            if skip.contains(&t) || !others.contains(&board.track(t).net) {
+                continue;
+            }
+            let o = board.track(t).seg;
+            // A zero-length track is a point: it can be touched, not crossed.
+            if o.a == o.b || !core.intersects(&o) {
+                continue;
+            }
+            let shared = [s[0], s[1]].iter().any(|p| *p == o.a || *p == o.b);
+            // Touching only at a common end, not lying along each other.
+            let along = core.dist_to_point(o.a) == 0.0 && core.dist_to_point(o.b) == 0.0
+                || o.dist_to_point(s[0]) == 0.0 && o.dist_to_point(s[1]) == 0.0;
+            let only_end = shared && !along && {
+                let far = |p: Point| p != s[0] && p != s[1];
+                (!far(o.a) || core.dist_to_point(o.a) > 0.0)
+                    && (!far(o.b) || core.dist_to_point(o.b) > 0.0)
+                    && [s[0], s[1]].iter().all(|&p| p == o.a || p == o.b || o.dist_to_point(p) > 0.0)
+            };
+            if !only_end {
+                return false;
+            }
+        }
+    }
     // Self-coupling: the interior of the meander keeps `self_gap` to the net's (and the
     // pair partner's) other tracks on this layer, except the tracks it (or its partner leg)
     // attaches to at the `anchors`, which only need ordinary clearance.

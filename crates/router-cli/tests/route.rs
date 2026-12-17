@@ -66,12 +66,16 @@ fn fixture_byte_lane_is_delay_matched() {
     let detours = j["route"]["detours"].as_array().unwrap();
     assert!(detours.len() >= 6, "{detours:#?}");
     assert!(detours.iter().all(|d| d["added_ps"].as_f64().unwrap() <= d["short_ps"].as_f64().unwrap()));
-    // Routing alone lands the single-ended members near the target (within twice the
-    // tolerance); delay detours do not lengthen the DQS pair, the tuner does (with coupled
-    // accordions), and finishes the lane.
+    // Routing lands the single-ended members near the target (within twice the tolerance)
+    // with delay detours, except where the cleanup reroute traded a detour with a hairpin
+    // for a plain route (kept only if the tuned board is no further off): there the tuner's
+    // tagged meanders make up the delay (rule 14). Delay detours do not lengthen the DQS
+    // pair, the tuner does (with coupled accordions), and finishes the lane.
     let (target, tol) = (g["target_ps"].as_f64().unwrap(), g["tolerance_ps"].as_f64().unwrap());
     for n in g["nets"].as_array().unwrap().iter().filter(|n| n["pair"] == false) {
-        assert!(n["before_ps"].as_f64().unwrap() >= target - 2.0 * tol, "{n:#}");
+        if n["before_ps"].as_f64().unwrap() < target - 2.0 * tol {
+            assert!(n["meanders"].as_u64().unwrap() > 0, "{n:#}");
+        }
     }
     // Every member ends within tolerance of the target (the spec; a pair accordion may land
     // a little above it, a member with no room for a meander a little below).

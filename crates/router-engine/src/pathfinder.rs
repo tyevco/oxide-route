@@ -1081,8 +1081,10 @@ pub fn cleanup_reroute(board: &mut Board, opts: &RouteOptions) -> usize {
         .into_iter()
         .filter(|&(n, _)| {
             opts.nets.as_ref().is_none_or(|s| s.contains(&n))
-                && !layout::high_speed(board, n)
-                && !layout::tuned(board, n)
+                // Match-group members too: the tuner sets their delay afterwards, with
+                // tagged meanders rather than zig-zags in the route. Not pairs (coupled
+                // geometry) or length windows (measured before tuning).
+                && !board.length_windows.iter().any(|w| w.nets.contains(&n))
                 && board.diff_pair_of(n).is_none()
                 && board.areas_of(n).is_empty()
                 && board.tracks().any(|(_, t)| t.net == n && t.fixed == FixedState::Unfixed)
@@ -1095,6 +1097,19 @@ pub fn cleanup_reroute(board: &mut Board, opts: &RouteOptions) -> usize {
     // like, and plane webs between antipads; neither may grow.
     let guard = |b: &Board| (router_core::drc::fab_edge_clearances(b).len(), router_core::drc::antipad_webs(b).len());
     let mut cur_guard = guard(board);
+    // Delay: a match-group member's reroute (which may drop a detour) is kept only if the
+    // board, tuned on a copy, ends no further outside tolerance.
+    let has_groups = !board.match_groups.is_empty();
+    let tuned_outside_now = |b: &Board| -> f64 {
+        let mut c = b.clone();
+        let r =
+            crate::tune::tune_match_groups(&mut c, &crate::tune::TuneOptions { snap: opts.snap, ..Default::default() });
+        r.groups
+            .iter()
+            .flat_map(|g| g.nets.iter().map(move |n| ((g.target_ps - n.after_ps).abs() - g.tolerance_ps).max(0.0)))
+            .sum()
+    };
+    let mut cur_outside: Option<f64> = None;
     for (net, _) in warned {
         let before = cur.get(&net).copied().unwrap_or(0);
         if before == 0 {
@@ -1124,12 +1139,22 @@ pub fn cleanup_reroute(board: &mut Board, opts: &RouteOptions) -> usize {
             continue;
         }
         let next_guard = guard(&scratch);
+        let member = has_groups && board.match_groups.iter().any(|g| g.nets.contains(&net) || g.reference == Some(net));
         if next_guard.0 <= cur_guard.0
             && next_guard.1 <= cur_guard.1
             && nvias <= vias
-            && nlen <= 1.1 * len + 1e6
+            && (member || nlen <= 1.1 * len + 1e6)
             && (crate::optimize::islands_of(&scratch, net), crate::optimize::copper_islands_of(&scratch, net))
                 <= islands
+            && (!member || {
+                let before = *cur_outside.get_or_insert_with(|| tuned_outside_now(board));
+                let after = tuned_outside_now(&scratch);
+                let ok = after <= before + 1e-6;
+                if ok {
+                    cur_outside = Some(after);
+                }
+                ok
+            })
         {
             *board = scratch;
             cur = next;

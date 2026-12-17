@@ -112,13 +112,18 @@ fn synthetic_byte_lane_routes_coupled_and_clean() {
         &router_engine::TuneOptions { groups: Some(vec!["DDR_BYTE_LANE_0".into()]), ..Default::default() },
     );
     // Delay detours already bring the single-ended members near the target during routing
-    // (never past it; within twice the tolerance). They do not lengthen the DQS pair: the
-    // tuner does, with coupled accordions, and lands the whole lane within tolerance.
+    // (never past it; within twice the tolerance), except where the cleanup reroute traded
+    // a detour with a hairpin for a plain route: the tuner's meanders make that up. They do
+    // not lengthen the DQS pair: the tuner does, with coupled accordions, and lands the
+    // whole lane within tolerance.
     assert!(rep.detours.len() >= 6, "{:#?}", rep.detours);
     assert!(rep.detours.iter().all(|d| d.added_ps <= d.short_ps), "{:#?}", rep.detours);
     let g = &tune.groups[0];
     assert!(g.within, "{g:#?}");
-    assert!(g.nets.iter().filter(|n| !n.pair).all(|n| n.before_ps >= g.target_ps - 2.0 * g.tolerance_ps), "{g:#?}");
+    assert!(
+        g.nets.iter().filter(|n| !n.pair).all(|n| n.before_ps >= g.target_ps - 2.0 * g.tolerance_ps || n.meanders > 0),
+        "{g:#?}"
+    );
     let r = drc::check(&fx.board);
     assert!(r.is_clean(), "{:#?}", &r.violations[..r.violations.len().min(8)]);
     let rn = ratsnest(&fx.board);
