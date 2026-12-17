@@ -1,0 +1,1730 @@
+use super::*;
+use crate::board::{FixedState, Footprint, FootprintPin, Keepout, Padstack, Placement, ProbeKind};
+use crate::geom::Polygon;
+use crate::layer::{LayerSet, Stackup};
+use crate::rules::{LayerRule, NeckDown, NetClass, Rules};
+use crate::units::{MM, UM};
+
+fn board() -> Board {
+    let mut rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
+    rules.edge_clearance = 200 * UM;
+    let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
+    Board::new("drc", Stackup::kicad_signal(2), rules, outline)
+}
+
+#[test]
+fn uncoupled_length_counts_parallel_partners_with_nothing_between() {
+    let mut b = board();
+    let (p, n) = (b.add_net("D_P", None).unwrap(), b.add_net("D_N", None).unwrap());
+    let (l, w, f) = (LayerId(0), 100 * UM, FixedState::Unfixed);
+    let pt = |x: f64, y: f64| Point::new((x * MM as f64) as Coord, (y * MM as f64) as Coord);
+    // P: 10 mm along y = 5. N: parallel 0.3 mm below over x 2..8 (coupled 6 mm), a
+    // second parallel run further away over the same span (the first lies between, so
+    // it does not count), and a perpendicular stub (not parallel: no count).
+    b.add_track(p, l, pt(1.0, 5.0), pt(11.0, 5.0), w, f).unwrap();
+    b.add_track(n, l, pt(2.0, 4.7), pt(8.0, 4.7), w, f).unwrap();
+    b.add_track(n, l, pt(2.0, 3.0), pt(8.0, 3.0), w, f).unwrap();
+    b.add_track(n, l, pt(9.0, 4.7), pt(9.0, 2.0), w, f).unwrap();
+    let (unc, total) = uncoupled_length(&b, p, n);
+    assert!((total - 14.7 * MM as f64).abs() < 1.0, "{total}");
+    assert!((unc - 8.7 * MM as f64).abs() < 10.0, "{unc}");
+    // A long N opposite a P split in two (a bump): both pieces couple, seen from N.
+    let mut b = board();
+    let (p, n) = (b.add_net("E_P", None).unwrap(), b.add_net("E_N", None).unwrap());
+    b.add_track(n, l, pt(1.0, 5.0), pt(11.0, 5.0), w, f).unwrap();
+    b.add_track(p, l, pt(1.0, 5.3), pt(5.0, 5.3), w, f).unwrap();
+    b.add_track(p, l, pt(6.0, 5.3), pt(11.0, 5.3), w, f).unwrap();
+    let (unc, total) = uncoupled_length(&b, p, n);
+    assert!((total - 10.0 * MM as f64).abs() < 1.0, "{total}");
+    assert!((unc - MM as f64).abs() < 10.0, "{unc}");
+    // A distant parallel partner with nothing between couples unless the declared gap
+    // limits exclude it.
+    let mut b = board();
+    let (p, n) = (b.add_net("F_P", None).unwrap(), b.add_net("F_N", None).unwrap());
+    b.add_track(p, l, pt(1.0, 5.0), pt(11.0, 5.0), w, f).unwrap();
+    b.add_track(n, l, pt(1.0, 7.0), pt(11.0, 7.0), w, f).unwrap();
+    assert!(uncoupled_length(&b, p, n).0 < 10.0);
+    let d = b.rules.default_class();
+    b.rules.class_mut(d).pair_gap_limits.push((None, Some(90 * UM), Some(500 * UM)));
+    assert!((uncoupled_length(&b, p, n).0 - 10.0 * MM as f64).abs() < 10.0);
+}
+
+#[test]
+fn detects_clearance_short_and_respects_same_net() {
+    let mut b = board();
+    let a = b.add_net("A", None).unwrap();
+    let c = b.add_net("C", None).unwrap();
+    let l = LayerId(0);
+    b.add_track(a, l, Point::new(2 * MM, 5 * MM), Point::new(10 * MM, 5 * MM), 100 * UM, FixedState::Unfixed).unwrap();
+    // Same net, overlapping: fine.
+    b.add_track(a, l, Point::new(10 * MM, 5 * MM), Point::new(10 * MM, 9 * MM), 100 * UM, FixedState::Unfixed).unwrap();
+    assert!(check(&b).is_clean());
+    // Other net exactly at clearance (200 µm centerline spacing): fine.
+    b.add_track(
+        c,
+        l,
+        Point::new(2 * MM, 5 * MM + 200 * UM),
+        Point::new(8 * MM, 5 * MM + 200 * UM),
+        100 * UM,
+        FixedState::Unfixed,
+    )
+    .unwrap();
+    assert!(check(&b).is_clean());
+    // A micrometre closer: violation (shortfalls under `DRC_EPSILON` are rounding).
+    b.add_track(
+        c,
+        l,
+        Point::new(2 * MM, 5 * MM - 200 * UM + UM),
+        Point::new(8 * MM, 5 * MM - 200 * UM + UM),
+        100 * UM,
+        FixedState::Unfixed,
+    )
+    .unwrap();
+    let r = check(&b);
+    assert_eq!(r.count(ViolationKind::Clearance), 1, "{:#?}", r.violations);
+    // Crossing track: short.
+    b.add_track(c, l, Point::new(4 * MM, 3 * MM), Point::new(4 * MM, 4 * MM + 950 * UM), 100 * UM, FixedState::Unfixed)
+        .unwrap();
+    let r = check(&b);
+    assert_eq!(r.count(ViolationKind::Short), 1, "{:#?}", r.violations);
+    // Different layer: no interaction.
+    b.add_track(c, LayerId(1), Point::new(2 * MM, 5 * MM), Point::new(10 * MM, 5 * MM), 100 * UM, FixedState::Unfixed)
+        .unwrap();
+    assert_eq!(check(&b).violations.len(), 2);
+}
+
+#[test]
+fn diff_pair_legs_only_need_the_pair_gap() {
+    let mut b = board();
+    let diff = b.rules.add_class(NetClass::new("DIFF", LayerRule::diff(100 * UM, 120 * UM, 200 * UM)));
+    let (p, n, x) = (
+        b.add_net("CLK_P", Some(diff)).unwrap(),
+        b.add_net("CLK_N", Some(diff)).unwrap(),
+        b.add_net("X", Some(diff)).unwrap(),
+    );
+    b.add_diff_pair("CLK", p, n, Some(diff)).unwrap();
+    let l = LayerId(0);
+    assert_eq!(b.required_clearance(l, Some(p), Some(n)), 120 * UM);
+    assert_eq!(b.required_clearance(l, Some(p), Some(x)), 200 * UM);
+    // Legs 220 µm apart centre to centre (100 µm wide): the gap is exactly 120 µm.
+    let leg = |b: &mut Board, net, y: i64| {
+        b.add_track(net, l, Point::new(2 * MM, y), Point::new(10 * MM, y), 100 * UM, FixedState::Unfixed).unwrap()
+    };
+    leg(&mut b, p, 5 * MM);
+    leg(&mut b, n, 5 * MM + 220 * UM);
+    assert!(check(&b).is_clean(), "{:#?}", check(&b).violations);
+    // A third net at the same spacing violates the class clearance.
+    leg(&mut b, x, 5 * MM + 440 * UM);
+    let r = check(&b);
+    assert_eq!(r.count(ViolationKind::Clearance), 1);
+    assert_eq!(r.violations[0].required, 200 * UM);
+}
+
+#[test]
+fn microvia_limits_apply_to_single_dielectric_spans_only() {
+    let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
+    let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
+    let mut b = Board::new("micro", hdi4(), rules, outline);
+    let a = b.add_net("A", None).unwrap();
+    let ps =
+        Padstack::through("Via[0-3]_200:100_um", LayerSet::all(4), Shape::circle(Point::ORIGIN, 100 * UM), 100 * UM);
+    let ps = b.add_padstack(ps);
+    // L1→L2 laser microvia: within the 75 µm / 200 µm microvia limits.
+    b.add_via(a, Point::new(5 * MM, 5 * MM), ps, Some((LayerId(0), LayerId(1))), FixedState::Unfixed).unwrap();
+    assert!(check(&b).is_clean(), "{:#?}", check(&b).violations);
+    // The same size as a through via breaks the mechanical 150 µm / 300 µm limits.
+    b.add_via(a, Point::new(10 * MM, 5 * MM), ps, None, FixedState::Unfixed).unwrap();
+    let r = check(&b);
+    assert_eq!(r.count(ViolationKind::ViaSize), 1);
+    assert!(r.violations[0].message.starts_with("via "), "{}", r.violations[0].message);
+}
+
+/// Four layers with 0.1 mm build-up dielectrics under F.Cu and over B.Cu (1.6 mm board).
+fn hdi4() -> Stackup {
+    use crate::layer::Layer;
+    Stackup::new(vec![
+        Layer::signal("F.Cu").with_thickness_below(100 * UM),
+        Layer::signal("In1.Cu").with_thickness_below(1_400 * UM),
+        Layer::signal("In2.Cu").with_thickness_below(100 * UM),
+        Layer::signal("B.Cu"),
+    ])
+}
+
+fn via_board() -> (Board, crate::ids::NetId) {
+    let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
+    let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
+    let mut b = Board::new("vias", hdi4(), rules, outline);
+    let a = b.add_net("A", None).unwrap();
+    (b, a)
+}
+
+#[test]
+fn nets_at_different_voltages_keep_the_ipc_spacing_for_their_layer() {
+    let (mut b, lv) = via_board();
+    let mut hv = NetClass::new("HV", LayerRule::new(100 * UM, 100 * UM));
+    hv.voltage = Some(48.0);
+    let hv = b.rules.add_class(hv);
+    let h = b.add_net("VBUS48", Some(hv)).unwrap();
+    // Tracks 0.3 mm apart, edge to edge.
+    let (y0, y1) = (5 * MM, 5 * MM + 400 * UM);
+    for l in [LayerId(0), LayerId(1)] {
+        b.add_track(lv, l, Point::new(2 * MM, y0), Point::new(10 * MM, y0), 100 * UM, FixedState::Unfixed).unwrap();
+        b.add_track(h, l, Point::new(2 * MM, y1), Point::new(10 * MM, y1), 100 * UM, FixedState::Unfixed).unwrap();
+    }
+    // 48 V: 0.6 mm on a bare outer layer, 0.1 mm inside the board.
+    let r = check(&b);
+    assert_eq!(r.count(ViolationKind::Clearance), 1, "{:#?}", r.violations);
+    assert_eq!(r.violations[0].layer, Some(LayerId(0)));
+    assert_eq!(r.violations[0].required, 600 * UM);
+    // A polymer coating brings the outer requirement to 0.13 mm.
+    b.rules.voltage_env.coating = crate::voltage::Coating::Polymer;
+    assert!(check(&b).is_clean(), "{:#?}", check(&b).violations);
+    b.rules.voltage_env.coating = crate::voltage::Coating::None;
+    assert_eq!(b.voltage_clearance(LayerId(0), Some(lv), Some(h)), 600 * UM);
+    assert_eq!(b.voltage_clearance(LayerId(0), Some(h), Some(h)), 0);
+    assert_eq!(b.rules.max_clearance(), 600 * UM, "probes reach as far as the voltage spacing");
+}
+
+#[test]
+fn annular_rings_are_measured_on_every_layer_from_the_drill_wall() {
+    let (mut b, a) = via_board();
+    b.rules.limits.min_annular_ring = 100 * UM;
+    // 0.6 mm pad, 0.3 mm drill: a 0.15 mm ring.
+    let ps = b.add_padstack(Padstack::through("v", LayerSet::all(4), Shape::circle(Point::ORIGIN, 300 * UM), 300 * UM));
+    b.add_via(a, Point::new(5 * MM, 5 * MM), ps, None, FixedState::Unfixed).unwrap();
+    assert!(check(&b).is_clean(), "{:#?}", check(&b).violations);
+    // A 0.45 mm square pad around a 0.3 mm drill leaves 0.075 mm at the flats.
+    let sq = Shape::rect(Rect::new(Point::new(-225 * UM, -225 * UM), Point::new(225 * UM, 225 * UM)));
+    let ps2 = b.add_padstack(Padstack::through("sq", LayerSet::all(4), sq, 300 * UM));
+    b.add_via(a, Point::new(10 * MM, 5 * MM), ps2, None, FixedState::Unfixed).unwrap();
+    let r = check(&b);
+    assert_eq!(r.count(ViolationKind::AnnularRing), 1, "{:#?}", r.violations);
+    let v = &r.violations[0];
+    assert!((v.actual - 75_000.0).abs() < 1.0, "{}", v.actual);
+    // Pads have their own limit, unchecked by default.
+    assert_eq!(b.rules.limits.min_pad_annular_ring, 0);
+}
+
+#[test]
+fn aspect_ratios_follow_the_drilled_depth() {
+    let (mut b, a) = via_board();
+    b.rules.limits.min_via_drill = 100 * UM;
+    let ps = b.add_padstack(Padstack::through("v", LayerSet::all(4), Shape::circle(Point::ORIGIN, 200 * UM), 150 * UM));
+    // Through: 1.6 mm / 0.15 mm = 10.7, within the 12:1 default.
+    b.add_via(a, Point::new(5 * MM, 5 * MM), ps, None, FixedState::Unfixed).unwrap();
+    assert!(check(&b).is_clean(), "{:#?}", check(&b).violations);
+    b.rules.limits.max_aspect_ratio = 10.0;
+    assert_eq!(check(&b).count(ViolationKind::AspectRatio), 1);
+    b.rules.limits.max_aspect_ratio = 12.0;
+    // A laser microvia through the 1.4 mm core cannot be plated; over 0.1 mm it can.
+    let mut m = Padstack::through("m", LayerSet::all(4), Shape::circle(Point::ORIGIN, 100 * UM), 100 * UM);
+    m.laser = Some(true);
+    let m = b.add_padstack(m);
+    b.add_via(a, Point::new(10 * MM, 5 * MM), m, Some((LayerId(0), LayerId(1))), FixedState::Unfixed).unwrap();
+    assert!(check(&b).is_clean(), "{:#?}", check(&b).violations);
+    b.add_via(a, Point::new(15 * MM, 5 * MM), m, Some((LayerId(1), LayerId(2))), FixedState::Unfixed).unwrap();
+    let r = check(&b);
+    assert_eq!(r.count(ViolationKind::AspectRatio), 1, "{:#?}", r.violations);
+    assert!(r.violations.iter().any(|v| v.message.starts_with("microvia m drills 1.400 mm")));
+}
+
+#[test]
+fn microvia_stacks_deeper_than_allowed_are_flagged_once() {
+    let (mut b, a) = via_board();
+    b.rules.limits.max_microvia_aspect_ratio = 0.0;
+    let mut m = Padstack::through("m", LayerSet::all(4), Shape::circle(Point::ORIGIN, 100 * UM), 100 * UM);
+    m.laser = Some(true);
+    let m = b.add_padstack(m);
+    let at = Point::new(5 * MM, 5 * MM);
+    for l in 0..3 {
+        b.add_via(a, at, m, Some((LayerId(l), LayerId(l + 1))), FixedState::Unfixed).unwrap();
+    }
+    assert!(check(&b).is_clean(), "unlimited by default");
+    b.rules.limits.max_stacked_microvias = 2;
+    let r = check(&b);
+    assert_eq!(r.count(ViolationKind::StackedMicrovias), 1, "{:#?}", r.violations);
+    assert_eq!(r.violations[0].actual, 3.0);
+    b.rules.limits.max_stacked_microvias = 3;
+    assert!(check(&b).is_clean());
+}
+
+#[test]
+fn via_drills_keep_the_hole_clearance_from_other_copper() {
+    use crate::board::NeckRegion;
+    let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 150 * UM)));
+    let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
+    let mut b = Board::new("hc", Stackup::kicad_signal(4), rules, outline);
+    b.rules.limits.min_hole_clearance = 250 * UM;
+    // A region where the pad clearance drops to 0.09 mm.
+    b.neck_regions.push(NeckRegion {
+        name: "fanout".into(),
+        outline: Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM))),
+        width: None,
+        clearance: Some(90 * UM),
+        layers: None,
+    });
+    let (gnd, sig) = (b.add_net("GND", None).unwrap(), b.add_net("S", None).unwrap());
+    // 0.45 mm pad, 0.2 mm drill: annular 0.125 mm.
+    let ps =
+        b.add_padstack(Padstack::through("via", LayerSet::all(4), Shape::circle(Point::ORIGIN, 225 * UM), 200 * UM));
+    let at = Point::new(5 * MM, 5 * MM);
+    b.add_via(gnd, at, ps, None, FixedState::Unfixed).unwrap();
+    // A 0.2 mm track whose edge is 0.09 mm from the pad: pad clearance met, but the
+    // drill is 0.215 mm from the track.
+    let y = 5 * MM + 225 * UM + 90 * UM + 100 * UM;
+    let probe = Shape::track(Point::new(4 * MM, y), Point::new(6 * MM, y), 200 * UM);
+    assert!(b.has_conflict(&probe, LayerId(0), Some(sig), ProbeKind::Track), "the router may not place it");
+    b.add_track(sig, LayerId(0), Point::new(4 * MM, y), Point::new(6 * MM, y), 200 * UM, FixedState::Unfixed).unwrap();
+    let r = check(&b);
+    assert_eq!(r.count(ViolationKind::Clearance), 0, "{:#?}", r.violations);
+    assert_eq!(r.count(ViolationKind::HoleClearance), 1, "{:#?}", r.violations);
+    assert!(!b.hole_clear(at, 200 * UM, LayerSet::all(4), Some(gnd)));
+    // Without a hole clearance rule there is nothing to keep.
+    b.rules.limits.min_hole_clearance = 0;
+    assert!(check(&b).is_clean());
+}
+
+#[test]
+fn a_neck_region_relaxes_pairs_where_either_item_touches_it() {
+    use crate::board::NeckRegion;
+    let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(200 * UM, 250 * UM)));
+    let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(30 * MM, 30 * MM)));
+    let mut b = Board::new("neck", Stackup::kicad_signal(4), rules, outline);
+    b.neck_regions.push(NeckRegion {
+        name: "fanout".into(),
+        outline: Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(10 * MM, 10 * MM))),
+        width: None,
+        clearance: Some(90 * UM),
+        layers: None,
+    });
+    let (a, c) = (b.add_net("A", None).unwrap(), b.add_net("C", None).unwrap());
+    let (l, f) = (LayerId(1), FixedState::Unfixed);
+    // A wide track reaching into the region, and a track beside it entirely outside:
+    // KiCad relaxes the pair (one item intersects the area), whole items.
+    b.add_track(a, l, Point::new(8 * MM, 15 * MM), Point::new(8 * MM, 9 * MM), MM, f).unwrap();
+    let x = 8 * MM + MM / 2 + 150 * UM + 100 * UM;
+    b.add_track(c, l, Point::new(x, 25 * MM), Point::new(x, 14 * MM), 200 * UM, f).unwrap();
+    assert_eq!(check(&b).count(ViolationKind::Clearance), 0);
+    // Router probes stay stricter (both anchors in the region), so routed copper passes.
+    let probe = Shape::track(Point::new(x, 13 * MM), Point::new(x, 12 * MM), 200 * UM);
+    assert!(b.has_conflict(&probe, l, Some(c), ProbeKind::Track));
+    // Neither item touching it: the class clearance.
+    let far = Shape::track(Point::new(20 * MM, 20 * MM), Point::new(20 * MM, 25 * MM), MM);
+    let near = Shape::track(Point::new(21 * MM, 20 * MM), Point::new(21 * MM, 25 * MM), 200 * UM);
+    assert_eq!(b.drc_clearance(l, Some(a), Some(c), &far, &near), 250 * UM);
+}
+
+#[test]
+fn neck_regions_relax_only_their_own_rule() {
+    use crate::board::NeckRegion;
+    let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(400 * UM, 150 * UM)));
+    let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(30 * MM, 30 * MM)));
+    let mut b = Board::new("neck", Stackup::kicad_signal(4), rules, outline);
+    let square = |x: Coord| Polygon::from_rect(&Rect::new(Point::new(x, 0), Point::new(x + 10 * MM, 10 * MM)));
+    let outer = LayerSet::single(LayerId(0)).union(LayerSet::single(LayerId(3)));
+    // Width only, outer layers (a sense-track rule); clearance only (a fanout rule).
+    b.neck_regions.push(NeckRegion {
+        name: "w".into(),
+        outline: square(0),
+        width: Some(200 * UM),
+        clearance: None,
+        layers: Some(outer),
+    });
+    b.neck_regions.push(NeckRegion {
+        name: "c".into(),
+        outline: square(15 * MM),
+        width: None,
+        clearance: Some(90 * UM),
+        layers: None,
+    });
+    let (w, c) = (Point::new(5 * MM, 5 * MM), Point::new(20 * MM, 5 * MM));
+    assert_eq!(b.neck_width(LayerId(0), w, w), Some(200 * UM));
+    assert_eq!(b.neck_width(LayerId(1), w, w), None, "layer-scoped");
+    assert_eq!(b.neck_clearance(LayerId(0), w, w), None, "a width rule relaxes no clearance");
+    assert_eq!(b.neck_width(LayerId(0), c, c), None, "a clearance rule narrows nothing");
+    assert_eq!(b.neck_clearance(LayerId(1), c, c), Some(90 * UM));
+    // A declared minimum width wins over the neck-down.
+    let net = b.add_net("P", None).unwrap();
+    assert_eq!(b.neck_width_for(net, LayerId(0), w, w), Some(200 * UM));
+    let class = b.net(net).class;
+    b.rules.class_mut(class).min_trace_width = Some(400 * UM);
+    assert_eq!(b.neck_width_for(net, LayerId(0), w, w), Some(400 * UM));
+}
+
+#[test]
+fn hole_to_hole_counts_own_net_vias_but_not_stacked_microvias() {
+    let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
+    let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
+    let mut b = Board::new("holes", Stackup::kicad_signal(4), rules, outline);
+    b.rules.limits.min_hole_to_hole = 250 * UM;
+    let gnd = b.add_net("GND", None).unwrap();
+    let ps = b.add_padstack(Padstack::through(
+        "Via[0-3]_600:300_um",
+        LayerSet::all(4),
+        Shape::circle(Point::ORIGIN, 300 * UM),
+        300 * UM,
+    ));
+    let at = Point::new(5 * MM, 5 * MM);
+    b.add_via(gnd, at, ps, None, FixedState::Unfixed).unwrap();
+    assert!(check(&b).is_clean());
+    // A second GND via on the same spot: same net, so no clearance issue, but a
+    // co-located hole.
+    b.add_via(gnd, at, ps, None, FixedState::Unfixed).unwrap();
+    assert_eq!(check(&b).count(ViolationKind::HoleToHole), 1);
+    // Walls 0.2 mm apart (< 0.25 mm), one more.
+    b.add_via(gnd, Point::new(5 * MM + 500 * UM, 5 * MM), ps, None, FixedState::Unfixed).unwrap();
+    assert_eq!(check(&b).count(ViolationKind::HoleToHole), 3, "{:#?}", check(&b).violations);
+    assert!(!b.hole_conflicts(Point::new(5 * MM + 300 * UM, 5 * MM), 300 * UM, LayerSet::all(4), None).is_empty());
+    // Stacked microvias L1-L2 over L2-L3 drill different dielectrics: fine.
+    let micro = b.add_padstack(Padstack::through(
+        "Via[0-1]_250:100_um",
+        LayerSet::all(4),
+        Shape::circle(Point::ORIGIN, 125 * UM),
+        100 * UM,
+    ));
+    let m = Point::new(12 * MM, 12 * MM);
+    b.add_via(gnd, m, micro, Some((LayerId(0), LayerId(1))), FixedState::Unfixed).unwrap();
+    b.add_via(gnd, m, micro, Some((LayerId(1), LayerId(2))), FixedState::Unfixed).unwrap();
+    assert_eq!(check(&b).count(ViolationKind::HoleToHole), 3);
+}
+
+#[test]
+fn a_rise_time_limits_microstrip_runs_to_the_near_end_saturation_length() {
+    let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
+    let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(40 * MM, 20 * MM)));
+    let mut b = Board::new("xt", Stackup::kicad_signal(4), rules, outline);
+    let (a, c) = (b.add_net("A", None).unwrap(), b.add_net("C", None).unwrap());
+    let run = |b: &mut Board, l: LayerId, y: Coord, gap: Coord| {
+        b.add_track(a, l, Point::new(5 * MM, y), Point::new(35 * MM, y), 100 * UM, FixedState::Unfixed).unwrap();
+        b.add_track(
+            c,
+            l,
+            Point::new(5 * MM, y + gap + 100 * UM),
+            Point::new(35 * MM, y + gap + 100 * UM),
+            100 * UM,
+            FixedState::Unfixed,
+        )
+        .unwrap();
+    };
+    // 30 mm side by side at one width, on F.Cu and on In1.Cu.
+    run(&mut b, LayerId(0), 5 * MM, 100 * UM);
+    run(&mut b, LayerId(1), 10 * MM, 100 * UM);
+    let count = |b: &Board| parallel_runs(b).len();
+    // No rise time, no sidecar rule: nothing.
+    assert_eq!(count(&b), 0);
+    let d = b.rules.default_class();
+    b.rules.class_mut(d).rise_time_ps = Some(100.0);
+    let (len, gap) = parallel_rule(&b, a, LayerId(0)).unwrap();
+    let v = b.stackup().layer(LayerId(0)).ps_per_mm();
+    assert!((len as f64 / 1e6 - 100.0 / v / 2.0).abs() < 1e-3, "{len}");
+    assert_eq!(gap, 200 * UM);
+    assert!(parallel_rule(&b, a, LayerId(1)).is_none(), "stripline: no derived limit");
+    // The microstrip pair runs 30 mm, past t_r·v/2 (under 10 mm): one warning.
+    let w = parallel_runs(&b);
+    assert_eq!(w.len(), 1, "{w:#?}");
+    assert_eq!(w[0].layer, Some(LayerId(0)));
+    // A slow 2 ns edge saturates past the 30 mm run: nothing.
+    b.rules.class_mut(d).rise_time_ps = Some(2_000.0);
+    assert_eq!(count(&b), 0);
+}
+
+#[test]
+fn vias_in_soldered_pads_must_be_filled_and_capped() {
+    use crate::board::{PadMask, ViaFinish};
+    let mut b = board();
+    let gnd = b.add_net("GND", None).unwrap();
+    let smd = b.add_padstack(Padstack::smd("EP", LayerId(0), Shape::rect(Rect::from_center(Point::ORIGIN, MM, MM))));
+    let fp = b.add_footprint(Footprint {
+        name: "EP".into(),
+        pins: vec![FootprintPin { name: "1".into(), padstack: smd, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+        courtyard: None,
+    });
+    let at = Point::new(10 * MM, 10 * MM);
+    b.place_component("U1", fp, Placement::front(at, 0)).unwrap();
+    let pad = b.pad_by_pin("U1", "1").unwrap();
+    b.connect_pad(pad, gnd).unwrap();
+    let pasted = PadMask { top: true, bottom: false, margin: None, paste_top: true, paste_bottom: false };
+    b.set_pad_mask(pad, Some(pasted));
+    let all = b.stackup().all();
+    let ps = b.add_padstack(Padstack::through("V", all, Shape::circle(Point::ORIGIN, 150 * UM), 150 * UM));
+    let v = b.add_via(gnd, at + Point::new(300 * UM, 0), ps, None, FixedState::Unfixed).unwrap();
+    assert_eq!(open_vias_in_pads(&b).len(), 1);
+    // Filled and capped (the via's own finish, or the board's): fine.
+    b.set_via_finish(v, ViaFinish { filled: Some(true), capped: Some(true), ..ViaFinish::default() });
+    assert!(open_vias_in_pads(&b).is_empty());
+    b.set_via_finish(v, ViaFinish::default());
+    b.rules.limits.vias_filled = true;
+    b.rules.limits.vias_capped = true;
+    assert!(open_vias_in_pads(&b).is_empty());
+    b.rules.limits.vias_capped = false;
+    assert_eq!(open_vias_in_pads(&b).len(), 1, "filled but not capped");
+    // A pad with no paste (a sensing electrode, a covered ring) loses no solder.
+    b.set_pad_mask(pad, Some(PadMask { paste_top: false, ..pasted }));
+    assert!(open_vias_in_pads(&b).is_empty());
+}
+
+#[test]
+fn bare_vias_need_a_mask_web_to_soldered_pads() {
+    use crate::board::{PadMask, ViaFinish};
+    let mut b = board();
+    let gnd = b.add_net("GND", None).unwrap();
+    let smd = b.add_padstack(Padstack::smd("P", LayerId(0), Shape::rect(Rect::from_center(Point::ORIGIN, MM, MM))));
+    let fp = b.add_footprint(Footprint {
+        name: "P".into(),
+        pins: vec![FootprintPin { name: "1".into(), padstack: smd, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+        courtyard: None,
+    });
+    let at = Point::new(10 * MM, 10 * MM);
+    b.place_component("U1", fp, Placement::front(at, 0)).unwrap();
+    let pad = b.pad_by_pin("U1", "1").unwrap();
+    b.connect_pad(pad, gnd).unwrap();
+    let pasted = PadMask { top: true, bottom: false, margin: None, paste_top: true, paste_bottom: false };
+    b.set_pad_mask(pad, Some(pasted));
+    let all = b.stackup().all();
+    let ps = b.add_padstack(Padstack::through("V", all, Shape::circle(Point::ORIGIN, 200 * UM), 200 * UM));
+    // A dog-bone via 50 µm from its own pad's edge.
+    let v = b.add_via(gnd, at + Point::new(1250 * UM, 0), ps, None, FixedState::Unfixed).unwrap();
+    let mask = |b: &Board| solder_mask(b).iter().filter(|w| matches!(w.a, ItemRef::Via(_))).count();
+    assert_eq!(mask(&b), 0, "tented by default");
+    b.rules.limits.vias_open_top = true;
+    assert_eq!(mask(&b), 1);
+    // Tented on its own, or sealed (filled and capped), or the pad not soldered: fine.
+    b.set_via_finish(v, ViaFinish { tented_top: Some(true), ..ViaFinish::default() });
+    assert_eq!(mask(&b), 0);
+    b.set_via_finish(v, ViaFinish { filled: Some(true), capped: Some(true), ..ViaFinish::default() });
+    assert_eq!(mask(&b), 0);
+    b.set_via_finish(v, ViaFinish::default());
+    b.set_pad_mask(pad, Some(PadMask { paste_top: false, ..pasted }));
+    assert_eq!(mask(&b), 0);
+    // Another net's via always needs the web.
+    let sig = b.add_net("SIG", None).unwrap();
+    b.add_via(sig, at - Point::new(1250 * UM, 0), ps, None, FixedState::Unfixed).unwrap();
+    assert_eq!(mask(&b), 1);
+}
+
+#[test]
+fn decoupling_capacitors_do_not_share_plane_vias() {
+    use crate::board::Zone;
+    let mut b = Board::new(
+        "decap",
+        Stackup::kicad_signal(4),
+        Rules::new(NetClass::new("DEFAULT", LayerRule::new(200 * UM, 100 * UM))),
+        Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM))),
+    );
+    let gnd = b.add_net("GND", None).unwrap();
+    b.add_zone(Zone {
+        name: None,
+        net: gnd,
+        layer: LayerId(1),
+        outline: Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM))),
+        priority: 0,
+        holes: Vec::new(),
+        thermal: None,
+        hatched: false,
+        clearance: None,
+        min_thickness: None,
+        remove_islands: None,
+    })
+    .unwrap();
+    let smd = b.add_padstack(Padstack::smd(
+        "P",
+        LayerId(0),
+        Shape::rect(Rect::from_center(Point::ORIGIN, 250 * UM, 250 * UM)),
+    ));
+    let fp = b.add_footprint(Footprint {
+        name: "C_0402".into(),
+        pins: vec![
+            FootprintPin { name: "1".into(), padstack: smd, offset: Point::new(-500 * UM, 0), rotation_mdeg: 0 },
+            FootprintPin { name: "2".into(), padstack: smd, offset: Point::new(500 * UM, 0), rotation_mdeg: 0 },
+        ],
+        courtyard: None,
+    });
+    let all = b.stackup().all();
+    let ps = b.add_padstack(Padstack::through("V", all, Shape::circle(Point::ORIGIN, 200 * UM), 200 * UM));
+    // C1 and C2 side by side; their GND pads both run to one via between them.
+    for (r, x) in [("C1", 5 * MM), ("C2", 7 * MM)] {
+        b.place_component(r, fp, Placement::front(Point::new(x, 10 * MM), 0)).unwrap();
+    }
+    let (c1, c2) = (b.pad_by_pin("C1", "2").unwrap(), b.pad_by_pin("C2", "1").unwrap());
+    b.connect_pad(c1, gnd).unwrap();
+    b.connect_pad(c2, gnd).unwrap();
+    let mid = Point::new(6 * MM, 11 * MM);
+    b.add_via(gnd, mid, ps, None, FixedState::Unfixed).unwrap();
+    let t =
+        |b: &mut Board, from: Point| b.add_track(gnd, LayerId(0), from, mid, 200 * UM, FixedState::Unfixed).unwrap();
+    t(&mut b, Point::new(5_500 * UM, 10 * MM));
+    assert!(shared_decoupling_vias(&b).is_empty(), "one capacitor per via");
+    let second = t(&mut b, Point::new(6_500 * UM, 10 * MM));
+    let w = shared_decoupling_vias(&b);
+    assert_eq!(w.len(), 1, "{w:#?}");
+    assert!(w[0].message.contains("C1-2") && w[0].message.contains("C2-1"), "{}", w[0].message);
+    // Each on its own via: fine again.
+    b.remove_track(second);
+    b.add_via(gnd, Point::new(7 * MM, 11 * MM), ps, None, FixedState::Unfixed).unwrap();
+    b.add_track(
+        gnd,
+        LayerId(0),
+        Point::new(6_500 * UM, 10 * MM),
+        Point::new(7 * MM, 11 * MM),
+        200 * UM,
+        FixedState::Unfixed,
+    )
+    .unwrap();
+    assert!(shared_decoupling_vias(&b).is_empty());
+}
+
+#[test]
+fn plane_antipads_are_drill_plus_0_4_mm() {
+    let mut st = Stackup::kicad_signal(4);
+    st.layer_mut(LayerId(1)).kind = crate::layer::LayerKind::Plane;
+    st.layer_mut(LayerId(1)).plane_net = Some("GND".into());
+    let mut b = Board::new(
+        "ap",
+        st,
+        Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM))),
+        Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM))),
+    );
+    b.add_net("GND", None).unwrap();
+    let sig = b.add_net("SIG", None).unwrap();
+    let all = b.stackup().all();
+    // 0.4 mm pad, 0.2 mm drill, 0.1 mm clearance: a 0.6 mm hole, exactly enough.
+    let ps = b.add_padstack(Padstack::through("V", all, Shape::circle(Point::ORIGIN, 200 * UM), 200 * UM));
+    let v = b.add_via(sig, Point::new(10 * MM, 10 * MM), ps, None, FixedState::Unfixed).unwrap();
+    assert!(antipad_sizes(&b).is_empty());
+    // Its pad on the plane removed (non-functional): the hole is drill + 0.2 mm.
+    b.remove_via_pad(v, LayerId(1));
+    let w = antipad_sizes(&b);
+    assert_eq!(w.len(), 1, "{w:#?}");
+    assert!((w[0].actual - 100_000.0).abs() < 1.0, "{}", w[0].actual);
+    assert!(w[0].message.contains("0.400 mm for a 0.200 mm drill"), "{}", w[0].message);
+}
+
+#[test]
+fn long_pairs_along_the_weave_are_reported() {
+    let mut b = board();
+    let (p, n) = (b.add_net("USB_P", None).unwrap(), b.add_net("USB_N", None).unwrap());
+    b.add_diff_pair("USB", p, n, None).unwrap();
+    let w = 100 * UM;
+    let t =
+        |b: &mut Board, net, a: Point, c: Point| b.add_track(net, LayerId(0), a, c, w, FixedState::Unfixed).unwrap();
+    // P: 6 mm + 6 mm collinear (one 12 mm run), then a 45° step; N alongside, 12 mm.
+    t(&mut b, p, Point::new(2 * MM, 5 * MM), Point::new(8 * MM, 5 * MM));
+    t(&mut b, p, Point::new(8 * MM, 5 * MM), Point::new(14 * MM, 5 * MM));
+    t(&mut b, p, Point::new(14 * MM, 5 * MM), Point::new(17 * MM, 8 * MM));
+    t(&mut b, n, Point::new(2 * MM, 5_200 * UM), Point::new(14 * MM, 5_200 * UM));
+    assert_eq!(longest_weave_run(&b, p).unwrap().0, 12 * MM);
+    assert!(weave_runs(&b).is_empty(), "no limit set");
+    let d = b.rules.default_class();
+    b.rules.class_mut(d).max_weave_run = Some(10 * MM);
+    let r = weave_runs(&b);
+    assert_eq!(r.len(), 1, "{r:#?}");
+    assert!(r[0].message.contains("pair USB runs 12.0 mm"), "{}", r[0].message);
+    b.rules.class_mut(d).max_weave_run = Some(15 * MM);
+    assert!(weave_runs(&b).is_empty());
+    b.rules.class_mut(d).max_weave_run = Some(10 * MM);
+    b.rules.limits.weave_rotated = true;
+    assert!(weave_runs(&b).is_empty(), "the panel is rotated");
+}
+
+#[test]
+fn flex_bends_take_no_holes_square_crossings_and_hatched_pours() {
+    use crate::board::{BendArea, Zone};
+    let mut b = board();
+    let net = b.add_net("SIG", None).unwrap();
+    // A band across the board at y 8–12 mm, folding along x.
+    let band = Polygon::from_rect(&Rect::new(Point::new(0, 8 * MM), Point::new(20 * MM, 12 * MM)));
+    b.bend_areas.push(BendArea { name: "hinge".into(), outline: band, axis_mdeg: 0 });
+    let w = 100 * UM;
+    // Straight across: fine. Slanted at 45°: reported.
+    b.add_track(net, LayerId(0), Point::new(5 * MM, 2 * MM), Point::new(5 * MM, 18 * MM), w, FixedState::Unfixed)
+        .unwrap();
+    assert!(flex_bends(&b).is_empty(), "{:#?}", flex_bends(&b));
+    b.add_track(net, LayerId(0), Point::new(10 * MM, 7 * MM), Point::new(16 * MM, 13 * MM), w, FixedState::Unfixed)
+        .unwrap();
+    let all = b.stackup().all();
+    let ps = b.add_padstack(Padstack::through("V", all, Shape::circle(Point::ORIGIN, 200 * UM), 200 * UM));
+    // A via 0.3 mm outside the band is still too close; one 2 mm away is not.
+    b.add_via(net, Point::new(2 * MM, 7_700 * UM), ps, None, FixedState::Unfixed).unwrap();
+    b.add_via(net, Point::new(2 * MM, 6 * MM), ps, None, FixedState::Unfixed).unwrap();
+    let gnd = b.add_net("GND", None).unwrap();
+    let pour = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
+    b.add_zone(Zone {
+        name: None,
+        net: gnd,
+        layer: LayerId(1),
+        outline: pour,
+        priority: 0,
+        holes: Vec::new(),
+        thermal: None,
+        hatched: false,
+        clearance: None,
+        min_thickness: None,
+        remove_islands: None,
+    })
+    .unwrap();
+    let w = flex_bends(&b);
+    let msgs: Vec<&str> = w.iter().map(|v| v.message.as_str()).collect();
+    assert_eq!(w.len(), 3, "{msgs:#?}");
+    assert!(msgs[0].contains("1 plated hole(s)"), "{}", msgs[0]);
+    assert!(msgs[1].contains("1 track(s)"), "{}", msgs[1]);
+    assert!(msgs[2].contains("solid pour"), "{}", msgs[2]);
+}
+
+#[test]
+fn mixed_signal_nets_stay_in_their_section() {
+    use crate::board::Partition;
+    let mut b = board();
+    let analog = b.rules.add_class(NetClass::new("ANALOG", LayerRule::new(100 * UM, 100 * UM)));
+    let ain = b.add_net("AIN", Some(analog)).unwrap();
+    let clk = b.add_net("CLK", None).unwrap();
+    let gnd = b.add_net("GND", None).unwrap();
+    // The left half is the analog section.
+    let left = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(10 * MM, 20 * MM)));
+    b.partitions.push(Partition { name: "ANALOG".into(), outline: left, classes: vec![analog] });
+    let t = |b: &mut Board, net, a: Point, c: Point| {
+        b.add_track(net, LayerId(0), a, c, 100 * UM, FixedState::Unfixed).unwrap();
+    };
+    t(&mut b, ain, Point::new(2 * MM, 5 * MM), Point::new(8 * MM, 5 * MM));
+    t(&mut b, clk, Point::new(12 * MM, 5 * MM), Point::new(18 * MM, 5 * MM));
+    // Ground goes anywhere.
+    t(&mut b, gnd, Point::new(2 * MM, 15 * MM), Point::new(18 * MM, 15 * MM));
+    assert!(partitions(&b).is_empty(), "{:#?}", partitions(&b));
+    // The analog input wanders into the digital half; the clock into the analog one.
+    t(&mut b, ain, Point::new(8 * MM, 5 * MM), Point::new(14 * MM, 7 * MM));
+    t(&mut b, clk, Point::new(12 * MM, 9 * MM), Point::new(6 * MM, 9 * MM));
+    let w = partitions(&b);
+    let msgs: Vec<&str> = w.iter().map(|v| v.message.as_str()).collect();
+    assert_eq!(w.len(), 2, "{msgs:#?}");
+    assert!(msgs.iter().any(|m| m.starts_with("partition: AIN (ANALOG) runs 6.3 mm outside ANALOG")), "{msgs:#?}");
+    assert!(msgs.iter().any(|m| m.starts_with("partition: CLK (DEFAULT) runs 6.0 mm inside ANALOG")), "{msgs:#?}");
+}
+
+#[test]
+fn loss_budget_gives_a_length_ceiling() {
+    let mut b = board();
+    let net = b.add_net("S", None).unwrap();
+    assert_eq!(loss_length_ceiling(&b, net), None);
+    let d = b.rules.default_class();
+    let c = b.rules.class_mut(d);
+    c.loss_budget_db = Some(2.0);
+    c.loss_frequency_ghz = Some(5.0);
+    c.loss_fixed_db = Some(1.0);
+    let st = b.stackup();
+    let per_mm = st
+        .routable()
+        .iter()
+        .map(|l| crate::loss::db_per_mm(st, l, 100 * UM, crate::loss::DEFAULT_Z0, 5.0))
+        .fold(f64::INFINITY, f64::min);
+    let max = loss_length_ceiling(&b, net).unwrap() as f64 / 1e6;
+    assert!((max * per_mm - 1.0).abs() < 1e-3, "{max} mm at {per_mm} dB/mm");
+}
+
+#[test]
+fn skew_is_matched_on_each_layer() {
+    let mut b = board();
+    let (p, n) = (b.add_net("D_P", None).unwrap(), b.add_net("D_N", None).unwrap());
+    b.add_diff_pair("D", p, n, None).unwrap();
+    let (top, bot) = (b.stackup().all().iter().next().unwrap(), b.stackup().all().iter().last().unwrap());
+    let seg = |y, len| (Point::new(2 * MM, y), Point::new(2 * MM + len, y));
+    b.add_track(p, top, seg(5 * MM, 10 * MM).0, seg(5 * MM, 10 * MM).1, 100 * UM, FixedState::Unfixed).unwrap();
+    b.add_track(n, top, seg(6 * MM, 10 * MM).0, seg(6 * MM, 10 * MM).1, 100 * UM, FixedState::Unfixed).unwrap();
+    assert!(layer_skews(&b).is_empty());
+    // 2 mm longer on top, made up on the bottom: equal in total, unbalanced per layer.
+    b.add_track(p, top, seg(8 * MM, 2 * MM).0, seg(8 * MM, 2 * MM).1, 100 * UM, FixedState::Unfixed).unwrap();
+    b.add_track(n, bot, seg(10 * MM, 2 * MM).0, seg(10 * MM, 2 * MM).1, 100 * UM, FixedState::Unfixed).unwrap();
+    let w = layer_skews(&b);
+    assert_eq!(w.len(), 1);
+    assert!(w[0].message.starts_with("layer skew: D legs differ by"), "{}", w[0].message);
+}
+
+#[test]
+fn pair_legs_take_the_same_number_of_vias() {
+    let mut b = board();
+    let (p, n) = (b.add_net("D_P", None).unwrap(), b.add_net("D_N", None).unwrap());
+    b.add_diff_pair("D", p, n, None).unwrap();
+    let all = b.stackup().all();
+    let ps = b.add_padstack(Padstack::through("V", all, Shape::circle(Point::ORIGIN, 200 * UM), 200 * UM));
+    b.add_via(p, Point::new(5 * MM, 5 * MM), ps, None, FixedState::Unfixed).unwrap();
+    b.add_via(n, Point::new(5 * MM, 6 * MM), ps, None, FixedState::Unfixed).unwrap();
+    assert!(pair_via_counts(&b).is_empty());
+    b.add_via(p, Point::new(10 * MM, 5 * MM), ps, None, FixedState::Unfixed).unwrap();
+    let w = pair_via_counts(&b);
+    assert_eq!(w.len(), 1);
+    assert_eq!(w[0].message, "pair via count: D has 2 via(s) on D_P and 1 on D_N");
+    // A multi-drop pair (three pads on a leg) is routed single-ended: not compared.
+    let smd = b.add_padstack(Padstack::smd("P", LayerId(0), Shape::circle(Point::ORIGIN, 300 * UM)));
+    let fp = b.add_footprint(Footprint {
+        name: "TP".into(),
+        pins: vec![FootprintPin { name: "1".into(), padstack: smd, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+        courtyard: None,
+    });
+    for k in 0..3 {
+        let name = format!("TP{k}");
+        b.place_component(&name, fp, Placement::front(Point::new((12 + 2 * k) * MM, 12 * MM), 0)).unwrap();
+        let pad = b.pad_by_pin(&name, "1").unwrap();
+        b.connect_pad(pad, p).unwrap();
+    }
+    assert!(pair_via_counts(&b).is_empty());
+}
+
+#[test]
+fn fab_edge_clearance_warns_and_binds_only_when_required() {
+    let mut rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
+    rules.edge_clearance = 250 * UM;
+    let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
+    let mut b = Board::new("edge", Stackup::kicad_signal(4), rules, outline);
+    let a = b.add_net("A", None).unwrap();
+    // Edges 300 µm from the outline: inside the design's 250 µm, short of 15 mil on
+    // In1, past 10 mil on F.Cu.
+    let x = 350 * UM;
+    b.add_track(a, LayerId(1), Point::new(x, 2 * MM), Point::new(x, 8 * MM), 100 * UM, FixedState::Unfixed).unwrap();
+    b.add_track(a, LayerId(0), Point::new(x, 2 * MM), Point::new(x, 8 * MM), 100 * UM, FixedState::Unfixed).unwrap();
+    let r = check(&b);
+    assert!(r.is_clean());
+    let w: Vec<_> = r.warnings.iter().filter(|w| w.kind == ViolationKind::FabEdgeClearance).collect();
+    assert_eq!(w.len(), 1);
+    assert_eq!(w[0].layer, Some(LayerId(1)));
+    // A fab requirement binds: a violation, no warning.
+    b.rules.limits.min_inner_edge_clearance = crate::rules::FAB_INNER_EDGE_CLEARANCE;
+    assert_eq!(b.edge_clearance(LayerId(1)), crate::rules::FAB_INNER_EDGE_CLEARANCE);
+    assert_eq!(b.edge_clearance(LayerId(0)), 250 * UM);
+    let r = check(&b);
+    assert_eq!(r.count(ViolationKind::EdgeClearance), 1);
+    assert_eq!(r.warnings.iter().filter(|w| w.kind == ViolationKind::FabEdgeClearance).count(), 0);
+}
+
+#[test]
+fn copper_weight_sets_track_and_space() {
+    // 1 oz inner: 4 mil wide, 4.25 mil apart. 1 oz finished outer starts at ½ oz.
+    assert_eq!(copper_weight_limits(35 * UM, false), Some((101_600, 107_950)));
+    assert_eq!(copper_weight_limits(35 * UM, true), Some((101_600, 88_900)));
+    assert_eq!(copper_weight_limits(70 * UM, false), Some((152_400, 158_750)));
+    assert_eq!(copper_weight_limits(12 * UM, false), None);
+    let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(90 * UM, 90 * UM)));
+    let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
+    let mut st = Stackup::kicad_signal(4);
+    st.layer_mut(LayerId(1)).copper_thickness = Some(35 * UM);
+    let mut b = Board::new("cw", st, rules, outline);
+    let (a, c) = (b.add_net("A", None).unwrap(), b.add_net("C", None).unwrap());
+    let l = LayerId(1);
+    // 90 µm wide (under 4 mil) and 90 µm apart (under 4.25 mil): one width warning
+    // per track and one space warning for the pair.
+    b.add_track(a, l, Point::new(2 * MM, 5 * MM), Point::new(8 * MM, 5 * MM), 90 * UM, FixedState::Unfixed).unwrap();
+    b.add_track(
+        c,
+        l,
+        Point::new(2 * MM, 5 * MM + 180 * UM),
+        Point::new(8 * MM, 5 * MM + 180 * UM),
+        90 * UM,
+        FixedState::Unfixed,
+    )
+    .unwrap();
+    assert!(check(&b).is_clean());
+    let w = copper_weights(&b);
+    assert_eq!(w.iter().filter(|v| v.b.is_none()).count(), 2);
+    assert_eq!(w.iter().filter(|v| v.b.is_some()).count(), 1);
+    // The same copper on F.Cu, whose thickness is not given, is not checked.
+    b.add_track(a, LayerId(0), Point::new(2 * MM, 9 * MM), Point::new(8 * MM, 9 * MM), 90 * UM, FixedState::Unfixed)
+        .unwrap();
+    assert_eq!(copper_weights(&b).len(), 3);
+}
+
+#[test]
+fn lamination_cycles_follow_hole_depths() {
+    let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
+    let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(40 * MM, 40 * MM)));
+    let mut b = Board::new("lam", Stackup::kicad_signal(10), rules, outline);
+    let gnd = b.add_net("GND", None).unwrap();
+    let ps = b.add_padstack(Padstack::through(
+        "Via_400:200_um",
+        LayerSet::all(10),
+        Shape::circle(Point::ORIGIN, 200 * UM),
+        200 * UM,
+    ));
+    let count = |b: &Board| check(b).warnings.iter().filter(|w| w.kind == ViolationKind::SequentialLaminations).count();
+    let mut x = 2 * MM;
+    let mut via = |b: &mut Board, span: Option<(u8, u8)>| {
+        x += 2 * MM;
+        b.add_via(gnd, Point::new(x, 5 * MM), ps, span.map(|(a, c)| (LayerId(a), LayerId(c))), FixedState::Unfixed)
+            .unwrap();
+    };
+    via(&mut b, None);
+    assert_eq!(lamination_cycles(&b).0, 1);
+    // 1-N-1: microvias L1-L2 and L9-L10 at depth 0, a buried core via L2-L9 at 1.
+    via(&mut b, Some((0, 1)));
+    via(&mut b, Some((8, 9)));
+    via(&mut b, Some((1, 8)));
+    assert_eq!(lamination_cycles(&b).0, 2);
+    // 2-N-2: the L2-L3 microvia is drilled in the depth-1 composite; the core at 2.
+    via(&mut b, Some((1, 2)));
+    via(&mut b, Some((2, 7)));
+    assert_eq!(lamination_cycles(&b).0, 3);
+    assert_eq!(count(&b), 0);
+    // 4-N-4: four presses after the first, one over the default three.
+    via(&mut b, Some((3, 6)));
+    via(&mut b, Some((4, 5)));
+    assert_eq!(lamination_cycles(&b).0, 5);
+    assert_eq!(count(&b), 1);
+    b.rules.limits.max_sequential_laminations = 4;
+    assert_eq!(count(&b), 0);
+}
+
+#[test]
+fn drill_to_copper_by_cores_and_laminations() {
+    assert_eq!(core_count(2), 1);
+    assert_eq!(core_count(4), 1);
+    assert_eq!(core_count(6), 2);
+    assert_eq!(core_count(10), 4);
+    assert_eq!(drill_to_copper(1, false), 127_000);
+    assert_eq!(drill_to_copper(3, false), 139_700);
+    assert_eq!(drill_to_copper(4, false), 177_800);
+    assert_eq!(drill_to_copper(4, true), 203_200);
+    let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
+    let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
+    let mut b = Board::new("d2c", Stackup::kicad_signal(4), rules, outline);
+    let (gnd, sig) = (b.add_net("GND", None).unwrap(), b.add_net("SIG", None).unwrap());
+    // A 0.3 mm hole with a 50 µm ring: another net's track at the 100 µm clearance
+    // on In1 sits 150 µm from the wall, past the 127 µm a 4-layer (1 core) board needs.
+    let ps = b.add_padstack(Padstack::through(
+        "Via[0-3]_400:300_um",
+        LayerSet::all(4),
+        Shape::circle(Point::ORIGIN, 200 * UM),
+        300 * UM,
+    ));
+    let at = Point::new(5 * MM, 5 * MM);
+    b.add_via(gnd, at, ps, None, FixedState::Unfixed).unwrap();
+    let y = 5 * MM + 350 * UM;
+    b.add_track(sig, LayerId(1), Point::new(3 * MM, y), Point::new(7 * MM, y), 100 * UM, FixedState::Unfixed).unwrap();
+    let count = |b: &Board| check(b).warnings.iter().filter(|w| w.kind == ViolationKind::DrillToCopper).count();
+    assert!(check(&b).is_clean());
+    assert_eq!(count(&b), 0);
+    // The same track on F.Cu is not checked (outer layers are drilled after imaging).
+    b.add_track(sig, LayerId(0), Point::new(3 * MM, y), Point::new(7 * MM, y), 100 * UM, FixedState::Unfixed).unwrap();
+    // A fab that holds only 8 mil flags the inner one.
+    b.rules.limits.min_drill_to_copper = 203_200;
+    assert_eq!(count(&b), 1);
+    let w = check(&b).warnings.into_iter().find(|w| w.kind == ViolationKind::DrillToCopper).unwrap();
+    assert_eq!(w.layer, Some(LayerId(1)));
+    assert!((w.actual - 150_000.0).abs() < 1_000.0, "{}", w.actual);
+}
+
+#[test]
+fn edge_keepout_width_and_via_checks() {
+    let mut b = board();
+    let a = b.add_net("A", None).unwrap();
+    let l = LayerId(0);
+    // 100 µm from the left edge (needs 200 µm): edge violation.
+    b.add_track(a, l, Point::new(150 * UM, 2 * MM), Point::new(150 * UM, 6 * MM), 100 * UM, FixedState::Unfixed)
+        .unwrap();
+    // Entirely outside.
+    b.add_track(a, l, Point::new(-5 * MM, 2 * MM), Point::new(-3 * MM, 2 * MM), 100 * UM, FixedState::Unfixed).unwrap();
+    // Too narrow.
+    b.add_track(a, l, Point::new(5 * MM, 15 * MM), Point::new(8 * MM, 15 * MM), 80 * UM, FixedState::Unfixed).unwrap();
+    b.add_keepout(Keepout {
+        name: Some("MH1".into()),
+        shape: Shape::circle(Point::new(15 * MM, 15 * MM), MM),
+        layers: LayerSet::all(2),
+        kind: crate::board::KeepoutKind::All,
+        holes: Vec::new(),
+        net: None,
+    })
+    .unwrap();
+    b.add_track(
+        a,
+        LayerId(1),
+        Point::new(12 * MM, 15 * MM),
+        Point::new(18 * MM, 15 * MM),
+        100 * UM,
+        FixedState::Unfixed,
+    )
+    .unwrap();
+    let tiny_via =
+        b.add_padstack(Padstack::through("tiny", LayerSet::all(2), Shape::circle(Point::ORIGIN, 100 * UM), 100 * UM));
+    b.add_via(a, Point::new(5 * MM, 10 * MM), tiny_via, None, FixedState::Unfixed).unwrap();
+    let r = check(&b);
+    assert_eq!(r.count(ViolationKind::EdgeClearance), 2, "{:#?}", r.violations);
+    assert_eq!(r.count(ViolationKind::TrackWidth), 1);
+    assert_eq!(r.count(ViolationKind::Keepout), 1);
+    assert_eq!(r.count(ViolationKind::ViaSize), 1);
+    assert!(r.violations.iter().any(|v| v.message.contains("outside the board")));
+}
+
+#[test]
+fn exposed_pads_need_thermal_vias_for_their_power() {
+    let mut b = board();
+    let slug = b.add_padstack(Padstack::smd("slug", LayerId(0), Shape::rect(Rect::from_center(Point::ORIGIN, MM, MM))));
+    let lead = b.add_padstack(Padstack::smd(
+        "lead",
+        LayerId(0),
+        Shape::rect(Rect::from_center(Point::ORIGIN, 125 * UM, 300 * UM)),
+    ));
+    let mut pins = vec![FootprintPin { name: "EP".into(), padstack: slug, offset: Point::ORIGIN, rotation_mdeg: 0 }];
+    for (k, x) in [-1, 0, 1].into_iter().enumerate() {
+        for (side, y) in [("N", 1_700 * UM), ("S", -1_700 * UM)] {
+            pins.push(FootprintPin {
+                name: format!("{side}{k}"),
+                padstack: lead,
+                offset: Point::new(x * 650 * UM, y),
+                rotation_mdeg: 0,
+            });
+        }
+    }
+    let fp = b.add_footprint(Footprint { name: "QFN".into(), pins, courtyard: None });
+    let at = Point::new(10 * MM, 10 * MM);
+    let u = b.place_component("U1", fp, Placement::front(at, 0)).unwrap();
+    let gnd = b.add_net("GND", None).unwrap();
+    b.connect_pad(b.pad_by_pin("U1", "EP").unwrap(), gnd).unwrap();
+    let thermal = |b: &Board| thermal_vias(b);
+    let w = thermal(&b);
+    assert_eq!(w.len(), 1, "{w:#?}");
+    assert!(w[0].message.contains("no via under its exposed pad EP"), "{}", w[0].message);
+    // One 0.3 mm via (0.12 W with 25 µm plating) is enough when no power is given, not
+    // for 1 W: that takes a 3×3 array.
+    let all = b.stackup().all();
+    let ps = b.add_padstack(Padstack::through("V", all, Shape::circle(Point::ORIGIN, 250 * UM), 300 * UM));
+    b.add_via(gnd, at, ps, None, FixedState::Unfixed).unwrap();
+    assert!(thermal(&b).is_empty());
+    b.set_component_power(u, Some(1.0));
+    let w = thermal(&b);
+    assert_eq!(w.len(), 1, "{w:#?}");
+    assert!(w[0].message.contains("about 9 needed"), "{}", w[0].message);
+    for (x, y) in [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)] {
+        b.add_via(gnd, Point::new(at.x + x * 600 * UM, at.y + y * 600 * UM), ps, None, FixedState::Unfixed).unwrap();
+    }
+    assert!(thermal(&b).is_empty(), "{:#?}", thermal(&b));
+    assert!((thermal_via_watts(254_000, 35_000) - 0.15).abs() < 1e-9);
+}
+
+#[test]
+fn thermal_spokes_must_carry_the_class_current() {
+    use crate::board::{PadThermal, ThermalRelief, Zone, ZoneConnection};
+    let mut b = board();
+    let all = b.stackup().all();
+    let pin = b.add_padstack(Padstack::through("TH", all, Shape::circle(Point::ORIGIN, 800 * UM), 1_000 * UM));
+    let fp = b.add_footprint(Footprint {
+        name: "TERM".into(),
+        pins: vec![FootprintPin { name: "1".into(), padstack: pin, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+        courtyard: None,
+    });
+    b.place_component("J1", fp, Placement::front(Point::new(10 * MM, 10 * MM), 0)).unwrap();
+    let pwr = b.add_net("VIN", None).unwrap();
+    let pad = b.pad_by_pin("J1", "1").unwrap();
+    b.connect_pad(pad, pwr).unwrap();
+    let relief = ThermalRelief { connection: ZoneConnection::Thermal, spoke_width: 250 * UM, gap: 500 * UM };
+    b.add_zone(Zone {
+        name: None,
+        net: pwr,
+        layer: LayerId(0),
+        outline: Polygon::from_rect(&Rect::new(Point::new(5 * MM, 5 * MM), Point::new(15 * MM, 15 * MM))),
+        priority: 0,
+        holes: Vec::new(),
+        thermal: Some(relief),
+        hatched: false,
+        clearance: None,
+        min_thickness: None,
+        remove_islands: None,
+    })
+    .unwrap();
+    let reliefs = |b: &Board| thermal_reliefs(b);
+    // No current: no requirement.
+    assert!(reliefs(&b).is_empty());
+    let d = b.rules.default_class();
+    b.rules.class_mut(d).current_a = Some(5.0);
+    let need = b.rules.class(d).current_width(b.stackup(), LayerId(0), &b.rules.limits);
+    assert!(need > 4 * 250 * UM, "{need}");
+    let w = reliefs(&b);
+    assert_eq!(w.len(), 1, "{w:#?}");
+    assert!(w[0].message.contains("J1-1 (VIN)"), "{}", w[0].message);
+    // The pad's own wider spokes, or a solid connection, carry it.
+    b.set_pad_thermal(pad, PadThermal { connection: None, spoke_width: Some(need / 4 + 1_000) });
+    assert!(reliefs(&b).is_empty());
+    b.set_pad_thermal(pad, PadThermal { connection: Some(ZoneConnection::Solid), spoke_width: None });
+    assert!(reliefs(&b).is_empty());
+}
+
+/// A thermal pad whose spokes other copper blocks on three sides reaches its pour
+/// through one spoke: starved. With the way clear (or a joined track) it is fine.
+#[test]
+fn thermal_spokes_blocked_by_other_copper_starve_a_pad() {
+    use crate::board::{ThermalRelief, Zone, ZoneConnection};
+    let build = |sides: &[(i64, i64)], joined: bool| {
+        let mut b = board();
+        let smd = b.add_padstack(Padstack::smd(
+            "P",
+            LayerId(0),
+            Shape::rect(Rect::from_center(Point::ORIGIN, 700 * UM, 700 * UM)),
+        ));
+        let fp = b.add_footprint(Footprint {
+            name: "C".into(),
+            pins: vec![FootprintPin { name: "1".into(), padstack: smd, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+            courtyard: None,
+        });
+        let c = Point::new(10 * MM, 10 * MM);
+        b.place_component("C1", fp, Placement::front(c, 0)).unwrap();
+        let gnd = b.add_net("GND", None).unwrap();
+        let sig = b.add_net("S", None).unwrap();
+        let pad = b.pad_by_pin("C1", "1").unwrap();
+        b.connect_pad(pad, gnd).unwrap();
+        let relief = ThermalRelief { connection: ZoneConnection::Thermal, spoke_width: 300 * UM, gap: 300 * UM };
+        b.add_zone(Zone {
+            name: None,
+            net: gnd,
+            layer: LayerId(0),
+            outline: Polygon::from_rect(&Rect::new(Point::new(5 * MM, 5 * MM), Point::new(15 * MM, 15 * MM))),
+            priority: 0,
+            holes: Vec::new(),
+            thermal: Some(relief),
+            hatched: false,
+            clearance: None,
+            min_thickness: None,
+            remove_islands: None,
+        })
+        .unwrap();
+        // Another net's tracks 0.8 mm off the pad's centre, across the given sides.
+        for &(dx, dy) in sides {
+            let mid = c + Point::new(dx * 800 * UM, dy * 800 * UM);
+            let along = Point::new(dy * 2 * MM, dx * 2 * MM);
+            b.add_track(sig, LayerId(0), mid - along, mid + along, 150 * UM, FixedState::Unfixed).unwrap();
+        }
+        if joined {
+            b.add_track(gnd, LayerId(0), c, c + Point::new(0, 3 * MM), 200 * UM, FixedState::Unfixed).unwrap();
+        }
+        starved_thermals(&b)
+    };
+    let w = build(&[(1, 0), (-1, 0), (0, 1)], false);
+    assert_eq!(w.len(), 1, "{w:#?}");
+    assert!(w[0].message.contains("C1-1 (GND)") && w[0].message.contains("through 1 "), "{}", w[0].message);
+    assert!(build(&[], false).is_empty(), "four spokes reach the pour");
+    assert!(build(&[(1, 0), (-1, 0)], false).is_empty(), "two spokes are enough");
+    assert!(build(&[(1, 0), (-1, 0), (0, 1)], true).is_empty(), "a joined track counts as a spoke");
+}
+
+#[test]
+fn solder_mask_webs_and_bare_copper_are_warnings() {
+    use crate::board::PadMask;
+    let mut b = board();
+    let ps = b.add_padstack(Padstack::smd(
+        "p",
+        LayerId(0),
+        Shape::rect(Rect::from_center(Point::ORIGIN, 125 * UM, 400 * UM)),
+    ));
+    // Three pads at 0.4 mm pitch: 150 µm of copper gap between neighbours.
+    let pins = (0..3)
+        .map(|k| FootprintPin {
+            name: format!("{}", k + 1),
+            padstack: ps,
+            offset: Point::new(k * 400 * UM, 0),
+            rotation_mdeg: 0,
+        })
+        .collect();
+    let fp = b.add_footprint(Footprint { name: "ROW".into(), pins, courtyard: None });
+    b.place_component("U1", fp, Placement::front(Point::new(10 * MM, 10 * MM), 0)).unwrap();
+    let nets: Vec<_> = (0..3).map(|k| b.add_net(format!("N{k}"), None).unwrap()).collect();
+    for (k, &net) in nets.iter().enumerate() {
+        let pad = b.pad_by_pin("U1", &format!("{}", k + 1)).unwrap();
+        b.connect_pad(pad, net).unwrap();
+    }
+    let mask = |b: &Board| solder_mask(b);
+    // No expansion: 150 µm of mask between openings, over the 4 mil minimum.
+    assert!(mask(&b).is_empty(), "{:#?}", mask(&b));
+    // 30 µm of expansion each side leaves 90 µm: two thin webs.
+    b.rules.limits.mask_expansion = 30 * UM;
+    let w = mask(&b);
+    assert_eq!(w.len(), 2, "{w:#?}");
+    assert!(w[0].message.contains("0.090 mm web"), "{}", w[0].message);
+    // A pad that sets its own (negative) margin, or has no opening, frees its webs.
+    let mid = b.pad_by_pin("U1", "2").unwrap();
+    b.set_pad_mask(
+        mid,
+        Some(PadMask { top: true, bottom: false, margin: Some(-10 * UM), paste_top: false, paste_bottom: false }),
+    );
+    assert!(mask(&b).is_empty(), "{:#?}", mask(&b));
+    b.set_pad_mask(
+        mid,
+        Some(PadMask { top: false, bottom: false, margin: None, paste_top: false, paste_bottom: false }),
+    );
+    assert!(mask(&b).is_empty());
+    // A track of another net passing inside an opening is bare copper.
+    b.rules.limits.mask_expansion = 60 * UM;
+    b.set_pad_mask(mid, None);
+    let x = 10 * MM - 125 * UM - 40 * UM - 25 * UM;
+    let other = b.add_net("OTHER", None).unwrap();
+    b.add_track(other, LayerId(0), Point::new(x, 12 * MM), Point::new(x, 11 * MM), 50 * UM, FixedState::Unfixed)
+        .unwrap();
+    assert!(!mask(&b).iter().any(|v| v.message.contains("bare")));
+    b.add_track(other, LayerId(0), Point::new(x, 11 * MM), Point::new(x, 10 * MM), 50 * UM, FixedState::Unfixed)
+        .unwrap();
+    assert!(
+        mask(&b).iter().any(|v| v.message.contains("OTHER copper lies bare in the opening of U1-1")),
+        "{:#?}",
+        mask(&b)
+    );
+}
+
+#[test]
+fn ground_planes_are_fenced_along_the_edge_at_a_twentieth_of_a_wavelength() {
+    use crate::layer::Layer;
+    let st = Stackup::new(vec![
+        Layer::signal("F.Cu").with_thickness_below(200 * UM),
+        Layer::plane("In1.Cu", Some("GND")).with_thickness_below(200 * UM),
+        Layer::plane("In2.Cu", Some("GND")).with_thickness_below(200 * UM),
+        Layer::signal("B.Cu"),
+    ]);
+    let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
+    let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(40 * MM, 20 * MM)));
+    let mut b = Board::new("fence", st, rules, outline);
+    let gnd = b.add_net("GND", None).unwrap();
+    let all = b.stackup().all();
+    let ps = b.add_padstack(Padstack::through("V", all, Shape::circle(Point::ORIGIN, 250 * UM), 300 * UM));
+    let fence = |b: &Board| via_fence(b);
+    // No frequency of concern: nothing to space for.
+    assert!(fence(&b).is_empty());
+    b.add_via(gnd, Point::new(20 * MM, 10 * MM), ps, None, FixedState::Unfixed).unwrap();
+    // 2 GHz: λ/20 is about 3.6 mm at Dk 4.2 (the board's default Dk is used here).
+    b.rules.emc_frequency_ghz = Some(2.0);
+    let spacing = crate::layer::C_MM_PER_PS * 500.0 / b.stackup().via_dk().sqrt() / 20.0;
+    assert!(spacing > 3.0 && spacing < 4.5, "{spacing}");
+    let w = fence(&b);
+    assert_eq!(w.len(), 1, "{w:#?}");
+    assert!(w[0].message.contains("120.0 mm of the board edge"), "{}", w[0].message);
+    // Vias every 2.5 mm, 1 mm inside the edge, all round except one 10 mm gap on the top.
+    let mut at = Vec::new();
+    for k in 0..=16 {
+        at.push(Point::new(k * 2_500 * UM, MM));
+        if !(6..=9).contains(&k) {
+            at.push(Point::new(k * 2_500 * UM, 19 * MM));
+        }
+    }
+    for k in 1..8 {
+        at.push(Point::new(MM, k * 2_500 * UM));
+        at.push(Point::new(39 * MM, k * 2_500 * UM));
+    }
+    for p in at {
+        let p = Point::new(p.x.clamp(MM, 39 * MM), p.y);
+        b.add_via(gnd, p, ps, None, FixedState::Unfixed).unwrap();
+    }
+    let w = fence(&b);
+    assert_eq!(w.len(), 1, "{w:#?}");
+    assert!(w[0].location.y == 20 * MM && (w[0].location.x - 20 * MM).abs() < 2 * MM, "{:?}", w[0].location);
+    assert!(w[0].message.contains("12.5 mm"), "{}", w[0].message);
+}
+
+#[test]
+fn neckdown_relaxes_rules_inside_courtyard() {
+    let mut b = board();
+    b.rules.neckdown = Some(NeckDown { trace_width: 65 * UM, clearance: 65 * UM });
+    b.rules.limits.min_trace_width = 60 * UM;
+    b.rules.limits.min_clearance = 60 * UM;
+    let ps = b.add_padstack(Padstack::smd("ball", LayerId(0), Shape::circle(Point::ORIGIN, 200 * UM)));
+    let fp = b.add_footprint(Footprint {
+        name: "BGA".into(),
+        pins: vec![FootprintPin { name: "A1".into(), padstack: ps, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+        courtyard: Some(Polygon::from_rect(&Rect::from_center(Point::ORIGIN, 2 * MM, 2 * MM))),
+    });
+    let u1 = b.place_component("U1", fp, Placement::front(Point::new(10 * MM, 10 * MM), 0)).unwrap();
+    let gnd = b.add_net("GND", None).unwrap();
+    let sig = b.add_net("SIG", None).unwrap();
+    b.connect_pad(b.pad_by_pin("U1", "A1").unwrap(), gnd).unwrap();
+    // 70 µm wide track, 70 µm from the ball edge: violates DEFAULT, legal under neck-down.
+    let y = 10 * MM + 200 * UM + 70 * UM + 35 * UM;
+    b.add_track(sig, LayerId(0), Point::new(9 * MM, y), Point::new(11 * MM, y), 70 * UM, FixedState::Unfixed).unwrap();
+    let r = check(&b);
+    assert_eq!(r.count(ViolationKind::Clearance), 1);
+    assert_eq!(r.count(ViolationKind::TrackWidth), 1);
+    b.set_component_neckdown(u1, true);
+    let r = check(&b);
+    assert!(r.is_clean(), "{:#?}", r.violations);
+    // A neck-down wider than a class's own width asks nothing more of it.
+    b.rules.neckdown = Some(NeckDown { trace_width: 200 * UM, clearance: 65 * UM });
+    b.rules.class_width_is_minimum = false;
+    let r = check(&b);
+    assert_eq!(r.count(ViolationKind::TrackWidth), 0, "{:#?}", r.violations);
+}
+
+#[test]
+fn acute_junctions_are_warnings_right_and_obtuse_ones_are_not() {
+    let mut b = board();
+    let l = LayerId(0);
+    let pt = |x: i64, y: i64| Point::new(x * MM, y * MM);
+    let mut tr = |net: &str, a: Point, c: Point| {
+        let n = b.net_by_name(net).unwrap_or_else(|| b.add_net(net, None).unwrap());
+        b.add_track(n, l, a, c, 100 * UM, FixedState::Unfixed).unwrap();
+    };
+    // A: two tracks forking from one point at about 22°.
+    tr("A", pt(1, 1), pt(6, 1));
+    tr("A", pt(1, 1), pt(6, 3));
+    // B: a right-angle T-join.
+    tr("B", pt(1, 10), pt(9, 10));
+    tr("B", pt(5, 10), pt(5, 15));
+    // C: a 45° turn (135° inside).
+    tr("C", pt(1, 16), pt(5, 16));
+    tr("C", pt(5, 16), pt(8, 19));
+    // D: a 45° T-join: acute on one side.
+    tr("D", pt(10, 1), pt(18, 1));
+    tr("D", pt(14, 1), pt(17, 4));
+    let r = check(&b);
+    assert!(r.is_clean(), "{:#?}", r.violations);
+    let nets: Vec<String> = r
+        .warnings
+        .iter()
+        .filter(|w| w.kind == ViolationKind::AcuteAngle)
+        .map(|w| b.net(b.item_net(w.a).unwrap()).name.clone())
+        .collect();
+    assert_eq!(nets, ["A", "D"], "{:#?}", r.warnings);
+    assert!((r.warnings[0].actual - 21.8).abs() < 0.1 && (r.warnings[1].actual - 45.0).abs() < 1e-6);
+}
+
+#[test]
+fn long_parallel_runs_between_nets_are_warnings() {
+    let mut b = board();
+    let d = b.rules.default_class();
+    b.rules.class_mut(d).max_parallel_length = Some(5 * MM);
+    b.rules.class_mut(d).parallel_gap = Some(300 * UM);
+    let l = LayerId(0);
+    let pt = |x: i64, y: i64| Point::new(x * UM, y * UM);
+    let mut tr = |net: &str, a: Point, c: Point| {
+        let n = b.net_by_name(net).unwrap_or_else(|| b.add_net(net, None).unwrap());
+        b.add_track(n, l, a, c, 100 * UM, FixedState::Unfixed).unwrap();
+    };
+    // A and B: 0.3 mm apart edge to edge for 8 mm (B in two pieces).
+    tr("A", pt(1_000, 1_000), pt(11_000, 1_000));
+    tr("B", pt(1_000, 1_400), pt(5_000, 1_400));
+    tr("B", pt(5_000, 1_400), pt(9_000, 1_400));
+    // C and D: 0.5 mm apart: not coupled enough to count.
+    tr("C", pt(1_000, 5_000), pt(11_000, 5_000));
+    tr("D", pt(1_000, 5_600), pt(11_000, 5_600));
+    let r = check(&b);
+    assert!(r.is_clean(), "{:#?}", r.violations);
+    let runs: Vec<&Violation> = r.warnings.iter().filter(|w| w.kind == ViolationKind::ParallelRun).collect();
+    assert_eq!(runs.len(), 1, "{runs:#?}");
+    assert!((runs[0].actual / 1e6 - 8.0).abs() < 1e-6 && runs[0].required == 5 * MM);
+    assert!(runs[0].message.contains("A runs 8.00 mm beside B"), "{}", runs[0].message);
+    // A tighter gap leaves A and B uncounted.
+    b.rules.class_mut(d).parallel_gap = Some(200 * UM);
+    assert!(check(&b).warnings.iter().all(|w| w.kind != ViolationKind::ParallelRun));
+}
+
+#[test]
+fn vias_of_a_current_class_must_carry_its_current_between_them() {
+    let mut b = board();
+    let d = b.rules.default_class();
+    b.rules.class_mut(d).current_a = Some(3.0);
+    // 0.3 mm drill, 25 µm plating: about 0.95 A each under IPC-2221's inner model.
+    b.rules.limits.via_current_model = crate::current::ViaCurrentModel::Ipc2221Inner;
+    let ps = b.add_padstack(crate::board::Padstack::through(
+        "V",
+        b.stackup().all(),
+        Shape::circle(Point::ORIGIN, 300 * UM),
+        300 * UM,
+    ));
+    let p = b.add_net("P", None).unwrap();
+    let mut via = |x: i64, y: i64| {
+        b.add_via(p, Point::new(x * UM, y * UM), ps, None, FixedState::Unfixed).unwrap();
+    };
+    via(3_000, 3_000); // alone: 0.95 A
+    for (x, y) in [(12_000, 12_000), (12_800, 12_000), (12_000, 12_800), (12_800, 12_800)] {
+        via(x, y); // four within 1 mm: 3.8 A
+    }
+    let r = check(&b);
+    let w: Vec<&Violation> = r.warnings.iter().filter(|w| w.kind == ViolationKind::ViaCurrent).collect();
+    assert_eq!(w.len(), 1, "{w:#?}");
+    assert_eq!(w[0].location, Point::new(3 * MM, 3 * MM));
+    assert!(w[0].message.contains("(4 needed"), "{}", w[0].message);
+    // IPC-2152's chart (the default) rates each at about 1.68 A: two are needed.
+    b.rules.limits.via_current_model = crate::current::ViaCurrentModel::Ipc2152;
+    let r = check(&b);
+    let w: Vec<&Violation> = r.warnings.iter().filter(|w| w.kind == ViolationKind::ViaCurrent).collect();
+    assert_eq!(w.len(), 1, "{w:#?}");
+    assert!(w[0].message.contains("(2 needed"), "{}", w[0].message);
+    // Thinner plating under IPC-2221: the array of four falls short too.
+    b.rules.limits.via_current_model = crate::current::ViaCurrentModel::Ipc2221Inner;
+    b.rules.limits.via_plating = 15_000;
+    assert_eq!(check(&b).warnings.iter().filter(|w| w.kind == ViolationKind::ViaCurrent).count(), 2);
+}
+
+#[test]
+fn a_reference_change_between_plane_nets_asks_for_a_stitching_capacitor() {
+    use crate::layer::Layer;
+    let st = Stackup::new(vec![
+        Layer::signal("F.Cu").with_thickness_below(200 * UM),
+        Layer::plane("In1.Cu", Some("GND")).with_thickness_below(200 * UM),
+        Layer::signal("In2.Cu").with_thickness_below(200 * UM),
+        Layer::plane("In3.Cu", Some("VCC")).with_thickness_below(200 * UM),
+        Layer::signal("B.Cu"),
+    ]);
+    let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
+    let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
+    let mut b = Board::new("refs", st, rules, outline);
+    b.add_net("GND", None).unwrap();
+    b.add_net("VCC", None).unwrap();
+    let a = b.add_net("A", None).unwrap();
+    let all = b.stackup().all();
+    let ps =
+        b.add_padstack(crate::board::Padstack::through("V", all, Shape::circle(Point::ORIGIN, 300 * UM), 300 * UM));
+    let hop = |b: &mut Board, y: i64, to: LayerId| {
+        let (p, q, r) = (Point::new(2 * MM, y * MM), Point::new(5 * MM, y * MM), Point::new(8 * MM, y * MM));
+        b.add_track(a, LayerId(0), p, q, 100 * UM, FixedState::Unfixed).unwrap();
+        b.add_via(a, q, ps, None, FixedState::Unfixed).unwrap();
+        b.add_track(a, to, q, r, 100 * UM, FixedState::Unfixed).unwrap();
+    };
+    hop(&mut b, 5, LayerId(2)); // F.Cu (GND) to In2.Cu (GND and VCC): GND carries on
+    hop(&mut b, 12, LayerId(4)); // F.Cu (GND) to B.Cu (VCC): needs a capacitor
+    let caps = |b: &Board| {
+        check(b).warnings.into_iter().filter(|w| w.kind == ViolationKind::StitchingCapacitor).collect::<Vec<_>>()
+    };
+    // A plain net is not return-sensitive.
+    assert!(caps(&b).is_empty());
+    let d = b.rules.default_class();
+    b.rules.class_mut(d).impedance = Some(50.0);
+    let w = caps(&b);
+    assert_eq!(w.len(), 1, "{w:#?}");
+    assert_eq!(w[0].location, Point::new(5 * MM, 12 * MM));
+    assert!(w[0].message.contains("GND and VCC"), "{}", w[0].message);
+    // A capacitor from GND to VCC: too far (16 mm) does nothing, 3 mm away carries it.
+    let smd = b.add_padstack(Padstack::smd(
+        "C",
+        LayerId(0),
+        Shape::rect(Rect::from_center(Point::ORIGIN, 300 * UM, 300 * UM)),
+    ));
+    let fp = b.add_footprint(Footprint {
+        name: "C0402".into(),
+        pins: ["1", "2"]
+            .iter()
+            .enumerate()
+            .map(|(i, n)| FootprintPin {
+                name: (*n).into(),
+                padstack: smd,
+                offset: Point::new((i as i64 * 2 - 1) * 500 * UM, 0),
+                rotation_mdeg: 0,
+            })
+            .collect(),
+        courtyard: None,
+    });
+    let (gnd, vcc) = (b.net_by_name("GND").unwrap(), b.net_by_name("VCC").unwrap());
+    let cap = |b: &mut Board, refdes: &str, at: Point| {
+        b.place_component(refdes, fp, Placement::front(at, 0)).unwrap();
+        b.connect_pad(b.pad_by_pin(refdes, "1").unwrap(), gnd).unwrap();
+        b.connect_pad(b.pad_by_pin(refdes, "2").unwrap(), vcc).unwrap();
+    };
+    cap(&mut b, "C1", Point::new(17 * MM, MM));
+    assert_eq!(caps(&b).len(), 1);
+    cap(&mut b, "C2", Point::new(5 * MM, 15 * MM));
+    assert!(caps(&b).is_empty());
+}
+
+#[test]
+fn a_trace_over_a_split_plane_asks_for_a_bridging_capacitor() {
+    use crate::board::Zone;
+    use crate::layer::Layer;
+    let st = Stackup::new(vec![
+        Layer::signal("F.Cu").with_thickness_below(200 * UM),
+        Layer::plane("In1.Cu", None).with_thickness_below(200 * UM),
+        Layer::signal("B.Cu"),
+    ]);
+    let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
+    let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
+    let mut b = Board::new("split", st, rules, outline);
+    // A power plane split down the middle: 1.8 V on the left, 3.3 V on the right.
+    let (v18, v33) = (b.add_net("V1V8", None).unwrap(), b.add_net("V3V3", None).unwrap());
+    for (net, x0, x1) in [(v18, 0, 9_500), (v33, 10_500, 20_000)] {
+        b.add_zone(Zone {
+            name: None,
+            net,
+            layer: LayerId(1),
+            outline: Polygon::from_rect(&Rect::new(Point::new(x0 * UM, 0), Point::new(x1 * UM, 20 * MM))),
+            priority: 0,
+            holes: vec![],
+            thermal: None,
+            hatched: false,
+            clearance: None,
+            min_thickness: None,
+            remove_islands: None,
+        })
+        .unwrap();
+    }
+    let a = b.add_net("A", None).unwrap();
+    b.add_track(
+        a,
+        LayerId(0),
+        Point::new(2 * MM, 10 * MM),
+        Point::new(18 * MM, 10 * MM),
+        100 * UM,
+        FixedState::Unfixed,
+    )
+    .unwrap();
+    // A track staying over one side does not cross.
+    b.add_track(a, LayerId(0), Point::new(2 * MM, 4 * MM), Point::new(8 * MM, 4 * MM), 100 * UM, FixedState::Unfixed)
+        .unwrap();
+    let crossings = |b: &Board| {
+        check(b).warnings.into_iter().filter(|w| w.kind == ViolationKind::SplitCrossing).collect::<Vec<_>>()
+    };
+    // A plain net is not return-sensitive.
+    assert!(crossings(&b).is_empty());
+    let d = b.rules.default_class();
+    b.rules.class_mut(d).impedance = Some(50.0);
+    let w = crossings(&b);
+    assert_eq!(w.len(), 1, "{w:#?}");
+    assert!((w[0].location.x - 10 * MM).abs() <= 100 * UM, "{:?}", w[0].location);
+    assert!(w[0].message.contains("from V1V8 to V3V3"), "{}", w[0].message);
+    // A capacitor across the split beside the crossing bridges it.
+    let smd = b.add_padstack(Padstack::smd(
+        "C",
+        LayerId(0),
+        Shape::rect(Rect::from_center(Point::ORIGIN, 300 * UM, 300 * UM)),
+    ));
+    let fp = b.add_footprint(Footprint {
+        name: "C0402".into(),
+        pins: ["1", "2"]
+            .iter()
+            .enumerate()
+            .map(|(i, n)| FootprintPin {
+                name: (*n).into(),
+                padstack: smd,
+                offset: Point::new((i as i64 * 2 - 1) * 500 * UM, 0),
+                rotation_mdeg: 0,
+            })
+            .collect(),
+        courtyard: None,
+    });
+    b.place_component("C1", fp, Placement::front(Point::new(10 * MM, 12 * MM), 0)).unwrap();
+    b.connect_pad(b.pad_by_pin("C1", "1").unwrap(), v18).unwrap();
+    b.connect_pad(b.pad_by_pin("C1", "2").unwrap(), v33).unwrap();
+    assert!(crossings(&b).is_empty());
+}
+
+#[test]
+fn guard_traces_must_be_shorted_along_the_rise_length() {
+    use crate::layer::Layer;
+    let st = Stackup::new(vec![
+        Layer::signal("F.Cu").with_thickness_below(200 * UM),
+        Layer::plane("In1.Cu", Some("GND")).with_thickness_below(200 * UM),
+        Layer::signal("B.Cu"),
+    ]);
+    let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
+    let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(60 * MM, 20 * MM)));
+    let mut b = Board::new("guard", st, rules, outline);
+    let gnd = b.add_net("GND", None).unwrap();
+    let sig = b.add_net("SIG", None).unwrap();
+    let all = b.stackup().all();
+    let ps =
+        b.add_padstack(crate::board::Padstack::through("V", all, Shape::circle(Point::ORIGIN, 250 * UM), 300 * UM));
+    let f = LayerId(0);
+    // A 50 mm signal with a ground guard 0.2 mm beside it (centre to centre).
+    let (y, g) = (5 * MM, 5 * MM + 200 * UM);
+    b.add_track(sig, f, Point::new(5 * MM, y), Point::new(55 * MM, y), 100 * UM, FixedState::Unfixed).unwrap();
+    b.add_track(gnd, f, Point::new(5 * MM, g), Point::new(55 * MM, g), 100 * UM, FixedState::Unfixed).unwrap();
+    let guards = |b: &Board| guard_traces(b);
+    // No rise time: nothing to guard against.
+    assert!(guards(&b).is_empty());
+    let d = b.rules.default_class();
+    b.rules.class_mut(d).rise_time_ps = Some(200.0);
+    let w = guards(&b);
+    assert_eq!(w.len(), 1, "{w:#?}");
+    assert!(w[0].message.contains("floating"), "{}", w[0].message);
+    // Shorted at the ends only: the middle is 25 mm from a short. The rise length on
+    // the layer is about 30 mm (200 ps over ~6.7 ps/mm), so shorts every 5 mm.
+    b.add_via(gnd, Point::new(5 * MM, g + 400 * UM), ps, None, FixedState::Unfixed).unwrap();
+    b.add_via(gnd, Point::new(55 * MM, g + 400 * UM), ps, None, FixedState::Unfixed).unwrap();
+    let w = guards(&b);
+    assert_eq!(w.len(), 1, "{w:#?}");
+    assert!(w[0].message.contains("from its nearest short"), "{}", w[0].message);
+    assert!((w[0].location.x - 30 * MM).abs() <= MM, "{:?}", w[0].location);
+    for x in (10..55).step_by(5) {
+        b.add_via(gnd, Point::new(x * MM, g + 400 * UM), ps, None, FixedState::Unfixed).unwrap();
+    }
+    assert!(guards(&b).is_empty(), "{:#?}", guards(&b));
+    assert!(check(&b).warnings.iter().all(|x| x.kind != ViolationKind::GuardTrace));
+}
+
+#[test]
+fn antipads_that_merge_in_a_plane_are_warnings() {
+    use crate::layer::Layer;
+    let st = Stackup::new(vec![
+        Layer::signal("F.Cu").with_thickness_below(200 * UM),
+        Layer::plane("In1.Cu", Some("GND")).with_thickness_below(200 * UM),
+        Layer::signal("B.Cu"),
+    ]);
+    let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 200 * UM)));
+    let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
+    let mut b = Board::new("cheese", st, rules, outline);
+    let gnd = b.add_net("GND", None).unwrap();
+    let a = b.add_net("A", None).unwrap();
+    let c = b.add_net("C", None).unwrap();
+    let all = b.stackup().all();
+    let ps =
+        b.add_padstack(crate::board::Padstack::through("V", all, Shape::circle(Point::ORIGIN, 250 * UM), 300 * UM));
+    // Voids of 0.25 + 0.2 = 0.45 mm radius: 0.8 mm apart they merge, 1.2 mm apart a
+    // 0.3 mm web is left, and ground vias get no void at all.
+    b.add_via(a, Point::new(5 * MM, 5 * MM), ps, None, FixedState::Unfixed).unwrap();
+    b.add_via(c, Point::new(5 * MM + 800 * UM, 5 * MM), ps, None, FixedState::Unfixed).unwrap();
+    b.add_via(a, Point::new(5 * MM, 12 * MM), ps, None, FixedState::Unfixed).unwrap();
+    b.add_via(c, Point::new(5 * MM + 1200 * UM, 12 * MM), ps, None, FixedState::Unfixed).unwrap();
+    b.add_via(gnd, Point::new(12 * MM, 5 * MM), ps, None, FixedState::Unfixed).unwrap();
+    b.add_via(gnd, Point::new(12 * MM + 800 * UM, 5 * MM), ps, None, FixedState::Unfixed).unwrap();
+    let webs = |b: &Board| antipad_webs(b);
+    let w = webs(&b);
+    assert_eq!(w.len(), 1, "{w:#?}");
+    assert_eq!(w[0].layer, Some(LayerId(1)));
+    assert!(w[0].message.contains("merge"), "{}", w[0].message);
+    assert!(check(&b).warnings.iter().any(|x| x.kind == ViolationKind::AntipadWeb));
+    // A fab that etches no line under 0.35 mm finds the 0.3 mm web too thin as well.
+    b.rules.limits.min_trace_width = 350 * UM;
+    let w = webs(&b);
+    assert_eq!(w.len(), 2, "{w:#?}");
+    assert!(w.iter().any(|x| x.message.contains("0.300 mm web")), "{w:#?}");
+}
+
+#[test]
+fn nets_over_their_loss_budget_are_warnings() {
+    let mut b = board();
+    let d = b.rules.default_class();
+    // 6 dB at 4 GHz. A 100 µm, 50 Ω trace on FR4 (default Dk_eff, Df 0.02) loses about
+    // 0.03 dB/mm there, so about 200 mm fit.
+    b.rules.class_mut(d).loss_budget_db = Some(6.0);
+    b.rules.class_mut(d).loss_frequency_ghz = Some(4.0);
+    let per_mm = crate::loss::db_per_mm(b.stackup(), LayerId(0), 100 * UM, 50.0, 4.0);
+    assert!((0.025..0.035).contains(&per_mm), "{per_mm}");
+    let (short, long) = (b.add_net("SHORT", None).unwrap(), b.add_net("LONG", None).unwrap());
+    b.add_track(
+        short,
+        LayerId(0),
+        Point::new(2 * MM, 2 * MM),
+        Point::new(18 * MM, 2 * MM),
+        100 * UM,
+        FixedState::Unfixed,
+    )
+    .unwrap();
+    // 17 runs of 16 mm: 272 mm.
+    for k in 0..17 {
+        let y = 4 * MM + k * 500 * UM;
+        let (x0, x1) = if k % 2 == 0 { (2 * MM, 18 * MM) } else { (18 * MM, 2 * MM) };
+        b.add_track(long, LayerId(0), Point::new(x0, y), Point::new(x1, y), 100 * UM, FixedState::Unfixed).unwrap();
+    }
+    let w: Vec<Violation> = check(&b).warnings.into_iter().filter(|w| w.kind == ViolationKind::LossBudget).collect();
+    assert_eq!(w.len(), 1, "{w:#?}");
+    assert!(w[0].message.starts_with("loss budget: LONG loses"), "{}", w[0].message);
+    assert!((w[0].actual - 272.0 * per_mm).abs() < 0.01, "{}", w[0].actual);
+    // A lower-loss laminate (Df 0.002) brings it within budget.
+    b.stackup_mut().layer_mut(LayerId(0)).dielectric_df = Some(0.002);
+    b.stackup_mut().layer_mut(LayerId(1)).dielectric_df = Some(0.002);
+    assert!(check(&b).warnings.iter().all(|w| w.kind != ViolationKind::LossBudget));
+    // Connectors and vias count in: 5 dB of fixed loss leaves too little again.
+    b.rules.class_mut(d).loss_fixed_db = Some(5.0);
+    let all = b.stackup().all();
+    let ps = b.add_padstack(Padstack::through("V", all, Shape::circle(Point::ORIGIN, 200 * UM), 200 * UM));
+    b.add_via(long, Point::new(2 * MM, 4 * MM), ps, None, FixedState::Unfixed).unwrap();
+    b.rules.class_mut(d).loss_per_via_db = Some(0.5);
+    let w = loss_budgets(&b);
+    assert_eq!(w.len(), 1, "{w:#?}");
+    assert!(w[0].message.contains("5.50 dB of it fixed and in 1 vias"), "{}", w[0].message);
+    // Rough foil raises the copper loss.
+    let smooth = w[0].actual;
+    b.stackup_mut().set_copper_roughness_um(Some(2.0));
+    assert!(loss_budgets(&b)[0].actual > smooth);
+}
+
+#[test]
+fn long_branches_off_a_fast_net_are_stub_warnings() {
+    let stubs = |branch_mm: i64| {
+        let mut b = board();
+        let d = b.rules.default_class();
+        b.rules.class_mut(d).rise_time_ps = Some(200.0);
+        let a = b.add_net("A", None).unwrap();
+        let l = LayerId(0);
+        let mut track = |p: Point, q: Point| {
+            b.add_track(a, l, p, q, 100 * UM, FixedState::Unfixed).unwrap();
+        };
+        // One straight track; the branch's end lands on its middle.
+        track(Point::new(2 * MM, 10 * MM), Point::new(18 * MM, 10 * MM));
+        track(Point::new(10 * MM, 10 * MM), Point::new(10 * MM, (10 + branch_mm) * MM));
+        let w: Vec<Violation> =
+            check(&b).warnings.into_iter().filter(|w| w.kind == ViolationKind::TopologyStub).collect();
+        (w, b.stackup().layer(l).ps_per_mm())
+    };
+    // 8 mm: well over 40 ps (20 % of 200 ps).
+    let (w, ps_mm) = stubs(8);
+    assert_eq!(w.len(), 1, "{w:#?}");
+    assert!((w[0].actual - 8.0 * ps_mm).abs() < 0.01, "{} vs {}", w[0].actual, 8.0 * ps_mm);
+    assert!(w[0].message.starts_with("stub: A has a"), "{}", w[0].message);
+    // 2 mm: within it.
+    assert!(stubs(2).0.is_empty());
+}
+
+#[test]
+fn broadside_runs_across_a_thin_dielectric_count_as_parallel() {
+    let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
+    let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
+    // F.Cu / In1.Cu 100 µm apart, In1.Cu / In2.Cu 1.4 mm, In2.Cu / B.Cu 100 µm.
+    let mut b = Board::new("broadside", hdi4(), rules, outline);
+    let d = b.rules.default_class();
+    b.rules.class_mut(d).max_parallel_length = Some(5 * MM);
+    b.rules.class_mut(d).parallel_gap = Some(300 * UM);
+    let (x, y, z) = (b.add_net("X", None).unwrap(), b.add_net("Y", None).unwrap(), b.add_net("Z", None).unwrap());
+    let run = |b: &mut Board, n, l: u8, y: i64| {
+        b.add_track(n, LayerId(l), Point::new(2 * MM, y), Point::new(12 * MM, y), 100 * UM, FixedState::Unfixed)
+            .unwrap();
+    };
+    // X on F.Cu right over Y on In1.Cu for 10 mm.
+    run(&mut b, x, 0, 5 * MM);
+    run(&mut b, y, 1, 5 * MM);
+    // Z on In2.Cu under Y, but 1.4 mm down: too far to count.
+    run(&mut b, z, 2, 5 * MM);
+    let w: Vec<Violation> = check(&b).warnings.into_iter().filter(|w| w.kind == ViolationKind::ParallelRun).collect();
+    assert_eq!(w.len(), 1, "{w:#?}");
+    assert!(w[0].message.contains("X runs 10.00 mm over or under (broadside)"), "{}", w[0].message);
+    assert!(w[0].message.contains(" Y "), "{}", w[0].message);
+}
+
+#[test]
+fn other_copper_between_the_legs_of_a_pair_is_a_warning() {
+    let mut b = board();
+    // 100 µm legs 600 µm apart (edge to edge): room for a 100 µm track with 100 µm
+    // clearance on either side, so DRC proper is clean.
+    let d = b.rules.default_class();
+    b.rules.class_mut(d).default_rule.diff_pair_gap = Some(600 * UM);
+    let (p, n, x) =
+        (b.add_net("CLK_P", None).unwrap(), b.add_net("CLK_N", None).unwrap(), b.add_net("X", None).unwrap());
+    b.add_diff_pair("CLK", p, n, None).unwrap();
+    let l = LayerId(0);
+    let tr = |b: &mut Board, net, y0: i64, y1: i64| {
+        b.add_track(net, l, Point::new(2 * MM, y0), Point::new(12 * MM, y1), 100 * UM, FixedState::Unfixed).unwrap();
+    };
+    tr(&mut b, p, 10 * MM, 10 * MM);
+    tr(&mut b, n, 10 * MM - 700 * UM, 10 * MM - 700 * UM);
+    assert!(check(&b).warnings.iter().all(|w| w.kind != ViolationKind::BetweenPairLegs));
+    // X threads between them for a while.
+    b.add_track(
+        x,
+        l,
+        Point::new(5 * MM, 10 * MM - 350 * UM),
+        Point::new(8 * MM, 10 * MM - 350 * UM),
+        100 * UM,
+        FixedState::Unfixed,
+    )
+    .unwrap();
+    let r = check(&b);
+    assert!(r.is_clean(), "{:#?}", r.violations);
+    let w: Vec<&Violation> = r.warnings.iter().filter(|w| w.kind == ViolationKind::BetweenPairLegs).collect();
+    assert_eq!(w.len(), 1, "{w:#?}");
+    assert!(w[0].message.contains("X copper runs between the legs of CLK"), "{}", w[0].message);
+    // The other way up (N above P), with the intruder only beside the pair: nothing.
+    let (q, m, y) = (b.add_net("D_P", None).unwrap(), b.add_net("D_N", None).unwrap(), b.add_net("Y", None).unwrap());
+    b.add_diff_pair("D", q, m, None).unwrap();
+    tr(&mut b, q, 15 * MM, 15 * MM);
+    tr(&mut b, m, 15 * MM + 700 * UM, 15 * MM + 700 * UM);
+    b.add_track(y, l, Point::new(5 * MM, 14 * MM), Point::new(8 * MM, 14 * MM), 100 * UM, FixedState::Unfixed).unwrap();
+    let between =
+        |b: &Board| check(b).warnings.into_iter().filter(|w| w.kind == ViolationKind::BetweenPairLegs).count();
+    assert_eq!(between(&b), 1);
+    // Inside: one more.
+    b.add_track(
+        y,
+        l,
+        Point::new(5 * MM, 15 * MM + 350 * UM),
+        Point::new(8 * MM, 15 * MM + 350 * UM),
+        100 * UM,
+        FixedState::Unfixed,
+    )
+    .unwrap();
+    assert_eq!(between(&b), 2);
+}
