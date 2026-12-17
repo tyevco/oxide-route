@@ -91,6 +91,9 @@ pub enum ViolationKind {
     /// A pad joins its pour through thermal spokes narrower in all than the width its
     /// class's current needs. A warning.
     ThermalRelief,
+    /// A pad that joins its pour through thermal spokes has fewer than two spokes that
+    /// reach the pour (KiCad `starved_thermal`): other copper blocks the rest. A warning.
+    StarvedThermal,
     /// Solder-mask openings of pads of different nets leave a web narrower than the fab's
     /// minimum (or merge), or another net's track lies bare inside an opening. A warning.
     SolderMask,
@@ -257,6 +260,7 @@ pub fn check(board: &Board) -> DrcReport {
     warnings.extend(guard_traces(board));
     warnings.extend(thermal_vias(board));
     warnings.extend(thermal_reliefs(board));
+    warnings.extend(starved_thermals(board));
     warnings.extend(solder_mask(board));
     warnings.extend(via_fence(board));
     warnings.extend(drill_to_copper_checks(board));
@@ -387,6 +391,136 @@ pub fn thermal_vias(board: &Board) -> Vec<Violation> {
             actual: watts,
             message,
         });
+    }
+    out
+}
+
+/// Spokes a thermal relief needs to reach its pour (KiCad's `min_resolved_spokes` default).
+pub const MIN_RESOLVED_SPOKES: usize = 2;
+
+/// Pads joined to a pour of their net through thermal spokes (the zone's connection, or the
+/// pad's own) of which fewer than [`MIN_RESOLVED_SPOKES`] reach the pour (KiCad
+/// `starved_thermal`). Four spokes are cast from the pad's centre, along its own axes
+/// (diagonals for a round pad, as KiCad draws them), across the relief gap and 0.1 mm
+/// into the pour; a spoke counts
+/// when its copper keeps clear of other nets (`Board::clearance_conflicts`) and its end
+/// lands in the pour's fill (`router_core::fill`, which voids around other copper). As in
+/// KiCad, copper of the net joined to the pad on that layer (tracks, and vias on the pad or
+/// its tracks) that the pour reaches counts as a spoke each, and a pad no spoke reaches is
+/// left to the connectivity check. One warning per pad and layer.
+pub fn starved_thermals(board: &Board) -> Vec<Violation> {
+    use crate::board::{ProbeKind, ZoneConnection};
+    use crate::geom::Core;
+    let st = board.stackup();
+    let mut out = Vec::new();
+    for area in board.copper_areas() {
+        let Some(t) = area.zone.and_then(|z| board.zone(z).thermal) else { continue };
+        let pads: Vec<_> = board
+            .net(area.net)
+            .pads
+            .iter()
+            .copied()
+            .filter(|&p| {
+                let pad = board.pad(p);
+                pad.layers.contains(area.layer)
+                    && area.contains(pad.position)
+                    && match pad.thermal.connection.unwrap_or(t.connection) {
+                        ZoneConnection::Thermal => true,
+                        ZoneConnection::ThroughHoleThermal => pad.drill.is_some(),
+                        ZoneConnection::Solid | ZoneConnection::None => false,
+                    }
+            })
+            .collect();
+        if pads.is_empty() {
+            continue;
+        }
+        let fill = crate::fill::Fill::of(board, &area);
+        for pid in pads {
+            let pad = board.pad(pid);
+            let Some(shape) = pad.shape_on(area.layer) else { continue };
+            let c = pad.position;
+            // The pad's axes: a polygon's first edge, an oval's length; a circle: diagonals.
+            let axis: (f64, f64) = match &shape.core {
+                Core::Polygon(p) => {
+                    let v = p.points();
+                    let d = v[1] - v[0];
+                    (d.x as f64, d.y as f64)
+                }
+                Core::Segment(s) if s.a != s.b => ((s.b.x - s.a.x) as f64, (s.b.y - s.a.y) as f64),
+                _ => (1.0, 1.0),
+            };
+            let n = axis.0.hypot(axis.1).max(1.0);
+            let u = (axis.0 / n, axis.1 / n);
+            let dirs = [u, (-u.1, u.0), (-u.0, -u.1), (u.1, -u.0)];
+            // How far the pad reaches along a direction from its centre.
+            let reach = |d: (f64, f64)| -> f64 {
+                let pts: Vec<Point> = match &shape.core {
+                    Core::Point(p) => vec![*p],
+                    Core::Segment(s) => vec![s.a, s.b],
+                    Core::Polygon(p) => p.points().to_vec(),
+                };
+                pts.iter().map(|q| (q.x - c.x) as f64 * d.0 + (q.y - c.y) as f64 * d.1).fold(f64::MIN, f64::max)
+                    + shape.inflate as f64
+            };
+            let spoke = pad.thermal.spoke_width.unwrap_or(t.spoke_width).max(1);
+            let gap = t.gap.max(0);
+            let at =
+                |d: (f64, f64), r: f64| Point::new(c.x + (d.0 * r).round() as Coord, c.y + (d.1 * r).round() as Coord);
+            let reached = dirs
+                .iter()
+                .filter(|&&d| {
+                    let r = reach(d);
+                    // Across the relief gap and one fill cell into the pour.
+                    let end = at(d, r + (gap + 100 * crate::units::UM) as f64);
+                    let track = Shape::track(at(d, r), end, spoke);
+                    fill.piece_at(end).is_some()
+                        && !board
+                            .clearance_conflicts(&track, area.layer, Some(area.net), ProbeKind::Track)
+                            .into_iter()
+                            .any(|it| board.item_net(it) != Some(area.net))
+                })
+                .count();
+            // KiCad leaves a pad no spoke reaches to the connectivity check (unconnected).
+            if reached == 0 {
+                continue;
+            }
+            // Copper of the net joined to the pad on this layer (tracks touching it, and vias
+            // on it or on those tracks) that the pour reaches counts as a spoke each.
+            let tracks: Vec<Shape> = board
+                .tracks()
+                .filter(|(_, tr)| tr.net == area.net && tr.layer == area.layer && shape.intersects(&tr.shape()))
+                .map(|(_, tr)| tr.shape())
+                .collect();
+            let vias: Vec<Shape> = board
+                .vias()
+                .filter(|(_, v)| v.net == area.net)
+                .filter_map(|(_, v)| v.shape_on(area.layer).cloned())
+                .filter(|vs| vs.intersects(shape) || tracks.iter().any(|t| t.intersects(vs)))
+                .collect();
+            let joined = tracks.iter().chain(&vias).filter(|s| !fill.pieces_touching(s).is_empty()).count();
+            let reached = reached + joined;
+            if reached >= MIN_RESOLVED_SPOKES {
+                continue;
+            }
+            let comp = board.component(pad.component);
+            out.push(Violation {
+                kind: ViolationKind::StarvedThermal,
+                layer: Some(area.layer),
+                a: ItemRef::Pad(pid),
+                b: None,
+                location: c,
+                required: MIN_RESOLVED_SPOKES as Coord,
+                actual: reached as f64,
+                message: format!(
+                    "starved thermal: {}-{} ({}) reaches its pour on {} through {reached} spoke(s) or track(s) ({} needed)",
+                    comp.refdes,
+                    pad.pin,
+                    board.net(area.net).name,
+                    st.layer(area.layer).name,
+                    MIN_RESOLVED_SPOKES
+                ),
+            });
+        }
     }
     out
 }
@@ -4601,6 +4735,63 @@ mod tests {
         assert!(reliefs(&b).is_empty());
         b.set_pad_thermal(pad, PadThermal { connection: Some(ZoneConnection::Solid), spoke_width: None });
         assert!(reliefs(&b).is_empty());
+    }
+
+    /// A thermal pad whose spokes other copper blocks on three sides reaches its pour
+    /// through one spoke: starved. With the way clear (or a joined track) it is fine.
+    #[test]
+    fn thermal_spokes_blocked_by_other_copper_starve_a_pad() {
+        use crate::board::{ThermalRelief, Zone, ZoneConnection};
+        let build = |sides: &[(i64, i64)], joined: bool| {
+            let mut b = board();
+            let smd = b.add_padstack(Padstack::smd(
+                "P",
+                LayerId(0),
+                Shape::rect(Rect::from_center(Point::ORIGIN, 700 * UM, 700 * UM)),
+            ));
+            let fp = b.add_footprint(Footprint {
+                name: "C".into(),
+                pins: vec![FootprintPin { name: "1".into(), padstack: smd, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+                courtyard: None,
+            });
+            let c = Point::new(10 * MM, 10 * MM);
+            b.place_component("C1", fp, Placement::front(c, 0)).unwrap();
+            let gnd = b.add_net("GND", None).unwrap();
+            let sig = b.add_net("S", None).unwrap();
+            let pad = b.pad_by_pin("C1", "1").unwrap();
+            b.connect_pad(pad, gnd).unwrap();
+            let relief = ThermalRelief { connection: ZoneConnection::Thermal, spoke_width: 300 * UM, gap: 300 * UM };
+            b.add_zone(Zone {
+                name: None,
+                net: gnd,
+                layer: LayerId(0),
+                outline: Polygon::from_rect(&Rect::new(Point::new(5 * MM, 5 * MM), Point::new(15 * MM, 15 * MM))),
+                priority: 0,
+                holes: Vec::new(),
+                thermal: Some(relief),
+                hatched: false,
+                clearance: None,
+                min_thickness: None,
+                remove_islands: None,
+            })
+            .unwrap();
+            // Another net's tracks 0.8 mm off the pad's centre, across the given sides.
+            for &(dx, dy) in sides {
+                let mid = c + Point::new(dx * 800 * UM, dy * 800 * UM);
+                let along = Point::new(dy * 2 * MM, dx * 2 * MM);
+                b.add_track(sig, LayerId(0), mid - along, mid + along, 150 * UM, FixedState::Unfixed).unwrap();
+            }
+            if joined {
+                b.add_track(gnd, LayerId(0), c, c + Point::new(0, 3 * MM), 200 * UM, FixedState::Unfixed).unwrap();
+            }
+            starved_thermals(&b)
+        };
+        let w = build(&[(1, 0), (-1, 0), (0, 1)], false);
+        assert_eq!(w.len(), 1, "{w:#?}");
+        assert!(w[0].message.contains("C1-1 (GND)") && w[0].message.contains("through 1 "), "{}", w[0].message);
+        assert!(build(&[], false).is_empty(), "four spokes reach the pour");
+        assert!(build(&[(1, 0), (-1, 0)], false).is_empty(), "two spokes are enough");
+        assert!(build(&[(1, 0), (-1, 0), (0, 1)], true).is_empty(), "a joined track counts as a spoke");
     }
 
     #[test]

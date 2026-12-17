@@ -365,7 +365,9 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        not the outline's own angles (straight / 45° edges are not checked). `PourSliver`
        works on the 0.1 mm fill raster, judged as KiCad's refill leaves it (pieces under
        the zone's `min_thickness` and, unless the zone keeps them, islands are dropped);
-       thermal spokes are not checked (KiCad's `starved_thermal`).
+       `StarvedThermal` checks thermal spokes as KiCad's `starved_thermal` does (0 on
+       every bench board as designed, matching KiCad's reports, and after routing); the
+       router does not yet price blocking another pad's spokes.
 
 ## Closed
 

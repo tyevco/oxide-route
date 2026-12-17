@@ -434,7 +434,12 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   stay `AcuteAngle`), each with net, layer and a source-axis position. Pours are judged
   as the EDA tool refills them: `PourSliver` skips pieces under `Zone::min_thickness`
   and, when `Zone::remove_islands` (KiCad `island_removal_mode` 0 / absent: yes; 1: no),
-  islands; `PourEdgeWrap` measures to the zone outline and cut-outs, not the fill. The optimiser's
+  islands; `PourEdgeWrap` measures to the zone outline and cut-outs, not the fill.
+  `drc::starved_thermals` (`StarvedThermal`, KiCad `starved_thermal`) casts a thermal
+  pad's four spokes (its own axes; diagonals when round) across the relief gap and 0.1 mm
+  into the fill, clear of other nets; copper of the net joined to the pad that the pour
+  reaches counts as a spoke each, a pad no spoke reaches is left to connectivity, and
+  fewer than `MIN_RESOLVED_SPOKES` (2) warns. The optimiser's
   tidy (`optimize::tidy`, before and after the acute fix, transactional per net, pair nets
   excluded) splits tracks at same-net joins and exact crossings, drops duplicates (the
   locked copy stays), breaks loops, strips what dangles (escape stubs included) and merges
