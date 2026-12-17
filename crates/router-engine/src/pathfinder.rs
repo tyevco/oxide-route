@@ -492,124 +492,6 @@ struct SavedJob {
     ribbon_memory: (Option<LayerId>, LayerSet),
 }
 
-/// The edge margin of a job's class (0: none).
-fn edge_margin(board: &Board, job: &Job) -> Coord {
-    let class = match job {
-        Job::Single(c) => board.net(c.net).class,
-        Job::Pair(pj) => pj.class,
-    };
-    board.rules.class(class).edge_margin.unwrap_or(0)
-}
-
-/// A job's mixed-signal sections (`drc::partitions`): signal nets of a partition's class
-/// belong inside it; other signal nets stay out of every partition. Nets with copper
-/// areas and power or ground nets go anywhere.
-fn sections<'a>(board: &'a Board, job: &Job) -> crate::astar::Sections<'a> {
-    let mut out = crate::astar::Sections::default();
-    if board.partitions.is_empty() {
-        return out;
-    }
-    let class = match job {
-        Job::Single(c) => {
-            let net = board.net(c.net);
-            if net.kind != router_core::board::NetKind::Signal || crate::access::is_plane_net(board, c.net) {
-                return out;
-            }
-            net.class
-        }
-        Job::Pair(pj) => pj.class,
-    };
-    for p in &board.partitions {
-        if p.classes.contains(&class) {
-            out.home.push(&p.outline);
-        }
-    }
-    if out.home.is_empty() {
-        out.away = board.partitions.iter().map(|p| &p.outline).collect();
-    }
-    if !board.bridges.is_empty() {
-        let conns: Vec<&crate::access::Conn> = match job {
-            Job::Single(c) => vec![c],
-            Job::Pair(pj) => vec![&pj.p, &pj.n],
-        };
-        out.crosser = conns.iter().any(|c| {
-            let set = |a: &[crate::access::Access]| a.first().map(|x| board.partition_set(x.point));
-            set(&c.src) != set(&c.dst)
-        });
-    }
-    out
-}
-
-/// A job's crosstalk rule (`drc::parallel_rule`) per routable layer, with its nets: the
-/// layers a move couples to and the lateral gap on each (an adjacent routable layer, with
-/// no plane between, at what the layers' separation leaves of the gap, as
-/// `drc::parallel_runs` measures it). `None` when no layer has a rule.
-fn parallel(board: &Board, job: &Job) -> Option<crate::astar::Coupling> {
-    let own = match job {
-        Job::Single(c) => [c.net, c.net],
-        Job::Pair(pj) => [pj.p.net, pj.n.net],
-    };
-    let st = board.stackup();
-    let routable = st.routable();
-    let near: Vec<Vec<(LayerId, router_core::Coord)>> = routable
-        .iter()
-        .map(|l| {
-            let Some((_, gap)) = router_core::drc::parallel_rule(board, own[0], l) else { return Vec::new() };
-            let mut v = vec![(l, gap)];
-            for k in [l.0.checked_sub(1), l.0.checked_add(1)].into_iter().flatten() {
-                let m = LayerId(k);
-                if (k as usize) < st.len() && routable.contains(m) {
-                    let rise = (st.layer_z(m) - st.layer_z(l)).abs() as f64;
-                    if rise < gap as f64 {
-                        v.push((m, ((gap as f64).powi(2) - rise * rise).sqrt() as router_core::Coord));
-                    }
-                }
-            }
-            v
-        })
-        .collect();
-    near.iter().any(|v| !v.is_empty()).then_some((own, near))
-}
-
-/// A single-ended job from a decoupling capacitor's pad to a copper area: the pad's
-/// centre and the capacitor's axis pointing out of it (`Env::decap`).
-fn decap(board: &Board, job: &Job) -> Option<(router_core::Point, router_core::Point)> {
-    let Job::Single(c) = job else { return None };
-    if !c.dst.iter().any(|a| a.area.is_some()) {
-        return None;
-    }
-    let src = c.src.first()?;
-    let layer = src.layers.iter().next()?;
-    let probe = router_core::Rect::from_center(src.point, 1, 1);
-    board.query_rect(layer, probe).find_map(|it| {
-        let router_core::ItemRef::Pad(id) = it else { return None };
-        let pad = board.pad(id);
-        if pad.net != Some(c.net) || !router_core::drc::is_capacitor(board, pad.component) {
-            return None;
-        }
-        let comp = board.component(pad.component);
-        let other = comp.pads.iter().find(|&&q| q != id).map(|&q| board.pad(q).position)?;
-        (other != pad.position).then(|| (pad.position, pad.position - other))
-    })
-}
-
-/// The nets a job routes (a single-ended job's net twice).
-fn job_nets(job: &Job) -> [NetId; 2] {
-    match job {
-        Job::Single(c) => [c.net, c.net],
-        Job::Pair(pj) => [pj.p.net, pj.n.net],
-    }
-}
-
-/// `true` if a job is a pair whose class bounds straight runs along the fibre weave
-/// (`max_weave_run`) on a board whose fab does not rotate the artwork.
-fn weave(board: &Board, job: &Job) -> bool {
-    match job {
-        Job::Pair(pj) => !board.rules.limits.weave_rotated && board.rules.class(pj.class).max_weave_run.is_some(),
-        Job::Single(_) => false,
-    }
-}
-
 /// `true` if a job's copper should stay over its reference plane: differential pairs,
 /// members of match groups and classes with an impedance target.
 fn needs_reference(board: &Board, job: &Job) -> bool {
@@ -672,12 +554,7 @@ impl Negotiation<'_> {
             let mut env = Env::new(board, &self.grid, &self.soft, &self.cong, tn);
             env.masks = Some(&self.masks);
             env.refmap = self.facts[k].needs_ref.then_some(&self.refmap);
-            env.edge_margin = edge_margin(board, &self.jobs[k]);
-            env.sections = sections(board, &self.jobs[k]);
-            env.parallel = parallel(board, &self.jobs[k]);
-            env.weave = weave(board, &self.jobs[k]);
-            env.decap = decap(board, &self.jobs[k]);
-            env.stagger = (!board.bend_areas.is_empty()).then(|| job_nets(&self.jobs[k]));
+            env.prefs.for_job(board, &self.jobs[k]);
             env.breakouts = Some(&self.facts[k].breakouts);
             env.ribbon_boost = 3;
             let fresh = crate::pair::route_pair(&env, pj)
@@ -834,12 +711,7 @@ impl Negotiation<'_> {
                         env.ribbons = !self.state[k].uncoupled;
                         env.masks = Some(&self.masks);
                         env.refmap = self.facts[k].needs_ref.then_some(&self.refmap);
-                        env.edge_margin = edge_margin(board, &self.jobs[k]);
-                        env.sections = sections(board, &self.jobs[k]);
-                        env.parallel = parallel(board, &self.jobs[k]);
-                        env.weave = weave(board, &self.jobs[k]);
-                        env.decap = decap(board, &self.jobs[k]);
-                        env.stagger = (!board.bend_areas.is_empty()).then(|| job_nets(&self.jobs[k]));
+                        env.prefs.for_job(board, &self.jobs[k]);
                         // A job that failed twice (from both ends) is guided whatever its length.
                         if self.state[k].boost >= 4 {
                             env.guide_span = 0;
