@@ -31,6 +31,9 @@ pub struct OptimizeReport {
     pub doubled_removed: usize,
     /// Chains rebuilt with fewer bends (see [`straighten`]).
     pub straightened: usize,
+    /// Branches at a free point or a via moved to start from a pad of the net instead
+    /// (layout rule 11, [`rejoin_branches`]).
+    pub rejoined: usize,
 }
 
 /// Where segment `b` crosses segment `a` at a single point inside both, when that point
@@ -953,6 +956,13 @@ pub fn optimize(board: &mut Board, nets: Option<&[NetId]>, snap: Coord) -> Optim
     // A reshaped acute corner can leave a T-join on locked escape copper and the escape's
     // end past it dangling; trimming that leaves corners to mitre.
     let doubled_removed = doubled_removed + tidy(board, &all);
+    let rejoined = rejoin_branches(board, &all, snap.max(1));
+    let (vias_removed, doubled_removed) = if rejoined > 0 {
+        // A via left joining one layer, and straight pieces to merge.
+        (vias_removed + remove_redundant_vias(board, &all), doubled_removed + tidy(board, &all))
+    } else {
+        (vias_removed, doubled_removed)
+    };
     let straightened = straighten(board, &all, snap.max(1));
     let (corners_mitred, corners_kept) = mitre(board, &all, snap.max(1));
     let dangling_removed = remove_dangling(board, &all);
@@ -965,7 +975,139 @@ pub fn optimize(board: &mut Board, nets: Option<&[NetId]>, snap: Coord) -> Optim
         dangling_removed,
         doubled_removed,
         straightened,
+        rejoined,
     }
+}
+
+/// Rule 11 of the layout review (signals branch only at pads; supply nets at pads or
+/// vias): where a net branches at a free point or a via, the shortest branch running from
+/// there to a pad of the net is taken off and that pad joined instead to the nearest pad
+/// of the net in the other piece, by the first legal simple route
+/// (`drc::layout::simple_routes`, `route_legal`). Plain nets only (no delay, length or
+/// return path to keep), unfixed branch copper, the new route at most half as long again
+/// as the branch (plus 0.5 mm); kept only if the net stays as connected (with and
+/// without pours) and the board's branch warnings go down with no other layout warning
+/// up (except jogs, which the straightening after it takes). Simple routes only: on a
+/// dense board most such pads have no 0–2-bend route to another pad of their net.
+pub fn rejoin_branches(board: &mut Board, nets: &[NetId], snap: Coord) -> usize {
+    use router_core::drc::{ViolationKind as K, layout};
+    if !board.partitions.is_empty() {
+        return 0;
+    }
+    let counts = |b: &Board| {
+        let mut m: std::collections::BTreeMap<K, usize> = Default::default();
+        for v in layout::layout_rules(b) {
+            *m.entry(v.kind).or_default() += 1;
+        }
+        m
+    };
+    let branchy = |m: &std::collections::BTreeMap<K, usize>| {
+        m.get(&K::BranchOffPad).copied().unwrap_or(0) + m.get(&K::PowerBranch).copied().unwrap_or(0)
+    };
+    let mut done = 0;
+    let points: Vec<(NetId, Point)> = layout::layout_rules(board)
+        .into_iter()
+        .filter(|v| matches!(v.kind, K::BranchOffPad | K::PowerBranch) && !v.message.contains(" apart "))
+        .filter_map(|v| board.item_net(v.a).map(|n| (n, v.location)))
+        .filter(|&(n, _)| nets.contains(&n) && !layout::high_speed(board, n) && !layout::tuned(board, n))
+        .collect();
+    for (net, p) in points {
+        let base = counts(board);
+        let base_branch = branchy(&base);
+        // Branches leaving `p`: on the via's layers, or on every layer with track ends there.
+        let mut cands: Vec<(f64, Vec<TrackId>, LayerId, router_core::ids::PadId, Coord)> = Vec::new();
+        let starts: Vec<(TrackId, LayerId)> = board
+            .tracks()
+            .filter(|(_, t)| t.net == net && (t.seg.a == p || t.seg.b == p))
+            .map(|(id, t)| (id, t.layer))
+            .collect();
+        for &(t0, layer) in &starts {
+            let (mut ids, mut cur, mut t) = (Vec::new(), p, t0);
+            let end = loop {
+                ids.push(t);
+                let seg = board.track(t).seg;
+                let next = if seg.a == cur { seg.b } else { seg.a };
+                let on_item = board.vias().any(|(_, v)| v.net == net && v.position == next)
+                    || board
+                        .net(net)
+                        .pads
+                        .iter()
+                        .any(|&pd| board.pad(pd).shape_on(layer).is_some_and(|s| s.contains_point(next)));
+                let more: Vec<TrackId> = board
+                    .tracks()
+                    .filter(|(id, x)| {
+                        *id != t && x.net == net && x.layer == layer && (x.seg.a == next || x.seg.b == next)
+                    })
+                    .map(|(id, _)| id)
+                    .collect();
+                if on_item || more.len() != 1 || ids.len() > 64 || ids.contains(&more[0]) {
+                    break next;
+                }
+                (cur, t) = (next, more[0]);
+            };
+            let Some(&pad) = board
+                .net(net)
+                .pads
+                .iter()
+                .find(|&&pd| board.pad(pd).shape_on(layer).is_some_and(|s| s.contains_point(end)))
+            else {
+                continue;
+            };
+            if ids.iter().any(|&x| board.track(x).fixed != FixedState::Unfixed) {
+                continue;
+            }
+            let len: f64 = ids.iter().map(|&x| board.track(x).seg.length()).sum();
+            let width = ids.iter().map(|&x| board.track(x).width).max().unwrap_or(0);
+            cands.push((len, ids, layer, pad, width));
+        }
+        cands.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let before = (islands_of(board, net), copper_islands_of(board, net));
+        'cand: for (len, ids, layer, pad, width) in cands {
+            let from = board.pad(pad).position;
+            let mut targets: Vec<(Coord, router_core::ids::PadId)> = board
+                .net(net)
+                .pads
+                .iter()
+                .filter(|&&pd| pd != pad && board.pad(pd).shape_on(layer).is_some())
+                .map(|&pd| {
+                    let q = board.pad(pd).position;
+                    ((q.x - from.x).abs().max((q.y - from.y).abs()), pd)
+                })
+                .collect();
+            targets.sort();
+            for &(_, target) in targets.iter().take(4) {
+                let to = board.pad(target).position;
+                let Some(route) = layout::simple_routes(from, to, snap, width).into_iter().find(|r| {
+                    let l: f64 = r.windows(2).map(|w| w[0].dist(w[1])).sum();
+                    l <= 1.5 * len + 500_000.0 && layout::route_legal(board, net, layer, width, &ids, r)
+                }) else {
+                    continue;
+                };
+                let saved = board.clone();
+                for &t in &ids {
+                    board.remove_track(t);
+                }
+                let mut ok = true;
+                for w in route.windows(2) {
+                    ok &= board.add_track(net, layer, w[0], w[1], width, FixedState::Unfixed).is_ok();
+                }
+                let after = ok.then(|| counts(board));
+                let better = after.as_ref().is_some_and(|m| {
+                    branchy(m) < base_branch
+                        && m.iter().all(|(k, &n)| {
+                            matches!(k, K::BranchOffPad | K::PowerBranch | K::ExtraBends)
+                                || n <= base.get(k).copied().unwrap_or(0)
+                        })
+                });
+                if better && (islands_of(board, net), copper_islands_of(board, net)) == before {
+                    done += 1;
+                    break 'cand;
+                }
+                *board = saved;
+            }
+        }
+    }
+    done
 }
 
 /// Rule 7 of the layout review ("jogs"): each chain of a plain net (no delay, length or

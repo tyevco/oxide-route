@@ -523,6 +523,29 @@ fn the_optimiser_straightens_jogs() {
     assert_clean_and_connected(&b);
 }
 
+/// Rule 11: a signal branching at a free point is rejoined pad to pad (a daisy chain).
+#[test]
+fn the_optimiser_moves_free_point_branches_onto_pads() {
+    let mut b = board(2, false);
+    let a = b.add_net("A", None).unwrap();
+    let (l, w, u) = (LayerId(0), 150 * UM, FixedState::Unfixed);
+    tp(&mut b, "A1", mm(2.0, 5.0), 300 * UM, a);
+    tp(&mut b, "A2", mm(10.0, 5.0), 300 * UM, a);
+    tp(&mut b, "A3", mm(8.0, 7.0), 300 * UM, a);
+    for (p, q) in [((2.0, 5.0), (6.0, 5.0)), ((6.0, 5.0), (10.0, 5.0)), ((6.0, 5.0), (8.0, 7.0))] {
+        b.add_track(a, l, mm(p.0, p.1), mm(q.0, q.1), w, u).unwrap();
+    }
+    let branches = |b: &router_core::Board| {
+        drc::check(b).warnings.iter().filter(|w| w.kind == drc::ViolationKind::BranchOffPad).count()
+    };
+    assert_eq!(branches(&b), 1);
+    let r = router_engine::optimize(&mut b, None, 10 * UM);
+    assert_eq!(r.rejoined, 1, "{r:?}");
+    assert_eq!(branches(&b), 0);
+    // A chain through the three pads: no point has more than two track ends off a pad.
+    assert_clean_and_connected(&b);
+}
+
 #[test]
 fn the_optimiser_tidies_doubled_and_crossing_copper() {
     let mut b = board(2, false);
@@ -1198,9 +1221,16 @@ fn the_optimiser_keeps_a_tee_whose_only_other_way_is_a_pour() {
     })
     .unwrap();
     router_engine::optimize(&mut b, None, 1000);
-    // The tee's copper still reaches the vertical (the two pieces may be merged into one).
-    let tee = |t: &router_core::board::Track| t.seg.contains_point(mm(2.0, 7.0)) && t.seg.contains_point(mm(2.6, 7.0));
-    assert!(b.tracks().any(|(_, t)| tee(t)), "the tee went");
+    // T3 is still joined by copper, not only through the pour (the tee may have become
+    // a pad-to-pad route: rule 11).
+    let items: Vec<router_core::ItemRef> = b
+        .net(a)
+        .pads
+        .iter()
+        .map(|&p| router_core::ItemRef::Pad(p))
+        .chain(b.tracks().map(|(id, _)| router_core::ItemRef::Track(id)))
+        .collect();
+    assert_eq!(router_core::connectivity::copper_islands(&b, &items).len(), 1, "the tee went");
 }
 
 /// A single-ended net over its length window's maximum is re-routed under it by the

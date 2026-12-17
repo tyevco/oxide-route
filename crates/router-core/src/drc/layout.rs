@@ -130,12 +130,12 @@ fn net_name(board: &Board, net: NetId) -> &str {
 
 /// A net that keeps a delay, an impedance or a length (exempt from the shape rules that
 /// would forbid what the tuner and coupled routing do).
-fn high_speed(board: &Board, net: NetId) -> bool {
+pub fn high_speed(board: &Board, net: NetId) -> bool {
     board.return_sensitive(net) || board.length_windows.iter().any(|w| w.nets.contains(&net))
 }
 
 /// A net the tuner or phase matching may meander (match groups, length windows, pairs).
-fn tuned(board: &Board, net: NetId) -> bool {
+pub fn tuned(board: &Board, net: NetId) -> bool {
     board.diff_pairs().any(|(_, p)| p.p == net || p.n == net)
         || board.match_groups.iter().any(|g| g.nets.contains(&net) || g.reference == Some(net))
         || board.length_windows.iter().any(|w| w.nets.contains(&net))
@@ -621,6 +621,23 @@ pub fn simpler_route(board: &Board, chain: &PlainChain, snap: Coord) -> Option<V
     let oct = octile(a, b);
     let long = poly_len(pts) > (1.0 + EXTRA_LENGTH) * oct + 1_000.0;
     let width = ids.iter().map(|&t| board.track(t).width).max()?;
+    simple_routes(a, b, snap, width).into_iter().find(|r| {
+        let rb = bends(r).0;
+        (rb < n_bends || long && rb <= n_bends && poly_len(r) <= (1.0 + EXTRA_LENGTH) * oct + 1_000.0)
+            && route_legal(board, net, layer, width, ids, r)
+    })
+}
+
+/// Whether `route` (tracks of `width` for `net` on `layer`) may replace the tracks `own`:
+/// every piece clears everything but `own` (`Board::clearance_conflicts`), keeps the edge
+/// clearance along its length, and crosses no other copper of the net; and at each end it
+/// meets the copper there at 90° or more (45° for anything leaving the same pad or via).
+pub fn route_legal(board: &Board, net: NetId, layer: LayerId, width: Coord, own: &[TrackId], route: &[Point]) -> bool {
+    if route.len() < 2 {
+        return false;
+    }
+    let ids = own;
+    let (a, b) = (route[0], route[route.len() - 1]);
     let others: Vec<crate::geom::Segment> = board
         .tracks()
         .filter(|(id, t)| t.net == net && t.layer == layer && !ids.contains(id))
@@ -687,10 +704,7 @@ pub fn simpler_route(board: &Board, chain: &PlainChain, snap: Coord) -> Option<V
             })
         })
     };
-    simple_routes(a, b, snap, width).into_iter().find(|r| {
-        let rb = bends(r).0;
-        (rb < n_bends || long && rb <= n_bends && poly_len(r) <= (1.0 + EXTRA_LENGTH) * oct + 1_000.0) && legal(r)
-    })
+    legal(route)
 }
 
 /// Bends of a polyline (turns and reversals at inner vertices), and the fewest an

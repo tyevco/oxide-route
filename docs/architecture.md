@@ -352,8 +352,12 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        junction off any pad. Pricing a step over another connection's copper of the same
        net (off its pads, ×2 length, plain multi-pad signal nets) was tried too: branches
        off pads 12 → 10 and 3 → 2, but the caliper slider lost the same 8 connections
-       and routed 4× slower. *Plan:* fix such branches after routing (re-join the shorter
-       branch at the nearest pad of its net when clear) rather than in the search.
+       and routed 4× slower. The optimiser now fixes them after routing
+       (`optimize::rejoin_branches`: the shortest branch to a pad is taken off and that
+       pad joined to the nearest pad of the net by a simple 0–2-bend route), but on dense
+       boards hardly any such pad has a clear simple route (one branch on each of two
+       boards, none on the caliper slider). *Plan:* rejoin through a lattice search on
+       the committed board, ending only at pads.
     *  Hairpins skip pairs and tuned nets (meanders are not tagged).
     *  `PourEdgeWrap` measures other nets' vias to the zone outline and cut-outs as drawn,
        not the outline's own angles (straight / 45° edges are not checked). `PourSliver`

@@ -430,7 +430,11 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   copper at 90°, 45° anywhere on a pad / via): unfixed chains of one width at least the
   class width, no partitions, net connectivity kept. `ExtraBends` is reported only where
   `simpler_route` finds such a route (the rule's "unless no legal simpler route
-  exists"). `--drc-out FILE` writes every violation and warning (waived
+  exists"). `optimize::rejoin_branches` (rule 11, before the straightening) takes the
+  shortest branch from a free-point or via junction to a pad off and joins that pad to
+  the nearest pad of its net by a simple route (plain nets, unfixed copper, ≤ 1.5× the
+  branch + 0.5 mm), kept only with connectivity unchanged, fewer branch warnings and no
+  other layout warning up but jogs. `--drc-out FILE` writes every violation and warning (waived
   ones with their reason). Sidecar `[[waivers]]` (`rule`, `net`, `at_mm` in the source's
   axes, `radius_mm` default 0.5, `reason` required) move matching items to
   `DrcReport::waived` (`Board::waivers`, applied in `drc::check`); `--fail-on KINDS`
