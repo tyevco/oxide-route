@@ -133,7 +133,10 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   escape's stub left dangling past the point where the route joined it (or bypassed by
   a router via in its own pad), remove a supply net's drop via that reaches no other
   layer, plane or zone of its net (with its dog-bone), and shorten an escape's free end
-  for a mitre; never user-locked or system copper.
+  for a mitre; never user-locked or system copper. A run that routes only some nets
+  (`--route-nets` / `--route-prefix`) holds every other net's unlocked copper locked for
+  the run (`router_engine::hold_other_nets`, released before output): it is the design's
+  to keep, and no stage may move, reshape, re-angle or delete it.
 - DSN/SES numbers are converted with exact rational arithmetic (`router_dsn::units`), never
   `f64`. `.ses` output must use the input DSN's `(resolution …)` (`DsnContext`) and declare
   every via padstack it references in `(library_out …)`.
@@ -437,7 +440,14 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   shortest branch from a free-point or via junction to a pad off and joins that pad to
   the nearest pad of its net by a simple route (plain nets, unfixed copper, ≤ 1.5× the
   branch + 0.5 mm), kept only with connectivity unchanged, fewer branch warnings and no
-  other layout warning up but jogs. `--drc-out FILE` writes every violation and warning (waived
+  other layout warning up but jogs. `pathfinder::cleanup_reroute` (`RouteOptions::cleanup`,
+  on by default, at the end of `route_board`) routes each plain net without copper areas
+  that has a `Hairpin`, `BranchOffPad`, `PowerBranch` or `ViaBudget` warning again alone
+  on the finished board, kept only with connectivity kept, those warnings down (no other
+  net's up), the board's `FabEdgeClearance` / `AntipadWeb` counts not up, no more vias
+  and ≤ 10 % + 1 mm more copper; it judges with
+  `drc::layout::route_shape_rules` (no pours, no `ExtraBends` search) to stay cheap.
+  `--drc-out FILE` writes every violation and warning (waived
   ones with their reason). Sidecar `[[waivers]]` (`rule`, `net`, `at_mm` in the source's
   axes, `radius_mm` default 0.5, `reason` required) move matching items to
   `DrcReport::waived` (`Board::waivers`, applied in `drc::check`); `--fail-on KINDS`

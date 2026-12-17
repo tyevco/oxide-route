@@ -32,7 +32,69 @@ mod via_array;
 pub use delay::{NetDelay, WindowNet, WindowReport, length_windows, net_delay, net_delays};
 pub use elongate::DetourReport;
 pub use optimize::{OptimizeReport, optimize};
-pub use pathfinder::{ConnReport, IterationReport, PairReport, RouteOptions, RouteReport, route_board};
+pub use pathfinder::{
+    ConnReport, IterationReport, PairReport, RouteOptions, RouteReport, cleanup_reroute, route_board,
+};
+
+/// Unlocked copper of the nets a run does not route, locked for the run
+/// ([`hold_other_nets`]) so routing, shove, optimiser and tuner leave it exactly as it is.
+#[derive(Debug, Default)]
+#[must_use = "release the held copper before writing the board"]
+pub struct Held {
+    tracks: Vec<router_core::ids::TrackId>,
+    vias: Vec<router_core::ids::ViaId>,
+}
+
+/// Locks (`UserFixed`) every `Unfixed` track and via whose net is not in `nets`: when a run
+/// routes only some nets, the rest of the board's copper is the design's to keep, and no
+/// stage may move, reshape, re-angle or delete it. [`Held::release`] unlocks it again.
+pub fn hold_other_nets(board: &mut router_core::Board, nets: &[router_core::ids::NetId]) -> Held {
+    use router_core::board::FixedState;
+    let tracks: Vec<_> = board
+        .tracks()
+        .filter(|(_, t)| t.fixed == FixedState::Unfixed && !nets.contains(&t.net))
+        .map(|(id, _)| id)
+        .collect();
+    let vias: Vec<_> = board
+        .vias()
+        .filter(|(_, v)| v.fixed == FixedState::Unfixed && !nets.contains(&v.net))
+        .map(|(id, _)| id)
+        .collect();
+    for &t in &tracks {
+        board.set_track_fixed(t, FixedState::UserFixed);
+    }
+    for &v in &vias {
+        board.set_via_fixed(v, FixedState::UserFixed);
+    }
+    Held { tracks, vias }
+}
+
+impl Held {
+    /// How many items are held.
+    pub fn len(&self) -> usize {
+        self.tracks.len() + self.vias.len()
+    }
+
+    /// Whether nothing is held.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Unlocks the held copper (as it was before [`hold_other_nets`]).
+    pub fn release(self, board: &mut router_core::Board) {
+        use router_core::board::FixedState;
+        for t in self.tracks {
+            if board.get_track(t).is_some() {
+                board.set_track_fixed(t, FixedState::Unfixed);
+            }
+        }
+        for v in self.vias {
+            if board.get_via(v).is_some() {
+                board.set_via_fixed(v, FixedState::Unfixed);
+            }
+        }
+    }
+}
 pub use tune::{GroupTune, NetTune, TuneOptions, TuneReport, WindowTune, tune_length_windows, tune_match_groups};
 
 /// Shoves track `id` towards `side` (an integer step perpendicular to it) by at least

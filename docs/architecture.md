@@ -356,8 +356,10 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        (`optimize::rejoin_branches`: the shortest branch to a pad is taken off and that
        pad joined to the nearest pad of the net by a simple 0–2-bend route), but on dense
        boards hardly any such pad has a clear simple route (one branch on each of two
-       boards, none on the caliper slider). *Plan:* rejoin through a lattice search on
-       the committed board, ending only at pads.
+       boards, none on the caliper slider). After negotiation, `cleanup_reroute` routes
+       nets with a hairpin, a branch off a pad or too many vias again alone on the
+       finished board and keeps the better result (caliper slider: branches 12 → 8,
+       hairpins 12 → 10, via budget 31 → 26). What is left needs another net to move.
     *  Hairpins skip pairs and tuned nets (meanders are not tagged).
     *  `PourEdgeWrap` measures other nets' vias to the zone outline and cut-outs as drawn,
        not the outline's own angles (straight / 45° edges are not checked). `PourSliver`

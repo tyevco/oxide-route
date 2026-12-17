@@ -94,6 +94,10 @@ pub struct RouteOptions {
     /// their own vias (`access::net_connections`). Transactional: when the board is left
     /// open, it is routed again without and the run with fewer open connections is kept.
     pub decap_drops: bool,
+    /// After routing, plain nets left with a hairpin, a branch off a pad or more vias
+    /// than their budget are routed again alone on the finished board
+    /// ([`cleanup_reroute`]), each kept only if it is better.
+    pub cleanup: bool,
 }
 
 impl Default for RouteOptions {
@@ -123,6 +127,7 @@ impl Default for RouteOptions {
             pour_repairs: 3,
             trust_pours: false,
             decap_drops: true,
+            cleanup: true,
         }
     }
 }
@@ -1033,10 +1038,106 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     } else {
         route_board_unsealed(board, opts)
     };
+    if opts.cleanup {
+        let n = cleanup_reroute(board, opts);
+        tracing::info!(phase = "route", rerouted = n, "cleanup reroute");
+    }
     // Vias the router drilled into soldered pads (plane drops at decoupling capacitors)
     // are specified filled and capped.
     router_core::drc::seal_vias_in_pads(board, |id, _| !before.contains(&id));
     report
+}
+
+/// Layout rules 6, 11, 12 and 13 after negotiation: each plain net (no delay, length,
+/// pair or return path to keep, no copper areas) with a `Hairpin`, `BranchOffPad`,
+/// `PowerBranch` or `ViaBudget` warning is routed again alone, with everything else
+/// fixed. Kept only if the net is as connected (with pours and on copper alone), those
+/// warnings of the net go down (no other net's go up), the board's `FabEdgeClearance` and
+/// `AntipadWeb` counts do not grow, and it has no more vias and at most 10 % (plus 1 mm)
+/// more copper. Everything else is hard, so what it commits is as clean as the router's own.
+pub fn cleanup_reroute(board: &mut Board, opts: &RouteOptions) -> usize {
+    use router_core::drc::{ViolationKind as K, layout};
+    let per_net = |b: &Board| {
+        let mut m: BTreeMap<NetId, usize> = BTreeMap::new();
+        for v in layout::route_shape_rules(b) {
+            if matches!(v.kind, K::Hairpin | K::BranchOffPad | K::PowerBranch | K::ViaBudget)
+                && let Some(n) = b.item_net(v.a)
+            {
+                *m.entry(n).or_default() += 1;
+            }
+        }
+        m
+    };
+    let copper = |b: &Board, net: NetId| {
+        let len: f64 = b
+            .tracks()
+            .filter(|(_, t)| t.net == net && t.fixed == FixedState::Unfixed)
+            .map(|(_, t)| t.seg.length())
+            .sum();
+        let vias = b.vias().filter(|(_, v)| v.net == net && v.fixed == FixedState::Unfixed).count();
+        (len, vias)
+    };
+    let mut warned: Vec<(NetId, usize)> = per_net(board)
+        .into_iter()
+        .filter(|&(n, _)| {
+            opts.nets.as_ref().is_none_or(|s| s.contains(&n))
+                && !layout::high_speed(board, n)
+                && !layout::tuned(board, n)
+                && board.diff_pair_of(n).is_none()
+                && board.areas_of(n).is_empty()
+                && board.tracks().any(|(_, t)| t.net == n && t.fixed == FixedState::Unfixed)
+        })
+        .collect();
+    warned.sort_by_key(|&(n, k)| (std::cmp::Reverse(k), board.net(n).name.clone()));
+    let mut done = 0;
+    let mut cur = per_net(board);
+    // Board-wide advice the shape rules do not see: copper nearer the edge than fabs
+    // like, and plane webs between antipads; neither may grow.
+    let guard = |b: &Board| (router_core::drc::fab_edge_clearances(b).len(), router_core::drc::antipad_webs(b).len());
+    let mut cur_guard = guard(board);
+    for (net, _) in warned {
+        let before = cur.get(&net).copied().unwrap_or(0);
+        if before == 0 {
+            continue;
+        }
+        let islands = (crate::optimize::islands_of(board, net), crate::optimize::copper_islands_of(board, net));
+        let (len, vias) = copper(board, net);
+        let mut scratch = board.clone();
+        let sub = RouteOptions {
+            nets: Some(vec![net]),
+            remove_existing: true,
+            delay_detours: false,
+            pour_repairs: 0,
+            decap_drops: false,
+            cleanup: false,
+            ..opts.clone()
+        };
+        let rep = route_board_unsealed(&mut scratch, &sub);
+        if !rep.failed.is_empty() {
+            continue;
+        }
+        let (nlen, nvias) = copper(&scratch, net);
+        let next = per_net(&scratch);
+        let after = next.get(&net).copied().unwrap_or(0);
+        let others_ok = next.iter().all(|(n, &k)| *n == net || k <= cur.get(n).copied().unwrap_or(0));
+        if !(after < before && others_ok) {
+            continue;
+        }
+        let next_guard = guard(&scratch);
+        if next_guard.0 <= cur_guard.0
+            && next_guard.1 <= cur_guard.1
+            && nvias <= vias
+            && nlen <= 1.1 * len + 1e6
+            && (crate::optimize::islands_of(&scratch, net), crate::optimize::copper_islands_of(&scratch, net))
+                <= islands
+        {
+            *board = scratch;
+            cur = next;
+            cur_guard = next_guard;
+            done += 1;
+        }
+    }
+    done
 }
 
 fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {

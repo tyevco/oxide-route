@@ -64,9 +64,10 @@ fn lock_rank(f: FixedState) -> u8 {
     }
 }
 
-/// Splits the tracks of `net` wherever another track of the net ends on their inside or
-/// crosses them exactly on the grid (the halves keep the track's width and state; no
-/// copper moves), so that every join is at track ends. Returns the splits made.
+/// Splits the movable tracks of `net` (unfixed or escape copper) wherever another track
+/// of the net ends on their inside or crosses them exactly on the grid (the halves keep
+/// the track's width and state; no copper moves), so that every join is at track ends.
+/// Returns the splits made.
 fn split_at_joins(board: &mut Board, net: NetId) -> usize {
     let cuts = join_cuts(board, net);
     let n = cuts.len();
@@ -87,7 +88,8 @@ fn join_cuts(board: &Board, net: NetId) -> Vec<(TrackId, Vec<Point>)> {
     let tracks: Vec<(TrackId, &router_core::board::Track)> =
         board.tracks().filter(|(_, t)| t.net == net && t.seg.a != t.seg.b).collect();
     let mut out = Vec::new();
-    for (id, t) in &tracks {
+    // User-locked and system copper is never split (the design's items stay as they are).
+    for (id, t) in tracks.iter().filter(|(_, t)| matches!(t.fixed, FixedState::Unfixed | FixedState::EscapeLocked)) {
         let mut cuts: Vec<Point> = Vec::new();
         for (o, ot) in &tracks {
             if o == id || ot.layer != t.layer || !t.seg.bbox().intersects(&ot.seg.bbox()) {
@@ -151,7 +153,10 @@ fn merge_straight(board: &mut Board, net: NetId) {
             let far_b = if b.seg.a == p { b.seg.b } else { b.seg.a };
             let (u, v) = (far_a - p, far_b - p);
             let straight = u.cross(v) == 0 && u.dot(v) < 0;
-            let same = a.width == b.width && a.fixed == b.fixed;
+            // Movable copper only: user-locked and system items stay as the design has them.
+            let same = a.width == b.width
+                && a.fixed == b.fixed
+                && matches!(a.fixed, FixedState::Unfixed | FixedState::EscapeLocked);
             let bare = !board
                 .tracks()
                 .any(|(o, ot)| o != ta && o != tb && ot.net == net && ot.layer == l && ot.seg.contains_point(p))
@@ -470,7 +475,7 @@ fn strip_loose(board: &mut Board, net: NetId) -> usize {
 }
 
 /// How many islands `net`'s copper makes, pours included.
-fn islands_of(board: &Board, net: NetId) -> usize {
+pub(crate) fn islands_of(board: &Board, net: NetId) -> usize {
     let items: Vec<ItemRef> = board
         .net(net)
         .pads
@@ -483,7 +488,7 @@ fn islands_of(board: &Board, net: NetId) -> usize {
 }
 
 /// How many islands `net`'s pads, tracks and vias make without zone pours.
-fn copper_islands_of(board: &Board, net: NetId) -> usize {
+pub(crate) fn copper_islands_of(board: &Board, net: NetId) -> usize {
     let items: Vec<ItemRef> = board
         .net(net)
         .pads

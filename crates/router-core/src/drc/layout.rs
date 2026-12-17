@@ -65,10 +65,21 @@ pub fn layout_rules(board: &Board) -> Vec<Violation> {
     out.extend(duplicates(board, &nets));
     out.extend(tees(board, &nets));
     out.extend(junctions(board, &nets));
-    out.extend(chain_rules(board, &nets));
+    out.extend(chain_rules(board, &nets, true));
     out.extend(via_budgets(board, &nets));
     out.extend(dangling(board, &nets));
     out.extend(pours(board));
+    out
+}
+
+/// The cheap routing-shape rules only (`Corner90`, `BranchOffPad`, `PowerBranch`,
+/// `Hairpin`, `ViaBudget`): no pours and no `ExtraBends` route search, for passes that
+/// judge many candidate routes.
+pub fn route_shape_rules(board: &Board) -> Vec<Violation> {
+    let nets = NetTracks::new(board);
+    let mut out = junctions(board, &nets);
+    out.extend(chain_rules(board, &nets, false));
+    out.extend(via_budgets(board, &nets));
     out
 }
 
@@ -727,7 +738,7 @@ pub fn bends(pts: &[Point]) -> (usize, usize) {
 }
 
 /// `Hairpin` and `ExtraBends`.
-fn chain_rules(board: &Board, nets: &NetTracks) -> Vec<Violation> {
+fn chain_rules(board: &Board, nets: &NetTracks, extra_bends: bool) -> Vec<Violation> {
     let mut out = Vec::new();
     for c in chains(board, nets) {
         let pts = &c.pts;
@@ -775,7 +786,7 @@ fn chain_rules(board: &Board, nets: &NetTracks) -> Vec<Violation> {
                 }
             }
         }
-        if high_speed(board, c.net) {
+        if !extra_bends || high_speed(board, c.net) {
             continue;
         }
         let (a, b) = (pts[0], pts[pts.len() - 1]);

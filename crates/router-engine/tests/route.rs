@@ -523,6 +523,91 @@ fn the_optimiser_straightens_jogs() {
     assert_clean_and_connected(&b);
 }
 
+/// The tidy never splits or merges user-locked copper, even where its own net tees onto it.
+#[test]
+fn the_tidy_leaves_locked_tracks_whole() {
+    let mut b = board(2, false);
+    let a = b.add_net("A", None).unwrap();
+    tp(&mut b, "A1", mm(2.0, 5.0), 300 * UM, a);
+    tp(&mut b, "A2", mm(10.0, 5.0), 300 * UM, a);
+    tp(&mut b, "A3", mm(6.0, 8.0), 300 * UM, a);
+    let (l, w) = (LayerId(0), 150 * UM);
+    b.add_track(a, l, mm(2.0, 5.0), mm(6.0, 5.0), w, FixedState::UserFixed).unwrap();
+    b.add_track(a, l, mm(6.0, 5.0), mm(10.0, 5.0), w, FixedState::UserFixed).unwrap();
+    // A tee onto the locked line's join, and one onto its middle.
+    b.add_track(a, l, mm(6.0, 8.0), mm(6.0, 5.0), w, FixedState::Unfixed).unwrap();
+    b.add_track(a, l, mm(4.0, 7.0), mm(4.0, 5.0), w, FixedState::Unfixed).unwrap();
+    b.add_track(a, l, mm(4.0, 7.0), mm(6.0, 8.0), w, FixedState::Unfixed).unwrap();
+    router_engine::optimize(&mut b, None, 10 * UM);
+    let locked: Vec<_> =
+        b.tracks().filter(|(_, t)| t.fixed == FixedState::UserFixed).map(|(_, t)| (t.seg.a, t.seg.b)).collect();
+    assert_eq!(locked.len(), 2, "{locked:?}");
+    assert!(locked.contains(&(mm(2.0, 5.0), mm(6.0, 5.0))) && locked.contains(&(mm(6.0, 5.0), mm(10.0, 5.0))));
+}
+
+/// When only some nets are routed, the others' unlocked copper is held: routing, the
+/// optimiser and the cleanup leave it exactly as it was, and it is unlocked again after.
+#[test]
+fn held_nets_keep_their_copper_exactly() {
+    let mut b = board(2, true);
+    let a = b.add_net("A", None).unwrap();
+    let k = b.add_net("K", None).unwrap();
+    tp(&mut b, "A1", mm(2.0, 3.0), 300 * UM, a);
+    tp(&mut b, "A2", mm(10.0, 3.0), 300 * UM, a);
+    tp(&mut b, "K1", mm(2.0, 8.0), 300 * UM, k);
+    tp(&mut b, "K2", mm(10.0, 8.0), 300 * UM, k);
+    // K's existing route: a jog the straightening would remove, and a square corner.
+    let (l, w, u) = (LayerId(0), 150 * UM, FixedState::Unfixed);
+    for (p, q) in
+        [((2.0, 8.0), (4.0, 8.0)), ((4.0, 8.0), (4.0, 10.0)), ((4.0, 10.0), (10.0, 10.0)), ((10.0, 10.0), (10.0, 8.0))]
+    {
+        b.add_track(k, l, mm(p.0, p.1), mm(q.0, q.1), w, u).unwrap();
+    }
+    let snapshot = |b: &Board| {
+        let mut v: Vec<_> =
+            b.tracks().filter(|(_, t)| t.net == k).map(|(_, t)| (t.seg.a, t.seg.b, t.width, t.fixed)).collect();
+        v.sort_by_key(|x| (x.0.x, x.0.y, x.1.x, x.1.y));
+        v
+    };
+    let before = snapshot(&b);
+    let held = router_engine::hold_other_nets(&mut b, &[a]);
+    assert_eq!(held.len(), 4);
+    let rep = route_board(&mut b, &RouteOptions { nets: Some(vec![a]), ..RouteOptions::default() });
+    assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+    router_engine::optimize(&mut b, None, 10 * UM);
+    held.release(&mut b);
+    assert_eq!(snapshot(&b), before);
+    assert_clean_and_connected(&b);
+}
+
+/// Rules 6 / 11 / 13 after negotiation: a plain net left with a hairpin is routed again
+/// alone on the finished board and keeps the cleaner route.
+#[test]
+fn the_cleanup_reroutes_a_hairpin() {
+    let mut b = board(2, true);
+    let a = b.add_net("A", None).unwrap();
+    tp(&mut b, "A1", mm(2.0, 5.0), 300 * UM, a);
+    tp(&mut b, "A2", mm(10.0, 5.0), 300 * UM, a);
+    let (l, w, u) = (LayerId(0), 150 * UM, FixedState::Unfixed);
+    // Out, down and back: a U-turn within 4 mm, where the straight line is free.
+    for (p, q) in [
+        ((2.0, 5.0), (5.0, 5.0)),
+        ((5.0, 5.0), (5.0, 7.0)),
+        ((5.0, 7.0), (4.0, 7.0)),
+        ((4.0, 7.0), (4.0, 9.0)),
+        ((4.0, 9.0), (10.0, 9.0)),
+        ((10.0, 9.0), (10.0, 5.0)),
+    ] {
+        b.add_track(a, l, mm(p.0, p.1), mm(q.0, q.1), w, u).unwrap();
+    }
+    let hairpins = |b: &Board| drc::check(b).warnings.iter().filter(|w| w.kind == drc::ViolationKind::Hairpin).count();
+    assert!(hairpins(&b) > 0);
+    let n = router_engine::cleanup_reroute(&mut b, &RouteOptions::default());
+    assert_eq!(n, 1);
+    assert_eq!(hairpins(&b), 0);
+    assert_clean_and_connected(&b);
+}
+
 /// Dead escape copper goes: a supply ball's drop via with no plane or zone of its net
 /// (and its dog-bone), and an escape a route bypassed by a via in the ball's own pad.
 #[test]

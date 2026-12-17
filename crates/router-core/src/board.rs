@@ -1412,6 +1412,17 @@ impl Board {
         self.tracks[id].fixed = fixed;
     }
 
+    /// Via by id, if it still exists.
+    #[inline]
+    pub fn get_via(&self, id: ViaId) -> Option<&Via> {
+        self.vias.get(id)
+    }
+
+    /// Changes a via's lock state.
+    pub fn set_via_fixed(&mut self, id: ViaId, fixed: FixedState) {
+        self.vias[id].fixed = fixed;
+    }
+
     /// Adds a via. `span` restricts a padstack to a sub-range of layers (blind / buried /
     /// micro vias); `None` uses every layer the padstack has copper on.
     pub fn add_via(

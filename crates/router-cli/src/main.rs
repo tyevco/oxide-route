@@ -95,6 +95,8 @@ struct LoadArgs {
     /// net classes and rules come from the `.kicad_pro` next to it).
     dsn: PathBuf,
     /// Remove existing unlocked tracks and vias before anything else (route from scratch).
+    /// Without it, existing copper is kept exactly as it is and only what is still open
+    /// is routed.
     #[arg(long)]
     strip_routing: bool,
     /// With `--strip-routing`, remove locked tracks and vias too (route the whole board).
@@ -656,9 +658,8 @@ fn routing_lattice(
     })
 }
 
-/// Routes the board and logs the negotiation.
-fn run_route(board: &mut Board, args: &RouteArgs, snap: router_core::units::Coord) -> Result<RouteSummary> {
-    let t = Instant::now();
+/// The nets `--route-nets` / `--route-prefix` name (empty: every net).
+fn routed_nets(board: &Board, args: &RouteArgs) -> Result<Vec<router_core::ids::NetId>> {
     let mut nets = Vec::new();
     for name in &args.route_nets {
         nets.push(board.net_by_name(name).with_context(|| format!("--route-nets: no net {name:?}"))?);
@@ -666,6 +667,51 @@ fn run_route(board: &mut Board, args: &RouteArgs, snap: router_core::units::Coor
     if let Some(prefix) = &args.route_prefix {
         nets.extend(board.nets().filter(|(_, n)| n.name.starts_with(prefix.as_str())).map(|(id, _)| id));
     }
+    Ok(nets)
+}
+
+/// Route and phase 4. Copper the run must keep is held locked for the whole run (no stage
+/// may move, reshape or delete it) and released before anything is written: with
+/// `keep_existing` (a loaded board not stripped), all existing unlocked copper, and only
+/// what is still open is routed; otherwise, when only some nets are routed, the other
+/// nets' copper.
+#[allow(clippy::type_complexity)]
+fn run_route_and_post(
+    board: &mut Board,
+    args: &RouteArgs,
+    snap: router_core::units::Coord,
+    keep_existing: bool,
+) -> Result<(Option<RouteSummary>, Option<OptimizeSummary>, Option<TuneSummary>)> {
+    let nets = routed_nets(board, args)?;
+    let active = args.route || args.optimize || args.tune;
+    let held = if keep_existing && active {
+        Some(router_engine::hold_other_nets(board, &[]))
+    } else {
+        (!nets.is_empty() && active).then(|| router_engine::hold_other_nets(board, &nets))
+    };
+    if let Some(h) = held.as_ref().filter(|h| !h.is_empty()) {
+        info!(phase = "route", items = h.len(), "existing copper held as it is");
+    }
+    let result = (|| {
+        let route = if args.route { Some(run_route(board, args, snap, !keep_existing)?) } else { None };
+        let (optimize, tune) = run_post(board, args, snap, &nets)?;
+        Ok((route, optimize, tune))
+    })();
+    if let Some(h) = held {
+        h.release(board);
+    }
+    result
+}
+
+/// Routes the board and logs the negotiation.
+fn run_route(
+    board: &mut Board,
+    args: &RouteArgs,
+    snap: router_core::units::Coord,
+    remove_existing: bool,
+) -> Result<RouteSummary> {
+    let t = Instant::now();
+    let nets = routed_nets(board, args)?;
     let (pitch, grid_origin) = routing_lattice(board, args, snap, true)?;
     let opts = router_engine::RouteOptions {
         nets: (!nets.is_empty()).then_some(nets),
@@ -681,6 +727,7 @@ fn run_route(board: &mut Board, args: &RouteArgs, snap: router_core::units::Coor
             .or(args.stitch_all.then_some(DEFAULT_STITCH_RADIUS_MM))
             .map(|mm| (mm * 1e6).round() as i64),
         stitch_all: args.stitch_all,
+        remove_existing,
         ..router_engine::RouteOptions::default()
     };
     let report = router_engine::route_board(board, &opts);
@@ -746,10 +793,11 @@ fn run_post(
     board: &mut Board,
     args: &RouteArgs,
     snap: router_core::units::Coord,
+    nets: &[router_core::ids::NetId],
 ) -> Result<(Option<OptimizeSummary>, Option<TuneSummary>)> {
     let optimize = if args.optimize {
         let t = Instant::now();
-        let r = router_engine::optimize(board, None, snap);
+        let r = router_engine::optimize(board, (!nets.is_empty()).then_some(nets), snap);
         let s = OptimizeSummary::new(&r, t.elapsed().as_secs_f64() * 1e3);
         info!(
             phase = "optimize",
@@ -1005,8 +1053,7 @@ fn load(a: &LoadArgs) -> Result<RunSummary> {
     } else {
         (None, Vec::new())
     };
-    let mut route = if a.route.route { Some(run_route(&mut lb.board, &a.route, snap)?) } else { None };
-    let (optimize, tune) = run_post(&mut lb.board, &a.route, snap)?;
+    let (mut route, optimize, tune) = run_route_and_post(&mut lb.board, &a.route, snap, !a.strip_routing)?;
     if let Some(r) = &mut route {
         r.remeasure_pairs(&lb.board);
     }
@@ -1105,8 +1152,7 @@ fn run(cli: &Cli) -> Result<RunSummary> {
                 } else {
                     (None, Vec::new())
                 };
-                let mut route = if a.route.route { Some(run_route(&mut fx.board, &a.route, 100)?) } else { None };
-                let (optimize, tune) = run_post(&mut fx.board, &a.route, 100)?;
+                let (mut route, optimize, tune) = run_route_and_post(&mut fx.board, &a.route, 100, false)?;
                 if let Some(r) = &mut route {
                     r.remeasure_pairs(&fx.board);
                 }
