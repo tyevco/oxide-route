@@ -285,8 +285,6 @@ pub fn render(board: &Board, opts: &SvgOptions) -> String {
     let height_px = opts.height_px.max(100) as f64;
     let width_px = (height_px * vw as f64 / vh as f64).round();
     let show_pins = opts.pin_names.unwrap_or(window.width() <= 30 * MM);
-    let dim =
-        |net: Option<NetId>| !opts.highlight_nets.is_empty() && !net.is_some_and(|n| opts.highlight_nets.contains(&n));
 
     let mut s = String::with_capacity(1 << 20);
     let _ = writeln!(s, r#"<?xml version="1.0" encoding="UTF-8"?>"#);
@@ -318,18 +316,83 @@ pub fn render(board: &Board, opts: &SvgOptions) -> String {
         n(window.height())
     );
 
-    // Board outline.
+    let frame = Frame {
+        window,
+        visible,
+        unit,
+        show_pins,
+        highlight: &opts.highlight_nets,
+        rn: opts.ratsnest.then(|| ratsnest(board)),
+    };
+    for draw in GROUPS {
+        draw(&mut s, board, opts, &frame);
+    }
+    let _ = writeln!(s, "</g>"); // clip group
+
+    if opts.legend {
+        legend(&mut s, board, opts, frame.rn.as_ref(), window, legend_w, unit, visible);
+    }
+    let _ = writeln!(s, "</svg>");
+    s
+}
+
+/// What every group of one render shares.
+struct Frame<'o> {
+    /// The board area drawn.
+    window: Rect,
+    /// Layers drawn.
+    visible: LayerSet,
+    /// Base font size.
+    unit: Coord,
+    show_pins: bool,
+    /// Highlighted nets (others are dimmed); empty: none dimmed.
+    highlight: &'o [NetId],
+    rn: Option<Ratsnest>,
+}
+
+impl Frame<'_> {
+    /// Whether items of `net` are drawn dimmed (another net is highlighted).
+    fn dim(&self, net: Option<NetId>) -> bool {
+        !self.highlight.is_empty() && !net.is_some_and(|n| self.highlight.contains(&n))
+    }
+}
+
+/// Draws one `<g>` group of the board view.
+type Group = fn(&mut String, &Board, &SvgOptions, &Frame<'_>);
+
+/// The board view's groups, bottom to top: each draws itself only when its options ask
+/// for it. A new kind of overlay is a new entry here.
+const GROUPS: [Group; 13] = [
+    draw_outline,
+    draw_zones,
+    draw_keepouts,
+    draw_copper,
+    draw_vias,
+    draw_drills,
+    draw_function_pads,
+    draw_courtyards,
+    draw_ratsnest,
+    draw_pin_names,
+    draw_labels,
+    draw_violations,
+    draw_overlays,
+];
+
+/// Board outline.
+fn draw_outline(s: &mut String, board: &Board, _opts: &SvgOptions, _f: &Frame<'_>) {
     let _ = writeln!(
         s,
         r#"<g id="outline"><polygon points="{}" fill="{BOARD_FILL}" stroke="{EDGE_COLOR}" stroke-width="1.5" vector-effect="non-scaling-stroke"/></g>"#,
         points_attr(board.outline().points())
     );
+}
 
-    // Copper zones (pours / plane areas): faint fill and dashed outline in the layer colour,
-    // under everything else.
+/// Copper zones (pours / plane areas): faint fill and dashed outline in the layer colour,
+/// under everything else.
+fn draw_zones(s: &mut String, board: &Board, _opts: &SvgOptions, f: &Frame<'_>) {
     let _ = writeln!(s, r#"<g id="zones">"#);
     for (_, z) in board.zones() {
-        if !visible.contains(z.layer) {
+        if !f.visible.contains(z.layer) {
             continue;
         }
         let color = layer_color(board, z.layer);
@@ -347,11 +410,13 @@ pub fn render(board: &Board, opts: &SvgOptions) -> String {
         );
     }
     let _ = writeln!(s, "</g>");
+}
 
-    // Keepouts.
+/// Keepouts.
+fn draw_keepouts(s: &mut String, board: &Board, _opts: &SvgOptions, f: &Frame<'_>) {
     let _ = writeln!(s, r#"<g id="keepouts">"#);
     for (_, k) in board.keepouts() {
-        if k.layers.intersection(visible).is_empty() {
+        if k.layers.intersection(f.visible).is_empty() {
             continue;
         }
         let kind = match k.kind {
@@ -391,9 +456,11 @@ pub fn render(board: &Board, opts: &SvgOptions) -> String {
         }
     }
     let _ = writeln!(s, "</g>");
+}
 
-    // Copper, bottom layer first so the top layer ends up on top.
-    let layers: Vec<LayerId> = board.stackup().ids().filter(|l| visible.contains(*l)).collect();
+/// Copper, bottom layer first so the top layer ends up on top.
+fn draw_copper(s: &mut String, board: &Board, opts: &SvgOptions, f: &Frame<'_>) {
+    let layers: Vec<LayerId> = board.stackup().ids().filter(|l| f.visible.contains(*l)).collect();
     for &l in layers.iter().rev() {
         let color = layer_color(board, l);
         let lname = &board.stackup().layer(l).name;
@@ -401,14 +468,14 @@ pub fn render(board: &Board, opts: &SvgOptions) -> String {
         for (_, t) in board.tracks().filter(|(_, t)| t.layer == l) {
             let net = board.net(t.net);
             let title = format!("{} · {} · w={} mm · {:?}", net.name, lname, n(t.width), t.fixed);
-            let extra = if dim(Some(t.net)) { r#" opacity="0.25""# } else { "" };
+            let extra = if f.dim(Some(t.net)) { r#" opacity="0.25""# } else { "" };
             s.push_str(&shape_el(&t.shape(), color, "track", extra, Some(&title)));
             s.push('\n');
         }
         if opts.pad_coloring == PadColoring::Layer {
             for (id, pad) in board.pads() {
                 if let Some(shape) = pad.shape_on(l) {
-                    let extra = if dim(pad.net) { r#" opacity="0.25""# } else { "" };
+                    let extra = if f.dim(pad.net) { r#" opacity="0.25""# } else { "" };
                     s.push_str(&shape_el(shape, color, "pad", extra, Some(&pad_title(board, id))));
                     s.push('\n');
                 }
@@ -416,12 +483,14 @@ pub fn render(board: &Board, opts: &SvgOptions) -> String {
         }
         let _ = writeln!(s, "</g>");
     }
+}
 
-    // Vias.
+/// Vias.
+fn draw_vias(s: &mut String, board: &Board, _opts: &SvgOptions, f: &Frame<'_>) {
     let _ = writeln!(s, r#"<g id="vias">"#);
     let all = board.stackup().all();
     for (_, v) in board.vias() {
-        let Some(l) = v.layers.intersection(visible).first() else { continue };
+        let Some(l) = v.layers.intersection(f.visible).first() else { continue };
         let Some(shape) = v.shape_on(l) else { continue };
         let color = if v.layers == all { VIA_THROUGH_COLOR } else { VIA_PARTIAL_COLOR };
         let span = format!(
@@ -431,7 +500,7 @@ pub fn render(board: &Board, opts: &SvgOptions) -> String {
         );
         let title =
             format!("via {} · {} · {} · {:?}", board.padstack(v.padstack).name, board.net(v.net).name, span, v.fixed);
-        let extra = if dim(Some(v.net)) { r#" opacity="0.25""# } else { "" };
+        let extra = if f.dim(Some(v.net)) { r#" opacity="0.25""# } else { "" };
         s.push_str(&shape_el(shape, color, "via", extra, Some(&title)));
         s.push('\n');
         if let Some(d) = v.drill {
@@ -445,24 +514,28 @@ pub fn render(board: &Board, opts: &SvgOptions) -> String {
         }
     }
     let _ = writeln!(s, "</g>");
+}
 
-    // Drill holes of through-hole pads (function mode draws them with the pads).
+/// Drill holes of through-hole pads (function mode draws them with the pads).
+fn draw_drills(s: &mut String, board: &Board, opts: &SvgOptions, f: &Frame<'_>) {
     if opts.pad_coloring == PadColoring::Layer {
         let _ = writeln!(s, r#"<g id="drills" fill="{BACKGROUND}">"#);
         for (_, pad) in board.pads() {
-            if let (Some(d), false) = (pad.drill, pad.layers.intersection(visible).is_empty()) {
+            if let (Some(d), false) = (pad.drill, pad.layers.intersection(f.visible).is_empty()) {
                 let _ =
                     writeln!(s, r#"<circle cx="{}" cy="{}" r="{}"/>"#, n(pad.position.x), ny(pad.position.y), n(d / 2));
             }
         }
         let _ = writeln!(s, "</g>");
     }
+}
 
-    // Pads by function (drawn above all copper so the pin-out reads clearly).
+/// Pads by function (drawn above all copper so the pin-out reads clearly).
+fn draw_function_pads(s: &mut String, board: &Board, opts: &SvgOptions, f: &Frame<'_>) {
     if opts.pad_coloring == PadColoring::Function {
         let _ = writeln!(s, r#"<g id="pads">"#);
         let mut pads: Vec<(PadId, LayerId)> =
-            board.pads().filter_map(|(id, p)| p.layers.intersection(visible).first().map(|l| (id, l))).collect();
+            board.pads().filter_map(|(id, p)| p.layers.intersection(f.visible).first().map(|l| (id, l))).collect();
         // Back-side pads first so front pads stay on top.
         pads.sort_by_key(|&(_, l)| std::cmp::Reverse(l));
         for (id, l) in pads {
@@ -470,7 +543,7 @@ pub fn render(board: &Board, opts: &SvgOptions) -> String {
             let shape = pad.shape_on(l).expect("pad has copper on its first layer");
             let back_only = !pad.layers.contains(board.stackup().top());
             let mut extra = String::new();
-            if dim(pad.net) {
+            if f.dim(pad.net) {
                 extra.push_str(r#" opacity="0.25""#);
             } else if back_only {
                 extra.push_str(r#" opacity="0.7""#);
@@ -509,8 +582,10 @@ pub fn render(board: &Board, opts: &SvgOptions) -> String {
         }
         let _ = writeln!(s, "</g>");
     }
+}
 
-    // Courtyards.
+/// Courtyards.
+fn draw_courtyards(s: &mut String, board: &Board, opts: &SvgOptions, _f: &Frame<'_>) {
     if opts.courtyards {
         let _ = writeln!(
             s,
@@ -528,16 +603,17 @@ pub fn render(board: &Board, opts: &SvgOptions) -> String {
         }
         let _ = writeln!(s, "</g>");
     }
+}
 
-    // Ratsnest.
-    let rn: Option<Ratsnest> = opts.ratsnest.then(|| ratsnest(board));
-    if let Some(rn) = &rn {
+/// Ratsnest: airwires of the connections still open (`SvgOptions::ratsnest`).
+fn draw_ratsnest(s: &mut String, board: &Board, _opts: &SvgOptions, f: &Frame<'_>) {
+    if let Some(rn) = &f.rn {
         let _ = writeln!(
             s,
             r##"<g id="ratsnest" stroke="#ffffff" stroke-width="0.8" vector-effect="non-scaling-stroke">"##
         );
         for a in &rn.airwires {
-            let op = if dim(Some(a.net)) { 0.08 } else { 0.42 };
+            let op = if f.dim(Some(a.net)) { 0.08 } else { 0.42 };
             let _ = writeln!(
                 s,
                 r#"<line class="airwire" x1="{}" y1="{}" x2="{}" y2="{}" stroke-opacity="{op}" vector-effect="non-scaling-stroke"><title>{}</title></line>"#,
@@ -550,14 +626,16 @@ pub fn render(board: &Board, opts: &SvgOptions) -> String {
         }
         let _ = writeln!(s, "</g>");
     }
+}
 
-    // Pin names.
-    if show_pins {
+/// Pin names on the pads (zoomed views, or `SvgOptions::pin_names`).
+fn draw_pin_names(s: &mut String, board: &Board, opts: &SvgOptions, f: &Frame<'_>) {
+    if f.show_pins {
         let _ = writeln!(s, r#"<g id="pin-names" text-anchor="middle" dominant-baseline="central">"#);
         for (_, pad) in board.pads() {
-            let Some(l) = pad.layers.intersection(visible).first() else { continue };
+            let Some(l) = pad.layers.intersection(f.visible).first() else { continue };
             let Some(shape) = pad.shape_on(l) else { continue };
-            if !window.intersects(&shape.bbox()) {
+            if !f.window.intersects(&shape.bbox()) {
                 continue;
             }
             let bb = shape.bbox();
@@ -574,8 +652,10 @@ pub fn render(board: &Board, opts: &SvgOptions) -> String {
         }
         let _ = writeln!(s, "</g>");
     }
+}
 
-    // Reference designators.
+/// Reference designators.
+fn draw_labels(s: &mut String, board: &Board, opts: &SvgOptions, f: &Frame<'_>) {
     if opts.labels {
         let _ = writeln!(s, r#"<g id="labels" text-anchor="middle" fill-opacity="0.9">"#);
         for (_, c) in board.components() {
@@ -587,7 +667,7 @@ pub fn render(board: &Board, opts: &SvgOptions) -> String {
                 |cy| cy.bbox(),
             );
             // Small parts get proportionally small labels so they do not cover neighbours.
-            let size = (unit * 6 / 5).min(bb.height() * 3 / 5).min(bb.width() / 2);
+            let size = (f.unit * 6 / 5).min(bb.height() * 3 / 5).min(bb.width() / 2);
             let color = if c.placement.side == Side::Front { "#eeeeee" } else { "#9fe8ff" };
             let _ = writeln!(
                 s,
@@ -600,11 +680,13 @@ pub fn render(board: &Board, opts: &SvgOptions) -> String {
         }
         let _ = writeln!(s, "</g>");
     }
+}
 
-    // DRC violations.
+/// DRC violations.
+fn draw_violations(s: &mut String, _board: &Board, opts: &SvgOptions, f: &Frame<'_>) {
     let _ = writeln!(s, r#"<g id="violations">"#);
     for v in &opts.violations {
-        let r = (v.required * 3 / 2).max(unit / 2);
+        let r = (v.required * 3 / 2).max(f.unit / 2);
         let _ = writeln!(
             s,
             r#"<g class="violation"><title>{}</title><circle cx="{}" cy="{}" r="{}" fill="{VIOLATION_COLOR}" fill-opacity="0.25" stroke="{VIOLATION_COLOR}" stroke-width="2" vector-effect="non-scaling-stroke"/><path d="M{} {} L{} {} M{} {} L{} {}" stroke="{VIOLATION_COLOR}" stroke-width="2" vector-effect="non-scaling-stroke"/></g>"#,
@@ -623,8 +705,10 @@ pub fn render(board: &Board, opts: &SvgOptions) -> String {
         );
     }
     let _ = writeln!(s, "</g>");
+}
 
-    // Overlays.
+/// Overlays.
+fn draw_overlays(s: &mut String, _board: &Board, opts: &SvgOptions, _f: &Frame<'_>) {
     let _ = writeln!(s, r#"<g id="overlays">"#);
     for o in &opts.overlays {
         match o {
@@ -666,13 +750,6 @@ pub fn render(board: &Board, opts: &SvgOptions) -> String {
         }
     }
     let _ = writeln!(s, "</g>");
-    let _ = writeln!(s, "</g>"); // clip group
-
-    if opts.legend {
-        legend(&mut s, board, opts, rn.as_ref(), window, legend_w, unit, visible);
-    }
-    let _ = writeln!(s, "</svg>");
-    s
 }
 
 #[allow(clippy::too_many_arguments)]
