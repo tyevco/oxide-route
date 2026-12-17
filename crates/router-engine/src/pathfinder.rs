@@ -383,37 +383,13 @@ pub(crate) struct Negotiation<'b> {
     pub cong: Congestion,
     pub tune: Tune,
     pub zone: Vec<Rect>,
-    pub routes: Vec<Option<JobRoute>>,
-    pub errors: Vec<Option<String>>,
-    /// A job that exhausts its search budget is retried in the next pass with 4× the
-    /// budget. Retries also search from the other end, which is often far less confined
-    /// (e.g. a header pin behind its own row).
-    boost: Vec<usize>,
-    reverse: Vec<bool>,
-    /// Delay goals of short match-group members (negotiated detours) and their cached bump
-    /// shapes.
-    pub goals: Vec<Option<crate::elongate::Plan>>,
-    pub shapes: Vec<Option<crate::elongate::BumpShape>>,
-    /// Jobs whose routes must not change (match-group members that set or already meet
-    /// their group's target, during the delay stage): conflicts are resolved by moving the
-    /// other side.
-    pub frozen: Vec<bool>,
-    /// Pair jobs that fell back to uncoupled routing (ribbons are not retried).
-    pub uncoupled: Vec<bool>,
-    /// Single-ended jobs that did not fit at their class width and route at its narrow
-    /// width (`NetClass::narrow_width`) from then on.
-    pub narrow: Vec<bool>,
-    /// Single-ended jobs whose class has a narrower width to fall back to.
-    narrowable: Vec<bool>,
-    /// Pair jobs: ribbon ends whose breakouts failed in earlier passes.
-    breakouts: Vec<crate::pair::BreakoutCache>,
-    /// Per job: routes a differential pair.
+    /// Per job: what negotiation has learned and produced so far (indexed like `jobs`).
+    pub state: Vec<JobState>,
+    /// Per job: properties fixed for the whole run (indexed like `jobs`).
+    facts: Vec<JobFacts>,
+    /// Per job: routes a differential pair. Kept as its own slice because searches borrow
+    /// it whole (`Env::pair_jobs`).
     pair_jobs: Vec<bool>,
-    /// Per pair job that fell back to uncoupled routing: why (the layers' ribbon errors).
-    why_uncoupled: Vec<Option<String>>,
-    /// Per job: a pair that searches under its length window's maximum first (set by the
-    /// length repair for pairs that came out over it).
-    bounded: Vec<bool>,
     /// The present factor bounded pairs pay while the length repair runs (infinite
     /// otherwise: the normal price).
     bound_pf: f64,
@@ -424,12 +400,96 @@ pub(crate) struct Negotiation<'b> {
     ribbon_scale: usize,
     /// Search-guide masks (fixed copper only, so valid for the whole run).
     pub masks: crate::guide::Masks,
-    /// Pair jobs: last coupled layer, layers whose ribbon failed (see `Env::ribbon_memory`).
-    pub ribbon_memory: Vec<(Option<LayerId>, LayerSet)>,
     /// Gaps in the reference planes (fixed for the run).
     pub refmap: router_core::reference::ReferenceMap,
-    /// Per job: whether it needs a continuous return path (see [`needs_reference`]).
-    pub ref_jobs: Vec<bool>,
+}
+
+/// The negotiation state of one job. Adding per-job state means adding a field here and
+/// deciding, in [`Checkpoint`], whether a rolled-back stage restores it.
+#[derive(Clone)]
+pub(crate) struct JobState {
+    /// The job's current route (tentative: registered in the soft index).
+    pub route: Option<JobRoute>,
+    /// Why the job has no route.
+    pub error: Option<String>,
+    /// Search budget multiplier. A job that exhausts its search budget is retried in the
+    /// next pass with 4× the budget. Retries also search from the other end, which is often
+    /// far less confined (e.g. a header pin behind its own row).
+    boost: usize,
+    /// Search from `dst` to `src` (the other half of the retry ladder).
+    reverse: bool,
+    /// Delay goal of a short match-group member (negotiated detours) and its cached bump
+    /// shape.
+    pub goal: Option<crate::elongate::Plan>,
+    pub shape: Option<crate::elongate::BumpShape>,
+    /// The route must not change (a match-group member that sets or already meets its
+    /// group's target, during the delay stage): conflicts are resolved by moving the other
+    /// side.
+    pub frozen: bool,
+    /// A pair job that fell back to uncoupled routing (ribbons are not retried).
+    pub uncoupled: bool,
+    /// Why a pair job fell back to uncoupled routing (the layers' ribbon errors).
+    why_uncoupled: Option<String>,
+    /// A single-ended job that did not fit at its class width and routes at its narrow
+    /// width (`NetClass::narrow_width`) from then on.
+    pub narrow: bool,
+    /// A pair that searches under its length window's maximum first (set by the length
+    /// repair for pairs that came out over it).
+    bounded: bool,
+    /// Pair jobs: last coupled layer, layers whose ribbon failed (see `Env::ribbon_memory`).
+    pub ribbon_memory: (Option<LayerId>, LayerSet),
+}
+
+impl JobState {
+    fn new() -> Self {
+        JobState {
+            route: None,
+            error: None,
+            boost: 1,
+            reverse: false,
+            goal: None,
+            shape: None,
+            frozen: false,
+            uncoupled: false,
+            why_uncoupled: None,
+            narrow: false,
+            bounded: false,
+            ribbon_memory: (None, LayerSet::EMPTY),
+        }
+    }
+}
+
+/// Properties of one job fixed for the run, plus caches of outcomes congestion cannot
+/// change (shared through a lock, so they need no `&mut`).
+struct JobFacts {
+    /// Single-ended job whose class has a narrower width to fall back to.
+    narrowable: bool,
+    /// Needs a continuous return path (see [`needs_reference`]).
+    needs_ref: bool,
+    /// Pair jobs: ribbon ends whose breakouts failed in earlier searches. A cache of
+    /// outcomes congestion cannot change, so it survives rollbacks.
+    breakouts: crate::pair::BreakoutCache,
+}
+
+/// What a transactional stage (second chance, length repair, recouple) restores when it
+/// is rolled back: every job's route, error, coupling, length bound and retry ladder, and
+/// the congestion. Not restored, on purpose: `narrow` (a connection that did not fit at its
+/// class width keeps the narrow width), `why_uncoupled` (only read while `uncoupled`), the
+/// delay-stage fields (`goal`, `shape`, `frozen`: unset outside that stage) and the
+/// breakout caches in [`JobFacts`].
+struct Checkpoint {
+    jobs: Vec<SavedJob>,
+    cong: Congestion,
+}
+
+struct SavedJob {
+    route: Option<JobRoute>,
+    error: Option<String>,
+    uncoupled: bool,
+    bounded: bool,
+    boost: usize,
+    reverse: bool,
+    ribbon_memory: (Option<LayerId>, LayerSet),
 }
 
 /// The edge margin of a job's class (0: none).
@@ -603,7 +663,7 @@ impl Negotiation<'_> {
         let board = self.board;
         for k in 0..self.jobs.len() {
             let Job::Pair(pj) = &self.jobs[k] else { continue };
-            if !self.uncoupled[k] || self.routes[k].is_none() {
+            if !self.state[k].uncoupled || self.state[k].route.is_none() {
                 continue;
             }
             self.soft.remove_conn(k);
@@ -611,28 +671,78 @@ impl Negotiation<'_> {
             tn.pf_scale = PAIR_PRIORITY;
             let mut env = Env::new(board, &self.grid, &self.soft, &self.cong, tn);
             env.masks = Some(&self.masks);
-            env.refmap = self.ref_jobs[k].then_some(&self.refmap);
+            env.refmap = self.facts[k].needs_ref.then_some(&self.refmap);
             env.edge_margin = edge_margin(board, &self.jobs[k]);
             env.sections = sections(board, &self.jobs[k]);
             env.parallel = parallel(board, &self.jobs[k]);
             env.weave = weave(board, &self.jobs[k]);
             env.decap = decap(board, &self.jobs[k]);
             env.stagger = (!board.bend_areas.is_empty()).then(|| job_nets(&self.jobs[k]));
-            env.breakouts = Some(&self.breakouts[k]);
+            env.breakouts = Some(&self.facts[k].breakouts);
             env.ribbon_boost = 3;
             let fresh = crate::pair::route_pair(&env, pj)
                 .ok()
                 .filter(|r| r.coupled && crate::pair::route_overlaps(&env, r) == 0);
             if let Some(r) = fresh {
-                self.uncoupled[k] = false;
-                self.routes[k] = Some(JobRoute::Pair(r));
+                self.state[k].uncoupled = false;
+                self.state[k].route = Some(JobRoute::Pair(r));
             }
-            if let Some(r) = &self.routes[k] {
+            if let Some(r) = &self.state[k].route {
                 for (net, p) in r.paths() {
                     register(board, &mut self.soft, k, net, p);
                 }
             }
         }
+    }
+
+    /// Saves what a rolled-back stage restores (see [`Checkpoint`]).
+    fn checkpoint(&self) -> Checkpoint {
+        Checkpoint {
+            jobs: self
+                .state
+                .iter()
+                .map(|s| SavedJob {
+                    route: s.route.clone(),
+                    error: s.error.clone(),
+                    uncoupled: s.uncoupled,
+                    bounded: s.bounded,
+                    boost: s.boost,
+                    reverse: s.reverse,
+                    ribbon_memory: s.ribbon_memory,
+                })
+                .collect(),
+            cong: self.cong.clone(),
+        }
+    }
+
+    /// Rolls a stage back to `cp` and re-registers the restored routes.
+    fn restore(&mut self, cp: Checkpoint) {
+        for (s, j) in self.state.iter_mut().zip(cp.jobs) {
+            s.route = j.route;
+            s.error = j.error;
+            s.uncoupled = j.uncoupled;
+            s.bounded = j.bounded;
+            s.boost = j.boost;
+            s.reverse = j.reverse;
+            s.ribbon_memory = j.ribbon_memory;
+        }
+        self.cong = cp.cong;
+        self.reregister();
+    }
+
+    /// The routes jobs hold now.
+    pub(crate) fn routes(&self) -> impl Iterator<Item = &JobRoute> + '_ {
+        self.state.iter().filter_map(|s| s.route.as_ref())
+    }
+
+    /// Number of jobs with a route.
+    fn routed(&self) -> usize {
+        self.state.iter().filter(|s| s.route.is_some()).count()
+    }
+
+    /// Number of jobs that fell back to uncoupled routing.
+    fn uncoupled(&self) -> usize {
+        self.state.iter().filter(|s| s.uncoupled).count()
     }
 
     /// Re-registers every route with the current reserves.
@@ -646,15 +756,15 @@ impl Negotiation<'_> {
     /// pair; counting jobs not marked uncoupled said it was, so a second chance that
     /// brought it back routed single-ended looked like losing one).
     fn routed_and_coupled(&self) -> (usize, usize) {
-        let routed = self.routes.iter().filter(|r| r.is_some()).count();
-        let coupled = self.routes.iter().filter(|r| matches!(r, Some(JobRoute::Pair(p)) if p.coupled)).count();
+        let routed = self.routed();
+        let coupled = self.state.iter().filter(|s| matches!(&s.route, Some(JobRoute::Pair(p)) if p.coupled)).count();
         (routed, coupled)
     }
 
     /// Puts job `k`'s current route (alone) back in the soft index.
     fn reregister_job(&mut self, k: usize) {
         self.soft.remove_conn(k);
-        if let Some(r) = &self.routes[k] {
+        if let Some(r) = &self.state[k].route {
             for (net, p) in r.paths() {
                 register(self.board, &mut self.soft, k, net, p);
             }
@@ -670,24 +780,24 @@ impl Negotiation<'_> {
             let t = Instant::now();
             self.masks.set_history(&self.cong, &self.grid, nlayers);
             for &k in &todo {
-                if self.frozen[k] && self.routes[k].is_some() {
+                if self.state[k].frozen && self.state[k].route.is_some() {
                     continue;
                 }
                 self.soft.remove_conn(k);
                 // Out of retries and in conflict again: given up.
-                if self.boost[k] > MAX_BOOST {
-                    self.routes[k] = None;
-                    self.errors[k].get_or_insert_with(|| "no path".to_owned());
+                if self.state[k].boost > MAX_BOOST {
+                    self.state[k].route = None;
+                    self.state[k].error.get_or_insert_with(|| "no path".to_owned());
                     continue;
                 }
                 let mut shape = None;
                 let mut escalate = false;
-                let mut narrowed = self.narrow[k];
-                let mut result = if let (Some(plan), Job::Single(c)) = (&self.goals[k], &self.jobs[k]) {
+                let mut narrowed = self.state[k].narrow;
+                let mut result = if let (Some(plan), Job::Single(c)) = (&self.state[k].goal, &self.jobs[k]) {
                     // A member with a delay goal: plain route or detour, whichever is cheaper
                     // with the shortfall priced in; a full shape search every fourth pass.
-                    let full = self.shapes[k].is_none() || pass % 4 == 3;
-                    crate::elongate::route_goal(self, plan, self.shapes[k], full, self.boost[k])
+                    let full = self.state[k].shape.is_none() || pass % 4 == 3;
+                    crate::elongate::route_goal(self, plan, self.state[k].shape, full, self.state[k].boost)
                         .map(|(p, s)| {
                             shape = s;
                             JobRoute::Single(c.net, p)
@@ -696,7 +806,7 @@ impl Negotiation<'_> {
                 } else {
                     let attempt = |capped: bool, narrow: bool| {
                         let mut tn = self.tune;
-                        tn.budget = self.tune.budget.saturating_mul(self.boost[k]);
+                        tn.budget = self.tune.budget.saturating_mul(self.state[k].boost);
                         // Differential pairs suffer most from detours: they pay less for
                         // overlapping, so single-ended nets are the ones that move.
                         if matches!(self.jobs[k], Job::Pair(_)) {
@@ -705,7 +815,7 @@ impl Negotiation<'_> {
                         if capped {
                             tn.pf_scale = tn.pf_scale.min(FALLBACK_PF / self.cong.pf);
                         }
-                        if self.bounded[k] {
+                        if self.state[k].bounded {
                             tn.pf_scale = tn.pf_scale.min(self.bound_pf / self.cong.pf);
                             // A single-ended net over its length ceiling: vias come cheap,
                             // so the search trades layer changes for length.
@@ -721,9 +831,9 @@ impl Negotiation<'_> {
                         }
                         // A pair that already fell back to uncoupled routing does not retry the
                         // ribbon search every pass.
-                        env.ribbons = !self.uncoupled[k];
+                        env.ribbons = !self.state[k].uncoupled;
                         env.masks = Some(&self.masks);
-                        env.refmap = self.ref_jobs[k].then_some(&self.refmap);
+                        env.refmap = self.facts[k].needs_ref.then_some(&self.refmap);
                         env.edge_margin = edge_margin(board, &self.jobs[k]);
                         env.sections = sections(board, &self.jobs[k]);
                         env.parallel = parallel(board, &self.jobs[k]);
@@ -731,20 +841,21 @@ impl Negotiation<'_> {
                         env.decap = decap(board, &self.jobs[k]);
                         env.stagger = (!board.bend_areas.is_empty()).then(|| job_nets(&self.jobs[k]));
                         // A job that failed twice (from both ends) is guided whatever its length.
-                        if self.boost[k] >= 4 {
+                        if self.state[k].boost >= 4 {
                             env.guide_span = 0;
                         }
-                        env.ribbon_memory = self.ribbon_memory[k];
+                        env.ribbon_memory = self.state[k].ribbon_memory;
                         // The ribbon search grows with the retry ladder too (its budget is
                         // capped below the single-ended one): a pair that keeps failing gets
                         // the room to go the long way round.
-                        env.ribbon_boost = self.boost[k].min(RIBBON_RETRY_MAX) * self.ribbon_scale;
-                        env.breakouts = Some(&self.breakouts[k]);
+                        env.ribbon_boost = self.state[k].boost.min(RIBBON_RETRY_MAX) * self.ribbon_scale;
+                        env.breakouts = Some(&self.facts[k].breakouts);
                         env.pair_jobs = Some(&self.pair_jobs);
-                        env.length_cap = self.bounded[k];
+                        env.length_cap = self.state[k].bounded;
                         match &self.jobs[k] {
                             Job::Single(c) => {
-                                let (from, to) = if self.reverse[k] { (&c.dst, &c.src) } else { (&c.src, &c.dst) };
+                                let (from, to) =
+                                    if self.state[k].reverse { (&c.dst, &c.src) } else { (&c.src, &c.dst) };
                                 route(&env, c.net, from, to)
                                     .map(|p| JobRoute::Single(c.net, p))
                                     .ok_or_else(|| "no path".to_owned())
@@ -762,36 +873,36 @@ impl Negotiation<'_> {
                     // A connection that does not fit at its class width (a wide power
                     // net through a pin field) falls back to the class's narrow width at
                     // once, and keeps it.
-                    let mut narrow = self.narrow[k];
+                    let mut narrow = self.state[k].narrow;
                     let mut first = attempt(false, narrow);
-                    if first.is_err() && !narrow && self.narrowable[k] {
+                    if first.is_err() && !narrow && self.facts[k].narrowable {
                         narrow = true;
                         first = attempt(false, true);
                     }
                     narrowed = narrow;
-                    if first.is_err() && self.boost[k] >= FALLBACK_BOOST {
+                    if first.is_err() && self.state[k].boost >= FALLBACK_BOOST {
                         escalate = true;
                         attempt(true, narrow)
                     } else {
                         first
                     }
                 };
-                self.narrow[k] |= narrowed;
-                if self.goals[k].is_some() {
-                    self.shapes[k] = shape;
+                self.state[k].narrow |= narrowed;
+                if self.state[k].goal.is_some() {
+                    self.state[k].shape = shape;
                 }
                 if let Ok(JobRoute::Pair(pr)) = &mut result {
                     // Later passes skip the ribbon search of a pair that fell back; its
                     // report keeps the reasons of the pass in which it did.
                     if !pr.coupled {
-                        if self.uncoupled[k] {
-                            pr.note.clone_from(&self.why_uncoupled[k]);
+                        if self.state[k].uncoupled {
+                            pr.note.clone_from(&self.state[k].why_uncoupled);
                         } else {
-                            self.why_uncoupled[k].clone_from(&pr.note);
+                            self.state[k].why_uncoupled.clone_from(&pr.note);
                         }
                     }
-                    self.uncoupled[k] |= !pr.coupled;
-                    let mem = &mut self.ribbon_memory[k];
+                    self.state[k].uncoupled |= !pr.coupled;
+                    let mem = &mut self.state[k].ribbon_memory;
                     mem.1 = mem.1.union(pr.failed_layers);
                     if pr.coupled {
                         mem.0 = pr.layer;
@@ -802,25 +913,25 @@ impl Negotiation<'_> {
                         for (net, p) in r.paths() {
                             register(board, &mut self.soft, k, net, p);
                         }
-                        self.routes[k] = Some(r);
-                        self.errors[k] = None;
+                        self.state[k].route = Some(r);
+                        self.state[k].error = None;
                     }
                     Err(e) => {
-                        self.routes[k] = None;
-                        self.errors[k] = Some(e);
+                        self.state[k].route = None;
+                        self.state[k].error = Some(e);
                         escalate = true;
                     }
                 }
                 if escalate {
-                    self.reverse[k] = !self.reverse[k];
-                    if !self.reverse[k] {
-                        self.boost[k] = self.boost[k].saturating_mul(4);
+                    self.state[k].reverse = !self.state[k].reverse;
+                    if !self.state[k].reverse {
+                        self.state[k].boost = self.state[k].boost.saturating_mul(4);
                     }
                 }
             }
             let n = self.jobs.len();
             let retry: Vec<usize> =
-                (0..n).filter(|&k| self.routes[k].is_none() && self.boost[k] <= MAX_BOOST).collect();
+                (0..n).filter(|&k| self.state[k].route.is_none() && self.state[k].boost <= MAX_BOOST).collect();
             let (conflicts, items) = self.soft.conflict_set(board);
             report.iterations.push(IterationReport {
                 iteration: report.iterations.len() + 1,
@@ -829,7 +940,7 @@ impl Negotiation<'_> {
                 conflict_items: items.len(),
                 ms: t.elapsed().as_secs_f64() * 1e3,
             });
-            let lost = (0..n).filter(|&k| self.routes[k].is_none() && self.boost[k] > MAX_BOOST).count();
+            let lost = (0..n).filter(|&k| self.state[k].route.is_none() && self.state[k].boost > MAX_BOOST).count();
             // One line per pass so long runs can be followed (`--log-format json` too).
             tracing::info!(
                 phase = "route",
@@ -837,7 +948,7 @@ impl Negotiation<'_> {
                 rerouted = todo.len(),
                 conflicts = conflicts.len(),
                 conflict_items = items.len(),
-                unrouted = (0..n).filter(|&k| self.routes[k].is_none()).count(),
+                unrouted = (0..n).filter(|&k| self.state[k].route.is_none()).count(),
                 lost,
                 jobs = n,
                 pass_s = format_args!("{:.1}", t.elapsed().as_secs_f64()),
@@ -893,7 +1004,11 @@ fn where_is(board: &Board, net: NetId, ends: &[crate::access::Access]) -> String
 /// How far match-group members end outside their tolerance (ps) once `routes` are
 /// committed on a copy of the board and tuned, measured as `bench` does: the sum, and each
 /// member's (a pair by its P net).
-fn tuned_outside(board: &Board, routes: &[Option<JobRoute>], snap: Coord) -> (f64, Vec<(String, f64)>) {
+fn tuned_outside<'r>(
+    board: &Board,
+    routes: impl IntoIterator<Item = &'r JobRoute>,
+    snap: Coord,
+) -> (f64, Vec<(String, f64)>) {
     let mut b = board.clone();
     commit(&mut b, routes);
     let r = crate::tune::tune_match_groups(&mut b, &crate::tune::TuneOptions { snap, ..Default::default() });
@@ -909,10 +1024,10 @@ fn tuned_outside(board: &Board, routes: &[Option<JobRoute>], snap: Coord) -> (f6
 
 /// Single-ended nets are then tidied (`optimize::tidy`: copper laid back over the net's own,
 /// escape stubs past the join), so delays measured on the result count only real copper.
-pub(crate) fn commit(board: &mut Board, routes: &[Option<JobRoute>]) -> (usize, usize) {
+pub(crate) fn commit<'r>(board: &mut Board, routes: impl IntoIterator<Item = &'r JobRoute>) -> (usize, usize) {
     let (mut tracks, mut vias) = (0, 0);
     let mut nets: Vec<NetId> = Vec::new();
-    for r in routes.iter().flatten() {
+    for r in routes {
         for (net, p) in r.paths() {
             if !nets.contains(&net) {
                 nets.push(net);
@@ -1220,40 +1335,31 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         cong: Congestion { history: Default::default(), pf: opts.present_factor },
         tune: tune(opts),
         zone: courtyard_zone(board),
-        routes: vec![None; jobs.len()],
-        errors: vec![None; jobs.len()],
-        boost: vec![1; jobs.len()],
-        reverse: vec![false; jobs.len()],
-        goals: vec![None; jobs.len()],
-        shapes: vec![None; jobs.len()],
-        frozen: vec![false; jobs.len()],
-        breakouts: (0..jobs.len()).map(|_| Default::default()).collect(),
+        state: vec![JobState::new(); jobs.len()],
+        facts: jobs
+            .iter()
+            .map(|j| JobFacts {
+                narrowable: match j {
+                    Job::Single(c) => {
+                        let class = board.rules.class(board.net(c.net).class);
+                        let lim = board.rules.limits;
+                        board.stackup().routable().iter().any(|l| {
+                            class.narrow_width(board.stackup(), l, &lim)
+                                < class.rule(l).trace_width.max(lim.min_trace_width)
+                        })
+                    }
+                    Job::Pair(_) => false,
+                },
+                needs_ref: needs_reference(board, j),
+                breakouts: Default::default(),
+            })
+            .collect(),
         pair_jobs: jobs.iter().map(|j| matches!(j, Job::Pair(_))).collect(),
-        why_uncoupled: vec![None; jobs.len()],
-        bounded: vec![false; jobs.len()],
         bound_pf: f64::INFINITY,
         max_lost: None,
         ribbon_scale: 1,
-        uncoupled: vec![false; jobs.len()],
-        narrow: vec![false; jobs.len()],
-        narrowable: jobs
-            .iter()
-            .map(|j| match j {
-                Job::Single(c) => {
-                    let class = board.rules.class(board.net(c.net).class);
-                    let lim = board.rules.limits;
-                    board.stackup().routable().iter().any(|l| {
-                        class.narrow_width(board.stackup(), l, &lim)
-                            < class.rule(l).trace_width.max(lim.min_trace_width)
-                    })
-                }
-                Job::Pair(_) => false,
-            })
-            .collect(),
         masks: crate::guide::Masks::new(board),
-        ribbon_memory: vec![(None, LayerSet::EMPTY); jobs.len()],
         refmap: router_core::reference::ReferenceMap::new(board),
-        ref_jobs: jobs.iter().map(|j| needs_reference(board, j)).collect(),
     };
     report.converged = neg.run((0..jobs.len()).collect(), opts.max_iterations.max(1), opts, &mut report);
     // Second chance. A job given up while the board was still in flux (out of retries) may
@@ -1261,16 +1367,15 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     // again, transactionally, kept only if it converges with more connections and no fewer
     // coupled pairs.
     if report.converged {
-        let lost: Vec<usize> = (0..jobs.len()).filter(|&k| neg.routes[k].is_none()).collect();
+        let lost: Vec<usize> = (0..jobs.len()).filter(|&k| neg.state[k].route.is_none()).collect();
         if !lost.is_empty() {
             let score = |neg: &Negotiation<'_>| neg.routed_and_coupled();
             let before = score(&neg);
-            let settled = (neg.routes.clone(), neg.errors.clone(), neg.uncoupled.clone(), neg.cong.clone());
-            let retries = (neg.boost.clone(), neg.reverse.clone(), neg.ribbon_memory.clone());
+            let settled = neg.checkpoint();
             let passes = report.iterations.len();
             for &k in &lost {
-                neg.boost[k] = 1;
-                neg.reverse[k] = false;
+                neg.state[k].boost = 1;
+                neg.state[k].reverse = false;
             }
             // Vias that keep plane voids apart are a preference: where single-ended nets
             // that avoided vias crowded a connection out, they may take vias again.
@@ -1279,9 +1384,7 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
             neg.tune.antipad_price = true;
             let after = score(&neg);
             if !ok || after.0 <= before.0 || after.1 < before.1 {
-                (neg.routes, neg.errors, neg.uncoupled, neg.cong) = settled;
-                (neg.boost, neg.reverse, neg.ribbon_memory) = retries;
-                neg.reregister();
+                neg.restore(settled);
                 report.iterations.truncate(passes);
             }
         }
@@ -1312,14 +1415,14 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         let over = |neg: &Negotiation<'_>| -> Vec<(usize, f64)> {
             let mut used: BTreeMap<NetId, f64> = BTreeMap::new();
             for (k, j) in jobs.iter().enumerate() {
-                if let (Job::Single(c), Some(JobRoute::Single(_, p))) = (j, &neg.routes[k]) {
+                if let (Job::Single(c), Some(JobRoute::Single(_, p))) = (j, &neg.state[k].route) {
                     if rooms.contains_key(&c.net) {
                         *used.entry(c.net).or_default() += crate::pair::path_nm(board, p);
                     }
                 }
             }
             (0..jobs.len())
-                .filter_map(|k| match (&jobs[k], &neg.routes[k]) {
+                .filter_map(|k| match (&jobs[k], &neg.state[k].route) {
                     (Job::Pair(pj), Some(JobRoute::Pair(r))) => {
                         Some((k, crate::pair::over_window(board, pj, r))).filter(|x| x.1 > 0.0)
                     }
@@ -1334,8 +1437,8 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         let score = |neg: &Negotiation<'_>| {
             let o = over(neg);
             (
-                neg.routes.iter().filter(|r| r.is_none()).count(),
-                neg.uncoupled.iter().filter(|u| **u).count(),
+                neg.state.len() - neg.routed(),
+                neg.uncoupled(),
                 o.len(),
                 o.iter().map(|x| x.1).sum::<f64>().round() as i64,
             )
@@ -1345,20 +1448,16 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
             if todo.is_empty() {
                 break;
             }
-            let settled =
-                (neg.routes.clone(), neg.errors.clone(), neg.uncoupled.clone(), neg.cong.clone(), neg.bounded.clone());
-            let retries = (neg.boost.clone(), neg.reverse.clone(), neg.ribbon_memory.clone());
+            let settled = neg.checkpoint();
             let (passes, before) = (report.iterations.len(), score(&neg));
             for &k in &todo {
-                neg.bounded[k] = true;
+                neg.state[k].bounded = true;
             }
             neg.bound_pf = price;
             neg.max_lost = Some(before.0);
             let ok = neg.run(todo, LENGTH_REPAIR_PASSES, opts, &mut report);
             if !ok || score(&neg) >= before {
-                (neg.routes, neg.errors, neg.uncoupled, neg.cong, neg.bounded) = settled;
-                (neg.boost, neg.reverse, neg.ribbon_memory) = retries;
-                neg.reregister();
+                neg.restore(settled);
                 report.iterations.truncate(passes);
             }
         }
@@ -1374,18 +1473,17 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     // pairs coupled.
     if report.converged {
         let todo: Vec<usize> = (0..jobs.len())
-            .filter(|&k| matches!(jobs[k], Job::Pair(_)) && neg.uncoupled[k] && neg.routes[k].is_some())
+            .filter(|&k| matches!(jobs[k], Job::Pair(_)) && neg.state[k].uncoupled && neg.state[k].route.is_some())
             .collect();
         if !todo.is_empty() {
             let score = |neg: &Negotiation<'_>| neg.routed_and_coupled();
             let before = score(&neg);
-            let settled = (neg.routes.clone(), neg.errors.clone(), neg.uncoupled.clone(), neg.cong.clone());
-            let retries = (neg.boost.clone(), neg.reverse.clone(), neg.ribbon_memory.clone());
+            let settled = neg.checkpoint();
             let passes = report.iterations.len();
             for &k in &todo {
-                neg.uncoupled[k] = false;
-                neg.boost[k] = RIBBON_RETRY_MAX;
-                neg.ribbon_memory[k] = (None, LayerSet::EMPTY);
+                neg.state[k].uncoupled = false;
+                neg.state[k].boost = RIBBON_RETRY_MAX;
+                neg.state[k].ribbon_memory = (None, LayerSet::EMPTY);
             }
             neg.ribbon_scale = RECOUPLE_RIBBON_SCALE;
             neg.max_lost = Some(jobs.len() - before.0);
@@ -1394,9 +1492,7 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
             neg.max_lost = None;
             let after = score(&neg);
             if !ok || after.0 < before.0 || after.1 <= before.1 {
-                (neg.routes, neg.errors, neg.uncoupled, neg.cong) = settled;
-                (neg.boost, neg.reverse, neg.ribbon_memory) = retries;
-                neg.reregister();
+                neg.restore(settled);
                 report.iterations.truncate(passes);
             }
         }
@@ -1410,23 +1506,31 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         let planned: Vec<(usize, crate::elongate::Plan)> =
             plans.iter().enumerate().filter_map(|(k, p)| p.clone().map(|p| (k, p))).collect();
         if !planned.is_empty() {
-            let plain = (neg.routes.clone(), neg.errors.clone());
+            // Abandoning this stage restores the routes only (not a full `Checkpoint`).
+            let plain: Vec<_> = neg.state.iter().map(|s| (s.route.clone(), s.error.clone())).collect();
             // Group members without a goal keep their routes, so no target moves.
-            neg.frozen =
-                crate::elongate::group_jobs(&neg).into_iter().zip(&plans).map(|(g, p)| g && p.is_none()).collect();
-            neg.goals = plans;
-            neg.shapes = vec![None; jobs.len()];
+            let grouped = crate::elongate::group_jobs(&neg);
+            for ((s, plan), g) in neg.state.iter_mut().zip(plans).zip(grouped) {
+                s.frozen = g && plan.is_none();
+                s.goal = plan;
+                s.shape = None;
+            }
             neg.cong.pf = opts.present_factor;
             let todo: Vec<usize> = planned.iter().map(|(k, _)| *k).collect();
             let ok = neg.run(todo, opts.delay_passes, opts, &mut report);
-            neg.goals = vec![None; jobs.len()];
-            neg.frozen = vec![false; jobs.len()];
+            for s in &mut neg.state {
+                s.goal = None;
+                s.frozen = false;
+            }
             if !ok {
                 let (conflicts, _) = neg.soft.conflict_set(board);
                 let settled = conflicts.is_empty()
                     || neg.run(conflicts.into_iter().collect(), opts.max_iterations, opts, &mut report);
                 if !settled {
-                    (neg.routes, neg.errors) = plain;
+                    for (s, (route, error)) in neg.state.iter_mut().zip(plain) {
+                        s.route = route;
+                        s.error = error;
+                    }
                     neg.reregister();
                 }
             }
@@ -1443,7 +1547,7 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         // is kept).
         let short_pairs = crate::elongate::short_pairs(&neg);
         let mut settled_outside =
-            if short_pairs.is_empty() { None } else { Some(tuned_outside(board, &neg.routes, opts.snap)) };
+            if short_pairs.is_empty() { None } else { Some(tuned_outside(board, neg.routes(), opts.snap)) };
         for k in short_pairs {
             // Only pairs the tuner leaves outside tolerance need a detour.
             let Some((_, per)) = &settled_outside else { break };
@@ -1461,22 +1565,23 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
                 let score = |neg: &Negotiation<'_>| neg.routed_and_coupled();
                 let before = score(&neg);
                 let Job::Pair(pj) = &jobs[k] else { unreachable!() };
-                let short = crate::elongate::pair_shortfall(board, &neg.routes, pj.p.net);
+                let short = crate::elongate::pair_shortfall(board, neg.routes(), pj.p.net);
                 let outside0 = settled_outside.as_ref().map_or(0.0, |x| x.0);
-                let settled = (neg.routes.clone(), neg.errors.clone(), neg.uncoupled.clone(), neg.cong.clone());
-                let retries = (neg.boost.clone(), neg.reverse.clone(), neg.ribbon_memory.clone());
+                let settled = neg.checkpoint();
                 let passes = report.iterations.len();
                 neg.soft.remove_conn(k);
-                neg.routes[k] = Some(JobRoute::Pair(route));
+                neg.state[k].route = Some(JobRoute::Pair(route));
                 neg.reregister_job(k);
                 let mut ok = true;
                 if overlaps > 0 {
-                    neg.frozen[k] = true;
+                    neg.state[k].frozen = true;
                     neg.max_lost = Some(jobs.len() - before.0);
                     let (conflicts, _) = neg.soft.conflict_set(board);
                     let todo: Vec<usize> = conflicts.into_iter().filter(|&c| c != k).collect();
                     ok = neg.run(todo, SECOND_CHANCE_PASSES, opts, &mut report);
-                    neg.frozen = vec![false; jobs.len()];
+                    for s in &mut neg.state {
+                        s.frozen = false;
+                    }
                     neg.max_lost = None;
                 }
                 let after = score(&neg);
@@ -1484,10 +1589,10 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
                     && neg.soft.conflict_set(board).0.is_empty()
                     && after.0 >= before.0
                     && after.1 >= before.1
-                    && crate::elongate::pair_shortfall(board, &neg.routes, pj.p.net) < short;
+                    && crate::elongate::pair_shortfall(board, neg.routes(), pj.p.net) < short;
                 // Judged after tuning, as the board will be: members the detour displaced
                 // may lose delay the tuner gives back, or may not.
-                let judged = kept.then(|| tuned_outside(board, &neg.routes, opts.snap));
+                let judged = kept.then(|| tuned_outside(board, neg.routes(), opts.snap));
                 let outside = judged.as_ref().map_or(f64::INFINITY, |x| x.0);
                 let kept = kept && outside < outside0 - PAIR_DETOUR_MIN_GAIN_PS;
                 if kept {
@@ -1495,15 +1600,15 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
                     report.detours.push(detour);
                     break;
                 }
-                (neg.routes, neg.errors, neg.uncoupled, neg.cong) = settled;
-                (neg.boost, neg.reverse, neg.ribbon_memory) = retries;
-                neg.reregister();
+                neg.restore(settled);
                 report.iterations.truncate(passes);
             }
         }
     }
 
-    let Negotiation { mut routes, mut errors, grid, mut soft, narrow, cong, tune: neg_tune, .. } = neg;
+    let Negotiation { state, grid, mut soft, cong, tune: neg_tune, .. } = neg;
+    let narrow: Vec<bool> = state.iter().map(|s| s.narrow).collect();
+    let (mut routes, mut errors): (Vec<_>, Vec<_>) = state.into_iter().map(|s| (s.route, s.error)).unzip();
 
     // Commit. Residual conflicts after the last pass are shoved apart; whatever the shove
     // cannot fix is never committed: the board is restored and the most conflicted
@@ -1524,7 +1629,7 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         }
     }
     let before = (!report.converged).then(|| board.clone());
-    (report.tracks, report.vias) = commit(board, &routes);
+    (report.tracks, report.vias) = commit(board, routes.iter().flatten());
     if let Some(before) = before {
         let (fixed, left) = crate::shove::shove_repair(board, opts.snap.max(1));
         report.shoves = fixed;
@@ -1536,7 +1641,7 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
                 routes[*k] = None;
                 errors[*k] = Some(format!("dropped: still in conflict when negotiation stopped{why}"));
             }
-            (report.tracks, report.vias) = commit(board, &routes);
+            (report.tracks, report.vias) = commit(board, routes.iter().flatten());
             // Rescue: each dropped job searched again alone on the committed board, whose
             // copper is now a hard obstacle; a pair is held to its own clearance whole,
             // since nothing negotiates it afterwards. Kept only if DRC finds nothing new
@@ -1574,7 +1679,7 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
                 };
                 let one = [Some(r)];
                 let saved = board.clone();
-                let (t, v) = commit(board, &one);
+                let (t, v) = commit(board, one.iter().flatten());
                 let now = router_core::drc::check(board).violations.len();
                 if let Some(c) = clean.filter(|&c| now > c) {
                     *board = saved;
