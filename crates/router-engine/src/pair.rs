@@ -619,86 +619,171 @@ fn ribbon_search(
     let via_r = env
         .via_padstack(pj.p.net)
         .map_or(0, |ps| board.padstack(ps).shapes.iter().map(|(_, s)| s.bbox().width() / 2).max().unwrap_or(0));
-    let clearance = rule.clearance;
-    let end_info = |a: &Access, b: &Access| {
+    let room = EndRoom { rib: &rib, w, via_r, clearance: rule.clearance, max_unc };
+    let src = room.at(&ps, &ns);
+    let dst = room.at(&pd, &nd);
+    let mut bo = BreakoutCtx::new(env, pj, layer);
+    bo.exits = exits;
+    let pair_via = pair_via_for(env, pj, &ribs, &bo, via_r);
+    let starts = ribbon_ends(&rib, w, ps.point, ns.point, false, &src);
+    let goals: HashMap<RState, f64> =
+        ribbon_ends(&rib, w, pd.point, nd.point, true, &dst).into_iter().map(|(st, _, lb)| (st, lb)).collect();
+    if starts.is_empty() || goals.is_empty() {
+        return Err("no room for the ribbon near the terminals".into());
+    }
+    let dst_mid = Point::new((pd.point.x + nd.point.x) / 2, (pd.point.y + nd.point.y) / 2);
+    // Least centre-line length still to go from a point: to the edge of the goal region.
+    let goal_radius = goals.keys().map(|s| octile(grid.pt(s.0, s.1), dst_mid)).fold(0.0, f64::max);
+    // Goal cells are seeded with their breakout estimate (per leg, as `h` counts two legs),
+    // so the heuristic stays informative inside the goal region.
+    let seeds: Vec<(Point, f64)> = goals.iter().map(|(s, lb)| (grid.pt(s.0, s.1), lb / 2.0)).collect();
+    // Waypoints: the cost-to-go from each one through those after it to the far end.
+    let mut rest = vec![0.0; waypoints.len()];
+    for k in (0..waypoints.len()).rev() {
+        rest[k] =
+            waypoints.get(k + 1).map_or(octile(waypoints[k], dst_mid), |&n| octile(waypoints[k], n) + rest[k + 1]);
+    }
+    let search = RibbonSearch {
+        env,
+        pj,
+        li,
+        w,
+        half,
+        budget,
+        offset_ps,
+        cap,
+        max_unc,
+        min_delay: env.delay[li],
+        rib,
+        ribs,
+        bo,
+        pair_via,
+        src: (ps, ns),
+        dst: (pd, nd),
+        goals,
+        dst_mid,
+        goal_radius,
+        seeds,
+        fields: env.layers.iter().map(|_| std::cell::OnceCell::new()).collect(),
+        waypoints,
+        wp_reach: WAYPOINT_REACH * grid.pitch as f64,
+        rest,
+        stuck,
+    };
+    search.run(&starts)
+}
+
+/// Room a ribbon end needs near its terminals.
+struct EndRoom<'r, 'e, 'a> {
+    rib: &'r Ribbon<'e, 'a>,
+    w: Coord,
+    via_r: Coord,
+    clearance: Coord,
+    max_unc: Option<Coord>,
+}
+
+/// The terminal pads at one end, the clearance a breakout via needs from them (0 when
+/// the terminals are on the ribbon's layer) and how far the end may be from them.
+struct EndInfo {
+    pads: Vec<(NetId, Shape)>,
+    need: Coord,
+    reach: Coord,
+}
+
+impl EndRoom<'_, '_, '_> {
+    fn at(&self, a: &Access, b: &Access) -> EndInfo {
+        let (board, pj, layer) = (self.rib.env.board, self.rib.pj, self.rib.layer);
+        let grid = self.rib.env.grid;
         let pads: Vec<(NetId, Shape)> = [(pj.p.net, a), (pj.n.net, b)]
             .into_iter()
             .filter_map(|(net, acc)| terminal_pad(board, net, acc.point, layer).map(|s| (net, s)))
             .collect();
         let on_layer = a.layers.contains(layer) && b.layers.contains(layer);
         let extent = pads.iter().map(|(_, s)| s.bbox().width().max(s.bbox().height()) / 2).max().unwrap_or(0);
-        let need = if on_layer { 0 } else { via_r + clearance + w / 2 };
+        let need = if on_layer { 0 } else { self.via_r + self.clearance + self.w / 2 };
         // A breakout is a local affair: a lax limit (KiCad's `diff_pair_uncoupled` allows
         // tens of millimetres) is a ceiling, not an invitation to search that far.
-        let reach = max_unc.unwrap_or(MM).min(LOCAL_REACH).max(2 * grid.pitch).max(extent + need + 3 * grid.pitch);
-        (pads, need, reach)
-    };
-    let (src_pads, src_need, src_reach) = end_info(&ps, &ns);
-    let (dst_pads, dst_need, dst_reach) = end_info(&pd, &nd);
+        let reach = self.max_unc.unwrap_or(MM).min(LOCAL_REACH).max(2 * grid.pitch).max(extent + need + 3 * grid.pitch);
+        EndInfo { pads, need, reach }
+    }
+}
 
-    // Candidate ends: centre nodes near the terminals' midpoint, all directions, both sides.
-    // Legs must not start on other copper, nor (when a via is needed) within a via's reach
-    // of the terminal pads. Ordered by an estimate; each end is then verified by routing its
-    // breakouts for real, which also prices it (length, vias, congestion).
+/// Candidate ends: centre nodes near the terminals' midpoint, all directions, both sides,
+/// as (state, estimate, breakout lower bound), best first. Legs must not start on other
+/// copper, nor (when a via is needed) within a via's reach of the terminal pads. Each end
+/// is then verified by routing its breakouts for real, which also prices it (length,
+/// vias, congestion).
+fn ribbon_ends(
+    rib: &Ribbon<'_, '_>,
+    w: Coord,
+    pt: Point,
+    nt: Point,
+    arriving: bool,
+    end: &EndInfo,
+) -> Vec<(RState, f64, f64)> {
+    let (board, pj, layer, grid) = (rib.env.board, rib.pj, rib.layer, rib.env.grid);
     let edge = board.edge_clearance(layer);
-    let ends = |pt: Point, nt: Point, arriving: bool, reach: Coord, pads: &[(NetId, Shape)], need: Coord| {
-        let radius = (reach / grid.pitch).clamp(2, 20);
-        let mid = Point::new((pt.x + nt.x) / 2, (pt.y + nt.y) / 2);
-        let mut out: Vec<(RState, f64, f64)> = Vec::new();
-        for (i, j) in grid.near(mid, radius) {
-            for (dir, &(dx, dy)) in DIRS.iter().enumerate() {
-                // Leave towards / arrive from away from the terminals.
-                let c = grid.pt(i, j);
-                let away = (c.x - mid.x) * dx + (c.y - mid.y) * dy;
-                if (arriving && away > 0) || (!arriving && away < 0) {
+    let (pads, need, reach) = (&end.pads, end.need, end.reach);
+    let radius = (reach / grid.pitch).clamp(2, 20);
+    let mid = Point::new((pt.x + nt.x) / 2, (pt.y + nt.y) / 2);
+    let mut out: Vec<(RState, f64, f64)> = Vec::new();
+    for (i, j) in grid.near(mid, radius) {
+        for (dir, &(dx, dy)) in DIRS.iter().enumerate() {
+            // Leave towards / arrive from away from the terminals.
+            let c = grid.pt(i, j);
+            let away = (c.x - mid.x) * dx + (c.y - mid.y) * dy;
+            if (arriving && away > 0) || (!arriving && away < 0) {
+                continue;
+            }
+            for p_left in [true, false] {
+                let (lp, ln) = rib.legs_at((i, j), dir, p_left);
+                // Whether the breakouts fit is checked by routing them (`verify`).
+                let legs_ok = [(pj.p.net, lp), (pj.n.net, ln)].iter().all(|&(net, q)| {
+                    let dot = Shape::circle(q, w / 2);
+                    !board.has_conflict(&dot, layer, Some(net), ProbeKind::Track)
+                        && pads.iter().all(|(_, s)| need == 0 || s.clearance_ok(&dot, need))
+                });
+                // The ribbon must be able to move a few steps from the end (into the
+                // board, past neighbouring pads): ends facing the board edge are dead.
+                let room = legs_ok
+                    && [lp, ln].iter().all(|&q| crate::grid::edge_ok(board, q, edge + w / 2))
+                    && (0..END_ROOM).all(|k| {
+                        let step = |n: i64| if arriving { (i - dx * n, j - dy * n) } else { (i + dx * n, j + dy * n) };
+                        let (a, b) = if arriving { (step(k + 1), step(k)) } else { (step(k), step(k + 1)) };
+                        grid.contains(a.0, a.1) && grid.contains(b.0, b.1) && rib.move_eval(a, b, dir, p_left).is_some()
+                    });
+                if !room {
                     continue;
                 }
-                for p_left in [true, false] {
-                    let (lp, ln) = rib.legs_at((i, j), dir, p_left);
-                    // Whether the breakouts fit is checked by routing them (`verify`).
-                    let legs_ok = [(pj.p.net, lp), (pj.n.net, ln)].iter().all(|&(net, q)| {
-                        let dot = Shape::circle(q, w / 2);
-                        !board.has_conflict(&dot, layer, Some(net), ProbeKind::Track)
-                            && pads.iter().all(|(_, s)| need == 0 || s.clearance_ok(&dot, need))
-                    });
-                    // The ribbon must be able to move a few steps from the end (into the
-                    // board, past neighbouring pads): ends facing the board edge are dead.
-                    let room = legs_ok
-                        && [lp, ln].iter().all(|&q| crate::grid::edge_ok(board, q, edge + w / 2))
-                        && (0..END_ROOM).all(|k| {
-                            let step =
-                                |n: i64| if arriving { (i - dx * n, j - dy * n) } else { (i + dx * n, j + dy * n) };
-                            let (a, b) = if arriving { (step(k + 1), step(k)) } else { (step(k), step(k + 1)) };
-                            grid.contains(a.0, a.1)
-                                && grid.contains(b.0, b.1)
-                                && rib.move_eval(a, b, dir, p_left).is_some()
-                        });
-                    if !room {
-                        continue;
-                    }
-                    let (bp, bn) = (octile(pt, lp), octile(nt, ln));
-                    if bp.max(bn) > 2.0 * reach as f64 {
-                        continue;
-                    }
-                    // Prefer straight (uncrossed) and balanced breakouts: their difference
-                    // is skew. The search itself starts from the lower bound bp + bn.
-                    let crossed = bp + bn > octile(pt, ln) + octile(nt, lp);
-                    let est = bp + bn + 2.0 * (bp - bn).abs() + if crossed { CROSSOVER_PENALTY } else { 0.0 };
-                    out.push(((i, j, dir, p_left), est, bp + bn));
+                let (bp, bn) = (octile(pt, lp), octile(nt, ln));
+                if bp.max(bn) > 2.0 * reach as f64 {
+                    continue;
                 }
+                // Prefer straight (uncrossed) and balanced breakouts: their difference
+                // is skew. The search itself starts from the lower bound bp + bn.
+                let crossed = bp + bn > octile(pt, ln) + octile(nt, lp);
+                let est = bp + bn + 2.0 * (bp - bn).abs() + if crossed { CROSSOVER_PENALTY } else { 0.0 };
+                out.push(((i, j, dir, p_left), est, bp + bn));
             }
         }
-        out.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
-        out.truncate(MAX_ENDS);
-        out
-    };
-    let mut bo = BreakoutCtx::new(env, pj, layer);
-    bo.exits = exits;
-    let min_delay = env.delay[li];
-    // Pair vias: two vias of the class's padstack, their pads the pair clearance apart (and
-    // never closer than the widest pair spacing), on lattices whose half pitch is on the
-    // output grid.
-    let pair_via = env.via_padstack(pj.p.net).filter(|_| env.tune.pair_vias).and_then(|vps| {
+    }
+    out.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+    out.truncate(MAX_ENDS);
+    out
+}
+
+/// Pair vias: two vias of the class's padstack, their pads the pair clearance apart (and
+/// never closer than the widest pair spacing), on lattices whose half pitch is on the
+/// output grid.
+fn pair_via_for(
+    env: &Env<'_>,
+    pj: &PairJob,
+    ribs: &[Option<Ribbon<'_, '_>>],
+    bo: &BreakoutCtx<'_, '_>,
+    via_r: Coord,
+) -> Option<PairVia> {
+    let (board, grid) = (env.board, env.grid);
+    env.via_padstack(pj.p.net).filter(|_| env.tune.pair_vias).and_then(|vps| {
         let snap = env.tune.snap.max(1);
         let up = |v: Coord| (v + snap - 1) / snap * snap;
         let halves: Vec<Coord> = ribs.iter().flatten().map(|r| up(r.half.ceil() as Coord)).collect();
@@ -716,17 +801,223 @@ fn ribbon_search(
         let widest = vh - halves.iter().copied().min()? + snap;
         let k = ((widest + half_step - 1) / half_step).max(1);
         Some(PairVia { ps: vps, vh, k, span: board.padstack(vps).layers() })
-    });
-    // Verifies an end by routing both breakouts against a one-step stub of the legs, and
-    // prices it on geometry: length, vias, the pin-to-pin skew it leaves and any length
-    // beyond max_uncoupled_length. Congestion is left out on purpose: a pair has priority
-    // over single-ended nets, which make way for it, so its ends stay short.
-    let verify = |st: RState, arriving: bool, (pt, nt): (&Access, &Access)| -> Option<f64> {
+    })
+}
+
+// Ribbon search queue entry kinds. Reaching a goal queues a completion entry at the
+// goal's lower bound; when popped, the goal is verified (breakouts routed) and re-queued
+// at its real cost. So the cheapest complete route (both ends included) wins, and only
+// goals the search actually reaches are verified.
+const NODE: u8 = 0;
+const START: u8 = 1;
+const DONE: u8 = 2;
+const DONE_OK: u8 = 3;
+const START_ADJ: u8 = 4;
+const DONE_ADJ: u8 = 5;
+/// A finished route, re-queued at its price with the legs' skew included.
+const FINAL: u8 = 6;
+/// A pair via to the layer in the entry's last field, queued at its cost without
+/// overlaps and evaluated (clearance probes on every layer) only when popped.
+const VIA: u8 = 7;
+
+/// A search key: the ribbon state and layer, and the waypoint stage (how many waypoints
+/// the ribbon's centre has passed).
+type SKey = (RState, usize, u8);
+
+/// A queued ribbon search entry: (f, tick, key, kind, aux — a pair via's target layer).
+type Entry = (F, u64, SKey, u8, usize);
+
+/// What a ribbon search fixes before it starts.
+struct RibbonSearch<'e, 'a> {
+    env: &'e Env<'a>,
+    pj: &'e PairJob,
+    /// The end layer (index into `Env::layers`).
+    li: usize,
+    w: Coord,
+    half: f64,
+    budget: usize,
+    offset_ps: f64,
+    cap: Option<f64>,
+    max_unc: Option<Coord>,
+    min_delay: f64,
+    rib: Ribbon<'e, 'a>,
+    ribs: Vec<Option<Ribbon<'e, 'a>>>,
+    bo: BreakoutCtx<'e, 'a>,
+    pair_via: Option<PairVia>,
+    src: (Access, Access),
+    dst: (Access, Access),
+    /// Goal states and their breakout lower bound.
+    goals: HashMap<RState, f64>,
+    dst_mid: Point,
+    goal_radius: f64,
+    seeds: Vec<(Point, f64)>,
+    /// One cost-to-go field per layer, built when the search first reaches that layer.
+    fields: Vec<std::cell::OnceCell<Option<crate::guide::Field>>>,
+    /// Points the ribbon's centre passes within `wp_reach` of, in turn (goals count only
+    /// once all are passed), and the cost-to-go from each through the rest.
+    waypoints: &'e [Point],
+    wp_reach: f64,
+    rest: Vec<f64>,
+    /// Set when the search ends with no start or no goal end broken out.
+    stuck: &'e std::cell::Cell<bool>,
+}
+
+/// The ribbon search's tables.
+#[derive(Default)]
+struct SearchState {
+    heap: BinaryHeap<Reverse<Entry>>,
+    tick: u64,
+    finals: FxMap<u64, PairRoute>,
+    g: FxMap<SKey, f64>,
+    /// Centre-line length of the cheapest arrival at each state (for `cap`).
+    glen: FxMap<SKey, f64>,
+    parent: FxMap<SKey, SKey>,
+    is_start: FxSet<RState>,
+    goal_cost: FxMap<RState, Option<f64>>,
+    goal_excess: FxMap<(i64, i64), f64>,
+    /// Verified starts' cost above their estimate, per centre node: the other headings at
+    /// a node are re-queued with it before they are verified, so verification spreads
+    /// over positions instead of trying every heading of the first few nodes.
+    node_excess: FxMap<(i64, i64), f64>,
+    start_est: FxMap<RState, f64>,
+    start_checks: usize,
+    cache: FxMap<(RState, usize), Option<usize>>,
+    /// Pair-via probes: the two vias per (state), each layer's side per (state, layer).
+    via_sites: FxMap<RState, Option<usize>>,
+    via_sides: FxMap<(RState, usize, bool), Option<usize>>,
+    expanded: usize,
+    off_layer: usize,
+    /// The furthest waypoint stage expanded on the end layer.
+    max_sg: u8,
+    attempts: usize,
+    verified: usize,
+    // For the message when the states run out: ends that broke out, goals verified, how
+    // close the search came to the far end, moves the length cap pruned.
+    starts_ok: usize,
+    goals_ok: usize,
+    capped: usize,
+    closest: Option<(f64, Point)>,
+    /// Why the last completed candidate was refused, if one was.
+    last_err: Option<String>,
+}
+
+impl SearchState {
+    /// Queues an entry; returns its tick.
+    fn push(&mut self, f: f64, key: SKey, kind: u8, aux: usize) -> u64 {
+        self.tick += 1;
+        self.heap.push(Reverse((F(f), self.tick, key, kind, aux)));
+        self.tick
+    }
+
+    /// The search's answer when it stops early.
+    fn give_up(&mut self, err: String) -> Result<PairRoute, String> {
+        best_final(std::mem::take(&mut self.finals), err)
+    }
+}
+
+impl RibbonSearch<'_, '_> {
+    /// A* over ribbon states.
+    fn run(&self, starts: &[(RState, f64, f64)]) -> Result<PairRoute, String> {
+        let grid = self.env.grid;
+        let mut s = SearchState::default();
+        // Starts are queued at their estimate and verified when first popped: an
+        // infeasible start is dropped, a feasible one is re-queued at the price of its
+        // breakouts. Goals are verified lazily too, when the search reaches them.
+        for (st, est, _) in starts {
+            s.start_est.insert(*st, est * self.min_delay);
+            let sg = self.stage_of(0, grid.pt(st.0, st.1));
+            s.push(est * self.min_delay + self.h(grid.pt(st.0, st.1), self.li, sg), (*st, self.li, sg), START, 0);
+        }
+        while let Some(Reverse((F(f), tk, key, kind, aux))) = s.heap.pop() {
+            let done = match kind {
+                START | START_ADJ => {
+                    self.pop_start(&mut s, f, key, kind);
+                    None
+                }
+                DONE | DONE_ADJ => {
+                    self.pop_goal(&mut s, f, key, kind);
+                    None
+                }
+                DONE_OK => self.pop_complete(&mut s, f, key),
+                FINAL => s.finals.remove(&tk).map(Ok),
+                VIA => {
+                    self.pop_pair_via(&mut s, key, aux);
+                    None
+                }
+                _ => self.expand(&mut s, f, key),
+            };
+            if let Some(r) = done {
+                return r;
+            }
+        }
+        if let Some(e) = s.last_err.take() {
+            return s.give_up(e);
+        }
+        self.stuck.set(s.finals.is_empty() && (s.starts_ok == 0 || s.goals_ok == 0));
+        let mut why = format!(
+            "no ribbon path: {}/{} start ends broke out, {}/{} goal ends broke out",
+            s.starts_ok,
+            starts.len().min(START_VERIFY),
+            s.goals_ok,
+            self.goals.len()
+        );
+        if let Some((d, at)) = s.closest.filter(|_| s.starts_ok > 0) {
+            why += &format!(", closest {:.2} mm short of the far end at {}", d / MM as f64, self.env.board.at_mm(at));
+        }
+        if s.capped > 0 {
+            why += &format!(", {} moves over the length cap", s.capped);
+        }
+        s.give_up(why)
+    }
+
+    /// The waypoint stage after reaching `p` at stage `sg`.
+    fn stage_of(&self, mut sg: u8, p: Point) -> u8 {
+        while (sg as usize) < self.waypoints.len() && octile(p, self.waypoints[sg as usize]) <= self.wp_reach {
+            sg += 1;
+        }
+        sg
+    }
+
+    /// Cost-to-go: around large obstacles (cutouts, key slots, pad rows) when a guide is
+    /// available, else the straight-line distance. Cells are scaled by their congestion
+    /// history on this layer, so heavily negotiated areas (pin fields) do not make the
+    /// search flood everything cheaper first. Before the last waypoint, it runs through the
+    /// waypoints still ahead.
+    fn h(&self, p: Point, lk: usize, sg: u8) -> f64 {
+        let env = self.env;
+        if (sg as usize) < self.waypoints.len() {
+            let d = (octile(p, self.waypoints[sg as usize]) - self.wp_reach).max(0.0) + self.rest[sg as usize];
+            return d * 2.0 * self.min_delay * env.tune.weight
+                + if lk == self.li { 0.0 } else { 2.0 * env.tune.via_cost };
+        }
+        let field = self.fields[lk].get_or_init(|| {
+            env.masks.map(|m| {
+                let r = self.ribs[lk].as_ref().map_or(self.half, |r| r.half);
+                m.get(env.board, env.layers[lk], r as Coord + self.w / 2).field(&self.seeds, &m.scale(lk))
+            })
+        });
+        let d = field.as_ref().map_or_else(|| octile(p, self.dst_mid), |f| f.at(p));
+        // Off the end layer, a pair via back is still to come.
+        d * 2.0 * self.min_delay * env.tune.weight + if lk == self.li { 0.0 } else { 2.0 * env.tune.via_cost }
+    }
+
+    /// Least centre-line length still to go from a point: to the edge of the goal region.
+    fn to_goal(&self, p: Point) -> f64 {
+        (octile(p, self.dst_mid) - self.goal_radius).max(0.0)
+    }
+
+    /// Verifies an end by routing both breakouts against a one-step stub of the legs, and
+    /// prices it on geometry: length, vias, the pin-to-pin skew it leaves and any length
+    /// beyond max_uncoupled_length. Congestion is left out on purpose: a pair has priority
+    /// over single-ended nets, which make way for it, so its ends stay short.
+    fn verify(&self, st: RState, arriving: bool) -> Option<f64> {
+        let (env, board, layer, w) = (self.env, self.env.board, self.rib.layer, self.w);
+        let (pt, nt) = if arriving { (&self.dst.0, &self.dst.1) } else { (&self.src.0, &self.src.1) };
         let (i, j, dir, p_left) = st;
         let (di, dj) = DIRS[dir];
         let other = if arriving { (i - di, j - dj) } else { (i + di, j + dj) };
-        let (lp, ln) = rib.legs_at((i, j), dir, p_left);
-        let (op, on) = rib.legs_at(other, dir, p_left);
+        let (lp, ln) = self.rib.legs_at((i, j), dir, p_left);
+        let (op, on) = self.rib.legs_at(other, dir, p_left);
         let stubs = [vec![(layer, Shape::track(lp, op, w), None)], vec![(layer, Shape::track(ln, on, w), None)]];
         let at = |q: Point| Access::at(q, LayerSet::single(layer), false);
         let jobs = if arriving {
@@ -738,8 +1029,7 @@ fn ribbon_search(
         if env.breakouts.is_some_and(|c| c.lock().expect("breakout cache").contains(&key)) {
             return None;
         }
-        let res = bo.route(&jobs, &stubs, &[]);
-        let paths = match res {
+        let paths = match self.bo.route(&jobs, &stubs, &[]) {
             Ok(p) => p,
             Err(proven) => {
                 if let (true, Some(c)) = (proven, env.breakouts) {
@@ -752,345 +1042,242 @@ fn ribbon_search(
         let (lp, ln) = (len(&paths[0]), len(&paths[1]));
         let vias = (paths[0].vias.len() + paths[1].vias.len()) as f64;
         // Half the skew already on the board is this end's to cancel.
-        let skew = offset_ps / 2.0 + path_ps(board, &paths[0]) - path_ps(board, &paths[1]);
-        let excess = max_unc.map_or(0.0, |m| (lp.max(ln) - m as f64).max(0.0));
-        bo.verified.borrow_mut().insert((st, arriving), paths);
+        let skew = self.offset_ps / 2.0 + path_ps(board, &paths[0]) - path_ps(board, &paths[1]);
+        let excess = self.max_unc.map_or(0.0, |m| (lp.max(ln) - m as f64).max(0.0));
+        self.bo.verified.borrow_mut().insert((st, arriving), paths);
         let penalty = SKEW_WEIGHT * skew.abs() * nm_per_ps(board) + UNCOUPLED_WEIGHT * excess;
-        Some((lp + ln + penalty) * min_delay + vias * env.tune.via_cost)
-    };
-    // Starts are queued at their estimate and verified when first popped: an infeasible
-    // start is dropped, a feasible one is re-queued at the price of its breakouts. Goals
-    // are verified lazily too, when the search reaches them.
-    let starts = ends(ps.point, ns.point, false, src_reach, &src_pads, src_need);
-    let goals: HashMap<RState, f64> = ends(pd.point, nd.point, true, dst_reach, &dst_pads, dst_need)
-        .into_iter()
-        .map(|(st, _, lb)| (st, lb))
-        .collect();
-    if starts.is_empty() || goals.is_empty() {
-        return Err("no room for the ribbon near the terminals".into());
+        Some((lp + ln + penalty) * self.min_delay + vias * env.tune.via_cost)
     }
-    let dst_mid = Point::new((pd.point.x + nd.point.x) / 2, (pd.point.y + nd.point.y) / 2);
-    // Least centre-line length still to go from a point: to the edge of the goal region.
-    let goal_radius = goals.keys().map(|s| octile(grid.pt(s.0, s.1), dst_mid)).fold(0.0, f64::max);
-    let to_goal = |p: Point| (octile(p, dst_mid) - goal_radius).max(0.0);
-    // Cost-to-go: around large obstacles (cutouts, key slots, pad rows) when a guide is
-    // available, else the straight-line distance.
-    // Goal cells are seeded with their breakout estimate (per leg, as `h` counts two legs),
-    // so the heuristic stays informative inside the goal region.
-    // Cells are scaled by their congestion history on this layer, so heavily negotiated
-    // areas (pin fields) do not make the search flood everything cheaper first.
-    // One field per layer, built when the search first reaches that layer.
-    let seeds: Vec<(Point, f64)> = goals.iter().map(|(s, lb)| (grid.pt(s.0, s.1), lb / 2.0)).collect();
-    let fields: Vec<std::cell::OnceCell<Option<crate::guide::Field>>> =
-        env.layers.iter().map(|_| std::cell::OnceCell::new()).collect();
-    // Waypoints: the stage is how many the ribbon's centre has passed. Before the last,
-    // the cost-to-go runs through the waypoints still ahead.
-    let nwp = waypoints.len() as u8;
-    let wp_reach = WAYPOINT_REACH * grid.pitch as f64;
-    let stage_of = |mut sg: u8, p: Point| {
-        while sg < nwp && octile(p, waypoints[sg as usize]) <= wp_reach {
-            sg += 1;
+
+    /// A start popped: verified (within `START_VERIFY`) and queued at its real price.
+    fn pop_start(&self, s: &mut SearchState, f: f64, key: SKey, kind: u8) {
+        let (st, lk, sg) = key;
+        if s.g.contains_key(&key) {
+            return;
         }
-        sg
-    };
-    let mut rest = vec![0.0; waypoints.len()];
-    for k in (0..waypoints.len()).rev() {
-        rest[k] =
-            waypoints.get(k + 1).map_or(octile(waypoints[k], dst_mid), |&n| octile(waypoints[k], n) + rest[k + 1]);
+        if kind == START {
+            if let Some(&x) = s.node_excess.get(&(st.0, st.1)).filter(|&&x| x > 0.0) {
+                s.push(f + x, key, START_ADJ, 0);
+                return;
+            }
+        }
+        s.start_checks += 1;
+        if s.start_checks > START_VERIFY {
+            return;
+        }
+        let Some(price) = self.verify(st, false) else { return };
+        s.starts_ok += 1;
+        let x = s.node_excess.entry((st.0, st.1)).or_insert(f64::INFINITY);
+        *x = x.min(price - s.start_est[&st]);
+        s.g.insert(key, price);
+        s.is_start.insert(st);
+        s.push(price + self.h(self.env.grid.pt(st.0, st.1), lk, sg), key, NODE, 0);
     }
-    let h = |p: Point, lk: usize, sg: u8| {
-        if sg < nwp {
-            let d = (octile(p, waypoints[sg as usize]) - wp_reach).max(0.0) + rest[sg as usize];
-            return d * 2.0 * min_delay * env.tune.weight + if lk == li { 0.0 } else { 2.0 * env.tune.via_cost };
+
+    /// A goal reached: verified once (within `END_VERIFY`), then a completion queued at
+    /// the arrival's cost plus the goal's.
+    fn pop_goal(&self, s: &mut SearchState, f: f64, key: SKey, kind: u8) {
+        let st = key.0;
+        let gc = s.g[&key];
+        let cost = match s.goal_cost.get(&st) {
+            Some(&c) => c,
+            None => {
+                // Like starts: other headings at a node with a verified goal wait for that
+                // node's excess first.
+                if kind == DONE {
+                    if let Some(&x) = s.goal_excess.get(&(st.0, st.1)).filter(|&&x| x > 0.0) {
+                        s.push(f + x, key, DONE_ADJ, 0);
+                        return;
+                    }
+                }
+                // Past the cap, only goals already verified are taken.
+                s.verified += 1;
+                if s.verified > END_VERIFY {
+                    return;
+                }
+                let c = self.verify(st, true);
+                s.goals_ok += usize::from(c.is_some());
+                s.goal_cost.insert(st, c);
+                if let Some(c) = c {
+                    let x = s.goal_excess.entry((st.0, st.1)).or_insert(f64::INFINITY);
+                    *x = x.min(c - self.goals[&st] * self.min_delay);
+                }
+                c
+            }
+        };
+        if let Some(c) = cost {
+            s.push(gc + c, key, DONE_OK, 0);
         }
-        let field = fields[lk].get_or_init(|| {
-            env.masks.map(|m| {
-                let r = ribs[lk].as_ref().map_or(half, |r| r.half);
-                m.get(board, env.layers[lk], r as Coord + w / 2).field(&seeds, &m.scale(lk))
+    }
+
+    /// A completion popped: the route is built; returned if its skew is within what phase
+    /// bumps can make up, else re-queued at a price that includes the rest.
+    fn pop_complete(&self, s: &mut SearchState, f: f64, key: SKey) -> Option<Result<PairRoute, String>> {
+        let (env, board, pj) = (self.env, self.env.board, self.pj);
+        // Skip completions superseded by a cheaper arrival at the same goal.
+        if f > s.g[&key] + s.goal_cost[&key.0].unwrap_or(f64::INFINITY) + 1e-6 {
+            return None;
+        }
+        s.attempts += 1;
+        let mut chain = vec![key];
+        while let Some(&p) = s.parent.get(chain.last().expect("non-empty")) {
+            chain.push(p);
+        }
+        chain.reverse();
+        let chain: Vec<Key> = chain.iter().map(|k| (k.0, k.1)).collect();
+        let (src, dst) = ((&self.src.0, &self.src.1), (&self.dst.0, &self.dst.1));
+        match finish(env, &self.ribs, self.li, self.pair_via.as_ref(), &self.bo, pj, &chain, src, dst, self.max_unc) {
+            Ok(r) if self.cap.is_some_and(|c| path_nm(board, &r.p).max(path_nm(board, &r.n)) > c) => {
+                s.last_err = Some("longer than the pair's length window allows".into());
+            }
+            Ok(mut r) => {
+                // The ends were priced on their own skew; the legs' share (the outer leg
+                // gains on every turn) is only known now. Skew the phase bumps cannot make
+                // up along these legs is priced and the route re-queued, so a better
+                // balanced route found meanwhile wins; within that capacity the route is
+                // taken as it is.
+                let skew = self.offset_ps + path_ps(board, &r.p) - path_ps(board, &r.n);
+                let excess = skew.abs() - phase_capacity_ps(board, pj.class, &r);
+                r.cost = f;
+                if excess <= 0.0 {
+                    return Some(Ok(r));
+                }
+                r.cost += SKEW_WEIGHT * excess * nm_per_ps(board) * self.min_delay;
+                let tick = s.push(r.cost, key, FINAL, 0);
+                s.finals.insert(tick, r);
+            }
+            Err(e) => s.last_err = Some(e),
+        }
+        if s.attempts > 10 {
+            let err = s.last_err.take().unwrap_or_else(|| "no ribbon path".into());
+            return Some(s.give_up(err));
+        }
+        None
+    }
+
+    /// A pair via popped: probed on both layers and, if clear, its far side queued.
+    fn pop_pair_via(&self, s: &mut SearchState, key: SKey, aux: usize) {
+        let (env, board, grid) = (self.env, self.env.board, self.env.grid);
+        let (st, lk, sg) = key;
+        let (Some(pv), Some(from), Some(to)) = (&self.pair_via, self.ribs[lk].as_ref(), self.ribs[aux].as_ref()) else {
+            return;
+        };
+        let Some(&gc) = s.g.get(&key) else { return };
+        let (i, j, dir, p_left) = st;
+        let Some(legs) = pair_via_legs(from, to, (i, j), dir, p_left, pv) else { return };
+        if s.off_layer >= self.budget {
+            return;
+        }
+        // A pair via beside the start's breakout vias would clash hole-to-hole with them:
+        // one connection, so nothing would negotiate them apart later.
+        let mut root = key;
+        while let Some(&p) = s.parent.get(&root) {
+            root = p;
+        }
+        let clash = self.bo.verified.borrow().get(&(root.0, false)).is_some_and(|paths| {
+            (0..2).any(|k| {
+                let mut vias = paths[k].vias.clone();
+                vias.push(crate::astar::ViaAt { at: legs[k].1, padstack: pv.ps });
+                Path { segs: Vec::new(), vias }.hole_clash(env.board)
             })
         });
-        let d = field.as_ref().map_or_else(|| octile(p, dst_mid), |f| f.at(p));
-        // Off the end layer, a pair via back is still to come.
-        d * 2.0 * min_delay * env.tune.weight + if lk == li { 0.0 } else { 2.0 * env.tune.via_cost }
-    };
-
-    // A* over ribbon states. Reaching a goal queues a completion entry at the goal's lower
-    // bound; when popped, the goal is verified (breakouts routed) and re-queued at its real
-    // cost. So the cheapest complete route (both ends included) wins, and only goals the
-    // search actually reaches are verified.
-    const NODE: u8 = 0;
-    const START: u8 = 1;
-    const START_ADJ: u8 = 4;
-    const DONE_ADJ: u8 = 5;
-    const DONE: u8 = 2;
-    const DONE_OK: u8 = 3;
-    // A finished route, re-queued at its price with the legs' skew included.
-    const FINAL: u8 = 6;
-    // A pair via to the layer in the entry's last field, queued at its cost without
-    // overlaps and evaluated (clearance probes on every layer) only when popped.
-    const VIA: u8 = 7;
-    let mut finals: FxMap<u64, PairRoute> = FxMap::default();
-    // Search keys carry the waypoint stage on top of the ribbon state and layer.
-    type SKey = (RState, usize, u8);
-    let mut g: FxMap<SKey, f64> = FxMap::default();
-    // Centre-line length of the cheapest arrival at each state (for `cap`).
-    let mut glen: FxMap<SKey, f64> = FxMap::default();
-    let mut parent: FxMap<SKey, SKey> = FxMap::default();
-    let mut is_start: FxSet<RState> = FxSet::default();
-    let mut goal_cost: FxMap<RState, Option<f64>> = FxMap::default();
-    let mut goal_excess: FxMap<(i64, i64), f64> = FxMap::default();
-    let mut heap = BinaryHeap::new();
-    let mut tick = 0u64;
-    // Verified starts' cost above their estimate, per centre node: the other headings at a
-    // node are re-queued with it before they are verified, so verification spreads over
-    // positions instead of trying every heading of the first few nodes.
-    let mut node_excess: FxMap<(i64, i64), f64> = FxMap::default();
-    let mut start_est: FxMap<RState, f64> = FxMap::default();
-    for (st, est, _) in &starts {
-        start_est.insert(*st, est * min_delay);
-        tick += 1;
-        let sg = stage_of(0, grid.pt(st.0, st.1));
-        heap.push(Reverse((F(est * min_delay + h(grid.pt(st.0, st.1), li, sg)), tick, (*st, li, sg), START, 0usize)));
-    }
-    let mut start_checks = 0;
-    let pitch = grid.pitch as f64;
-    let mut cache: FxMap<(RState, usize), Option<usize>> = FxMap::default();
-    // Pair-via probes: the two vias per (state), each layer's side per (state, layer).
-    let mut via_sites: FxMap<RState, Option<usize>> = FxMap::default();
-    let mut via_sides: FxMap<(RState, usize, bool), Option<usize>> = FxMap::default();
-    let mut expanded = 0;
-    let mut off_layer = 0;
-    let mut max_sg = 0u8;
-    let mut attempts = 0;
-    let mut verified = 0;
-    // For the message when the states run out: ends that broke out, goals verified, how
-    // close the search came to the far end, moves the length cap pruned.
-    let (mut starts_ok, mut goals_ok, mut capped) = (0usize, 0usize, 0usize);
-    let mut closest: Option<(f64, Point)> = None;
-    // Why the last completed candidate was refused, if one was.
-    let mut last_err: Option<String> = None;
-    while let Some(Reverse((F(f), tk, key, kind, aux))) = heap.pop() {
-        let (st, lk, sg) = key;
-        match kind {
-            START | START_ADJ => {
-                if g.contains_key(&key) {
-                    continue;
-                }
-                if kind == START {
-                    if let Some(&x) = node_excess.get(&(st.0, st.1)).filter(|&&x| x > 0.0) {
-                        tick += 1;
-                        heap.push(Reverse((F(f + x), tick, key, START_ADJ, 0)));
-                        continue;
-                    }
-                }
-                start_checks += 1;
-                if start_checks > START_VERIFY {
-                    continue;
-                }
-                let Some(price) = verify(st, false, (&ps, &ns)) else { continue };
-                starts_ok += 1;
-                let x = node_excess.entry((st.0, st.1)).or_insert(f64::INFINITY);
-                *x = x.min(price - start_est[&st]);
-                g.insert(key, price);
-                is_start.insert(st);
-                tick += 1;
-                heap.push(Reverse((F(price + h(grid.pt(st.0, st.1), lk, sg)), tick, key, NODE, 0)));
-                continue;
-            }
-            DONE | DONE_ADJ => {
-                let gc = g[&key];
-                let cost = match goal_cost.get(&st) {
-                    Some(&c) => c,
-                    None => {
-                        // Like starts: other headings at a node with a verified goal wait
-                        // for that node's excess first.
-                        if kind == DONE {
-                            if let Some(&x) = goal_excess.get(&(st.0, st.1)).filter(|&&x| x > 0.0) {
-                                tick += 1;
-                                heap.push(Reverse((F(f + x), tick, key, DONE_ADJ, 0)));
-                                continue;
-                            }
-                        }
-                        // Past the cap, only goals already verified are taken.
-                        verified += 1;
-                        if verified > END_VERIFY {
-                            continue;
-                        }
-                        let c = verify(st, true, (&pd, &nd));
-                        goals_ok += usize::from(c.is_some());
-                        goal_cost.insert(st, c);
-                        if let Some(c) = c {
-                            let x = goal_excess.entry((st.0, st.1)).or_insert(f64::INFINITY);
-                            *x = x.min(c - goals[&st] * min_delay);
-                        }
-                        c
-                    }
-                };
-                if let Some(c) = cost {
-                    tick += 1;
-                    heap.push(Reverse((F(gc + c), tick, key, DONE_OK, 0)));
-                }
-                continue;
-            }
-            DONE_OK => {
-                // Skip completions superseded by a cheaper arrival at the same goal.
-                if f <= g[&key] + goal_cost[&st].unwrap_or(f64::INFINITY) + 1e-6 {
-                    attempts += 1;
-                    let mut chain = vec![key];
-                    while let Some(&p) = parent.get(chain.last().expect("non-empty")) {
-                        chain.push(p);
-                    }
-                    chain.reverse();
-                    let chain: Vec<Key> = chain.iter().map(|k| (k.0, k.1)).collect();
-                    match finish(env, &ribs, li, pair_via.as_ref(), &bo, pj, &chain, (&ps, &ns), (&pd, &nd), max_unc) {
-                        Ok(r) if cap.is_some_and(|c| path_nm(board, &r.p).max(path_nm(board, &r.n)) > c) => {
-                            last_err = Some("longer than the pair's length window allows".into());
-                        }
-                        Ok(mut r) => {
-                            // The ends were priced on their own skew; the legs' share (the
-                            // outer leg gains on every turn) is only known now. Skew the
-                            // phase bumps cannot make up along these legs is priced and the
-                            // route re-queued, so a better balanced route found meanwhile
-                            // wins; within that capacity the route is taken as it is.
-                            let skew = offset_ps + path_ps(board, &r.p) - path_ps(board, &r.n);
-                            let excess = skew.abs() - phase_capacity_ps(board, pj.class, &r);
-                            r.cost = f;
-                            if excess <= 0.0 {
-                                return Ok(r);
-                            }
-                            r.cost += SKEW_WEIGHT * excess * nm_per_ps(board) * min_delay;
-                            tick += 1;
-                            heap.push(Reverse((F(r.cost), tick, key, FINAL, 0)));
-                            finals.insert(tick, r);
-                        }
-                        Err(e) => last_err = Some(e),
-                    }
-                    if attempts > 10 {
-                        return best_final(finals, last_err.unwrap_or_else(|| "no ribbon path".into()));
-                    }
-                }
-                continue;
-            }
-            FINAL => {
-                if let Some(r) = finals.remove(&tk) {
-                    return Ok(r);
-                }
-                continue;
-            }
-            VIA => {
-                let (Some(pv), Some(from), Some(to)) = (&pair_via, ribs[lk].as_ref(), ribs[aux].as_ref()) else {
-                    continue;
-                };
-                let Some(&gc) = g.get(&key) else { continue };
-                let (i, j, dir, p_left) = st;
-                let Some(legs) = pair_via_legs(from, to, (i, j), dir, p_left, pv) else { continue };
-                if off_layer >= budget {
-                    continue;
-                }
-                // A pair via beside the start's breakout vias would clash hole-to-hole with
-                // them: one connection, so nothing would negotiate them apart later.
-                let mut root = key;
-                while let Some(&p) = parent.get(&root) {
-                    root = p;
-                }
-                let clash = bo.verified.borrow().get(&(root.0, false)).is_some_and(|paths| {
-                    (0..2).any(|k| {
-                        let mut vias = paths[k].vias.clone();
-                        vias.push(crate::astar::ViaAt { at: legs[k].1, padstack: pv.ps });
-                        Path { segs: Vec::new(), vias }.hole_clash(env.board)
-                    })
-                });
-                if clash {
-                    continue;
-                }
-                off_layer += 1;
-                let nets = [pj.p.net, pj.n.net];
-                let Some(ov_via) = *via_sites.entry(st).or_insert_with(|| {
-                    Some(env.via_eval(nets[0], pv.ps, legs[0].1)? + env.via_eval(nets[1], pv.ps, legs[1].1)?)
-                }) else {
-                    continue;
-                };
-                let Some(ov_old) = *via_sides.entry((st, lk, false)).or_insert_with(|| {
-                    Some(
-                        eval_polyline(env, nets[0], from.layer, &legs[0].0)?
-                            + eval_polyline(env, nets[1], from.layer, &legs[1].0)?,
-                    )
-                }) else {
-                    continue;
-                };
-                let Some(ov_new) = *via_sides.entry((st, aux, true)).or_insert_with(|| {
-                    Some(
-                        eval_polyline(env, nets[0], to.layer, &legs[0].2)?
-                            + eval_polyline(env, nets[1], to.layer, &legs[1].2)?,
-                    )
-                }) else {
-                    continue;
-                };
-                let (di, dj) = DIRS[dir];
-                let nb = (i + di * pv.k, j + dj * pv.k);
-                let (a, b) = (grid.pt(i, j), grid.pt(nb.0, nb.1));
-                let m = a.midpoint(b);
-                let ng = gc
-                    + 2.0 * env.move_cost(lk, a, m, ov_old, (i, j))
-                    + 2.0 * env.move_cost(aux, m, b, ov_new, nb)
-                    + env.tune.via_cost * (2.0 + env.cong.pf * env.tune.pf_scale * ov_via as f64);
-                let nkey = ((nb.0, nb.1, dir, p_left), aux, stage_of(sg, b));
-                // A length rule measures the barrels too: the hop's runs between the layers.
-                let st = board.stackup();
-                let barrel = (st.layer_z(env.layers[lk]) - st.layer_z(env.layers[aux])).abs() as f64;
-                let nlen = glen.get(&key).copied().unwrap_or(0.0) + octile(a, b) + barrel;
-                if cap.is_some_and(|c| nlen + to_goal(b) > c) {
-                    capped += 1;
-                    continue;
-                }
-                if g.get(&nkey).is_none_or(|&old| ng < old) {
-                    g.insert(nkey, ng);
-                    glen.insert(nkey, nlen);
-                    parent.insert(nkey, key);
-                    tick += 1;
-                    heap.push(Reverse((F(ng + h(b, aux, nkey.2)), tick, nkey, NODE, 0)));
-                }
-                continue;
-            }
-            _ => {}
+        if clash {
+            return;
         }
-        let gc = g[&key];
+        s.off_layer += 1;
+        let nets = [self.pj.p.net, self.pj.n.net];
+        let Some(ov_via) = *s.via_sites.entry(st).or_insert_with(|| {
+            Some(env.via_eval(nets[0], pv.ps, legs[0].1)? + env.via_eval(nets[1], pv.ps, legs[1].1)?)
+        }) else {
+            return;
+        };
+        let Some(ov_old) = *s.via_sides.entry((st, lk, false)).or_insert_with(|| {
+            Some(
+                eval_polyline(env, nets[0], from.layer, &legs[0].0)?
+                    + eval_polyline(env, nets[1], from.layer, &legs[1].0)?,
+            )
+        }) else {
+            return;
+        };
+        let Some(ov_new) = *s.via_sides.entry((st, aux, true)).or_insert_with(|| {
+            Some(
+                eval_polyline(env, nets[0], to.layer, &legs[0].2)? + eval_polyline(env, nets[1], to.layer, &legs[1].2)?,
+            )
+        }) else {
+            return;
+        };
+        let (di, dj) = DIRS[dir];
+        let nb = (i + di * pv.k, j + dj * pv.k);
+        let (a, b) = (grid.pt(i, j), grid.pt(nb.0, nb.1));
+        let m = a.midpoint(b);
+        let ng = gc
+            + 2.0 * env.move_cost(lk, a, m, ov_old, (i, j))
+            + 2.0 * env.move_cost(aux, m, b, ov_new, nb)
+            + env.tune.via_cost * (2.0 + env.cong.pf * env.tune.pf_scale * ov_via as f64);
+        let nkey = ((nb.0, nb.1, dir, p_left), aux, self.stage_of(sg, b));
+        // A length rule measures the barrels too: the hop's runs between the layers.
+        let stk = board.stackup();
+        let barrel = (stk.layer_z(env.layers[lk]) - stk.layer_z(env.layers[aux])).abs() as f64;
+        let nlen = s.glen.get(&key).copied().unwrap_or(0.0) + octile(a, b) + barrel;
+        if self.cap.is_some_and(|c| nlen + self.to_goal(b) > c) {
+            s.capped += 1;
+            return;
+        }
+        if s.g.get(&nkey).is_none_or(|&old| ng < old) {
+            s.g.insert(nkey, ng);
+            s.glen.insert(nkey, nlen);
+            s.parent.insert(nkey, key);
+            s.push(ng + self.h(b, aux, nkey.2), nkey, NODE, 0);
+        }
+    }
+
+    /// A ribbon node popped: its moves (straight or one 45° turn) queued, goals reached
+    /// queued for completion, and pair vias to the other layers queued unprobed.
+    fn expand(&self, s: &mut SearchState, f: f64, key: SKey) -> Option<Result<PairRoute, String>> {
+        let (env, grid, li) = (self.env, self.env.grid, self.li);
+        let (st, lk, sg) = key;
+        let gc = s.g[&key];
         let (i, j, dir, p_left) = st;
-        if f > gc + h(grid.pt(i, j), lk, sg) + 1e-6 {
-            continue; // stale: reached more cheaply since this entry was queued
+        if f > gc + self.h(grid.pt(i, j), lk, sg) + 1e-6 {
+            return None; // stale: reached more cheaply since this entry was queued
         }
         // Work off the end layer (pair vias and the runs behind them) has a budget of its
         // own, so it never takes expansions from the single-layer search.
         if lk != li {
-            if off_layer >= budget {
-                continue;
+            if s.off_layer >= self.budget {
+                return None;
             }
-            off_layer += 1;
+            s.off_layer += 1;
         } else {
-            expanded += 1;
-            max_sg = max_sg.max(sg);
-            if expanded > budget {
+            s.expanded += 1;
+            s.max_sg = s.max_sg.max(sg);
+            if s.expanded > self.budget {
+                let nwp = self.waypoints.len();
                 let why = if nwp > 0 {
-                    format!("ribbon search budget exhausted ({max_sg}/{nwp} waypoints passed, {off_layer} off-layer)")
+                    format!(
+                        "ribbon search budget exhausted ({}/{nwp} waypoints passed, {} off-layer)",
+                        s.max_sg, s.off_layer
+                    )
                 } else {
                     "ribbon search budget exhausted".into()
                 };
-                return best_final(finals, why);
+                return Some(s.give_up(why));
             }
         }
-        if lk == li && sg == nwp {
+        if lk == li && sg as usize == self.waypoints.len() {
             let here = grid.pt(i, j);
-            let d = to_goal(here);
-            if closest.is_none_or(|(c, _)| d < c) {
-                closest = Some((d, here));
+            let d = self.to_goal(here);
+            if s.closest.is_none_or(|(c, _)| d < c) {
+                s.closest = Some((d, here));
             }
         }
-        let Some(rk) = ribs[lk].as_ref() else { continue };
+        let rk = self.ribs[lk].as_ref()?;
         // The first step from an end, and the first after a pair via, goes straight: the
         // breakouts (the via's fan-in) were built for that heading.
-        let via_in = parent.get(&key).is_some_and(|p| p.1 != lk);
-        let straight = via_in || (lk == li && is_start.contains(&st));
-        let len_here = glen.get(&key).copied().unwrap_or(0.0);
+        let via_in = s.parent.get(&key).is_some_and(|p| p.1 != lk);
+        let straight = via_in || (lk == li && s.is_start.contains(&st));
+        let len_here = s.glen.get(&key).copied().unwrap_or(0.0);
+        let pitch = grid.pitch as f64;
         for (d, &(di, dj)) in DIRS.iter().enumerate() {
             let tn = turn(dir, d);
             if tn > 1 || (straight && d != dir) {
@@ -1101,76 +1288,59 @@ fn ribbon_search(
                 continue;
             }
             let Some(ov) =
-                *cache.entry(((i, j, d, p_left), lk)).or_insert_with(|| rk.move_eval((i, j), (ni, nj), d, p_left))
+                *s.cache.entry(((i, j, d, p_left), lk)).or_insert_with(|| rk.move_eval((i, j), (ni, nj), d, p_left))
             else {
                 continue;
             };
             let (a, b) = (grid.pt(i, j), grid.pt(ni, nj));
             let ng = gc + 2.0 * env.move_cost(lk, a, b, ov, (i, j)) + if tn > 0 { 0.5 * pitch } else { 0.0 };
             let ns = (ni, nj, d, p_left);
-            let nsg = stage_of(sg, b);
+            let nsg = self.stage_of(sg, b);
             let nkey = (ns, lk, nsg);
             let nlen = len_here + octile(a, b);
-            if cap.is_some_and(|c| nlen + to_goal(b) > c) {
-                capped += 1;
+            if self.cap.is_some_and(|c| nlen + self.to_goal(b) > c) {
+                s.capped += 1;
                 continue;
             }
-            if g.get(&nkey).is_none_or(|&old| ng < old) {
-                g.insert(nkey, ng);
-                glen.insert(nkey, nlen);
-                parent.insert(nkey, key);
-                tick += 1;
-                heap.push(Reverse((F(ng + h(b, lk, nsg)), tick, nkey, NODE, 0)));
-                if let Some(&lb) = goals.get(&ns).filter(|_| lk == li && nsg == nwp && !is_start.contains(&ns)) {
+            if s.g.get(&nkey).is_none_or(|&old| ng < old) {
+                s.g.insert(nkey, ng);
+                s.glen.insert(nkey, nlen);
+                s.parent.insert(nkey, key);
+                s.push(ng + self.h(b, lk, nsg), nkey, NODE, 0);
+                let all_passed = nsg as usize == self.waypoints.len();
+                if let Some(&lb) = self.goals.get(&ns).filter(|_| lk == li && all_passed && !s.is_start.contains(&ns)) {
                     // Known goal costs are exact; unknown ones start at the lower bound.
-                    let (cost, k) = match goal_cost.get(&ns) {
+                    let (cost, k) = match s.goal_cost.get(&ns) {
                         Some(Some(c)) => (*c, DONE_OK),
                         Some(None) => continue,
-                        None => (lb * min_delay, DONE),
+                        None => (lb * self.min_delay, DONE),
                     };
-                    tick += 1;
-                    heap.push(Reverse((F(ng + cost), tick, nkey, k, 0)));
+                    s.push(ng + cost, nkey, k, 0);
                 }
             }
         }
         // Pair vias to the other layers, from every second node along an axial heading (a
         // run needs two nodes on either side, so not from an end or straight after a via).
-        if let Some(pv) = pair_via.as_ref().filter(|_| dir % 2 == 0 && !straight) {
+        if let Some(pv) = self.pair_via.as_ref().filter(|_| dir % 2 == 0 && !straight) {
             let (di, dj) = DIRS[dir];
             let nb = (i + di * pv.k, j + dj * pv.k);
             if (i * di + j * dj).rem_euclid(2) == 0 && grid.contains(nb.0, nb.1) && pv.span.contains(env.layers[lk]) {
                 let (a, b) = (grid.pt(i, j), grid.pt(nb.0, nb.1));
                 let m = a.midpoint(b);
                 for lj in 0..env.layers.len() {
-                    if lj == lk || ribs[lj].is_none() || !pv.span.contains(env.layers[lj]) {
+                    if lj == lk || self.ribs[lj].is_none() || !pv.span.contains(env.layers[lj]) {
                         continue;
                     }
                     let low = gc
                         + 2.0 * env.move_cost(lk, a, m, 0, (i, j))
                         + 2.0 * env.move_cost(lj, m, b, 0, nb)
                         + 2.0 * env.tune.via_cost;
-                    tick += 1;
-                    heap.push(Reverse((F(low + h(b, lj, stage_of(sg, b))), tick, key, VIA, lj)));
+                    s.push(low + self.h(b, lj, self.stage_of(sg, b)), key, VIA, lj);
                 }
             }
         }
+        None
     }
-    if let Some(e) = last_err {
-        return best_final(finals, e);
-    }
-    stuck.set(finals.is_empty() && (starts_ok == 0 || goals_ok == 0));
-    let mut why = format!(
-        "no ribbon path: {starts_ok}/{} start ends broke out, {goals_ok}/{} goal ends broke out",
-        starts.len().min(START_VERIFY),
-        goals.len()
-    );
-    if let Some((d, at)) = closest.filter(|_| starts_ok > 0) {
-        why += &format!(", closest {:.2} mm short of the far end at {}", d / MM as f64, board.at_mm(at));
-    }
-    if capped > 0 {
-        why += &format!(", {capped} moves over the length cap");
-    }
-    best_final(finals, why)
 }
 
 /// The cheapest finished route held back for its skew, if the search stops before taking
