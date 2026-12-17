@@ -8,8 +8,8 @@
 //!   of a curved source track (`Board::arc_tracks`) are not judged.
 //! - `SelfCrossing`: two tracks of one net cross on a layer without sharing an end.
 //! - `Hairpin`: a chain (tracks between pads, vias and branch points) turns by 150° or more
-//!   within 4 mm of its length. Nets of match groups and length windows are exempt (the
-//!   tuner's meanders).
+//!   within 4 mm of its length, on any net; only turns at the meanders the tuner and phase
+//!   matching laid (`Board::meander_tracks`) are exempt.
 //! - `ExtraBends`: a chain of a net without delay or impedance to keep has more than one
 //!   bend beyond the geometric minimum (0 when its ends line up at 0/45/90°, else 1), or is
 //!   over 3 % longer than the octilinear distance between its ends.
@@ -755,13 +755,19 @@ fn chain_rules(board: &Board, nets: &NetTracks, extra_bends: bool) -> Vec<Violat
             let (u, v) = (pts[i] - pts[i - 1], pts[i + 1] - pts[i]);
             (u.cross(v) as f64).atan2(u.dot(v) as f64).to_degrees()
         };
-        if !tuned(board, c.net) {
+        // Every net is judged; only turns at the tuner's own (tagged) meanders are exempt.
+        let meander =
+            |j: usize| board.meander_tracks.contains(&c.tracks[j - 1]) || board.meander_tracks.contains(&c.tracks[j]);
+        {
             let mut i = 1;
             while i + 1 < pts.len() {
                 let mut sum = 0.0;
                 let mut hit = None;
                 let mut j = i;
                 while j + 1 < pts.len() && s[j] - s[i] <= HAIRPIN_WINDOW as f64 {
+                    if meander(j) {
+                        break;
+                    }
                     sum += turn(j);
                     if sum.abs() >= HAIRPIN_TURN_DEG - 1e-6 {
                         hit = Some(j);

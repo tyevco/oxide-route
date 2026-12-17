@@ -360,7 +360,11 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        nets with a hairpin, a branch off a pad or too many vias again alone on the
        finished board and keeps the better result (caliper slider: branches 12 → 8,
        hairpins 12 → 10, via budget 31 → 26). What is left needs another net to move.
-    *  Hairpins skip pairs and tuned nets (meanders are not tagged).
+    *  Hairpins are judged on every net; only the tuner's and phase matching's own
+       meanders (`Board::meander_tracks`) are exempt. That shows the router's hairpins on
+       pair and delay nets (kvm boards 7–18, mostly pair legs) and the delay detours' bumps
+       (about half of the synthetic BGA's 38), which add delay by reshaping a route rather
+       than with tagged meanders; the cleanup reroute leaves those nets alone (their delays).
     *  `PourEdgeWrap` measures other nets' vias to the zone outline and cut-outs as drawn,
        not the outline's own angles (straight / 45° edges are not checked). `PourSliver`
        works on the 0.1 mm fill raster, judged as KiCad's refill leaves it (pieces under

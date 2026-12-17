@@ -678,7 +678,9 @@ fn tune_single(
         if let Some((pts, n)) = placed {
             board.remove_track(tid);
             for seg in pts.windows(2).filter(|s| s[0] != s[1]) {
-                let _ = board.add_track(net, t.layer, seg[0], seg[1], w, FixedState::Unfixed);
+                if let Ok(id) = board.add_track(net, t.layer, seg[0], seg[1], w, FixedState::Unfixed) {
+                    board.meander_tracks.insert(id);
+                }
             }
             let ps = (poly_len(&pts) - (b - a).length()) * ps_per_nm;
             added += ps;
@@ -910,10 +912,14 @@ fn tune_pair(board: &mut Board, cx: &Ctx<'_>, p: NetId, n: NetId, mut need_ps: f
             board.remove_track(pid);
             board.remove_track(nid);
             for seg in lp.windows(2).filter(|s| s[0] != s[1]) {
-                let _ = board.add_track(p, pt.layer, seg[0], seg[1], w, FixedState::Unfixed);
+                if let Ok(id) = board.add_track(p, pt.layer, seg[0], seg[1], w, FixedState::Unfixed) {
+                    board.meander_tracks.insert(id);
+                }
             }
             for seg in ln.windows(2).filter(|s| s[0] != s[1]) {
-                let _ = board.add_track(n, pt.layer, seg[0], seg[1], nt.width, FixedState::Unfixed);
+                if let Ok(id) = board.add_track(n, pt.layer, seg[0], seg[1], nt.width, FixedState::Unfixed) {
+                    board.meander_tracks.insert(id);
+                }
             }
             let ps = (poly_len(&lp) - (pt.seg.b - pt.seg.a).length()) * ps_per_nm;
             added += ps;

@@ -2214,7 +2214,9 @@ fn phase_match(
         let Some(pts) = placed else { continue };
         board.remove_track(tid);
         for s in pts.windows(2) {
-            let _ = board.add_track(net, t.layer, s[0], s[1], t.width, FixedState::Unfixed);
+            if let Ok(id) = board.add_track(net, t.layer, s[0], s[1], t.width, FixedState::Unfixed) {
+                board.meander_tracks.insert(id);
+            }
         }
         let added_nm: f64 = pts.windows(2).map(|s| (s[1] - s[0]).length()).sum::<f64>() - (b - a).length();
         let ps = added_nm * ps_per_nm;

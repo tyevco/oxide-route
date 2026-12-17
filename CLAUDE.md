@@ -430,7 +430,8 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   (off 0/45/90° by over 0.5°; drift under 10°; chords of a source arc,
   `Board::arc_tracks`, are not judged), `SelfCrossing`, `Hairpin`,
   `ExtraBends`, `Corner90`, `MidTrackTee`, `BranchOffPad`, `PowerBranch`,
-  `DuplicateSegment`, `ViaBudget`, `Dangling`, `PourEdgeWrap`, `PourSliver` (acute corners
+  `DuplicateSegment`, `ViaBudget`, `Dangling`, `PourEdgeWrap`, `PourSliver` (`Hairpin` on
+  every net, exempting only the tuner's / phase matching's tagged `Board::meander_tracks`; acute corners
   stay `AcuteAngle`), each with net, layer and a source-axis position. Pours are judged
   as the EDA tool refills them: `PourSliver` skips pieces under `Zone::min_thickness`
   and, when `Zone::remove_islands` (KiCad `island_removal_mode` 0 / absent: yes; 1: no),
