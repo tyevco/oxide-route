@@ -623,9 +623,14 @@ pub fn read_kicad_with_rules(
                 _ => continue,
             }
         };
+        let arc = t.head() == "arc";
         for s in pts.windows(2).filter(|s| s[0] != s[1]) {
-            if let Err(e) = board.add_track(net, layer, s[0], s[1], w.max(1), f) {
-                r.warn(Some(t), e.to_string());
+            match board.add_track(net, layer, s[0], s[1], w.max(1), f) {
+                Ok(id) if arc => {
+                    board.arc_tracks.insert(id);
+                }
+                Ok(_) => {}
+                Err(e) => r.warn(Some(t), e.to_string()),
             }
         }
     }

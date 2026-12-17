@@ -110,8 +110,11 @@ fn join_cuts(board: &Board, net: NetId) -> Vec<(TrackId, Vec<Point>)> {
 }
 
 /// `true` when `net` has anything [`tidy`] would change (without cloning the board).
-fn needs_tidy(board: &Board, net: NetId, keep_loops: bool) -> bool {
-    if !join_cuts(board, net).is_empty() || !escape_stubs(board, net).is_empty() || loose_copper(board, net).is_some() {
+fn needs_tidy(board: &Board, net: NetId, keep_loops: bool, bypass: bool) -> bool {
+    if !join_cuts(board, net).is_empty()
+        || !escape_stubs(board, net, bypass).is_empty()
+        || loose_copper(board, net).is_some()
+    {
         return true;
     }
     let mut seen: std::collections::HashSet<(LayerId, Point, Point)> = std::collections::HashSet::new();
@@ -210,10 +213,12 @@ fn drop_duplicates(board: &mut Board, net: NetId) -> usize {
 
 /// Locked escape copper of `net` left dangling past a branch: a chain of `EscapeLocked`
 /// tracks from an end joining nothing back to a point where two other things of the net
-/// join it (track ends, a via or pad over it): the route left the escape before its end.
-/// A chain that reaches its pad or via with nothing else there is an escape not routed
-/// yet, and stays.
-fn escape_stubs(board: &Board, net: NetId) -> Vec<TrackId> {
+/// join it (track ends, a via or pad over it, a router via on that pad): the route left
+/// the escape before its end. A chain that reaches its pad or via with nothing else there
+/// is an escape not routed yet, and stays. The router-via case counts only with `bypass`
+/// (the optimiser): the router's own commit leaves it, so the delays negotiation measures
+/// are unchanged by it.
+fn escape_stubs(board: &Board, net: NetId, bypass: bool) -> Vec<TrackId> {
     let tracks: Vec<(TrackId, &router_core::board::Track)> = board.tracks().filter(|(_, t)| t.net == net).collect();
     let areas = board.areas_of(net);
     let pads = &board.net(net).pads;
@@ -247,7 +252,14 @@ fn escape_stubs(board: &Board, net: NetId) -> Vec<TrackId> {
             let (mut chain, mut cur, mut at) = (vec![*id], *id, first_next);
             let trimmed = loop {
                 let others = ends_at(t.layer, at, cur);
-                let joins = others.len() + usize::from(covered(t.layer, at));
+                // A router via on the pad or via there is another way in (a route that
+                // took the pad itself, not the escape's end).
+                let router_via = bypass
+                    && vias.iter().any(|v| {
+                        v.fixed == FixedState::Unfixed
+                            && v.shapes.iter().any(|(vl, s)| *vl == t.layer && s.intersects(&Shape::circle(at, 0)))
+                    });
+                let joins = others.len() + usize::from(covered(t.layer, at)) + usize::from(router_via);
                 if joins >= 2 {
                     break true;
                 }
@@ -285,12 +297,13 @@ fn escape_stubs(board: &Board, net: NetId) -> Vec<TrackId> {
 /// Every unit is transactional: kept only if no net's islands, with pours and on copper
 /// alone, grow.
 pub fn tidy(board: &mut Board, nets: &[NetId]) -> usize {
-    tidy_nets(board, nets, true)
+    tidy_nets(board, nets, true, true)
 }
 
 /// [`tidy`], with pair nets left out when `pairs` is false (their legs are found again by
-/// geometry before phase matching).
-pub(crate) fn tidy_nets(board: &mut Board, nets: &[NetId], pairs: bool) -> usize {
+/// geometry before phase matching), and escapes bypassed by a router via in their pad
+/// trimmed only with `bypass` ([`escape_stubs`]).
+pub(crate) fn tidy_nets(board: &mut Board, nets: &[NetId], pairs: bool, bypass: bool) -> usize {
     let measured = measured_nets(board);
     let mut removed = 0;
     let mut done: std::collections::HashSet<NetId> = std::collections::HashSet::new();
@@ -311,7 +324,7 @@ pub(crate) fn tidy_nets(board: &mut Board, nets: &[NetId], pairs: bool) -> usize
             None => vec![net],
         };
         let keep_loops = pair.is_some() || unit.iter().any(|n| measured.contains(n));
-        if !unit.iter().any(|&u| needs_tidy(board, u, keep_loops)) {
+        if !unit.iter().any(|&u| needs_tidy(board, u, keep_loops, bypass)) {
             continue;
         }
         let mut scratch = board.clone();
@@ -328,7 +341,7 @@ pub(crate) fn tidy_nets(board: &mut Board, nets: &[NetId], pairs: bool) -> usize
                 n += loops.len();
             }
             loop {
-                let stubs = escape_stubs(&scratch, u);
+                let stubs = escape_stubs(&scratch, u, bypass);
                 let loose = strip_loose(&mut scratch, u);
                 n += loose + stubs.len();
                 if stubs.is_empty() && loose == 0 {
@@ -746,9 +759,17 @@ fn remove_redundant_vias(board: &mut Board, nets: &[NetId]) -> usize {
         touch.entry((t.net, t.seg.a)).or_default().push(t.layer);
         touch.entry((t.net, t.seg.b)).or_default().push(t.layer);
     }
-    let doomed: Vec<ViaId> = board
+    // A fanout's supply drop with nothing of its net on any other layer (no plane, no
+    // zone there, and the router never used it) is dead copper: it goes too, and the tidy
+    // then strips its dangling dog-bone. Signal escapes stay (they are terminals).
+    let dead_drop = |v: &router_core::board::Via| {
+        v.fixed == FixedState::EscapeLocked
+            && board.net(v.net).kind.is_supply()
+            && !board.areas_of(v.net).iter().any(|a| v.layers.contains(a.layer) && a.contains(v.position))
+    };
+    let doomed: Vec<(ViaId, bool)> = board
         .vias()
-        .filter(|(_, v)| v.fixed == FixedState::Unfixed && nets.contains(&v.net))
+        .filter(|(_, v)| (v.fixed == FixedState::Unfixed || dead_drop(v)) && nets.contains(&v.net))
         .filter(|(_, v)| board.net(v.net).kind != NetKind::Ground && !is_plane_net(board, v.net))
         .filter(|(_, v)| {
             let mut layers = touch.get(&(v.net, v.position)).cloned().unwrap_or_default();
@@ -762,10 +783,41 @@ fn remove_redundant_vias(board: &mut Board, nets: &[NetId]) -> usize {
             layers.dedup();
             layers.len() <= 1
         })
-        .map(|(id, _)| id)
+        .map(|(id, v)| (id, dead_drop(v)))
         .collect();
-    for &v in &doomed {
+    for &(v, drop) in &doomed {
+        let via = board.via(v).clone();
         board.remove_via(v);
+        if drop {
+            // Its dog-bone: locked pieces from the via back towards the ball, while
+            // nothing else of the net meets them.
+            for l in via.layers.iter() {
+                let mut at = via.position;
+                loop {
+                    let here: Vec<TrackId> = board
+                        .tracks()
+                        .filter(|(_, t)| t.net == via.net && t.layer == l && (t.seg.a == at || t.seg.b == at))
+                        .map(|(id, _)| id)
+                        .collect();
+                    let [t] = here[..] else { break };
+                    let tr = board.track(t);
+                    if tr.fixed != FixedState::EscapeLocked {
+                        break;
+                    }
+                    let next = if tr.seg.a == at { tr.seg.b } else { tr.seg.a };
+                    board.remove_track(t);
+                    let on_pad = board
+                        .net(via.net)
+                        .pads
+                        .iter()
+                        .any(|&p| board.pad(p).shape_on(l).is_some_and(|s| s.contains_point(next)));
+                    if on_pad {
+                        break;
+                    }
+                    at = next;
+                }
+            }
+        }
     }
     doomed.len()
 }

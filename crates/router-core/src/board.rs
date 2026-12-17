@@ -806,6 +806,9 @@ pub struct Board {
     pub bridges: Vec<Bridge>,
     /// Reviewed exceptions to DRC items (sidecar `[[waivers]]`).
     pub waivers: Vec<Waiver>,
+    /// Tracks that are chords of a curved track in the source (KiCad `(arc …)`): the
+    /// design drew a curve, so the angle-grid rules do not judge its chords.
+    pub arc_tracks: std::collections::HashSet<TrackId>,
     /// Named regions custom rules refer to (they constrain nothing by themselves).
     pub rule_areas: Vec<RuleArea>,
     /// Plain (non-plated) footprint holes.
@@ -856,6 +859,7 @@ impl Board {
             partitions: Vec::new(),
             bridges: Vec::new(),
             waivers: Vec::new(),
+            arc_tracks: Default::default(),
             stackup,
             outline_index: std::sync::Arc::new(crate::geom::EdgeIndex::new(&outline)),
             outline,

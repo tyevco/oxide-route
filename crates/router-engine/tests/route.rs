@@ -523,6 +523,37 @@ fn the_optimiser_straightens_jogs() {
     assert_clean_and_connected(&b);
 }
 
+/// Dead escape copper goes: a supply ball's drop via with no plane or zone of its net
+/// (and its dog-bone), and an escape a route bypassed by a via in the ball's own pad.
+#[test]
+fn the_optimiser_removes_unused_escapes() {
+    let mut b = board(2, true);
+    let (l0, l1, w, e) = (LayerId(0), LayerId(1), 150 * UM, FixedState::EscapeLocked);
+    let via = b.rules.class(b.rules.default_class()).via_padstack.unwrap();
+    // VCC: joined on the surface; its drop via reaches nothing else.
+    let vcc = b.add_net("VCC", None).unwrap();
+    tp(&mut b, "P1", mm(2.0, 5.0), 300 * UM, vcc);
+    tp(&mut b, "P2", mm(10.0, 5.0), 300 * UM, vcc);
+    b.add_track(vcc, l0, mm(2.0, 5.0), mm(10.0, 5.0), w, FixedState::Unfixed).unwrap();
+    b.add_track(vcc, l0, mm(2.0, 5.0), mm(2.6, 5.6), w, e).unwrap();
+    b.add_via(vcc, mm(2.6, 5.6), via, None, e).unwrap();
+    // S: routed on the back through vias in both pads; the surface escape is unused.
+    let s = b.add_net("S", None).unwrap();
+    tp(&mut b, "S1", mm(2.0, 10.0), 300 * UM, s);
+    tp(&mut b, "S2", mm(10.0, 10.0), 300 * UM, s);
+    b.add_track(s, l0, mm(2.0, 10.0), mm(3.0, 10.0), w, e).unwrap();
+    b.add_via(s, mm(2.0, 10.0), via, None, FixedState::Unfixed).unwrap();
+    b.add_via(s, mm(10.0, 10.0), via, None, FixedState::Unfixed).unwrap();
+    b.add_track(s, l1, mm(2.0, 10.0), mm(10.0, 10.0), w, FixedState::Unfixed).unwrap();
+    let dangling = |b: &Board| drc::check(b).warnings.iter().filter(|w| w.kind == drc::ViolationKind::Dangling).count();
+    assert_eq!(dangling(&b), 2);
+    router_engine::optimize(&mut b, None, 10 * UM);
+    assert_eq!(dangling(&b), 0);
+    assert!(b.tracks().all(|(_, t)| t.fixed != e), "escape copper left");
+    assert_eq!(b.vias().count(), 2);
+    assert_clean_and_connected(&b);
+}
+
 /// Rule 11: a signal branching at a free point is rejoined pad to pad (a daisy chain).
 #[test]
 fn the_optimiser_moves_free_point_branches_onto_pads() {

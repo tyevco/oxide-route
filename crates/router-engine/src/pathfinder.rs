@@ -950,7 +950,7 @@ pub(crate) fn commit(board: &mut Board, routes: &[Option<JobRoute>]) -> (usize, 
             }
         }
     }
-    crate::optimize::tidy_nets(board, &nets, false);
+    crate::optimize::tidy_nets(board, &nets, false, false);
     (tracks, vias)
 }
 

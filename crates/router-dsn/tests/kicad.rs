@@ -141,6 +141,16 @@ fn outline_routing_zones_and_links() {
     let tracks: Vec<_> = b.tracks().filter(|(_, t)| t.net == sig).map(|(_, t)| t.clone()).collect();
     assert!(tracks.len() > 3);
     assert!(tracks.iter().any(|t| t.fixed == FixedState::UserFixed), "the arc was locked");
+    // The arc's chords are known as such, and the angle-grid rules leave them alone.
+    assert_eq!(b.arc_tracks.len(), tracks.len() - 1, "every piece but the straight segment");
+    let angled = router_core::drc::check(b)
+        .warnings
+        .iter()
+        .filter(|w| {
+            matches!(w.kind, router_core::drc::ViolationKind::AngleGrid | router_core::drc::ViolationKind::AngleDrift)
+        })
+        .count();
+    assert_eq!(angled, 0);
     assert_eq!(b.vias().count(), 1);
     // Zones: the In1 plane and the pour on both outer layers.
     let zones: Vec<_> = b.zones().map(|(_, z)| (z.name.clone().unwrap(), z.layer)).collect();

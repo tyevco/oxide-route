@@ -130,8 +130,10 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   single width per net.
 - Routing code may only move items whose `FixedState` is `Unfixed`. The one exception is
   the optimiser's tidy and mitre (below), which may split `EscapeLocked` tracks, trim an
-  escape's stub left dangling past the point where the route joined it, and shorten an
-  escape's free end for a mitre; never user-locked or system copper.
+  escape's stub left dangling past the point where the route joined it (or bypassed by
+  a router via in its own pad), remove a supply net's drop via that reaches no other
+  layer, plane or zone of its net (with its dog-bone), and shorten an escape's free end
+  for a mitre; never user-locked or system copper.
 - DSN/SES numbers are converted with exact rational arithmetic (`router_dsn::units`), never
   `f64`. `.ses` output must use the input DSN's `(resolution …)` (`DsnContext`) and declare
   every via padstack it references in `(library_out …)`.
@@ -413,7 +415,8 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   merged into one via when both are the same padstack (`Path::merge_clashing_vias`: the
   link moves to the layer the second via led to); otherwise the candidate is rejected.
 - Layout-review rules are DRC warnings (`drc::layout`): `AngleGrid` / `AngleDrift`
-  (off 0/45/90° by over 0.5°; drift under 10°), `SelfCrossing`, `Hairpin`,
+  (off 0/45/90° by over 0.5°; drift under 10°; chords of a source arc,
+  `Board::arc_tracks`, are not judged), `SelfCrossing`, `Hairpin`,
   `ExtraBends`, `Corner90`, `MidTrackTee`, `BranchOffPad`, `PowerBranch`,
   `DuplicateSegment`, `ViaBudget`, `Dangling`, `PourEdgeWrap`, `PourSliver` (acute corners
   stay `AcuteAngle`), each with net, layer and a source-axis position. Pours are judged

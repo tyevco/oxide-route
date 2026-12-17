@@ -4,7 +4,8 @@
 //! (`Board::at_mm`) with net and layer, so a position can be pasted into the EDA tool:
 //!
 //! - `AngleGrid`: a track not at 0 / 45 / 90 / 135° (within 0.5°); `AngleDrift` when it is
-//!   within 10° of one of those (a run left slightly tilted instead of snapped).
+//!   within 10° of one of those (a run left slightly tilted instead of snapped). Chords
+//!   of a curved source track (`Board::arc_tracks`) are not judged.
 //! - `SelfCrossing`: two tracks of one net cross on a layer without sharing an end.
 //! - `Hairpin`: a chain (tracks between pads, vias and branch points) turns by 150° or more
 //!   within 4 mm of its length. Nets of match groups and length windows are exempt (the
@@ -146,7 +147,7 @@ fn angles(board: &Board) -> Vec<Violation> {
     let mut out = Vec::new();
     for (id, t) in board.tracks() {
         let v = t.seg.b - t.seg.a;
-        if v.x == 0 && v.y == 0 {
+        if (v.x == 0 && v.y == 0) || board.arc_tracks.contains(&id) {
             continue;
         }
         let deg = (v.y as f64).atan2(v.x as f64).to_degrees().rem_euclid(45.0);
