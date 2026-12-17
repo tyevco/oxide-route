@@ -14,6 +14,7 @@ router-core = { path = "crates/router-core" }
 router-dsn = { path = "crates/router-dsn" }
 router-bga = { path = "crates/router-bga" }
 router-engine = { path = "crates/router-engine" }
+router-pipeline = { path = "crates/router-pipeline" }
 
 rstar = "0.14"
 slotmap = { version = "1.1", features = ["serde"] }

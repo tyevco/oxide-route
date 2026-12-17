@@ -15,13 +15,12 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-use router_bga::{DetectOptions, FanoutOptions, FanoutStyle};
 use router_core::connectivity::ratsnest;
 use router_core::fixtures::{self, BgaFixtureSpec};
 use router_core::ids::ItemRef;
 use router_core::units::UM;
 use router_core::{Board, FixedState, drc};
-use router_dsn::constraints::{BgaConfig, FanoutStyle as SidecarStyle};
+use router_dsn::constraints::BgaConfig;
 
 /// Where a case's board comes from.
 #[derive(Clone, Debug, PartialEq)]
@@ -238,48 +237,11 @@ pub fn default_cases(fixtures: &Path, boards: &[PathBuf]) -> Vec<Case> {
     cases
 }
 
-/// Fans out every detected area array the way `--fanout` does by default, using the
-/// sidecar's BGA sections (power nets, via padstack, style) when there are any.
-fn fanout_board(
-    board: &mut Board,
-    cfg: &std::collections::BTreeMap<String, BgaConfig>,
-    snap: router_core::units::Coord,
-) {
-    let default = cfg.get("default");
-    // The lattice `measure` routes on, so escapes end where it can pick them up.
-    let pitch = router_engine::RouteOptions::default().pitch;
-    let lattice = router_bga::board_lattice(board, pitch, snap)
-        .unwrap_or((pitch, router_engine::RouteOptions::default().grid_origin));
-    let det = router_bga::detect_bgas(
-        board,
-        &DetectOptions {
-            max_pitch: default.map_or(DetectOptions::default().max_pitch, |d| d.max_pitch),
-            power_nets: cfg.values().flat_map(|c| c.power_nets.iter().copied()).collect(),
-            ..DetectOptions::default()
-        },
-    );
-    for a in &det.arrays {
-        let c = cfg.get(&a.refdes).or(default);
-        let style = match c.map(|c| c.fanout_style) {
-            Some(SidecarStyle::VippoMicrovia) => FanoutStyle::ViaInPad,
-            Some(SidecarStyle::Dogbone) => FanoutStyle::DogBone,
-            _ => FanoutStyle::Auto,
-        };
-        let opts = FanoutOptions {
-            style,
-            via_padstack: c.and_then(|c| c.via_padstack),
-            routing_lattice: Some(lattice),
-            ..FanoutOptions::default()
-        };
-        router_bga::fanout(board, std::slice::from_ref(a), &opts);
-    }
-}
-
 /// Runs one case; failures to load are reported in [`Metrics::error`].
 pub fn run_case(case: &Case) -> Metrics {
     let t = Instant::now();
     let mut m = match prepare(&case.source) {
-        Ok((mut board, snap, nets, groups)) => measure(&mut board, snap, nets, groups),
+        Ok((mut board, snap, nets, groups, fanout)) => measure(&mut board, snap, nets, groups, fanout),
         Err(e) => Metrics { error: Some(format!("{e:#}")), ..Metrics::default() },
     };
     m.name = case.name.clone();
@@ -287,9 +249,16 @@ pub fn run_case(case: &Case) -> Metrics {
     m
 }
 
-type Prepared = (Board, router_core::units::Coord, Option<Vec<String>>, Option<Vec<String>>);
+type Prepared =
+    (Board, router_core::units::Coord, Option<Vec<String>>, Option<Vec<String>>, Option<router_pipeline::Fanout>);
 
-/// Builds the board of a case, fanned out and ready to route.
+/// The fanout `--fanout` runs by default: every detected area array, with the sidecar's
+/// BGA sections (power nets, via padstack, style) when there are any.
+fn default_fanout(cfg: &BTreeMap<String, BgaConfig>) -> router_pipeline::Fanout {
+    crate::plan::fanout(cfg, None, None, router_bga::FanoutOptions::default().surface_rings)
+}
+
+/// Builds the board of a case, ready for its pipeline (and the fanout it gets first).
 fn prepare(source: &Source) -> anyhow::Result<Prepared> {
     use anyhow::Context;
     Ok(match source {
@@ -301,8 +270,7 @@ fn prepare(source: &Source) -> anyhow::Result<Prepared> {
             let mut fx = fixtures::bga_ddr_fixture(&spec);
             // A fine-pitch design is an HDI board: vias in pads are allowed.
             fx.board.rules.allow_via_in_pad |= pitch_um.is_some();
-            fanout_board(&mut fx.board, &Default::default(), 100);
-            (fx.board, 100, nets.clone(), groups.clone())
+            (fx.board, 100, nets.clone(), groups.clone(), Some(default_fanout(&Default::default())))
         }
         Source::Dsn { dsn, constraints } => {
             let mut lb = router_dsn::read_dsn_file(dsn, &router_dsn::LoadOptions::default())
@@ -313,8 +281,7 @@ fn prepare(source: &Source) -> anyhow::Result<Prepared> {
             }
             lb.board.infer_diff_pairs();
             let snap = lb.context.resolution.nm_per_count().unwrap_or(1);
-            fanout_board(&mut lb.board, &cfg, snap);
-            (lb.board, snap, None, None)
+            (lb.board, snap, None, None, Some(default_fanout(&cfg)))
         }
         Source::Kicad { path, infer_planes, strip_locked } => {
             let mut kb = router_dsn::read_kicad_file(
@@ -329,42 +296,35 @@ fn prepare(source: &Source) -> anyhow::Result<Prepared> {
             .with_context(|| format!("loading {}", path.display()))?;
             kb.board.infer_diff_pairs();
             let snap = router_dsn::Resolution::KICAD.nm_per_count().unwrap_or(1);
-            (kb.board, snap, None, None)
+            (kb.board, snap, None, None, None)
         }
     })
 }
 
-/// Routes, optimises and tunes a prepared board, then measures it.
+/// Fans out, routes, optimises and tunes a prepared board, then measures it.
 fn measure(
     board: &mut Board,
     snap: router_core::units::Coord,
     nets: Option<Vec<String>>,
     groups: Option<Vec<String>>,
+    fanout: Option<router_pipeline::Fanout>,
 ) -> Metrics {
     let net_ids = nets.map(|ns| ns.iter().filter_map(|n| board.net_by_name(n)).collect::<Vec<_>>());
-    let t = Instant::now();
-    let default = router_engine::RouteOptions::default();
-    let (pitch, grid_origin) =
-        router_bga::board_lattice(board, default.pitch, snap).unwrap_or((default.pitch, default.grid_origin));
-    let rep = router_engine::route_board(
-        board,
-        &router_engine::RouteOptions { nets: net_ids.clone(), snap, pitch, grid_origin, ..default },
-    );
-    let route_s = t.elapsed().as_secs_f64();
-    router_engine::optimize(board, None, snap);
-    let tune = (!board.match_groups.is_empty()).then(|| {
-        router_engine::tune_match_groups(
-            board,
-            &router_engine::TuneOptions { snap, groups, ..router_engine::TuneOptions::default() },
-        )
-    });
-    // Length windows: nets under their minimum are lengthened.
-    if !board.length_windows.is_empty() {
-        router_engine::tune_length_windows(
-            board,
-            &router_engine::TuneOptions { snap, ..router_engine::TuneOptions::default() },
-        );
+    let mut pipeline = router_pipeline::Pipeline::new(snap);
+    if let Some(f) = fanout {
+        pipeline = pipeline.fanout(f);
     }
+    let run = pipeline
+        .route(router_pipeline::Route {
+            options: router_engine::RouteOptions { nets: net_ids.clone(), ..Default::default() },
+        })
+        .optimize()
+        .tune(router_pipeline::Tune { options: router_engine::TuneOptions { groups, ..Default::default() } })
+        .run(board)
+        .expect("built-in stages do not fail");
+    let rep = run.route().expect("the pipeline routes");
+    let route_s = run.elapsed("route").map_or(0.0, |d| d.as_secs_f64());
+    let tune = (!board.match_groups.is_empty()).then(|| &run.tune().expect("the pipeline tunes").groups);
     let windows = router_engine::length_windows(board);
     // Open nets: of the routed subset when the case routes one, else of the whole board.
     let rn = ratsnest(board);

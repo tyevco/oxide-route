@@ -374,6 +374,7 @@ dependencies = [
  "router-core",
  "router-dsn",
  "router-engine",
+ "router-pipeline",
  "roxmltree",
  "serde",
  "serde_json",
@@ -414,6 +415,16 @@ dependencies = [
  "router-dsn",
  "rstar",
  "tracing",
+]
+
+[[package]]
+name = "router-pipeline"
+version = "0.1.0"
+dependencies = [
+ "router-bga",
+ "router-core",
+ "router-engine",
+ "thiserror",
 ]
 
 [[package]]

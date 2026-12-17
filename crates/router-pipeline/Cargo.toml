@@ -1,0 +1,18 @@
+[package]
+name = "router-pipeline"
+description = "oxide-route stage pipeline: fanout, routing, optimisation and tuning over one Board, composable and observable"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+router-core.workspace = true
+router-bga.workspace = true
+router-engine.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+
+[lints]
+workspace = true

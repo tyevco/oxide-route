@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use tracing::{info, warn};
 
-use router_bga::{DetectOptions, EscapeKind, FanoutOptions, FanoutStyle};
+use router_bga::{EscapeKind, FanoutStyle};
 use router_cli::report::{
     ArrayFanoutSummary, BgaSummary, DrcSummary, FanoutSummary, InputSummary, OptimizeSummary, RatsnestSummary,
     RouteSummary, RunSummary, SesSummary, TuneSummary,
@@ -20,10 +20,11 @@ use router_core::connectivity::ratsnest;
 use router_core::fixtures::{self, BgaFixtureSpec};
 use router_core::geom::{Point, Rect};
 use router_core::layer::LayerSet;
-use router_core::units::{MM, mm};
+use router_core::units::{Coord, MM, mm};
 use router_core::{Board, NetId, drc};
-use router_dsn::constraints::{BgaConfig, FanoutStyle as SidecarStyle};
+use router_dsn::constraints::BgaConfig;
 use router_dsn::{ApplyOptions, Constraints, LoadOptions, SesOptions};
+use router_pipeline::{Lattice, Observer, Pipeline, StageReport, StageRun};
 
 #[derive(Parser, Debug)]
 #[command(name = "oxide-route", version, about = "BGA-first, high-speed PCB autorouter (headless)")]
@@ -539,56 +540,244 @@ fn analyze_and_render(
     Ok(summary)
 }
 
-/// Detects BGAs, fans them out and returns the summary plus SVG overlays (escape
-/// terminals, and red rings around balls without a complete escape).
-fn run_fanout(
+/// What the routing stages produced, for the run summary and the SVG overlays.
+#[derive(Default)]
+struct Stages {
+    fanout: Option<FanoutSummary>,
+    overlays: Vec<Overlay>,
+    route: Option<RouteSummary>,
+    optimize: Option<OptimizeSummary>,
+    tune: Option<TuneSummary>,
+}
+
+/// The lattice `--grid-mm` asks for, else the automatic one.
+fn lattice(args: &RouteArgs) -> Result<Lattice> {
+    Ok(match args.grid_mm {
+        Some(g) if g <= 0.0 => bail!("--grid-mm must be positive"),
+        Some(g) => Lattice::Fixed { pitch: mm(g), origin: Point::ORIGIN },
+        None => Lattice::Auto,
+    })
+}
+
+/// The pipeline the command line asks for (`--fanout`, `--route`, `--optimize`, `--tune`,
+/// unused-pad removal), checking its names against the board. Copper the run must keep is
+/// held for every stage after the fanout: with `keep_existing` (a loaded board not
+/// stripped), all existing unlocked copper, and only what is still open is routed;
+/// otherwise, when only some nets are routed, the other nets' copper.
+fn build_pipeline(
     board: &mut Board,
-    args: &FanoutArgs,
+    fan: &FanoutArgs,
+    args: &RouteArgs,
     cfg: &BTreeMap<String, BgaConfig>,
-    lattice: (router_core::units::Coord, Point),
-) -> Result<(FanoutSummary, Vec<Overlay>)> {
-    let t = Instant::now();
-    if args.allow_via_in_pad {
-        board.rules.allow_via_in_pad = true;
+    snap: Coord,
+    keep_existing: bool,
+) -> Result<Pipeline> {
+    let mut p = Pipeline::new(snap).lattice(lattice(args)?);
+    if fan.fanout {
+        if fan.allow_via_in_pad {
+            board.rules.allow_via_in_pad = true;
+        }
+        let mut only = Vec::new();
+        for refdes in &fan.bga {
+            only.push(board.component_by_refdes(refdes).with_context(|| format!("--bga: no component {refdes:?}"))?);
+        }
+        if only.is_empty() && cfg.get("default").is_some_and(|d| !d.auto_detect) {
+            // Auto-detection off: only components with their own `[bga.<REFDES>]` section.
+            only = cfg.keys().filter_map(|k| board.component_by_refdes(k)).collect();
+        }
+        let style = fan.fanout_style.map(|s| match s {
+            StyleArg::Auto => FanoutStyle::Auto,
+            StyleArg::Dogbone => FanoutStyle::DogBone,
+            StyleArg::ViaInPad => FanoutStyle::ViaInPad,
+        });
+        p = p.fanout(router_cli::plan::fanout(cfg, (!only.is_empty()).then_some(only), style, fan.surface_rings));
     }
-    let default = cfg.get("default");
-    let mut only = Vec::new();
-    for refdes in &args.bga {
-        only.push(board.component_by_refdes(refdes).with_context(|| format!("--bga: no component {refdes:?}"))?);
+    let nets = routed_nets(board, args)?;
+    if args.route || args.optimize || args.tune {
+        if keep_existing {
+            p = p.hold(Vec::new());
+        } else if !nets.is_empty() {
+            p = p.hold(nets.clone());
+        }
     }
-    if only.is_empty() && default.is_some_and(|d| !d.auto_detect) {
-        // Auto-detection off: only components with their own `[bga.<REFDES>]` section.
-        only = cfg.keys().filter_map(|k| board.component_by_refdes(k)).collect();
+    if args.route {
+        p = p.route(router_pipeline::Route {
+            options: router_engine::RouteOptions {
+                nets: (!nets.is_empty()).then(|| nets.clone()),
+                max_iterations: args.max_iterations,
+                delay_detours: !args.no_detours,
+                pair_vias: !args.no_pair_vias,
+                // `--stitch-all` alone stitches pairs and impedance classes within 1 mm.
+                stitch_radius: args
+                    .stitch_radius_mm
+                    .or(args.stitch_all.then_some(DEFAULT_STITCH_RADIUS_MM))
+                    .map(|mm| (mm * 1e6).round() as i64),
+                stitch_all: args.stitch_all,
+                remove_existing: !keep_existing,
+                ..router_engine::RouteOptions::default()
+            },
+        });
     }
-    let det_opts = DetectOptions {
-        max_pitch: default.map_or(DetectOptions::default().max_pitch, |d| d.max_pitch),
-        power_nets: cfg.values().flat_map(|c| c.power_nets.iter().copied()).collect(),
-        components: (!only.is_empty()).then_some(only),
-        ..DetectOptions::default()
-    };
-    let det = router_bga::detect_bgas(board, &det_opts);
-    let mut summary = FanoutSummary {
-        rejected: det.rejected.iter().map(|r| format!("{}: {}", r.refdes, r.reason)).collect(),
-        ..FanoutSummary::default()
-    };
-    for r in &det.rejected {
+    if args.optimize {
+        p = p.stage(router_pipeline::Optimize { nets });
+    }
+    if args.tune {
+        for g in &args.tune_groups {
+            if !board.match_groups.iter().any(|m| &m.name == g) {
+                bail!("--tune-groups: no match group {g:?}");
+            }
+        }
+        if args.max_meander_mm <= 0.0 {
+            bail!("--max-meander-mm must be positive");
+        }
+        p = p.tune(router_pipeline::Tune {
+            options: router_engine::TuneOptions {
+                snap,
+                max_amplitude: mm(args.max_meander_mm),
+                groups: (!args.tune_groups.is_empty()).then(|| args.tune_groups.clone()),
+                shove: !args.no_shove,
+            },
+        });
+    }
+    if args.remove_unused_pads || board.rules.limits.remove_unused_pads {
+        p = p.remove_unused_pads();
+    }
+    Ok(p)
+}
+
+/// Runs the pipeline the command line asks for, logging each stage as it finishes.
+fn run_stages(
+    board: &mut Board,
+    fan: &FanoutArgs,
+    args: &RouteArgs,
+    cfg: &BTreeMap<String, BgaConfig>,
+    snap: Coord,
+    keep_existing: bool,
+) -> Result<Stages> {
+    let pipeline = build_pipeline(board, fan, args, cfg, snap, keep_existing)?;
+    let mut log = StageLog { lattice: lattice(args)?, snap };
+    let run = pipeline.run_observed(board, &mut log)?;
+    let mut out = Stages::default();
+    for s in &run.stages {
+        let ms = s.elapsed.as_secs_f64() * 1e3;
+        match &s.report {
+            StageReport::Fanout(f) => {
+                let mut summary = FanoutSummary {
+                    rejected: f.detection.rejected.iter().map(|r| format!("{}: {}", r.refdes, r.reason)).collect(),
+                    elapsed_ms: ms,
+                    ..FanoutSummary::default()
+                };
+                for (a, res) in f.detection.arrays.iter().zip(&f.arrays) {
+                    summary.arrays.push(ArrayFanoutSummary::new(board, a, res));
+                    out.overlays.extend(fanout_overlays(board, a, res));
+                }
+                out.fanout = Some(summary);
+            }
+            StageReport::Route(r) => out.route = Some(RouteSummary::new(r, ms)),
+            StageReport::Optimize(r) => out.optimize = Some(OptimizeSummary::new(r, ms)),
+            StageReport::Tune(t) => {
+                let mut summary = TuneSummary::new(&t.groups, ms);
+                summary.windows =
+                    t.windows.iter().map(|w| (w.net.clone(), w.before_mm, w.after_mm, w.meanders)).collect();
+                out.tune = Some(summary);
+            }
+            StageReport::UnusedPads(_) | StageReport::Custom(_) => {}
+        }
+    }
+    Ok(out)
+}
+
+/// SVG markers for an array's failed and via-only escapes and its terminals.
+fn fanout_overlays(board: &Board, a: &router_bga::BgaArray, res: &router_bga::ArrayFanout) -> Vec<Overlay> {
+    let mut overlays = Vec::new();
+    for e in &res.escapes {
+        let ball = board.pad(e.pad).position;
+        match &e.kind {
+            EscapeKind::Failed(why) => overlays.push(Overlay::Circle {
+                center: ball,
+                radius: a.ball_size / 2 + 120_000,
+                stroke: "#ff3b30".into(),
+                fill: None,
+                label: Some(format!("{}: {why}", e.name)),
+            }),
+            EscapeKind::ViaOnly { .. } => overlays.push(Overlay::Circle {
+                center: ball,
+                radius: a.ball_size / 2 + 120_000,
+                stroke: "#ff9f0a".into(),
+                fill: None,
+                label: Some(format!("{}: via placed, escape blocked", e.name)),
+            }),
+            _ => {}
+        }
+        if let Some(term) = e.terminal {
+            overlays.push(Overlay::Circle {
+                center: term.point,
+                radius: 70_000,
+                stroke: svg::layer_color(board, term.layer).into(),
+                fill: Some("#ffffff".into()),
+                label: Some(format!("{} terminal ({})", e.name, board.stackup().layer(term.layer).name)),
+            });
+        }
+    }
+    overlays
+}
+
+/// Logs each pipeline stage (structured `tracing` events, one `phase` per stage).
+struct StageLog {
+    lattice: Lattice,
+    snap: Coord,
+}
+
+impl Observer for StageLog {
+    fn copper_held(&mut self, items: usize) {
+        if items > 0 {
+            info!(phase = "route", items, "existing copper held as it is");
+        }
+    }
+
+    fn stage_started(&mut self, name: &str, board: &Board) {
+        if name == "route" && self.lattice == Lattice::Auto {
+            let d = router_engine::RouteOptions::default().pitch;
+            if let Some((p, o)) = router_bga::board_lattice(board, d, self.snap) {
+                info!(
+                    phase = "route",
+                    pitch_mm = p as f64 / MM as f64,
+                    origin = %format!("({:.4}, {:.4}) mm", o.x as f64 / MM as f64, o.y as f64 / MM as f64),
+                    "routing lattice aligned to the finest BGA"
+                );
+            }
+        }
+    }
+
+    fn stage_finished(&mut self, run: &StageRun, board: &Board) {
+        let ms = run.elapsed.as_secs_f64() * 1e3;
+        match &run.report {
+            StageReport::Fanout(f) => log_fanout(board, f, ms),
+            StageReport::Route(r) => log_route(r, ms),
+            StageReport::Optimize(r) => {
+                let s = OptimizeSummary::new(r, ms);
+                info!(
+                    phase = "optimize",
+                    corners_mitred = s.corners_mitred,
+                    corners_kept = s.corners_kept,
+                    vias_removed = s.vias_removed,
+                    acute_fixed = s.acute_fixed,
+                    elapsed_ms = s.elapsed_ms,
+                    "post-route optimisation complete"
+                );
+            }
+            StageReport::Tune(t) => log_tune(board, t),
+            StageReport::UnusedPads(n) => info!(phase = "nfp", pads_removed = n, "non-functional via pads removed"),
+            StageReport::Custom(_) => info!(phase = %run.name, elapsed_ms = ms, "stage complete"),
+        }
+    }
+}
+
+fn log_fanout(board: &Board, f: &router_pipeline::FanoutRun, ms: f64) {
+    for r in &f.detection.rejected {
         info!(phase = "bga", component = %r.refdes, "not an area array: {}", r.reason);
     }
-    let mut overlays = Vec::new();
-    for a in &det.arrays {
-        let c = cfg.get(&a.refdes).or(default);
-        let style = match (args.fanout_style, c.map(|c| c.fanout_style)) {
-            (Some(StyleArg::ViaInPad), _) | (None, Some(SidecarStyle::VippoMicrovia)) => FanoutStyle::ViaInPad,
-            (Some(StyleArg::Dogbone), _) | (None, Some(SidecarStyle::Dogbone)) => FanoutStyle::DogBone,
-            _ => FanoutStyle::Auto,
-        };
-        let opts = FanoutOptions {
-            surface_rings: args.surface_rings,
-            style,
-            via_padstack: c.and_then(|c| c.via_padstack),
-            routing_lattice: Some(lattice),
-            ..FanoutOptions::default()
-        };
+    for (a, res) in f.detection.arrays.iter().zip(&f.arrays) {
         info!(
             phase = "bga",
             component = %a.refdes,
@@ -603,9 +792,7 @@ fn run_fanout(
                 warn!(phase = "bga", component = %a.refdes, "ball {} sits at grid position {}", m.name, m.expected);
             }
         }
-        let tf = Instant::now();
-        let res = router_bga::fanout(board, std::slice::from_ref(a), &opts).remove(0);
-        let s = ArrayFanoutSummary::new(board, a, &res);
+        let s = ArrayFanoutSummary::new(board, a, res);
         info!(
             phase = "fanout",
             component = %a.refdes,
@@ -614,76 +801,16 @@ fn run_fanout(
             via_in_pad = s.via_in_pad,
             plane_drops = s.plane_drops,
             incomplete = s.incomplete.len(),
-            elapsed_ms = tf.elapsed().as_secs_f64() * 1e3,
             "fanout complete"
         );
         for d in &res.diagnostics {
             warn!(phase = "fanout", "{d}");
         }
-        for e in &res.escapes {
-            let ball = board.pad(e.pad).position;
-            match &e.kind {
-                EscapeKind::Failed(why) => overlays.push(Overlay::Circle {
-                    center: ball,
-                    radius: a.ball_size / 2 + 120_000,
-                    stroke: "#ff3b30".into(),
-                    fill: None,
-                    label: Some(format!("{}: {why}", e.name)),
-                }),
-                EscapeKind::ViaOnly { .. } => overlays.push(Overlay::Circle {
-                    center: ball,
-                    radius: a.ball_size / 2 + 120_000,
-                    stroke: "#ff9f0a".into(),
-                    fill: None,
-                    label: Some(format!("{}: via placed, escape blocked", e.name)),
-                }),
-                _ => {}
-            }
-            if let Some(term) = e.terminal {
-                overlays.push(Overlay::Circle {
-                    center: term.point,
-                    radius: 70_000,
-                    stroke: svg::layer_color(board, term.layer).into(),
-                    fill: Some("#ffffff".into()),
-                    label: Some(format!("{} terminal ({})", e.name, board.stackup().layer(term.layer).name)),
-                });
-            }
-        }
-        summary.arrays.push(s);
     }
-    summary.elapsed_ms = t.elapsed().as_secs_f64() * 1e3;
-    Ok((summary, overlays))
+    info!(phase = "fanout", arrays = f.arrays.len(), elapsed_ms = ms, "fanout stage complete");
 }
 
-/// The lattice the board is routed on: `--grid-mm` at the origin, else aligned to the
-/// finest BGA, else the default. The fanout asks before the router does, so that escapes
-/// end where this lattice can pick them up.
-fn routing_lattice(
-    board: &Board,
-    args: &RouteArgs,
-    snap: router_core::units::Coord,
-    log: bool,
-) -> Result<(router_core::units::Coord, Point)> {
-    Ok(match args.grid_mm {
-        Some(g) if g <= 0.0 => bail!("--grid-mm must be positive"),
-        Some(g) => (mm(g), Point::ORIGIN),
-        None => {
-            let default = router_engine::RouteOptions::default().pitch;
-            let lattice = router_bga::board_lattice(board, default, snap);
-            if let (true, Some((p, o))) = (log, lattice) {
-                info!(
-                    phase = "route",
-                    pitch_mm = p as f64 / MM as f64,
-                    origin = %format!("({:.4}, {:.4}) mm", o.x as f64 / MM as f64, o.y as f64 / MM as f64),
-                    "routing lattice aligned to the finest BGA"
-                );
-            }
-            lattice.unwrap_or((default, Point::ORIGIN))
-        }
-    })
-}
-
-/// The nets `--route-nets` / `--route-prefix` name (empty: every net).
+/// The nets `--route-nets` / `--route-nets-file` / `--route-prefix` name (empty: every net).
 fn routed_nets(board: &Board, args: &RouteArgs) -> Result<Vec<router_core::ids::NetId>> {
     let mut nets = Vec::new();
     for name in &args.route_nets {
@@ -707,68 +834,7 @@ fn routed_nets(board: &Board, args: &RouteArgs) -> Result<Vec<router_core::ids::
     Ok(nets)
 }
 
-/// Route and phase 4. Copper the run must keep is held locked for the whole run (no stage
-/// may move, reshape or delete it) and released before anything is written: with
-/// `keep_existing` (a loaded board not stripped), all existing unlocked copper, and only
-/// what is still open is routed; otherwise, when only some nets are routed, the other
-/// nets' copper.
-#[allow(clippy::type_complexity)]
-fn run_route_and_post(
-    board: &mut Board,
-    args: &RouteArgs,
-    snap: router_core::units::Coord,
-    keep_existing: bool,
-) -> Result<(Option<RouteSummary>, Option<OptimizeSummary>, Option<TuneSummary>)> {
-    let nets = routed_nets(board, args)?;
-    let active = args.route || args.optimize || args.tune;
-    let held = if keep_existing && active {
-        Some(router_engine::hold_other_nets(board, &[]))
-    } else {
-        (!nets.is_empty() && active).then(|| router_engine::hold_other_nets(board, &nets))
-    };
-    if let Some(h) = held.as_ref().filter(|h| !h.is_empty()) {
-        info!(phase = "route", items = h.len(), "existing copper held as it is");
-    }
-    let result = (|| {
-        let route = if args.route { Some(run_route(board, args, snap, !keep_existing)?) } else { None };
-        let (optimize, tune) = run_post(board, args, snap, &nets)?;
-        Ok((route, optimize, tune))
-    })();
-    if let Some(h) = held {
-        h.release(board);
-    }
-    result
-}
-
-/// Routes the board and logs the negotiation.
-fn run_route(
-    board: &mut Board,
-    args: &RouteArgs,
-    snap: router_core::units::Coord,
-    remove_existing: bool,
-) -> Result<RouteSummary> {
-    let t = Instant::now();
-    let nets = routed_nets(board, args)?;
-    let (pitch, grid_origin) = routing_lattice(board, args, snap, true)?;
-    let opts = router_engine::RouteOptions {
-        nets: (!nets.is_empty()).then_some(nets),
-        max_iterations: args.max_iterations,
-        pitch,
-        grid_origin,
-        snap,
-        delay_detours: !args.no_detours,
-        pair_vias: !args.no_pair_vias,
-        // `--stitch-all` alone stitches pairs and impedance classes within 1 mm.
-        stitch_radius: args
-            .stitch_radius_mm
-            .or(args.stitch_all.then_some(DEFAULT_STITCH_RADIUS_MM))
-            .map(|mm| (mm * 1e6).round() as i64),
-        stitch_all: args.stitch_all,
-        remove_existing,
-        ..router_engine::RouteOptions::default()
-    };
-    let report = router_engine::route_board(board, &opts);
-    // Passes were logged as they ran; the summary is for debugging only.
+fn log_route(report: &router_engine::RouteReport, ms: f64) {
     for it in &report.iterations {
         tracing::debug!(
             phase = "route",
@@ -809,7 +875,7 @@ fn run_route(
     for f in &report.failed {
         warn!(phase = "route", "unrouted: {f}");
     }
-    let s = RouteSummary::new(&report, t.elapsed().as_secs_f64() * 1e3);
+    let s = RouteSummary::new(report, ms);
     info!(
         phase = "route",
         converged = s.converged,
@@ -822,112 +888,61 @@ fn run_route(
         elapsed_ms = s.elapsed_ms,
         "routing complete"
     );
-    Ok(s)
 }
 
-/// Phase 4 after routing: optional corner mitring / via clean-up, then delay matching.
-fn run_post(
-    board: &mut Board,
-    args: &RouteArgs,
-    snap: router_core::units::Coord,
-    nets: &[router_core::ids::NetId],
-) -> Result<(Option<OptimizeSummary>, Option<TuneSummary>)> {
-    let optimize = if args.optimize {
-        let t = Instant::now();
-        let r = router_engine::optimize(board, (!nets.is_empty()).then_some(nets), snap);
-        let s = OptimizeSummary::new(&r, t.elapsed().as_secs_f64() * 1e3);
+/// Logs the tuner's results on the board it left (held copper still locked, so a member
+/// whose copper is held is reported as such).
+fn log_tune(board: &Board, t: &router_pipeline::TuneRun) {
+    for g in &t.groups.groups {
         info!(
-            phase = "optimize",
-            corners_mitred = s.corners_mitred,
-            corners_kept = s.corners_kept,
-            vias_removed = s.vias_removed,
-            acute_fixed = s.acute_fixed,
-            elapsed_ms = s.elapsed_ms,
-            "post-route optimisation complete"
+            phase = "tune",
+            group = %g.name,
+            target_ps = g.target_ps,
+            spread_before_ps = g.spread_before_ps,
+            spread_after_ps = g.spread_after_ps,
+            within = g.within,
+            "match group"
         );
-        Some(s)
-    } else {
-        None
-    };
-    let tune = if args.tune {
-        for g in &args.tune_groups {
-            if !board.match_groups.iter().any(|m| &m.name == g) {
-                bail!("--tune-groups: no match group {g:?}");
-            }
+        for n in g.nets.iter().filter(|n| (g.target_ps - n.after_ps).abs() > g.tolerance_ps) {
+            let off = g.target_ps - n.after_ps;
+            // The tuner only lengthens movable copper: say why a member was not tried.
+            let id = board.net_by_name(&n.net);
+            let tracks = |movable: bool| {
+                id.is_some_and(|id| {
+                    board
+                        .tracks()
+                        .any(|(_, t)| t.net == id && (!movable || t.fixed == router_core::FixedState::Unfixed))
+                })
+            };
+            let why = if off < 0.0 {
+                format!("{:.1} ps over the target (the tuner only adds delay)", -off)
+            } else if !tracks(false) {
+                format!("{off:.1} ps short of the target: it is not routed")
+            } else if !tracks(true) {
+                format!("{off:.1} ps short of the target: its copper is locked, so it was not tuned")
+            } else if n.meanders == 0 && n.pair {
+                format!("{off:.1} ps short of the target: no coupled section with room beside it for a meander")
+            } else if n.meanders == 0 {
+                format!("{off:.1} ps short of the target: no room beside its movable tracks for a meander")
+            } else {
+                format!("{off:.1} ps short of the target after {} meander cycles (no room for more)", n.meanders)
+            };
+            warn!(phase = "tune", group = %g.name, net = %n.net, "{why}");
         }
-        if args.max_meander_mm <= 0.0 {
-            bail!("--max-meander-mm must be positive");
-        }
-        let t = Instant::now();
-        let opts = router_engine::TuneOptions {
-            snap,
-            max_amplitude: mm(args.max_meander_mm),
-            groups: (!args.tune_groups.is_empty()).then(|| args.tune_groups.clone()),
-            shove: !args.no_shove,
-        };
-        let r = router_engine::tune_match_groups(board, &opts);
-        for g in &r.groups {
-            info!(
-                phase = "tune",
-                group = %g.name,
-                target_ps = g.target_ps,
-                spread_before_ps = g.spread_before_ps,
-                spread_after_ps = g.spread_after_ps,
-                within = g.within,
-                "match group"
-            );
-            for n in g.nets.iter().filter(|n| (g.target_ps - n.after_ps).abs() > g.tolerance_ps) {
-                let off = g.target_ps - n.after_ps;
-                // The tuner only lengthens movable copper: say why a member was not tried.
-                let id = board.net_by_name(&n.net);
-                let tracks = |movable: bool| {
-                    id.is_some_and(|id| {
-                        board
-                            .tracks()
-                            .any(|(_, t)| t.net == id && (!movable || t.fixed == router_core::FixedState::Unfixed))
-                    })
-                };
-                let why = if off < 0.0 {
-                    format!("{:.1} ps over the target (the tuner only adds delay)", -off)
-                } else if !tracks(false) {
-                    format!("{off:.1} ps short of the target: it is not routed")
-                } else if !tracks(true) {
-                    format!("{off:.1} ps short of the target: its copper is locked, so it was not tuned")
-                } else if n.meanders == 0 && n.pair {
-                    format!("{off:.1} ps short of the target: no coupled section with room beside it for a meander")
-                } else if n.meanders == 0 {
-                    format!("{off:.1} ps short of the target: no room beside its movable tracks for a meander")
-                } else {
-                    format!("{off:.1} ps short of the target after {} meander cycles (no room for more)", n.meanders)
-                };
-                warn!(phase = "tune", group = %g.name, net = %n.net, "{why}");
-            }
-        }
-        // Length windows (KiCad `length` rules): nets under their minimum are lengthened.
-        let windows = router_engine::tune_length_windows(board, &opts);
-        for w in &windows {
-            info!(
-                phase = "tune",
-                window = %w.window,
-                net = %w.net,
-                pair = w.pair,
-                before_mm = w.before_mm,
-                after_mm = w.after_mm,
-                meanders = w.meanders,
-                "lengthened to its length window"
-            );
-        }
-        let mut summary = TuneSummary::new(&r, t.elapsed().as_secs_f64() * 1e3);
-        summary.windows = windows.iter().map(|w| (w.net.clone(), w.before_mm, w.after_mm, w.meanders)).collect();
-        Some(summary)
-    } else {
-        None
-    };
-    if args.remove_unused_pads || board.rules.limits.remove_unused_pads {
-        let n = router_core::nfp::remove_unused_pads(board);
-        info!(phase = "nfp", pads_removed = n, "non-functional via pads removed");
     }
-    Ok((optimize, tune))
+    // Length windows (KiCad `length` rules): nets under their minimum are lengthened.
+    for w in &t.windows {
+        info!(
+            phase = "tune",
+            window = %w.window,
+            net = %w.net,
+            pair = w.pair,
+            before_mm = w.before_mm,
+            after_mm = w.after_mm,
+            meanders = w.meanders,
+            "lengthened to its length window"
+        );
+    }
 }
 
 /// Reads a `.kicad_pcb` (with its `.kicad_pro`) into the same shape as a loaded DSN. The
@@ -1083,22 +1098,15 @@ fn load(a: &LoadArgs) -> Result<RunSummary> {
     }
     // Route on the design's own resolution grid so the `.ses` reproduces it exactly.
     let snap = lb.context.resolution.nm_per_count().unwrap_or(1);
-    let (fanout, overlays) = if a.fanout.fanout {
-        let lattice = routing_lattice(&lb.board, &a.route, snap, false)?;
-        let (f, o) = run_fanout(&mut lb.board, &a.fanout, &bga_cfg, lattice)?;
-        (Some(f), o)
-    } else {
-        (None, Vec::new())
-    };
-    let (mut route, optimize, tune) = run_route_and_post(&mut lb.board, &a.route, snap, !a.strip_routing)?;
-    if let Some(r) = &mut route {
+    let mut st = run_stages(&mut lb.board, &a.fanout, &a.route, &bga_cfg, snap, !a.strip_routing)?;
+    if let Some(r) = &mut st.route {
         r.remeasure_pairs(&lb.board);
     }
-    let mut summary = analyze_and_render("load", &lb.board, &a.render, &windows, overlays)?;
-    summary.fanout = fanout;
-    summary.route = route;
-    summary.optimize = optimize;
-    summary.tune = tune;
+    let mut summary = analyze_and_render("load", &lb.board, &a.render, &windows, st.overlays)?;
+    summary.fanout = st.fanout;
+    summary.route = st.route;
+    summary.optimize = st.optimize;
+    summary.tune = st.tune;
     if let Some(path) = &a.ses {
         let out = router_dsn::write_ses(&lb.board, &lb.context, &SesOptions::default());
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -1182,23 +1190,16 @@ fn run(cli: &Cli) -> Result<RunSummary> {
                     .map(|c| c.bbox().inflate(MM / 2))
                     .unwrap_or_else(|| Rect::from_center(soc.placement.position, 8 * MM, 8 * MM));
                 let windows: Vec<(&str, Rect)> = if a.zoom { vec![("bga_zoom", zoom)] } else { vec![] };
-                let (fanout, overlays) = if a.fanout.fanout {
-                    let lattice = routing_lattice(&fx.board, &a.route, 100, false)?;
-                    let (f, o) = run_fanout(&mut fx.board, &a.fanout, &BTreeMap::new(), lattice)?;
-                    (Some(f), o)
-                } else {
-                    (None, Vec::new())
-                };
-                let (mut route, optimize, tune) = run_route_and_post(&mut fx.board, &a.route, 100, false)?;
-                if let Some(r) = &mut route {
+                let mut st = run_stages(&mut fx.board, &a.fanout, &a.route, &BTreeMap::new(), 100, false)?;
+                if let Some(r) = &mut st.route {
                     r.remeasure_pairs(&fx.board);
                 }
-                let mut summary = analyze_and_render("fixture bga", &fx.board, &a.render, &windows, overlays)?;
+                let mut summary = analyze_and_render("fixture bga", &fx.board, &a.render, &windows, st.overlays)?;
                 summary.bga = Some(BgaSummary::from(&fx));
-                summary.fanout = fanout;
-                summary.route = route;
-                summary.optimize = optimize;
-                summary.tune = tune;
+                summary.fanout = st.fanout;
+                summary.route = st.route;
+                summary.optimize = st.optimize;
+                summary.tune = st.tune;
                 Ok(summary)
             }
             FixtureKind::Primitives(r) => {
