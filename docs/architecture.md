@@ -333,10 +333,12 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
     and the optimiser's tidy pass fixes what it can after routing: doubled copper, self
     crossings, tees and escape stubs, with mitres on corners at escape ends. What is left:
     *  Extra bends (`ExtraBends`): the optimiser's `straighten` rebuilds plain chains
-       (straight, one 45° bend both ways, two) when clearance-clean, about a third to a
-       half of them on the real boards. The rest keep their jogs where every simpler route
-       is blocked, or where a chain ends on a different layer, turns at a branch, or is
-       necked or fixed. The router itself still does not try simple routes first.
+       by `drc::layout::simpler_route` (straight, one 45° bend both ways, two bends as
+       splits or a trapezoid hump round an obstacle), and DRC reports only the chains
+       where such a legal route exists, as the rule asks. What is left are chains the
+       pass may not touch (fixed, necked, mixed widths, or a move that would split the
+       net). Chains that turn at a branch or change layer are judged piece by piece. The
+       router itself still does not try simple routes first.
     *  Pair legs are tidied on the settled routes (`clean_joins`), but a breakout can keep
        an acute or square corner at a width step (two corner fixes were tried and cost
        phase-matching room on the synthetic DDR board).

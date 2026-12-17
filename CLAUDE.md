@@ -424,11 +424,13 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   excluded) splits tracks at same-net joins and exact crossings, drops duplicates (the
   locked copy stays), breaks loops, strips what dangles (escape stubs included) and merges
   straight pieces again. `optimize::straighten` (rule 7, after the tidy, before mitres)
-  rebuilds `drc::layout::plain_chains` with more bends than their ends need by the first
-  legal simpler route (straight, one 45° bend, two): unfixed chains of one width at least
-  the class width, no partitions, clearance-probed, off the edge, crossing no copper of
-  the net, ends meeting other copper at 90° (45° anywhere on a pad / via), net
-  connectivity kept. `--drc-out FILE` writes every violation and warning (waived
+  rebuilds `drc::layout::plain_chains` with more bends than their ends need by
+  `drc::layout::simpler_route` (straight, one 45° bend, two: splits or a trapezoid hump;
+  clearance-probed, off the edge, crossing no copper of the net, ends meeting other
+  copper at 90°, 45° anywhere on a pad / via): unfixed chains of one width at least the
+  class width, no partitions, net connectivity kept. `ExtraBends` is reported only where
+  `simpler_route` finds such a route (the rule's "unless no legal simpler route
+  exists"). `--drc-out FILE` writes every violation and warning (waived
   ones with their reason). Sidecar `[[waivers]]` (`rule`, `net`, `at_mm` in the source's
   axes, `radius_mm` default 0.5, `reason` required) move matching items to
   `DrcReport::waived` (`Board::waivers`, applied in `drc::check`); `--fail-on KINDS`

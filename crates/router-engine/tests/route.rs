@@ -513,10 +513,13 @@ fn the_optimiser_straightens_jogs() {
     assert_eq!(bends(&b), 0);
     assert_eq!(b.tracks().count(), 1);
     assert_clean_and_connected(&b);
-    // Another net's copper on the straight line: the bump stays (no simpler legal route).
+    // Another net's copper on the straight line: a lower two-bend hump clears it instead
+    // of the four-bend bump, and nothing simpler fits, so no warning is left.
     let mut b = build(true);
     let r = router_engine::optimize(&mut b, None, 10 * UM);
-    assert_eq!(r.straightened, 0, "{r:?}");
+    assert_eq!(r.straightened, 1, "{r:?}");
+    assert_eq!(b.tracks().filter(|(_, t)| t.net == b.net_by_name("A").unwrap()).count(), 3);
+    assert_eq!(bends(&b), 0);
     assert_clean_and_connected(&b);
 }
 

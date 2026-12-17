@@ -458,6 +458,7 @@ struct Chain {
     layer: LayerId,
     first: TrackId,
     pts: Vec<Point>,
+    tracks: Vec<TrackId>,
 }
 
 fn chains(board: &Board, nets: &NetTracks) -> Vec<Chain> {
@@ -490,9 +491,11 @@ fn chains(board: &Board, nets: &NetTracks) -> Vec<Chain> {
                 continue; // inside a chain, reached from its stop (or a loop)
             };
             let mut pts = vec![start];
+            let mut tracks = Vec::new();
             let (mut cur, mut t) = (start, t0);
             loop {
                 seen.insert(t);
+                tracks.push(t);
                 let s = board.track(t).seg;
                 let next = if s.a == cur { s.b } else { s.a };
                 pts.push(next);
@@ -506,21 +509,188 @@ fn chains(board: &Board, nets: &NetTracks) -> Vec<Chain> {
                 cur = next;
                 t = n;
             }
-            out.push(Chain { net, layer, first: t0, pts });
+            out.push(Chain { net, layer, first: t0, pts, tracks });
         }
     }
     out
 }
 
+/// A polyline of one net on one layer between stop points, with its tracks in order.
+#[derive(Clone, Debug)]
+pub struct PlainChain {
+    /// Net.
+    pub net: NetId,
+    /// Layer.
+    pub layer: LayerId,
+    /// Vertices, stop point to stop point.
+    pub pts: Vec<Point>,
+    /// Its tracks, in order.
+    pub tracks: Vec<TrackId>,
+}
+
 /// The chains `ExtraBends` judges (nets with no delay, length or return path to keep),
-/// as `(net, layer, points)` from one stop point to the next, for a straightening pass.
-pub fn plain_chains(board: &Board) -> Vec<(NetId, LayerId, Vec<Point>)> {
+/// for a straightening pass.
+pub fn plain_chains(board: &Board) -> Vec<PlainChain> {
     let nets = NetTracks::new(board);
     chains(board, &nets)
         .into_iter()
         .filter(|c| !high_speed(board, c.net) && !tuned(board, c.net))
-        .map(|c| (c.net, c.layer, c.pts))
+        .map(|c| PlainChain { net: c.net, layer: c.layer, pts: c.pts, tracks: c.tracks })
         .collect()
+}
+
+/// Octilinear distance between two points (the shortest 0/45/90° route).
+fn octile(a: Point, b: Point) -> f64 {
+    let (dx, dy) = ((b.x - a.x).abs(), (b.y - a.y).abs());
+    dx.max(dy) as f64 + (std::f64::consts::SQRT_2 - 1.0) * dx.min(dy) as f64
+}
+
+fn poly_len(pts: &[Point]) -> f64 {
+    pts.windows(2).map(|w| w[0].dist(w[1])).sum()
+}
+
+/// Candidate routes from `a` to `b`, simplest first, then shortest: straight when the
+/// ends are on one axis or diagonal; else one 45° bend (diagonal first, or axis first);
+/// then two: the axis run or the diagonal split around the other at eighths of its
+/// length, and, for ends on one line, a trapezoid hump to either side at heights from
+/// one track width doubling up to half the run. Split points are on the `snap` grid.
+pub fn simple_routes(a: Point, b: Point, snap: Coord, width: Coord) -> Vec<Vec<Point>> {
+    const DIRS: [(Coord, Coord); 8] = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)];
+    let snap = snap.max(1);
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    let (adx, ady) = (dx.abs(), dy.abs());
+    let snapped = |n: Coord| n / snap * snap;
+    let scale = |u: (Coord, Coord), n: Coord| Point::new(u.0 * n, u.1 * n);
+    let mut out: Vec<Vec<Point>> = Vec::new();
+    if adx == 0 && ady == 0 {
+        return out;
+    }
+    if adx == 0 || ady == 0 || adx == ady {
+        out.push(vec![a, b]);
+        // Humps: out at 45° from the line, along it, back at 45°.
+        let run = adx.max(ady);
+        let du = DIRS.iter().position(|&d| d == (dx.signum(), dy.signum())).expect("octilinear");
+        let mut h = snapped(width.max(snap));
+        while h > 0 && 2 * h < run {
+            for side in [1usize, 7] {
+                let (r1, r2) = (DIRS[(du + side) % 8], DIRS[(du + 4 + 8 - side) % 8]);
+                out.push(vec![a, a + scale(r1, h), b + scale(r2, h), b]);
+            }
+            h = snapped(h * 2);
+        }
+    } else {
+        let (sx, sy) = (dx.signum(), dy.signum());
+        let m = adx.min(ady);
+        let diag = Point::new(sx * m, sy * m);
+        let axis = if adx > ady { Point::new(sx * (adx - ady), 0) } else { Point::new(0, sy * (ady - adx)) };
+        out.push(vec![a, a + diag, b]);
+        out.push(vec![a, a + axis, b]);
+        let part = |v: Point, k: Coord| {
+            let n = snapped(v.x.abs().max(v.y.abs()) * k / 8);
+            Point::new(v.x.signum() * n, v.y.signum() * n)
+        };
+        for k in [4, 2, 6, 1, 7] {
+            for (first, other) in [(axis, diag), (diag, axis)] {
+                let p = part(first, k);
+                if p != Point::ORIGIN && p != first {
+                    out.push(vec![a, a + p, a + p + other, b]);
+                }
+            }
+        }
+    }
+    out.sort_by(|x, y| x.len().cmp(&y.len()).then(poly_len(x).total_cmp(&poly_len(y))));
+    out.dedup();
+    out
+}
+
+/// The first of [`simple_routes`] that would replace `chain` legally and is simpler: fewer
+/// bends, or (for a chain over 3 % longer than the octilinear distance) no more bends and
+/// within 3 % of it. Legal: each track (at the chain's widest width) clears everything but
+/// the chain's own tracks (`Board::clearance_conflicts`), keeps the edge clearance along
+/// its length, crosses no other copper of the net, and meets the copper at the chain's
+/// ends at 90° or more (45° for anything leaving the same pad or via). This is the test
+/// behind `ExtraBends` (layout rule 7: a simpler legal route existed) and what the
+/// optimiser's straightening applies.
+pub fn simpler_route(board: &Board, chain: &PlainChain, snap: Coord) -> Option<Vec<Point>> {
+    let (net, layer, pts, ids) = (chain.net, chain.layer, &chain.pts, &chain.tracks);
+    if pts.len() < 2 {
+        return None;
+    }
+    let (a, b) = (pts[0], pts[pts.len() - 1]);
+    let (n_bends, _) = bends(pts);
+    let oct = octile(a, b);
+    let long = poly_len(pts) > (1.0 + EXTRA_LENGTH) * oct + 1_000.0;
+    let width = ids.iter().map(|&t| board.track(t).width).max()?;
+    let others: Vec<crate::geom::Segment> = board
+        .tracks()
+        .filter(|(id, t)| t.net == net && t.layer == layer && !ids.contains(id))
+        .map(|(_, t)| t.seg)
+        .collect();
+    // The copper of the net's pad or via under `p` on this layer, if any.
+    let cover = |p: Point| -> Option<Shape> {
+        board
+            .vias()
+            .filter(|(_, v)| v.net == net && v.position == p)
+            .find_map(|(_, v)| v.shape_on(layer).cloned())
+            .or_else(|| {
+                board
+                    .net(net)
+                    .pads
+                    .iter()
+                    .find_map(|&pd| board.pad(pd).shape_on(layer).filter(|s| s.contains_point(p)).cloned())
+            })
+    };
+    let edge = board.edge_clearance(layer) + width / 2;
+    let legal = |route: &[Point]| {
+        route.windows(2).all(|w| {
+            let shape = Shape::track(w[0], w[1], width);
+            let seg = crate::geom::Segment::new(w[0], w[1]);
+            let step = (edge.max(40_000) / 2) as f64;
+            let samples = (seg.length() / step).ceil().max(1.0) as i64;
+            (0..=samples).all(|k| {
+                let t = k as f64 / samples as f64;
+                let p = Point::new(
+                    w[0].x + ((w[1].x - w[0].x) as f64 * t).round() as Coord,
+                    w[0].y + ((w[1].y - w[0].y) as f64 * t).round() as Coord,
+                );
+                board.edge_ok(p, edge)
+            }) && !board
+                .clearance_conflicts(&shape, layer, Some(net), crate::board::ProbeKind::Track)
+                .into_iter()
+                .any(|it| !matches!(it, ItemRef::Track(t) if ids.contains(&t)))
+                && others.iter().all(|o| {
+                    // Touching only at a shared end of the chain (two segments sharing an
+                    // end meet elsewhere only when they overlap on one line).
+                    !o.intersects(&seg)
+                        || [a, b].iter().any(|&e| {
+                            let (of, sf) = match (o.a == e || o.b == e, seg.a == e || seg.b == e) {
+                                (true, true) => {
+                                    (if o.a == e { o.b } else { o.a }, if seg.a == e { seg.b } else { seg.a })
+                                }
+                                _ => return false,
+                            };
+                            seg.dist_to_point(of) > 0.0 && o.dist_to_point(sf) > 0.0
+                        })
+                })
+        }) && [(a, route[1]), (b, route[route.len() - 2])].iter().all(|&(e, next)| {
+            let shape = cover(e);
+            let min_cos = if shape.is_some() { std::f64::consts::FRAC_1_SQRT_2 } else { 0.0 };
+            let on = |q: Point| shape.as_ref().map_or(q == e, |s| s.contains_point(q));
+            others.iter().filter(|o| on(o.a) || on(o.b)).all(|o| {
+                let (end, far) = if on(o.a) { (o.a, o.b) } else { (o.b, o.a) };
+                if on(far) {
+                    return true; // wholly on the pad
+                }
+                let (u, v) = (far - end, next - e);
+                let cos = u.dot(v) as f64 / ((u.x as f64).hypot(u.y as f64) * (v.x as f64).hypot(v.y as f64));
+                cos <= min_cos + 1e-9
+            })
+        })
+    };
+    simple_routes(a, b, snap, width).into_iter().find(|r| {
+        let rb = bends(r).0;
+        (rb < n_bends || long && rb <= n_bends && poly_len(r) <= (1.0 + EXTRA_LENGTH) * oct + 1_000.0) && legal(r)
+    })
 }
 
 /// Bends of a polyline (turns and reversals at inner vertices), and the fewest an
@@ -599,7 +769,11 @@ fn chain_rules(board: &Board, nets: &NetTracks) -> Vec<Violation> {
         let (bends, least) = bends(pts);
         let len = s[pts.len() - 1];
         let extra = len - octile;
-        if bends > least + 1 || extra > EXTRA_LENGTH * octile + 1_000.0 {
+        let chain = PlainChain { net: c.net, layer: c.layer, pts: c.pts.clone(), tracks: c.tracks.clone() };
+        if (bends > least + 1 || extra > EXTRA_LENGTH * octile + 1_000.0)
+            && let Some(r) = simpler_route(board, &chain, 1)
+        {
+            let rb = super::layout::bends(&r).0;
             out.push(warn(
                 board,
                 ViolationKind::ExtraBends,
@@ -609,7 +783,7 @@ fn chain_rules(board: &Board, nets: &NetTracks) -> Vec<Violation> {
                 a,
                 extra,
                 format!(
-                    "{name} bends {bends} times ({least} needed) over {:.3} mm, {:.3} mm more than the octilinear {:.3} mm",
+                    "{name} bends {bends} times ({least} needed) over {:.3} mm, {:.3} mm more than the octilinear {:.3} mm; a route with {rb} fits",
                     len / 1e6,
                     extra / 1e6,
                     octile / 1e6

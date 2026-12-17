@@ -968,34 +968,6 @@ pub fn optimize(board: &mut Board, nets: Option<&[NetId]>, snap: Coord) -> Optim
     }
 }
 
-/// Candidate routes from `a` to `b`, simplest first: straight when the ends are on one
-/// axis or diagonal, else one 45° bend (diagonal first, then axis first), then two
-/// (the axis run split around the diagonal, and the diagonal split around the axis run).
-fn simple_routes(a: Point, b: Point, snap: Coord) -> Vec<Vec<Point>> {
-    let (dx, dy) = (b.x - a.x, b.y - a.y);
-    let (adx, ady) = (dx.abs(), dy.abs());
-    if adx == 0 || ady == 0 || adx == ady {
-        return vec![vec![a, b]];
-    }
-    let (sx, sy) = (dx.signum(), dy.signum());
-    let m = adx.min(ady);
-    let diag = Point::new(sx * m, sy * m);
-    let axis = if adx > ady { Point::new(sx * (adx - ady), 0) } else { Point::new(0, sy * (ady - adx)) };
-    let half = |v: Point| {
-        let n = v.x.abs().max(v.y.abs()) / 2 / snap * snap;
-        Point::new(v.x.signum() * n, v.y.signum() * n)
-    };
-    let mut out = vec![vec![a, a + diag, b], vec![a, a + axis, b]];
-    let (ha, hd) = (half(axis), half(diag));
-    if ha != Point::ORIGIN {
-        out.push(vec![a, a + ha, a + ha + diag, b]);
-    }
-    if hd != Point::ORIGIN {
-        out.push(vec![a, a + hd, a + hd + axis, b]);
-    }
-    out
-}
-
 /// Rule 7 of the layout review ("jogs"): each chain of a plain net (no delay, length or
 /// return path to keep; [`router_core::drc::layout::plain_chains`]) with more bends than
 /// its ends need is rebuilt by the simplest route that is legal: straight, then one 45°
@@ -1011,116 +983,33 @@ pub fn straighten(board: &mut Board, nets: &[NetId], snap: Coord) -> usize {
         return 0;
     }
     let mut done = 0;
-    for (net, layer, pts) in router_core::drc::layout::plain_chains(board) {
-        if !nets.contains(&net) || pts.len() < 3 {
+    for chain in router_core::drc::layout::plain_chains(board) {
+        let net = chain.net;
+        if !nets.contains(&net) || chain.pts.len() < 3 {
             continue;
         }
-        let (bends, _) = router_core::drc::layout::bends(&pts);
-        // The chain's tracks, in order.
-        let mut ids = Vec::with_capacity(pts.len() - 1);
-        for w in pts.windows(2) {
-            let t = board.tracks().find(|(_, t)| {
-                t.net == net
-                    && t.layer == layer
-                    && ((t.seg.a, t.seg.b) == (w[0], w[1]) || (t.seg.a, t.seg.b) == (w[1], w[0]))
-            });
-            match t {
-                Some((id, t)) if t.net == net && t.layer == layer && t.fixed == FixedState::Unfixed => ids.push(id),
-                _ => break,
-            }
-        }
-        if ids.len() != pts.len() - 1 {
+        let (bends, least) = router_core::drc::layout::bends(&chain.pts);
+        if bends <= least {
             continue;
         }
-        let width = board.track(ids[0]).width;
-        if ids.iter().any(|&t| board.track(t).width != width)
-            || width < board.rules.class(board.class_of(Some(net))).rule(layer).trace_width
+        let width = board.track(chain.tracks[0]).width;
+        if chain.tracks.iter().any(|&t| board.track(t).fixed != FixedState::Unfixed || board.track(t).width != width)
+            || width < board.rules.class(board.class_of(Some(net))).rule(chain.layer).trace_width
         {
             continue;
         }
-        let (a, b) = (pts[0], pts[pts.len() - 1]);
-        let others: Vec<router_core::Segment> = board
-            .tracks()
-            .filter(|(id, t)| t.net == net && t.layer == layer && !ids.contains(id))
-            .map(|(_, t)| t.seg)
-            .collect();
-        // The copper of the net's pad or via under `p` on this layer, if any.
-        let cover = |p: Point| -> Option<Shape> {
-            board
-                .vias()
-                .filter(|(_, v)| v.net == net && v.position == p)
-                .find_map(|(_, v)| v.shape_on(layer).cloned())
-                .or_else(|| {
-                    board
-                        .net(net)
-                        .pads
-                        .iter()
-                        .find_map(|&pd| board.pad(pd).shape_on(layer).filter(|s| s.contains_point(p)).cloned())
-                })
-        };
-        let edge = board.edge_clearance(layer) + width / 2;
-        let legal = |route: &[Point]| {
-            route.windows(2).all(|w| {
-                let shape = Shape::track(w[0], w[1], width);
-                let seg = router_core::Segment::new(w[0], w[1]);
-                let len = seg.length();
-                let step = (edge.max(40_000) / 2) as f64;
-                let samples = (len / step).ceil().max(1.0) as i64;
-                (0..=samples).all(|k| {
-                    let t = k as f64 / samples as f64;
-                    let p = Point::new(
-                        w[0].x + ((w[1].x - w[0].x) as f64 * t).round() as Coord,
-                        w[0].y + ((w[1].y - w[0].y) as f64 * t).round() as Coord,
-                    );
-                    board.edge_ok(p, edge)
-                }) && !board
-                    .clearance_conflicts(&shape, layer, Some(net), ProbeKind::Track)
-                    .into_iter()
-                    .any(|it| !matches!(it, ItemRef::Track(t) if ids.contains(&t)))
-                    && others.iter().all(|o| {
-                        // Touching only at a shared end of the chain (two segments sharing
-                        // an end meet elsewhere only when they overlap on one line).
-                        !o.intersects(&seg)
-                            || [a, b].iter().any(|&e| {
-                                let (of, sf) = match (o.a == e || o.b == e, seg.a == e || seg.b == e) {
-                                    (true, true) => {
-                                        (if o.a == e { o.b } else { o.a }, if seg.a == e { seg.b } else { seg.a })
-                                    }
-                                    _ => return false,
-                                };
-                                seg.dist_to_point(of) > 0.0 && o.dist_to_point(sf) > 0.0
-                            })
-                    })
-            }) && [(a, route[1]), (b, route[route.len() - 2])].iter().all(|&(e, next)| {
-                // At a pad or via, branches leaving anywhere on its copper keep 45° apart
-                // (`PowerBranch`); elsewhere the copper ending at the point, 90°.
-                let shape = cover(e);
-                let min_cos = if shape.is_some() { std::f64::consts::FRAC_1_SQRT_2 } else { 0.0 };
-                let on = |q: Point| shape.as_ref().map_or(q == e, |s| s.contains_point(q));
-                others.iter().filter(|o| on(o.a) || on(o.b)).all(|o| {
-                    let (end, far) = if on(o.a) { (o.a, o.b) } else { (o.b, o.a) };
-                    if on(far) {
-                        return true; // wholly on the pad
-                    }
-                    let (u, v) = (far - end, next - e);
-                    let cos = u.dot(v) as f64 / ((u.x as f64).hypot(u.y as f64) * (v.x as f64).hypot(v.y as f64));
-                    cos <= min_cos + 1e-9
-                })
-            })
-        };
-        let Some(route) =
-            simple_routes(a, b, snap).into_iter().find(|r| router_core::drc::layout::bends(r).0 < bends && legal(r))
-        else {
+        let Some(route) = router_core::drc::layout::simpler_route(board, &chain, snap) else { continue };
+        if router_core::drc::layout::bends(&route).0 >= bends {
             continue;
-        };
+        }
         let before = (islands_of(board, net), copper_islands_of(board, net));
         let saved = board.clone();
-        for &t in &ids {
+        for &t in &chain.tracks {
             board.remove_track(t);
         }
         let mut ok = true;
         for w in route.windows(2) {
-            ok &= board.add_track(net, layer, w[0], w[1], width, FixedState::Unfixed).is_ok();
+            ok &= board.add_track(net, chain.layer, w[0], w[1], width, FixedState::Unfixed).is_ok();
         }
         if ok && (islands_of(board, net), copper_islands_of(board, net)) == before {
             done += 1;
