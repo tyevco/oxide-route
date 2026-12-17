@@ -6,6 +6,7 @@
 //! sorted, so reports are deterministic regardless of thread scheduling.
 
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -235,8 +236,125 @@ impl DrcReport {
     }
 }
 
-/// Runs a full DRC over the board.
+/// A board-wide rule check that reports warnings: manufacturability, signal integrity,
+/// power, return paths. Its findings land in [`DrcReport::warnings`], or in
+/// [`DrcReport::violations`] when [`DrcOptions::as_errors`] names it.
+///
+/// To add a check: write `fn(&Board) -> Vec<Violation>` in the module of its concern and
+/// append it to [`CHECKS`]. Checks run in parallel, so a check must not depend on another.
+#[derive(Clone, Copy)]
+pub struct Check {
+    /// Stable name, used by [`DrcOptions`] (and the CLI's `--drc-skip` / `--drc-error`).
+    pub name: &'static str,
+    pub run: fn(&Board) -> Vec<Violation>,
+}
+
+/// Every warning check, in report order. The hard checks (clearances, widths, via sizes,
+/// holes) are not listed: they always run, and decide [`DrcReport::is_clean`].
+pub const CHECKS: &[Check] = &[
+    Check { name: "acute_angles", run: acute_angles },
+    Check { name: "parallel_runs", run: parallel_runs },
+    Check { name: "via_currents", run: via_currents },
+    Check { name: "edge_margins", run: edge_margins },
+    Check { name: "stitching_capacitors", run: stitching_capacitors },
+    Check { name: "split_crossings", run: split_crossings },
+    Check { name: "bridge_crossings", run: bridge_crossings },
+    Check { name: "loss_budgets", run: loss_budgets },
+    Check { name: "topology_stubs", run: topology_stubs },
+    Check { name: "between_pair_legs", run: between_pair_legs },
+    Check { name: "antipad_webs", run: antipad_webs },
+    Check { name: "guard_traces", run: guard_traces },
+    Check { name: "thermal_vias", run: thermal_vias },
+    Check { name: "thermal_reliefs", run: thermal_reliefs },
+    Check { name: "starved_thermals", run: starved_thermals },
+    Check { name: "solder_mask", run: solder_mask },
+    Check { name: "via_fence", run: via_fence },
+    Check { name: "drill_to_copper_checks", run: drill_to_copper_checks },
+    Check { name: "sequential_laminations", run: sequential_laminations },
+    Check { name: "copper_weights", run: copper_weights },
+    Check { name: "fab_edge_clearances", run: fab_edge_clearances },
+    Check { name: "open_vias_in_pads", run: open_vias_in_pads },
+    Check { name: "shared_decoupling_vias", run: shared_decoupling_vias },
+    Check { name: "antipad_sizes", run: antipad_sizes },
+    Check { name: "weave_runs", run: weave_runs },
+    Check { name: "flex_bends", run: flex_bends },
+    Check { name: "partitions", run: partitions },
+    Check { name: "partition_placements", run: partition_placements },
+    Check { name: "split_grounds", run: split_grounds },
+    Check { name: "decoupling_via_ends", run: decoupling_via_ends },
+    Check { name: "pair_via_counts", run: pair_via_counts },
+    Check { name: "pair_uncoupled", run: pair_uncoupled },
+    Check { name: "layer_skews", run: layer_skews },
+    Check { name: "layout_rules", run: layout::layout_rules },
+];
+
+/// Which warning checks run, and which count as errors. The default runs every check
+/// and keeps every finding a warning.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct DrcOptions {
+    /// Checks not to run (names from [`CHECKS`]).
+    pub skip: BTreeSet<String>,
+    /// Checks whose findings are violations (the board is not clean) rather than warnings.
+    pub as_errors: BTreeSet<String>,
+}
+
+impl DrcOptions {
+    /// Names in `skip` or `as_errors` that are not checks, if any.
+    pub fn unknown_checks(&self) -> Vec<&str> {
+        self.skip
+            .iter()
+            .chain(&self.as_errors)
+            .map(String::as_str)
+            .filter(|n| !CHECKS.iter().any(|c| c.name == *n))
+            .collect()
+    }
+}
+
+/// Runs a full DRC over the board with the board's own options (`Board::drc`: all checks,
+/// findings of [`CHECKS`] as warnings, unless a sidecar or the caller changed them).
 pub fn check(board: &Board) -> DrcReport {
+    check_with(board, &board.drc)
+}
+
+/// Runs a full DRC over the board as `opts` asks. The hard checks and the warning checks
+/// run in parallel; results are sorted (violations) or kept in [`CHECKS`] order
+/// (warnings), so reports are deterministic.
+pub fn check_with(board: &Board, opts: &DrcOptions) -> DrcReport {
+    let (hard, found) = rayon::join(
+        || hard_checks(board),
+        || -> Vec<(&Check, Vec<Violation>)> {
+            CHECKS.par_iter().filter(|c| !opts.skip.contains(c.name)).map(|c| (c, (c.run)(board))).collect()
+        },
+    );
+    let (mut violations, items_checked, pairs_checked) = hard;
+    let mut warnings = Vec::new();
+    let mut promoted = false;
+    for (c, v) in found {
+        if opts.as_errors.contains(c.name) {
+            promoted |= !v.is_empty();
+            violations.extend(v);
+        } else {
+            warnings.extend(v);
+        }
+    }
+    if promoted {
+        violations.sort_by(violation_order);
+    }
+    let mut report = DrcReport { violations, items_checked, pairs_checked, warnings, waived: Vec::new() };
+    apply_waivers(board, &mut report);
+    report
+}
+
+/// Report order of violations: kind, items, layer, location.
+fn violation_order(x: &Violation, y: &Violation) -> Ordering {
+    (x.kind, x.a, x.b, x.layer).cmp(&(y.kind, y.a, y.b, y.layer)).then(x.location.cmp(&y.location))
+}
+
+/// The hard checks: every (item, layer) occurrence against its neighbours, per-item rules
+/// and holes. Returns the sorted, de-duplicated violations, the occurrences visited and the
+/// pairwise tests made.
+fn hard_checks(board: &Board) -> (Vec<Violation>, usize, usize) {
     let occurrences: Vec<(ItemRef, LayerId)> = board
         .pads()
         .flat_map(|(id, p)| p.layers.iter().map(move |l| (ItemRef::Pad(id), l)))
@@ -256,50 +374,11 @@ pub fn check(board: &Board) -> DrcReport {
     }
     violations.extend(check_items(board));
     violations.extend(check_holes(board));
-    violations.sort_by(|x, y| {
-        (x.kind, x.a, x.b, x.layer).cmp(&(y.kind, y.a, y.b, y.layer)).then(x.location.cmp(&y.location))
-    });
+    violations.sort_by(violation_order);
     // Multi-layer items (through-hole pads, vias) violate on every layer they span; report
     // each (kind, a, b) once.
     violations.dedup_by(|x, y| x.kind == y.kind && x.a == y.a && x.b == y.b);
-    let mut warnings = acute_angles(board);
-    warnings.extend(parallel_runs(board));
-    warnings.extend(via_currents(board));
-    warnings.extend(edge_margins(board));
-    warnings.extend(stitching_capacitors(board));
-    warnings.extend(split_crossings(board));
-    warnings.extend(bridge_crossings(board));
-    warnings.extend(loss_budgets(board));
-    warnings.extend(topology_stubs(board));
-    warnings.extend(between_pair_legs(board));
-    warnings.extend(antipad_webs(board));
-    warnings.extend(guard_traces(board));
-    warnings.extend(thermal_vias(board));
-    warnings.extend(thermal_reliefs(board));
-    warnings.extend(starved_thermals(board));
-    warnings.extend(solder_mask(board));
-    warnings.extend(via_fence(board));
-    warnings.extend(drill_to_copper_checks(board));
-    warnings.extend(sequential_laminations(board));
-    warnings.extend(copper_weights(board));
-    warnings.extend(fab_edge_clearances(board));
-    warnings.extend(open_vias_in_pads(board));
-    warnings.extend(shared_decoupling_vias(board));
-    warnings.extend(antipad_sizes(board));
-    warnings.extend(weave_runs(board));
-    warnings.extend(flex_bends(board));
-    warnings.extend(partitions(board));
-    warnings.extend(partition_placements(board));
-    warnings.extend(split_grounds(board));
-    warnings.extend(decoupling_via_ends(board));
-    warnings.extend(pair_via_counts(board));
-    warnings.extend(pair_uncoupled(board));
-    warnings.extend(layer_skews(board));
-    warnings.extend(layout::layout_rules(board));
-    let mut report =
-        DrcReport { violations, items_checked: occurrences.len(), pairs_checked, warnings, waived: Vec::new() };
-    apply_waivers(board, &mut report);
-    report
+    (violations, occurrences.len(), pairs_checked)
 }
 
 /// Moves the items a waiver accepts (its kind, an item of its net, within its radius of

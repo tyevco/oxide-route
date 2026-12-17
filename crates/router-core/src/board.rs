@@ -819,6 +819,8 @@ pub struct Board {
     /// Regions with their own relaxed width / clearance, besides the neck-down courtyards
     /// of `rules.neckdown`.
     pub neck_regions: Vec<NeckRegion>,
+    /// Which DRC warning checks run and which count as errors (`drc::check` reads it).
+    pub drc: crate::drc::DrcOptions,
     stackup: Stackup,
     outline: Polygon,
     /// Edge index of the outline (shared by clones: the outline never changes).
@@ -859,6 +861,7 @@ impl Board {
             rule_areas: Vec::new(),
             plain_holes: Vec::new(),
             neck_regions: Vec::new(),
+            drc: Default::default(),
             partitions: Vec::new(),
             bridges: Vec::new(),
             waivers: Vec::new(),

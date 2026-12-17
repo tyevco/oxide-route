@@ -152,7 +152,7 @@ enum FixtureKind {
     /// 16×16 0.8 mm BGA (depopulated centre) + DDR4 DRAM + I/O headers, 6 layers.
     Bga(Box<BgaArgs>),
     /// Small board exercising every shape/via/keepout kind plus one deliberate DRC error.
-    Primitives(RenderArgs),
+    Primitives(Box<RenderArgs>),
 }
 
 #[derive(Args, Debug)]
@@ -313,6 +313,26 @@ struct RenderArgs {
     /// differential pairs (both legs), or the last segment of hierarchical names.
     #[arg(long, value_delimiter = ',')]
     highlight: Vec<String>,
+    /// Comma-separated DRC warning checks not to run (added to a sidecar's `[drc] skip`).
+    #[arg(long, value_delimiter = ',')]
+    drc_skip: Vec<String>,
+    /// Comma-separated DRC warning checks whose findings count as violations (added to a
+    /// sidecar's `[drc] as_errors`).
+    #[arg(long, value_delimiter = ',')]
+    drc_error: Vec<String>,
+}
+
+/// The board's DRC options plus the command line's.
+fn drc_options(board: &Board, args: &RenderArgs) -> Result<drc::DrcOptions> {
+    let mut o = board.drc.clone();
+    o.skip.extend(args.drc_skip.iter().cloned());
+    o.as_errors.extend(args.drc_error.iter().cloned());
+    let unknown = o.unknown_checks();
+    if !unknown.is_empty() {
+        let names: Vec<&str> = drc::CHECKS.iter().map(|c| c.name).collect();
+        anyhow::bail!("unknown DRC check(s) {}; checks are: {}", unknown.join(", "), names.join(", "));
+    }
+    Ok(o)
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
@@ -438,8 +458,9 @@ fn analyze_and_render(
         "board ready"
     );
 
+    let drc_opts = drc_options(board, args)?;
     let td = Instant::now();
-    let report = drc::check(board);
+    let report = drc::check_with(board, &drc_opts);
     let drc_ms = td.elapsed().as_secs_f64() * 1e3;
     info!(
         phase = "drc",

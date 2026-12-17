@@ -1728,3 +1728,40 @@ fn other_copper_between_the_legs_of_a_pair_is_a_warning() {
     .unwrap();
     assert_eq!(between(&b), 2);
 }
+
+/// A board with one acute junction (a warning from `acute_angles`).
+fn acute_board() -> Board {
+    let mut b = board();
+    let n = b.add_net("A", None).unwrap();
+    let (a, c1, c2) = (Point::new(MM, MM), Point::new(6 * MM, MM), Point::new(6 * MM, 3 * MM));
+    b.add_track(n, LayerId(0), a, c1, 100 * UM, FixedState::Unfixed).unwrap();
+    b.add_track(n, LayerId(0), a, c2, 100 * UM, FixedState::Unfixed).unwrap();
+    b
+}
+
+#[test]
+fn options_skip_a_check_or_count_it_as_errors() {
+    let b = acute_board();
+    let acute = |v: &[Violation]| v.iter().filter(|w| w.kind == ViolationKind::AcuteAngle).count();
+    let plain = check(&b);
+    assert!(plain.is_clean() && acute(&plain.warnings) == 1, "{plain:#?}");
+
+    let skip = DrcOptions { skip: ["acute_angles".to_owned()].into(), ..Default::default() };
+    let r = check_with(&b, &skip);
+    assert!(r.is_clean() && acute(&r.warnings) == 0);
+
+    let strict = DrcOptions { as_errors: ["acute_angles".to_owned()].into(), ..Default::default() };
+    let r = check_with(&b, &strict);
+    assert!(!r.is_clean() && acute(&r.violations) == 1 && acute(&r.warnings) == 0);
+    assert_eq!(r.warnings.len() + 1, plain.warnings.len());
+}
+
+#[test]
+fn check_names_are_unique_and_unknown_names_are_reported() {
+    let mut names: Vec<&str> = CHECKS.iter().map(|c| c.name).collect();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), CHECKS.len());
+    let o = DrcOptions { skip: ["acute_angles".into(), "no_such_check".into()].into(), ..Default::default() };
+    assert_eq!(o.unknown_checks(), vec!["no_such_check"]);
+}

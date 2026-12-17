@@ -237,6 +237,10 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   at the end; computed geometry is snapped to `RouteOptions::snap` (the design's resolution
   step) so `.ses` output reproduces it exactly. Shove, tuner and optimiser keep every
   vertex on that grid too (exact integer intersections; no float rounding of offsets).
+- DRC warning checks are registered in `drc::CHECKS` (one `fn(&Board) -> Vec<Violation>` each,
+  in the `drc/` module of their concern); they run in parallel, so a check never depends on
+  another. `drc::check` honours `Board::drc` (sidecar `[drc] skip` / `as_errors`); the hard
+  checks always run and alone decide `is_clean` unless a check is promoted to an error.
 - Delays are always compared in ps from `router_engine::net_delays` (layer `ps/mm` plus
   via barrels between the layers actually used, clipped to each via's own span so a
   stacked microvia counts once, from `Stackup::layer_z`), never raw length;

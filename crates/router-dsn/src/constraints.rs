@@ -71,6 +71,10 @@ pub struct Constraints {
     /// `[padstacks.<name>]`: per-padstack settings.
     #[serde(default)]
     pub padstacks: BTreeMap<String, PadstackSection>,
+    /// `[drc]`: `skip = [...]` checks not to run, `as_errors = [...]` checks whose findings
+    /// are violations (names from `router_core::drc::CHECKS`).
+    #[serde(default)]
+    pub drc: Option<router_core::drc::DrcOptions>,
 }
 
 /// `[padstacks.<name>]`: `plane_clearance_nm`, the antipad planes and pours keep from the
@@ -1535,6 +1539,15 @@ impl Constraints {
                 }
             }
         }
+        // [drc]: unknown check names are dropped with a warning.
+        if let Some(d) = &self.drc {
+            for name in d.unknown_checks() {
+                warn(format!("drc: no check named `{name}`"));
+            }
+            let known = |n: &&String| router_core::drc::CHECKS.iter().any(|c| c.name == n.as_str());
+            board.drc.skip.extend(d.skip.iter().filter(known).cloned());
+            board.drc.as_errors.extend(d.as_errors.iter().filter(known).cloned());
+        }
         out.warnings = warnings;
         out
     }
@@ -1565,6 +1578,21 @@ mod tests {
         let e = Constraints::from_toml("[[stackup.layers]]\nname = \"F.Cu\"\ntype = \"wobble\"\n").unwrap_err();
         assert!(e.to_string().contains("wobble"), "{e}");
         assert_eq!(Constraints::from_toml("").unwrap(), Constraints::default());
+        let e = Constraints::from_toml("[drc]\nskipp = []\n").unwrap_err();
+        assert!(e.to_string().contains("skipp"), "{e}");
+    }
+
+    #[test]
+    fn drc_section_sets_the_boards_check_options() {
+        let c = Constraints::from_toml(
+            "[drc]\nskip = [\"acute_angles\", \"no_such_check\"]\nas_errors = [\"parallel_runs\"]\n",
+        )
+        .unwrap();
+        let mut board = router_core::fixtures::bga_ddr_board(&Default::default());
+        let applied = c.apply(&mut board);
+        assert!(applied.warnings.iter().any(|w| w.message.contains("no_such_check")), "{:?}", applied.warnings);
+        assert_eq!(board.drc.skip, ["acute_angles".to_owned()].into());
+        assert_eq!(board.drc.as_errors, ["parallel_runs".to_owned()].into());
     }
 
     /// A waiver moves the DRC item it names (rule, net, place in the source's axes) into
