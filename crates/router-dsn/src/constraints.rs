@@ -17,7 +17,7 @@ use router_core::board::{MatchGroup, NetKind};
 use router_core::ids::{NetClassId, NetId, PadstackId};
 use router_core::impedance::{self, LayerGeometry, Targets};
 use router_core::layer::{LayerKind, SolderMask};
-use router_core::rules::{ClassClearance, LayerRule, NeckDown, NetClass};
+use router_core::rules::{ClassClearance, LayerRule, ManufacturingLimits, NeckDown, NetClass};
 use router_core::units::{Coord, to_um};
 use router_core::{Board, LayerId, Point, Polygon, Shape};
 use serde::Deserialize;
@@ -733,7 +733,29 @@ impl Constraints {
         let mut warnings = Vec::new();
         let mut warn = |m: String| warnings.push(Diagnostic::new(m));
 
-        // [board]
+        let limits = self.apply_board_section(board, &mut warn);
+        self.apply_stackup(board, &mut warn);
+        let class_ids = self.apply_net_classes(board, limits, &mut out, &mut warn);
+        self.apply_diff_pairs(board, &class_ids, &mut warn);
+        self.apply_match_groups(board, &mut warn);
+        self.apply_bga(board, limits, &mut out, &mut warn);
+        self.apply_class_clearance(board, &mut warn);
+        self.apply_bend_areas(board, &mut warn);
+        self.apply_partitions(board, &mut warn);
+        self.apply_bridges(board, &mut warn);
+        self.apply_waivers(board, &mut warn);
+        self.apply_padstacks(board, &mut warn);
+        if !self.bridges.is_empty() && self.partitions.is_empty() {
+            warn("bridges given without [[partitions]]: nothing crosses between sections".into());
+        }
+        self.apply_neckdown(board, limits, &mut warn);
+        self.apply_drc(board, &mut warn);
+        out.warnings = warnings;
+        out
+    }
+
+    /// Applies `[board]` and returns the fabrication limits it leaves.
+    fn apply_board_section(&self, board: &mut Board, warn: &mut dyn FnMut(String)) -> ManufacturingLimits {
         let b = &self.board;
         let lim = &mut board.rules.limits;
         lim.min_trace_width = b.min_trace_width_nm.unwrap_or(lim.min_trace_width);
@@ -792,9 +814,11 @@ impl Constraints {
         let env = &mut board.rules.voltage_env;
         env.coating = b.coating.unwrap_or(env.coating);
         env.above_3050_m = b.above_3050_m.unwrap_or(env.above_3050_m);
-        let limits = board.rules.limits;
+        board.rules.limits
+    }
 
-        // [[stackup.layers]]
+    /// Applies `[[stackup.layers]]`.
+    fn apply_stackup(&self, board: &mut Board, warn: &mut dyn FnMut(String)) {
         let mut seen = Vec::new();
         for (i, l) in self.stackup.layers.iter().enumerate() {
             let Some(id) = board.stackup().by_name(&l.name) else {
@@ -895,8 +919,16 @@ impl Constraints {
                 warn(format!("stackup: no entry for layer(s) {}; they keep their defaults", missing.join(", ")));
             }
         }
+    }
 
-        // [net_classes.*]
+    /// Applies `[net_classes.*]`.
+    fn apply_net_classes(
+        &self,
+        board: &mut Board,
+        limits: ManufacturingLimits,
+        out: &mut AppliedConstraints,
+        warn: &mut dyn FnMut(String),
+    ) -> BTreeMap<&str, NetClassId> {
         let mut class_ids: BTreeMap<&str, NetClassId> = BTreeMap::new();
         let layer_names: Vec<String> = board.stackup().ids().map(|l| board.stackup().layer(l).name.clone()).collect();
         #[allow(clippy::type_complexity)]
@@ -1204,8 +1236,16 @@ impl Constraints {
             board.set_net_class(*net, id);
             *out.class_members.entry((*class).to_owned()).or_default() += 1;
         }
+        class_ids
+    }
 
-        // [[diff_pairs]]
+    /// Applies `[[diff_pairs]]`.
+    fn apply_diff_pairs(
+        &self,
+        board: &mut Board,
+        class_ids: &BTreeMap<&str, NetClassId>,
+        warn: &mut dyn FnMut(String),
+    ) {
         for dp in &self.diff_pairs {
             let (p, n) = (board.net_by_name(&dp.p_net), board.net_by_name(&dp.n_net));
             let (Some(p), Some(n)) = (p, n) else {
@@ -1223,8 +1263,10 @@ impl Constraints {
                 warn(format!("diff pair `{}` skipped: {e}", dp.name));
             }
         }
+    }
 
-        // [[match_groups]]
+    /// Applies `[[match_groups]]`.
+    fn apply_match_groups(&self, board: &mut Board, warn: &mut dyn FnMut(String)) {
         for g in &self.match_groups {
             let reference = g.reference_net.as_ref().and_then(|r| {
                 let id = board.net_by_name(r);
@@ -1256,8 +1298,16 @@ impl Constraints {
                 by_length: false,
             });
         }
+    }
 
-        // [bga.*]
+    /// Applies `[bga.*]`.
+    fn apply_bga(
+        &self,
+        board: &mut Board,
+        limits: ManufacturingLimits,
+        out: &mut AppliedConstraints,
+        warn: &mut dyn FnMut(String),
+    ) {
         for (name, s) in &self.bga {
             if name != "default" && board.component_by_refdes(name).is_none() {
                 warn(format!("bga.{name}: no component `{name}` in the design"));
@@ -1330,7 +1380,10 @@ impl Constraints {
                 },
             );
         }
-        // [[class_clearance]]
+    }
+
+    /// Applies `[[class_clearance]]`.
+    fn apply_class_clearance(&self, board: &mut Board, warn: &mut dyn FnMut(String)) {
         for (k, cc) in self.class_clearance.iter().enumerate() {
             let named = |n: &str| -> Vec<router_core::ids::NetClassId> {
                 let prefix = format!("{n}+rules");
@@ -1377,7 +1430,10 @@ impl Constraints {
                 }
             }
         }
-        // [[bend_areas]]: flex bends, with a via keepout 0.5 mm beyond them.
+    }
+
+    /// Applies `[[bend_areas]]`: flex bends, with a via keepout 0.5 mm beyond them.
+    fn apply_bend_areas(&self, board: &mut Board, warn: &mut dyn FnMut(String)) {
         for (k, ba) in self.bend_areas.iter().enumerate() {
             let pts: Vec<Point> = ba
                 .points_mm
@@ -1411,7 +1467,10 @@ impl Constraints {
                 axis_mdeg: (ba.axis_deg * 1000.0).round() as i64,
             });
         }
-        // [[partitions]]
+    }
+
+    /// Applies `[[partitions]]`.
+    fn apply_partitions(&self, board: &mut Board, warn: &mut dyn FnMut(String)) {
         for (k, pt) in self.partitions.iter().enumerate() {
             let pts: Vec<Point> = pt
                 .points_mm
@@ -1438,7 +1497,10 @@ impl Constraints {
             }
             board.partitions.push(router_core::board::Partition { name: pt.name.clone(), outline, classes });
         }
-        // [[bridges]]
+    }
+
+    /// Applies `[[bridges]]`: where the sections of a split ground are joined.
+    fn apply_bridges(&self, board: &mut Board, warn: &mut dyn FnMut(String)) {
         for (k, br) in self.bridges.iter().enumerate() {
             let pts: Vec<Point> = br
                 .points_mm
@@ -1451,7 +1513,11 @@ impl Constraints {
             };
             board.bridges.push(router_core::board::Bridge { name: br.name.clone(), outline });
         }
-        // [[waivers]]
+    }
+
+    /// Applies `[[waivers]]`: reviewed exceptions to DRC items (positions in the source's
+    /// coordinates).
+    fn apply_waivers(&self, board: &mut Board, warn: &mut dyn FnMut(String)) {
         for (k, w) in self.waivers.iter().enumerate() {
             if w.reason.trim().is_empty() {
                 warn(format!("waivers[{k}]: a waiver needs a reason; ignored"));
@@ -1470,6 +1536,10 @@ impl Constraints {
                 reason: w.reason.clone(),
             });
         }
+    }
+
+    /// Applies `[padstacks.<name>]`: antipad clearances for designs whose source has none.
+    fn apply_padstacks(&self, board: &mut Board, warn: &mut dyn FnMut(String)) {
         for (name, spec) in &self.padstacks {
             // Every padstack of that name (a source may give several the same one).
             let ids: Vec<_> = board.padstacks().filter(|(_, p)| &p.name == name).map(|(id, _)| id).collect();
@@ -1490,10 +1560,10 @@ impl Constraints {
                 }
             }
         }
-        if !self.bridges.is_empty() && self.partitions.is_empty() {
-            warn("bridges given without [[partitions]]: nothing crosses between sections".into());
-        }
-        // [neckdown]: after [bga.*], which may set the neck-down rule.
+    }
+
+    /// Applies `[neckdown]`: runs after `[bga.*]`, which may set the neck-down rule.
+    fn apply_neckdown(&self, board: &mut Board, limits: ManufacturingLimits, warn: &mut dyn FnMut(String)) {
         if let Some(nd) = &self.neckdown {
             let base = board.rules.neckdown;
             let rule = NeckDown {
@@ -1539,7 +1609,10 @@ impl Constraints {
                 }
             }
         }
-        // [drc]: unknown check names are dropped with a warning.
+    }
+
+    /// Applies `[drc]`: unknown check names are dropped with a warning.
+    fn apply_drc(&self, board: &mut Board, warn: &mut dyn FnMut(String)) {
         if let Some(d) = &self.drc {
             for name in d.unknown_checks() {
                 warn(format!("drc: no check named `{name}`"));
@@ -1548,8 +1621,6 @@ impl Constraints {
             board.drc.skip.extend(d.skip.iter().filter(known).cloned());
             board.drc.as_errors.extend(d.as_errors.iter().filter(known).cloned());
         }
-        out.warnings = warnings;
-        out
     }
 }
 
