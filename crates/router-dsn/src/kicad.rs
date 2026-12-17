@@ -120,24 +120,7 @@ pub fn read_kicad_with_rules(
     }
     let version = root.child("version").and_then(|v| v.atom(0)).and_then(|a| a.text.parse().ok()).unwrap_or(0);
 
-    // Copper layers, physical order.
-    let layers_list = root.child("layers").ok_or_else(|| DsnError::invalid(r.loc_of(&root), "missing `(layers …)`"))?;
-    let mut copper: Vec<(String, String)> = Vec::new(); // (name, type)
-    for l in layers_list.lists() {
-        let (Some(name), Some(kind)) = (l.atom(0), l.atom(1)) else { continue };
-        if name.text.ends_with(".Cu") {
-            copper.push((name.text.to_owned(), kind.text.to_owned()));
-        }
-    }
-    let rank = |n: &str| match n {
-        "F.Cu" => 0,
-        "B.Cu" => 1_000,
-        _ => n.trim_start_matches("In").trim_end_matches(".Cu").parse::<i32>().unwrap_or(500),
-    };
-    copper.sort_by_key(|(n, _)| rank(n));
-    if copper.is_empty() {
-        return Err(DsnError::invalid(r.loc_of(layers_list), "no copper layers"));
-    }
+    let copper = copper_layers(&r, &root)?;
     let layer_names: Vec<String> = copper.iter().map(|(n, _)| n.clone()).collect();
     let mut stackup = Stackup::new(
         copper
@@ -182,62 +165,12 @@ pub fn read_kicad_with_rules(
     );
     // KiCad's y axis points down; geometry was negated on the way in.
     board.source_y_down = true;
-    // Solder mask: the board's expansion and minimum web (a web of 0 means none set).
     if let Some(setup) = root.child("setup") {
-        // IPC-4761 via protection defaults (KiCad 9): fill and capping.
-        if let Some(f) = yes_no(setup.child("filling")) {
-            board.rules.limits.vias_filled = f;
-        }
-        if let Some(c) = yes_no(setup.child("capping")) {
-            board.rules.limits.vias_capped = c;
-        }
-        if let Some((top, bottom)) = tenting(setup.child("tenting")) {
-            board.rules.limits.vias_open_top = top == Some(false);
-            board.rules.limits.vias_open_bottom = bottom == Some(false);
-        }
-        if let Some(v) = setup.child("pad_to_mask_clearance").and_then(|c| c.atom(0)).and_then(|a| r.mm(a).ok()) {
-            board.rules.limits.mask_expansion = v;
-        }
-        if let Some(v) = setup.child("solder_mask_min_width").and_then(|c| c.atom(0)).and_then(|a| r.mm(a).ok()) {
-            if v > 0 {
-                board.rules.limits.min_mask_web = v;
-            }
-        }
+        r.setup(setup, &mut board);
     }
     let mut ctx = KicadContext { version, layer_names: layer_names.clone(), net_codes: HashMap::new() };
-    let all_copper: LayerSet = board.stackup().ids().collect();
-    let layer_of = |name: &str| layer_names.iter().position(|n| n == name).map(|i| LayerId(i as u8));
-    let layer_set = |names: &[&str]| -> LayerSet {
-        let mut s = LayerSet::default();
-        for &n in names {
-            match n {
-                "*.Cu" => s = all_copper,
-                "F&B.Cu" => {
-                    s.insert(LayerId(0));
-                    s.insert(LayerId((layer_names.len() - 1) as u8));
-                }
-                _ => {
-                    if let Some(l) = layer_of(n) {
-                        s.insert(l);
-                    }
-                }
-            }
-        }
-        s
-    };
-
-    // Via padstacks per class.
-    for (name, via_d, via_drill) in &classes {
-        if let Some(id) = board.rules.class_by_name(name) {
-            let ps = board.add_padstack(Padstack::through(
-                via_name(*via_d, *via_drill, 0, layer_names.len() - 1),
-                all_copper,
-                Shape::circle(Point::ORIGIN, via_d / 2),
-                *via_drill,
-            ));
-            board.rules.class_mut(id).via_padstack = Some(ps);
-        }
-    }
+    let layers = Layers { all: board.stackup().ids().collect(), names: layer_names };
+    add_class_vias(&mut board, &classes, &layers);
 
     // Nets: declared (KiCad ≤ 9) and referenced (pads, tracks, zones).
     for n in root.children("net") {
@@ -247,540 +180,66 @@ pub fn read_kicad_with_rules(
             }
         }
     }
-    let mut nets: HashMap<String, NetId> = HashMap::new();
-    let mut net_id = |board: &mut Board, name: &str| -> Option<NetId> {
-        if name.is_empty() {
-            return None;
-        }
-        if let Some(&id) = nets.get(name) {
-            return Some(id);
-        }
-        let id = board.add_net(name, None).ok()?;
-        nets.insert(name.to_owned(), id);
-        Some(id)
+    let nets = Nets {
+        ids: HashMap::new(),
+        code_to_name: ctx.net_codes.iter().map(|(n, c)| (c.to_string(), n.clone())).collect(),
     };
-    let code_to_name: HashMap<String, String> = ctx.net_codes.iter().map(|(n, c)| (c.to_string(), n.clone())).collect();
-    let net_name = |l: &List<'_>| -> Option<String> {
-        // Zones (≤ 9): `(net CODE) (net_name "NAME")`.
-        if let Some(n) = l.child("net_name").and_then(|n| n.atom(0)) {
-            return Some(n.text.to_owned()).filter(|s| !s.is_empty());
-        }
-        let n = l.child("net")?;
-        let name = match (n.atom(0), n.atom(1)) {
-            // Pads (≤ 9): `(net CODE "NAME")`.
-            (_, Some(name)) => name.text.to_owned(),
-            // KiCad 10: `(net "NAME")`.
-            (Some(a), None) if a.quoted => a.text.to_owned(),
-            // Tracks and vias (≤ 9): `(net CODE)`.
-            (Some(code), None) => code_to_name.get(code.text)?.clone(),
-            _ => return None,
-        };
-        Some(name).filter(|s| !s.is_empty())
-    };
-
-    // Footprints.
-    let mut padstacks: HashMap<String, router_core::ids::PadstackId> = HashMap::new();
-    let mut refdes_seen: HashMap<String, usize> = HashMap::new();
     let default_clearance = board.rules.class(board.rules.default_class()).rule(LayerId(0)).clearance;
     let lim = board.rules.limits;
-    let hole_clearance = lim.min_clearance.max(default_clearance).max(lim.min_hole_clearance);
-    for fp in root.children("footprint") {
-        let Some((fx, fy, frot)) = r.at(fp) else {
-            r.warn(Some(fp), "footprint without position skipped");
-            continue;
-        };
-        let origin = Point::new(fx, -fy);
-        let mut refdes = fp
-            .children("property")
-            .find(|p| p.atom(0).is_some_and(|a| a.text == "Reference"))
-            .and_then(|p| p.atom(1))
-            .or_else(|| {
-                fp.children("fp_text")
-                    .find(|t| t.atom(0).is_some_and(|a| a.text == "reference"))
-                    .and_then(|t| t.atom(1))
-            })
-            .map_or_else(String::new, |a| a.text.to_owned());
-        if refdes.is_empty() || refdes.contains('*') {
-            refdes = "FP".to_owned();
-        }
-        let seen = refdes_seen.entry(refdes.clone()).or_insert(0);
-        *seen += 1;
-        if *seen > 1 {
-            refdes = format!("{refdes}#{seen}");
-        }
-        let local = |x: Coord, y: Coord| Point::new(x, -y);
-        let to_board = |p: Point| {
-            let t = router_core::geom::Transform::new(origin, frot, false);
-            t.apply(p)
-        };
-        let mut pins = Vec::new();
-        let mut pad_nets: Vec<Option<String>> = Vec::new();
-        let mut pad_thermals: Vec<PadThermal> = Vec::new();
-        let mut pad_masks: Vec<PadMask> = Vec::new();
-        let fp_margin = r.len_child(fp, "solder_mask_margin");
-        // Local clearance overrides (footprint, then pad): rings other copper keeps out of.
-        let fp_clearance = r.local_clearance(fp);
-        // Per pad: its clearance override, and per-layer ones from a KiCad 9 padstack.
-        let mut pad_clearances: Vec<PadClearance> = Vec::new();
-        let mut pad_strokes: Vec<(usize, Vec<Point>, Coord, LayerSet)> = Vec::new();
-        // Pad numbers with paste per side, paste-only aperture pads included.
-        let mut pasted: std::collections::HashSet<(String, char)> = Default::default();
-        for pad in fp.children("pad") {
-            let Some(n) = pad.atom(0) else { continue };
-            for l in pad.child("layers").map(|l| l.atoms().map(|a| a.text).collect::<Vec<_>>()).unwrap_or_default() {
-                for side in ['F', 'B'] {
-                    if l == format!("{side}.Paste") || l == "*.Paste" {
-                        pasted.insert((n.text.to_owned(), side));
-                    }
-                }
-            }
-        }
-        for pad in fp.children("pad") {
-            let (Some(pname), Some(ptype), Some(pshape)) = (pad.atom(0), pad.atom(1), pad.atom(2)) else { continue };
-            let Some((px, py, prot)) = r.at(pad) else { continue };
-            let offset = local(px, py);
-            let drill = pad.child("drill").and_then(|d| r.drill(d));
-            if ptype.text == "np_thru_hole" {
-                // A plain hole: keep copper away by the hole clearance.
-                if let Some((dx, dy, _)) = drill {
-                    let c = to_board(offset);
-                    board.plain_holes.push(router_core::board::PlainHole {
-                        refdes: refdes.clone(),
-                        at: c,
-                        drill: dx.max(dy),
-                    });
-                    let shape = Shape::circle(c, dx.max(dy) / 2 + hole_clearance);
-                    let _ = board.add_keepout(Keepout {
-                        name: Some(format!("{refdes} hole")),
-                        shape,
-                        layers: all_copper,
-                        kind: KeepoutKind::All,
-                        holes: Vec::new(),
-                        net: None,
-                    });
-                }
-                continue;
-            }
-            let names: Vec<&str> = pad.child("layers").map(|l| l.atoms().map(|a| a.text).collect()).unwrap_or_default();
-            let layers = layer_set(&names);
-            if layers.is_empty() {
-                continue;
-            }
-            let Some(shape) = r.pad_shape(pad, pshape.text) else {
-                r.warn(Some(pad), format!("{refdes} pad {}: unsupported shape `{}`", pname.text, pshape.text));
-                continue;
-            };
-            // Stroked primitives of a custom pad (rings, lines, arcs): copper of the pad
-            // kept as obstacles only its own net may cross (not part of its shape).
-            if pshape.text == "custom" {
-                let t = router_core::geom::Transform::new(to_board(offset), prot, false);
-                for (pts, w) in r.pad_strokes(pad) {
-                    pad_strokes.push((pins.len(), pts.into_iter().map(|q| t.apply(q)).collect(), w, layers));
-                }
-            }
-            // Copper offset from the hole (`(drill … (offset x y))`).
-            let shape = match drill.map(|d| d.2) {
-                Some(o) if o != Point::ORIGIN => shape.translated(o),
-                _ => shape,
-            };
-            let key = format!("{}|{:?}|{:?}|{:?}", pshape.text, shape, layers.iter().collect::<Vec<_>>(), drill);
-            let ps = *padstacks.entry(key).or_insert_with(|| {
-                let name = format!("kicad_pad_{}", board.padstacks().count());
-                let mut p = Padstack {
-                    name,
-                    shapes: layers.iter().map(|l| (l, shape.clone())).collect(),
-                    drill: drill.map(|d| d.0.min(d.1)),
-                    allow_via_in_pad: false,
-                    laser: None,
-                    plane_clearance: None,
-                };
-                if p.shapes.is_empty() {
-                    p.shapes.push((LayerId(0), shape.clone()));
-                }
-                board.add_padstack(p)
-            });
-            pins.push(FootprintPin { name: pname.text.to_owned(), padstack: ps, offset, rotation_mdeg: prot - frot });
-            pad_nets.push(net_name(pad));
-            let per_layer: Vec<(String, Coord)> = pad
-                .child("padstack")
-                .into_iter()
-                .flat_map(|ps| ps.children("layer"))
-                .filter_map(|l| Some((l.atom(0)?.text.to_string(), r.len_child(l, "clearance").filter(|&c| c > 0)?)))
-                .collect();
-            pad_clearances.push((r.local_clearance(pad).or(fp_clearance).filter(|&c| c > 0), per_layer));
-            pad_thermals.push(r.pad_thermal(pad, fp));
-            let mask_layers: Vec<&str> =
-                pad.child("layers").map(|l| l.atoms().map(|a| a.text).collect()).unwrap_or_default();
-            let open = |side: &str| mask_layers.iter().any(|l| *l == format!("{side}.Mask") || *l == "*.Mask");
-            pad_masks.push(PadMask {
-                top: open("F"),
-                bottom: open("B"),
-                margin: r.len_child(pad, "solder_mask_margin").or(fp_margin).filter(|&m| m != 0),
-                paste_top: pasted.contains(&(pname.text.to_owned(), 'F')),
-                paste_bottom: pasted.contains(&(pname.text.to_owned(), 'B')),
-            });
-        }
-        // Courtyard: the outline its graphics close (lines and arcs chained end to end),
-        // concave shapes kept; the bounding box only when they close nothing.
-        let mut cy: Option<Rect> = None;
-        let mut cy_open: Vec<Vec<Point>> = Vec::new();
-        let mut cy_closed: Vec<Vec<Point>> = Vec::new();
-        for g in fp.lists().filter(|g| g.head().starts_with("fp_")) {
-            let on = g.child("layer").and_then(|l| l.atom(0)).map(|a| a.text);
-            match on {
-                Some("F.CrtYd") | Some("B.CrtYd") => {
-                    let pts = r.graphic_points(g);
-                    for &p in &pts {
-                        cy = Some(cy.map_or(Rect::new(p, p), |c| c.union(&Rect::new(p, p))));
-                    }
-                    if matches!(g.head(), "fp_line" | "fp_arc") {
-                        cy_open.push(pts);
-                    } else {
-                        cy_closed.push(pts);
-                    }
-                }
-                Some(l) if l.ends_with(".Cu") => {
-                    // Copper graphics of the footprint: obstacles.
-                    if let Some(layer) = layer_of(l) {
-                        let pts: Vec<Point> = r.graphic_points(g).into_iter().map(to_board).collect();
-                        let w = g.child("stroke").and_then(|s| s.child("width")).or_else(|| g.child("width"));
-                        let w = w.and_then(|w| w.atom(0)).and_then(|a| r.mm(a).ok()).unwrap_or(0);
-                        add_copper_obstacle(&mut board, layer, &pts, w, default_clearance, &refdes);
-                    }
-                }
-                _ => {}
-            }
-        }
-        cy_closed.extend(close_loops(cy_open));
-        let outline = cy_closed.into_iter().filter_map(Polygon::try_new).max_by_key(|p| p.signed_area2().abs());
-        let courtyard = outline.or_else(|| cy.map(|c| Polygon::from_rect(&c)));
-        let fid = board.add_footprint(Footprint {
-            name: format!("{refdes}:{}", fp.atom(0).map_or("", |a| a.text)),
-            pins,
-            courtyard,
-        });
-        let cid = match board.place_component(refdes.clone(), fid, Placement::front(origin, frot)) {
-            Ok(c) => c,
-            Err(e) => {
-                r.warn(Some(fp), format!("{refdes}: {e}"));
-                continue;
-            }
-        };
-        let pads = board.component(cid).pads.clone();
-        // Pads connected inside the part: explicit jumper groups, or duplicate numbers.
-        let pin_names: Vec<String> = pads.iter().map(|&p| board.pad(p).pin.clone()).collect();
-        let mut groups: Vec<Vec<String>> = fp
-            .child("jumper_pad_groups")
-            .map(|g| {
-                g.lists()
-                    .map(|l| l.items.iter().filter_map(|n| n.as_atom()).map(|a| a.text.to_owned()).collect())
-                    .collect()
-            })
-            .unwrap_or_default();
-        if fp.child("duplicate_pad_numbers_are_jumpers").and_then(|d| d.atom(0)).is_some_and(|a| a.text == "yes") {
-            let mut names = pin_names.clone();
-            names.sort();
-            names.dedup();
-            groups.extend(names.into_iter().map(|n| vec![n]));
-        }
-        for g in &groups {
-            let members: Vec<_> = pads.iter().zip(&pin_names).filter(|(_, n)| g.contains(n)).map(|(&p, _)| p).collect();
-            for w in members.windows(2) {
-                board.link_pads(w[0], w[1]);
-            }
-        }
-        for (&pad, &m) in pads.iter().zip(&pad_masks) {
-            board.set_pad_mask(pad, Some(m));
-        }
-        for (&pad, &t) in pads.iter().zip(&pad_thermals) {
-            if t != PadThermal::default() {
-                board.set_pad_thermal(pad, t);
-            }
-        }
-        for (&pad, name) in pads.iter().zip(pad_nets) {
-            if let Some(n) = name.and_then(|n| net_id(&mut board, &n)) {
-                if let Err(e) = board.connect_pad(pad, n) {
-                    r.warn(Some(fp), e.to_string());
-                }
-            }
-        }
-        for (k, pts, w, layers) in &pad_strokes {
-            let p = board.pad(pads[*k]).clone();
-            for l in layers.iter() {
-                let cl = board.rules.class(board.class_of(p.net)).rule(l).clearance;
-                for seg in pts.windows(2) {
-                    let _ = board.add_keepout(Keepout {
-                        name: Some(format!("{refdes}-{} copper", p.pin)),
-                        shape: Shape { inflate: (*w / 2).max(1) + cl, ..Shape::track(seg[0], seg[1], 0) },
-                        layers: LayerSet::single(l),
-                        kind: KeepoutKind::All,
-                        holes: Vec::new(),
-                        net: p.net,
-                    });
-                }
-            }
-        }
-        // A pad clearance above its class's becomes a ring only its own net may enter.
-        for (&pad, (cl, per_layer)) in pads.iter().zip(&pad_clearances) {
-            let p = board.pad(pad).clone();
-            let st = board.stackup();
-            let (top, bottom) = (st.top(), st.bottom());
-            let names: Vec<String> = p.shapes.iter().map(|(l, _)| st.layer(*l).name.clone()).collect();
-            for ((layer, shape), name) in p.shapes.iter().zip(&names) {
-                // A padstack layer entry wins on its layer (`Inner`: every inner layer).
-                let inner = *layer != top && *layer != bottom;
-                let own = per_layer.iter().find(|(n, _)| n == name || (inner && n == "Inner")).map(|&(_, c)| c);
-                let Some(cl) = own.or(*cl) else { continue };
-                if cl <= board.rules.class(board.class_of(p.net)).rule(*layer).clearance {
-                    continue;
-                }
-                let k = Keepout {
-                    name: Some(format!("pad clearance: {refdes}-{}", p.pin)),
-                    shape: Shape { core: shape.core.clone(), inflate: shape.inflate + cl },
-                    layers: LayerSet::single(*layer),
-                    kind: KeepoutKind::All,
-                    holes: Vec::new(),
-                    net: p.net,
-                };
-                if let Err(e) = board.add_keepout(k) {
-                    r.warn(Some(fp), format!("{refdes}-{}: pad clearance: {e}", p.pin));
-                }
-            }
-        }
-        // Rule areas inside footprints.
-        for z in fp.children("zone") {
-            r.zone(z, &mut board, &layer_set, &mut net_id, &net_name, Some((origin, frot)));
-        }
-    }
-
-    // Interior cutouts: keep copper the edge clearance away.
-    for c in cutouts {
-        let _ = board.add_keepout(Keepout {
-            name: Some("board cutout".into()),
-            shape: Shape { inflate: board.rules.edge_clearance, ..Shape::polygon(c) },
-            layers: all_copper,
-            kind: KeepoutKind::All,
-            holes: Vec::new(),
-            net: None,
-        });
-    }
-
-    // Board-level copper graphics (no net): obstacles.
-    for g in root.lists().filter(|g| g.head().starts_with("gr_") && g.head() != "gr_text") {
-        let Some(l) = g.child("layer").and_then(|l| l.atom(0)).map(|a| a.text) else { continue };
-        if let Some(layer) = l.ends_with(".Cu").then(|| layer_of(l)).flatten() {
-            let pts = r.graphic_points(g);
-            let w = g.child("stroke").and_then(|s| s.child("width")).or_else(|| g.child("width"));
-            let w = w.and_then(|w| w.atom(0)).and_then(|a| r.mm(a).ok()).unwrap_or(0);
-            add_copper_obstacle(&mut board, layer, &pts, w, default_clearance, "board");
-        }
-    }
-
-    // Text on a copper layer is copper without a net: nothing may be routed through it.
-    // Its glyphs are not rendered; the box the text occupies is kept clear.
-    for g in root.children("gr_text") {
-        let Some(l) = g.child("layer").and_then(|l| l.atom(0)).map(|a| a.text) else { continue };
-        let Some(layer) = l.ends_with(".Cu").then(|| layer_of(l)).flatten() else { continue };
-        if let Some(corners) = r.text_box(g) {
-            add_copper_obstacle(&mut board, layer, &corners, 0, default_clearance, "text");
-        }
-    }
-
-    // Existing routing.
-    let mut original_tracks = 0;
-    let mut original_vias = 0;
-    let fixed = |l: &List<'_>| {
-        let locked = l.atoms().any(|a| a.text == "locked")
-            || l.child("locked").and_then(|x| x.atom(0)).is_some_and(|a| a.text == "yes");
-        if locked { FixedState::UserFixed } else { FixedState::Unfixed }
+    let mut ing = Ingest {
+        layers,
+        nets,
+        padstacks: HashMap::new(),
+        refdes_seen: HashMap::new(),
+        default_clearance,
+        hole_clearance: lim.min_clearance.max(default_clearance).max(lim.min_hole_clearance),
     };
-    let mut tracks_on: Vec<usize> = vec![0; layer_names.len()];
-    for t in root.lists().filter(|t| t.head() == "segment" || t.head() == "arc") {
-        original_tracks += 1;
-        if let Some(l) = t.child("layer").and_then(|l| l.atom(0)).and_then(|a| layer_of(a.text)) {
-            tracks_on[l.idx()] += 1;
-        }
-        // Stripping removes the unlocked routing only: locked copper is the design's.
-        let f = fixed(t);
-        if opts.strip_routing && (f == FixedState::Unfixed || opts.strip_locked) {
-            continue;
-        }
-        let (Some(layer), Some(net)) = (
-            t.child("layer").and_then(|l| l.atom(0)).and_then(|a| layer_of(a.text)),
-            net_name(t).and_then(|n| net_id(&mut board, &n)),
-        ) else {
-            continue;
-        };
-        let w = t.child("width").and_then(|w| w.atom(0)).and_then(|a| r.mm(a).ok()).unwrap_or(0);
-        let pts = if t.head() == "arc" {
-            match (r.point(t.child("start")), r.point(t.child("mid")), r.point(t.child("end"))) {
-                (Some(a), Some(m), Some(b)) => arc_points(a, m, b),
-                _ => continue,
-            }
-        } else {
-            match (r.point(t.child("start")), r.point(t.child("end"))) {
-                (Some(a), Some(b)) => vec![a, b],
-                _ => continue,
-            }
-        };
-        let arc = t.head() == "arc";
-        for s in pts.windows(2).filter(|s| s[0] != s[1]) {
-            match board.add_track(net, layer, s[0], s[1], w.max(1), f) {
-                Ok(id) if arc => {
-                    board.arc_tracks.insert(id);
-                }
-                Ok(_) => {}
-                Err(e) => r.warn(Some(t), e.to_string()),
-            }
-        }
+
+    for fp in root.children("footprint") {
+        ing.footprint(&mut r, fp, &mut board);
     }
-    let mut strip_vias = Vec::new();
-    // Classes whose source vias ask for teardrops keep asking after a re-route.
-    let mut teardrop_nets: Vec<NetId> = Vec::new();
-    for v in root.children("via") {
-        original_vias += 1;
-        let enabled = v.child("teardrops").and_then(|t| t.child("enabled")).and_then(|e| e.atom(0));
-        if enabled.is_some_and(|a| a.text == "yes")
-            && let Some(n) = net_name(v).and_then(|n| net_id(&mut board, &n))
-        {
-            teardrop_nets.push(n);
-        }
-        if opts.strip_routing && (fixed(v) == FixedState::Unfixed || opts.strip_locked) {
-            continue;
-        }
-        let (Some(at), Some(net)) = (r.point(v.child("at")), net_name(v).and_then(|n| net_id(&mut board, &n))) else {
-            continue;
-        };
-        let d = v.child("size").and_then(|s| s.atom(0)).and_then(|a| r.mm(a).ok()).unwrap_or(0);
-        let drill = v.child("drill").and_then(|s| s.atom(0)).and_then(|a| r.mm(a).ok()).unwrap_or(d / 2);
-        let names: Vec<&str> = v.child("layers").map(|l| l.atoms().map(|a| a.text).collect()).unwrap_or_default();
-        let span: Vec<LayerId> = layer_set(&names).iter().collect();
-        let (Some(&lo), Some(&hi)) = (span.first(), span.last()) else { continue };
-        // KiCad says how the hole is made: `(via micro …)` is laser drilled, `(via blind …)`
-        // and KiCad 10's `(via buried …)` mechanical; a plain via is a through via.
-        let laser = v.atoms().find_map(|a| match a.text {
-            "micro" => Some(true),
-            "blind" | "buried" => Some(false),
-            _ => None,
-        });
-        let key = format!("via|{d}|{drill}|{}|{}|{laser:?}", lo.0, hi.0);
-        let ps = *padstacks.entry(key).or_insert_with(|| {
-            let mut p = Padstack::through(
-                via_name(d, drill, lo.idx(), hi.idx()),
-                LayerSet::span(lo, hi),
-                Shape::circle(Point::ORIGIN, d / 2),
-                drill,
-            );
-            p.laser = laser;
-            board.add_padstack(p)
-        });
-        match board.add_via(net, at, ps, None, fixed(v)) {
-            Ok(id) => {
-                if yes_no(v.child("remove_unused_layers")) == Some(true) {
-                    strip_vias.push(id);
-                }
-                let (tented_top, tented_bottom) = tenting(v.child("tenting")).unwrap_or_default();
-                let finish = ViaFinish {
-                    filled: yes_no(v.child("filling")),
-                    capped: yes_no(v.child("capping")),
-                    tented_top,
-                    tented_bottom,
-                };
-                if finish != ViaFinish::default() {
-                    board.set_via_finish(id, finish);
-                }
-            }
-            Err(e) => r.warn(Some(v), e.to_string()),
-        }
-    }
-    for n in teardrop_nets {
-        let c = board.net(n).class;
-        let class = board.rules.class_mut(c);
-        class.teardrops = class.teardrops.or(Some(true));
-    }
-    let legacy = root.child("general").and_then(|g| g.child("legacy_teardrops")).and_then(|l| l.atom(0));
-    if legacy.is_some_and(|a| a.text == "yes") {
-        r.warn(
-            None,
-            "legacy_teardrops yes: KiCad keeps the old teardrops on refill instead of rebuilding them for new routes",
-        );
-    }
+    ing.cutouts_and_graphics(&mut r, &root, cutouts, &mut board);
+    let routing = ing.routing(&mut r, &root, opts, &mut board);
 
     // Zones and rule areas.
     for z in root.children("zone") {
-        r.zone(z, &mut board, &layer_set, &mut net_id, &net_name, None);
+        r.zone(z, &mut board, &ing.layers, &mut ing.nets, None);
     }
     // Vias that drop their unused inner pads (`remove_unused_layers`), now that the tracks
     // and zones that use them are in.
-    for id in strip_vias {
+    for &id in &routing.strip_vias {
         for l in router_core::nfp::unused_via_layers(&board, id).iter() {
             board.remove_via_pad(id, l);
         }
     }
-
-    // Reference planes drawn as zones on `signal` layers (KiCad's default layer type): an
-    // inner layer the design routes nothing on, under one zone as large as the board.
-    if opts.infer_planes && original_tracks > 0 {
-        let board_box = board.outline().bbox();
-        let area = |b: &Rect| b.width() as f64 * b.height() as f64;
-        for l in 1..layer_names.len().saturating_sub(1) {
-            let id = LayerId(l as u8);
-            if tracks_on[l] > 0 || board.stackup().layer(id).kind != LayerKind::Signal {
-                continue;
-            }
-            let cover: Vec<NetId> = board
-                .zones()
-                .filter(|(_, z)| z.layer == id)
-                .filter(|(_, z)| {
-                    let zb = z.outline.bbox();
-                    let (x0, y0) = (zb.min.x.max(board_box.min.x), zb.min.y.max(board_box.min.y));
-                    let (x1, y1) = (zb.max.x.min(board_box.max.x), zb.max.y.min(board_box.max.y));
-                    x1 > x0 && y1 > y0 && (x1 - x0) as f64 * (y1 - y0) as f64 >= 0.9 * area(&board_box)
-                })
-                .map(|(_, z)| z.net)
-                .collect();
-            if let [net] = cover[..] {
-                let name = board.net(net).name.clone();
-                r.warn(
-                    None,
-                    format!(
-                        "{}: taken as a {name} plane (covered by a zone, no tracks in the design); not routed on",
-                        layer_names[l]
-                    ),
-                );
-                let layer = board.stackup_mut().layer_mut(id);
-                layer.kind = LayerKind::Plane;
-                layer.plane_net = Some(name);
-            }
-        }
+    if opts.infer_planes && routing.original_tracks > 0 {
+        infer_planes(&mut r, &mut board, &ing.layers.names, &routing.tracks_on);
     }
 
     // Net classes, ground nets, differential pairs.
     assign_classes(&mut board, project.as_ref());
-    let names: Vec<(NetId, String)> = board.nets().map(|(id, n)| (id, n.name.clone())).collect();
-    for (id, name) in names {
-        let up = name.to_ascii_uppercase();
-        let class = board.rules.class(board.net(id).class).name.to_ascii_uppercase();
-        if up == "GND"
-            || up.starts_with("GND")
-            || up.ends_with("GND")
-            || up == "VSS"
-            || class == "GROUND"
-            || class == "GND"
-        {
-            board.set_net_kind(id, NetKind::Ground);
-        }
-    }
+    mark_ground_nets(&mut board);
     board.infer_diff_pairs();
     if let Some(text) = dru {
         let custom = crate::kicad_dru::parse_custom_rules(text);
         r.warnings.extend(custom.warnings.iter().cloned());
         r.warnings.extend(crate::kicad_dru::apply_custom_rules_with(&mut board, &custom, opts.infer_current));
     }
-    // A class via below the board's via minimums (project or custom rules) would be
-    // rejected by KiCad's DRC: the router uses one that meets them.
+    raise_class_vias(&mut r, &mut board, ing.layers.names.len());
+
+    Ok(KicadBoard {
+        board,
+        context: ctx,
+        warnings: r.warnings,
+        original_tracks: routing.original_tracks,
+        original_vias: routing.original_vias,
+    })
+}
+
+/// A class via below the board's via minimums (project or custom rules) would be rejected
+/// by KiCad's DRC: the router uses one that meets them.
+fn raise_class_vias(r: &mut Reader<'_>, board: &mut Board, n_layers: usize) {
     let lim = board.rules.limits;
-    let n_layers = layer_names.len();
     let ids: Vec<_> = board.rules.classes().map(|(id, _)| id).collect();
     for id in ids {
         let Some(ps) = board.rules.class(id).via_padstack else { continue };
@@ -812,8 +271,686 @@ pub fn read_kicad_with_rules(
         ));
         board.rules.class_mut(id).via_padstack = Some(np);
     }
+}
 
-    Ok(KicadBoard { board, context: ctx, warnings: r.warnings, original_tracks, original_vias })
+/// Copper layers as (name, KiCad type), in physical order.
+fn copper_layers(r: &Reader<'_>, root: &List<'_>) -> Result<Vec<(String, String)>, DsnError> {
+    let layers_list = root.child("layers").ok_or_else(|| DsnError::invalid(r.loc_of(root), "missing `(layers …)`"))?;
+    let mut copper: Vec<(String, String)> = Vec::new();
+    for l in layers_list.lists() {
+        let (Some(name), Some(kind)) = (l.atom(0), l.atom(1)) else { continue };
+        if name.text.ends_with(".Cu") {
+            copper.push((name.text.to_owned(), kind.text.to_owned()));
+        }
+    }
+    let rank = |n: &str| match n {
+        "F.Cu" => 0,
+        "B.Cu" => 1_000,
+        _ => n.trim_start_matches("In").trim_end_matches(".Cu").parse::<i32>().unwrap_or(500),
+    };
+    copper.sort_by_key(|(n, _)| rank(n));
+    if copper.is_empty() {
+        return Err(DsnError::invalid(r.loc_of(layers_list), "no copper layers"));
+    }
+    Ok(copper)
+}
+
+/// Via padstacks per class (from the project's class via sizes).
+fn add_class_vias(board: &mut Board, classes: &[(String, Coord, Coord)], layers: &Layers) {
+    for (name, via_d, via_drill) in classes {
+        if let Some(id) = board.rules.class_by_name(name) {
+            let ps = board.add_padstack(Padstack::through(
+                via_name(*via_d, *via_drill, 0, layers.names.len() - 1),
+                layers.all,
+                Shape::circle(Point::ORIGIN, via_d / 2),
+                *via_drill,
+            ));
+            board.rules.class_mut(id).via_padstack = Some(ps);
+        }
+    }
+}
+
+/// Reference planes drawn as zones on `signal` layers (KiCad's default layer type): an
+/// inner layer the design routes nothing on, under one zone as large as the board.
+fn infer_planes(r: &mut Reader<'_>, board: &mut Board, layer_names: &[String], tracks_on: &[usize]) {
+    let board_box = board.outline().bbox();
+    let area = |b: &Rect| b.width() as f64 * b.height() as f64;
+    for l in 1..layer_names.len().saturating_sub(1) {
+        let id = LayerId(l as u8);
+        if tracks_on[l] > 0 || board.stackup().layer(id).kind != LayerKind::Signal {
+            continue;
+        }
+        let cover: Vec<NetId> = board
+            .zones()
+            .filter(|(_, z)| z.layer == id)
+            .filter(|(_, z)| {
+                let zb = z.outline.bbox();
+                let (x0, y0) = (zb.min.x.max(board_box.min.x), zb.min.y.max(board_box.min.y));
+                let (x1, y1) = (zb.max.x.min(board_box.max.x), zb.max.y.min(board_box.max.y));
+                x1 > x0 && y1 > y0 && (x1 - x0) as f64 * (y1 - y0) as f64 >= 0.9 * area(&board_box)
+            })
+            .map(|(_, z)| z.net)
+            .collect();
+        if let [net] = cover[..] {
+            let name = board.net(net).name.clone();
+            r.warn(
+                None,
+                format!(
+                    "{}: taken as a {name} plane (covered by a zone, no tracks in the design); not routed on",
+                    layer_names[l]
+                ),
+            );
+            let layer = board.stackup_mut().layer_mut(id);
+            layer.kind = LayerKind::Plane;
+            layer.plane_net = Some(name);
+        }
+    }
+}
+
+/// Ground nets by name (`GND…`, `…GND`, `VSS`) or class (`Ground`, `GND`).
+fn mark_ground_nets(board: &mut Board) {
+    let names: Vec<(NetId, String)> = board.nets().map(|(id, n)| (id, n.name.clone())).collect();
+    for (id, name) in names {
+        let up = name.to_ascii_uppercase();
+        let class = board.rules.class(board.net(id).class).name.to_ascii_uppercase();
+        if up == "GND"
+            || up.starts_with("GND")
+            || up.ends_with("GND")
+            || up == "VSS"
+            || class == "GROUND"
+            || class == "GND"
+        {
+            board.set_net_kind(id, NetKind::Ground);
+        }
+    }
+}
+
+/// Copper layers by KiCad name.
+struct Layers {
+    /// KiCad name per copper layer, in [`LayerId`] order.
+    names: Vec<String>,
+    all: LayerSet,
+}
+
+impl Layers {
+    fn of(&self, name: &str) -> Option<LayerId> {
+        self.names.iter().position(|n| n == name).map(|i| LayerId(i as u8))
+    }
+
+    /// The copper layers of a `(layers …)` list (`*.Cu`, `F&B.Cu` and names).
+    fn set(&self, names: &[&str]) -> LayerSet {
+        let mut s = LayerSet::default();
+        for &n in names {
+            match n {
+                "*.Cu" => s = self.all,
+                "F&B.Cu" => {
+                    s.insert(LayerId(0));
+                    s.insert(LayerId((self.names.len() - 1) as u8));
+                }
+                _ => {
+                    if let Some(l) = self.of(n) {
+                        s.insert(l);
+                    }
+                }
+            }
+        }
+        s
+    }
+}
+
+/// Nets as the file names them, created on first reference.
+struct Nets {
+    ids: HashMap<String, NetId>,
+    /// Net code → name (KiCad ≤ 9 tracks and vias give only the code).
+    code_to_name: HashMap<String, String>,
+}
+
+impl Nets {
+    /// The net called `name` (created on first use); `None` for the empty name.
+    fn id(&mut self, board: &mut Board, name: &str) -> Option<NetId> {
+        if name.is_empty() {
+            return None;
+        }
+        if let Some(&id) = self.ids.get(name) {
+            return Some(id);
+        }
+        let id = board.add_net(name, None).ok()?;
+        self.ids.insert(name.to_owned(), id);
+        Some(id)
+    }
+
+    /// The net an item names, in any KiCad version's spelling.
+    fn name(&self, l: &List<'_>) -> Option<String> {
+        // Zones (≤ 9): `(net CODE) (net_name "NAME")`.
+        if let Some(n) = l.child("net_name").and_then(|n| n.atom(0)) {
+            return Some(n.text.to_owned()).filter(|s| !s.is_empty());
+        }
+        let n = l.child("net")?;
+        let name = match (n.atom(0), n.atom(1)) {
+            // Pads (≤ 9): `(net CODE "NAME")`.
+            (_, Some(name)) => name.text.to_owned(),
+            // KiCad 10: `(net "NAME")`.
+            (Some(a), None) if a.quoted => a.text.to_owned(),
+            // Tracks and vias (≤ 9): `(net CODE)`.
+            (Some(code), None) => self.code_to_name.get(code.text)?.clone(),
+            _ => return None,
+        };
+        Some(name).filter(|s| !s.is_empty())
+    }
+
+    /// The net an item names, created on first use.
+    fn of(&mut self, board: &mut Board, l: &List<'_>) -> Option<NetId> {
+        self.name(l).and_then(|n| self.id(board, &n))
+    }
+}
+
+/// Existing routing as read.
+struct Routing {
+    original_tracks: usize,
+    original_vias: usize,
+    /// Tracks in the file per copper layer (stripped ones included).
+    tracks_on: Vec<usize>,
+    /// Vias that drop their unused inner pads once tracks and zones are in.
+    strip_vias: Vec<router_core::ids::ViaId>,
+}
+
+/// State shared by the passes that fill the board: layers, nets and padstacks.
+struct Ingest {
+    layers: Layers,
+    nets: Nets,
+    /// Padstacks by shape key, shared by footprints and vias.
+    padstacks: HashMap<String, router_core::ids::PadstackId>,
+    refdes_seen: HashMap<String, usize>,
+    default_clearance: Coord,
+    /// Copper to non-plated hole walls.
+    hole_clearance: Coord,
+}
+
+/// What a footprint's pads give besides its pins, one entry per pin.
+#[derive(Default)]
+struct PadExtras {
+    nets: Vec<Option<String>>,
+    thermals: Vec<PadThermal>,
+    masks: Vec<PadMask>,
+    /// Its clearance override, and per-layer ones from a KiCad 9 padstack.
+    clearances: Vec<PadClearance>,
+    /// Stroked primitives of custom pads: (pin index, polyline on the board, width, layers).
+    strokes: Vec<(usize, Vec<Point>, Coord, LayerSet)>,
+}
+
+impl Ingest {
+    /// One footprint: its pads become a placed component, its copper graphics obstacles,
+    /// its rule areas zones.
+    fn footprint(&mut self, r: &mut Reader<'_>, fp: &List<'_>, board: &mut Board) {
+        let Some((fx, fy, frot)) = r.at(fp) else {
+            r.warn(Some(fp), "footprint without position skipped");
+            return;
+        };
+        let origin = Point::new(fx, -fy);
+        let refdes = self.refdes(fp);
+        let to_board = |p: Point| router_core::geom::Transform::new(origin, frot, false).apply(p);
+        let (pins, extras) = self.footprint_pads(r, fp, board, &refdes, frot, &to_board);
+        let courtyard = self.footprint_graphics(r, fp, board, &refdes, &to_board);
+        let fid = board.add_footprint(Footprint {
+            name: format!("{refdes}:{}", fp.atom(0).map_or("", |a| a.text)),
+            pins,
+            courtyard,
+        });
+        let cid = match board.place_component(refdes.clone(), fid, Placement::front(origin, frot)) {
+            Ok(c) => c,
+            Err(e) => {
+                r.warn(Some(fp), format!("{refdes}: {e}"));
+                return;
+            }
+        };
+        let pads = board.component(cid).pads.clone();
+        link_jumper_pads(fp, board, &pads);
+        for (&pad, &m) in pads.iter().zip(&extras.masks) {
+            board.set_pad_mask(pad, Some(m));
+        }
+        for (&pad, &t) in pads.iter().zip(&extras.thermals) {
+            if t != PadThermal::default() {
+                board.set_pad_thermal(pad, t);
+            }
+        }
+        for (&pad, name) in pads.iter().zip(extras.nets) {
+            if let Some(n) = name.and_then(|n| self.nets.id(board, &n)) {
+                if let Err(e) = board.connect_pad(pad, n) {
+                    r.warn(Some(fp), e.to_string());
+                }
+            }
+        }
+        pad_keepouts(r, fp, board, &refdes, &pads, &extras.strokes, &extras.clearances);
+        // Rule areas inside footprints.
+        for z in fp.children("zone") {
+            r.zone(z, board, &self.layers, &mut self.nets, Some((origin, frot)));
+        }
+    }
+
+    /// A footprint's reference, unique on the board (`R1#2` for a second `R1`).
+    fn refdes(&mut self, fp: &List<'_>) -> String {
+        let mut refdes = fp
+            .children("property")
+            .find(|p| p.atom(0).is_some_and(|a| a.text == "Reference"))
+            .and_then(|p| p.atom(1))
+            .or_else(|| {
+                fp.children("fp_text")
+                    .find(|t| t.atom(0).is_some_and(|a| a.text == "reference"))
+                    .and_then(|t| t.atom(1))
+            })
+            .map_or_else(String::new, |a| a.text.to_owned());
+        if refdes.is_empty() || refdes.contains('*') {
+            refdes = "FP".to_owned();
+        }
+        let seen = self.refdes_seen.entry(refdes.clone()).or_insert(0);
+        *seen += 1;
+        if *seen > 1 {
+            refdes = format!("{refdes}#{seen}");
+        }
+        refdes
+    }
+
+    /// A footprint's copper pads as pins (padstacks shared by shape); plain holes become
+    /// keepouts.
+    fn footprint_pads(
+        &mut self,
+        r: &mut Reader<'_>,
+        fp: &List<'_>,
+        board: &mut Board,
+        refdes: &str,
+        frot: i32,
+        to_board: &dyn Fn(Point) -> Point,
+    ) -> (Vec<FootprintPin>, PadExtras) {
+        let local = |x: Coord, y: Coord| Point::new(x, -y);
+        let mut pins = Vec::new();
+        let mut extras = PadExtras::default();
+        let fp_margin = r.len_child(fp, "solder_mask_margin");
+        // Local clearance overrides (footprint, then pad): rings other copper keeps out of.
+        let fp_clearance = r.local_clearance(fp);
+        // Pad numbers with paste per side, paste-only aperture pads included.
+        let mut pasted: std::collections::HashSet<(String, char)> = Default::default();
+        for pad in fp.children("pad") {
+            let Some(n) = pad.atom(0) else { continue };
+            for l in pad.child("layers").map(|l| l.atoms().map(|a| a.text).collect::<Vec<_>>()).unwrap_or_default() {
+                for side in ['F', 'B'] {
+                    if l == format!("{side}.Paste") || l == "*.Paste" {
+                        pasted.insert((n.text.to_owned(), side));
+                    }
+                }
+            }
+        }
+        for pad in fp.children("pad") {
+            let (Some(pname), Some(ptype), Some(pshape)) = (pad.atom(0), pad.atom(1), pad.atom(2)) else { continue };
+            let Some((px, py, prot)) = r.at(pad) else { continue };
+            let offset = local(px, py);
+            let drill = pad.child("drill").and_then(|d| r.drill(d));
+            if ptype.text == "np_thru_hole" {
+                // A plain hole: keep copper away by the hole clearance.
+                if let Some((dx, dy, _)) = drill {
+                    let c = to_board(offset);
+                    board.plain_holes.push(router_core::board::PlainHole {
+                        refdes: refdes.to_owned(),
+                        at: c,
+                        drill: dx.max(dy),
+                    });
+                    let shape = Shape::circle(c, dx.max(dy) / 2 + self.hole_clearance);
+                    let _ = board.add_keepout(Keepout {
+                        name: Some(format!("{refdes} hole")),
+                        shape,
+                        layers: self.layers.all,
+                        kind: KeepoutKind::All,
+                        holes: Vec::new(),
+                        net: None,
+                    });
+                }
+                continue;
+            }
+            let names: Vec<&str> = pad.child("layers").map(|l| l.atoms().map(|a| a.text).collect()).unwrap_or_default();
+            let layers = self.layers.set(&names);
+            if layers.is_empty() {
+                continue;
+            }
+            let Some(shape) = r.pad_shape(pad, pshape.text) else {
+                r.warn(Some(pad), format!("{refdes} pad {}: unsupported shape `{}`", pname.text, pshape.text));
+                continue;
+            };
+            // Stroked primitives of a custom pad (rings, lines, arcs): copper of the pad
+            // kept as obstacles only its own net may cross (not part of its shape).
+            if pshape.text == "custom" {
+                let t = router_core::geom::Transform::new(to_board(offset), prot, false);
+                for (pts, w) in r.pad_strokes(pad) {
+                    extras.strokes.push((pins.len(), pts.into_iter().map(|q| t.apply(q)).collect(), w, layers));
+                }
+            }
+            // Copper offset from the hole (`(drill … (offset x y))`).
+            let shape = match drill.map(|d| d.2) {
+                Some(o) if o != Point::ORIGIN => shape.translated(o),
+                _ => shape,
+            };
+            let key = format!("{}|{:?}|{:?}|{:?}", pshape.text, shape, layers.iter().collect::<Vec<_>>(), drill);
+            let ps = *self.padstacks.entry(key).or_insert_with(|| {
+                let name = format!("kicad_pad_{}", board.padstacks().count());
+                let mut p = Padstack {
+                    name,
+                    shapes: layers.iter().map(|l| (l, shape.clone())).collect(),
+                    drill: drill.map(|d| d.0.min(d.1)),
+                    allow_via_in_pad: false,
+                    laser: None,
+                    plane_clearance: None,
+                };
+                if p.shapes.is_empty() {
+                    p.shapes.push((LayerId(0), shape.clone()));
+                }
+                board.add_padstack(p)
+            });
+            pins.push(FootprintPin { name: pname.text.to_owned(), padstack: ps, offset, rotation_mdeg: prot - frot });
+            extras.nets.push(self.nets.name(pad));
+            let per_layer: Vec<(String, Coord)> = pad
+                .child("padstack")
+                .into_iter()
+                .flat_map(|ps| ps.children("layer"))
+                .filter_map(|l| Some((l.atom(0)?.text.to_string(), r.len_child(l, "clearance").filter(|&c| c > 0)?)))
+                .collect();
+            extras.clearances.push((r.local_clearance(pad).or(fp_clearance).filter(|&c| c > 0), per_layer));
+            extras.thermals.push(r.pad_thermal(pad, fp));
+            let mask_layers: Vec<&str> =
+                pad.child("layers").map(|l| l.atoms().map(|a| a.text).collect()).unwrap_or_default();
+            let open = |side: &str| mask_layers.iter().any(|l| *l == format!("{side}.Mask") || *l == "*.Mask");
+            extras.masks.push(PadMask {
+                top: open("F"),
+                bottom: open("B"),
+                margin: r.len_child(pad, "solder_mask_margin").or(fp_margin).filter(|&m| m != 0),
+                paste_top: pasted.contains(&(pname.text.to_owned(), 'F')),
+                paste_bottom: pasted.contains(&(pname.text.to_owned(), 'B')),
+            });
+        }
+        (pins, extras)
+    }
+
+    /// A footprint's graphics: copper ones become obstacles; returns the courtyard: the
+    /// outline its graphics close (lines and arcs chained end to end), concave shapes kept;
+    /// the bounding box only when they close nothing.
+    fn footprint_graphics(
+        &self,
+        r: &mut Reader<'_>,
+        fp: &List<'_>,
+        board: &mut Board,
+        refdes: &str,
+        to_board: &dyn Fn(Point) -> Point,
+    ) -> Option<Polygon> {
+        let mut cy: Option<Rect> = None;
+        let mut cy_open: Vec<Vec<Point>> = Vec::new();
+        let mut cy_closed: Vec<Vec<Point>> = Vec::new();
+        for g in fp.lists().filter(|g| g.head().starts_with("fp_")) {
+            let on = g.child("layer").and_then(|l| l.atom(0)).map(|a| a.text);
+            match on {
+                Some("F.CrtYd") | Some("B.CrtYd") => {
+                    let pts = r.graphic_points(g);
+                    for &p in &pts {
+                        cy = Some(cy.map_or(Rect::new(p, p), |c| c.union(&Rect::new(p, p))));
+                    }
+                    if matches!(g.head(), "fp_line" | "fp_arc") {
+                        cy_open.push(pts);
+                    } else {
+                        cy_closed.push(pts);
+                    }
+                }
+                Some(l) if l.ends_with(".Cu") => {
+                    // Copper graphics of the footprint: obstacles.
+                    if let Some(layer) = self.layers.of(l) {
+                        let pts: Vec<Point> = r.graphic_points(g).into_iter().map(to_board).collect();
+                        let w = g.child("stroke").and_then(|s| s.child("width")).or_else(|| g.child("width"));
+                        let w = w.and_then(|w| w.atom(0)).and_then(|a| r.mm(a).ok()).unwrap_or(0);
+                        add_copper_obstacle(board, layer, &pts, w, self.default_clearance, refdes);
+                    }
+                }
+                _ => {}
+            }
+        }
+        cy_closed.extend(close_loops(cy_open));
+        let outline = cy_closed.into_iter().filter_map(Polygon::try_new).max_by_key(|p| p.signed_area2().abs());
+        outline.or_else(|| cy.map(|c| Polygon::from_rect(&c)))
+    }
+
+    /// Interior cutouts (edge-clearance keepouts), board copper graphics and copper text
+    /// (obstacles without a net).
+    fn cutouts_and_graphics(&self, r: &mut Reader<'_>, root: &List<'_>, cutouts: Vec<Polygon>, board: &mut Board) {
+        // Interior cutouts: keep copper the edge clearance away.
+        for c in cutouts {
+            let _ = board.add_keepout(Keepout {
+                name: Some("board cutout".into()),
+                shape: Shape { inflate: board.rules.edge_clearance, ..Shape::polygon(c) },
+                layers: self.layers.all,
+                kind: KeepoutKind::All,
+                holes: Vec::new(),
+                net: None,
+            });
+        }
+        // Board-level copper graphics (no net): obstacles.
+        for g in root.lists().filter(|g| g.head().starts_with("gr_") && g.head() != "gr_text") {
+            let Some(l) = g.child("layer").and_then(|l| l.atom(0)).map(|a| a.text) else { continue };
+            if let Some(layer) = l.ends_with(".Cu").then(|| self.layers.of(l)).flatten() {
+                let pts = r.graphic_points(g);
+                let w = g.child("stroke").and_then(|s| s.child("width")).or_else(|| g.child("width"));
+                let w = w.and_then(|w| w.atom(0)).and_then(|a| r.mm(a).ok()).unwrap_or(0);
+                add_copper_obstacle(board, layer, &pts, w, self.default_clearance, "board");
+            }
+        }
+        // Text on a copper layer is copper without a net: nothing may be routed through it.
+        // Its glyphs are not rendered; the box the text occupies is kept clear.
+        for g in root.children("gr_text") {
+            let Some(l) = g.child("layer").and_then(|l| l.atom(0)).map(|a| a.text) else { continue };
+            let Some(layer) = l.ends_with(".Cu").then(|| self.layers.of(l)).flatten() else { continue };
+            if let Some(corners) = r.text_box(g) {
+                add_copper_obstacle(board, layer, &corners, 0, self.default_clearance, "text");
+            }
+        }
+    }
+
+    /// Existing tracks (segments and arcs) and vias; stripping removes the unlocked ones
+    /// (and the locked ones with `strip_locked`), but they are still counted.
+    fn routing(&mut self, r: &mut Reader<'_>, root: &List<'_>, opts: &KicadOptions, board: &mut Board) -> Routing {
+        let mut out = Routing {
+            original_tracks: 0,
+            original_vias: 0,
+            tracks_on: vec![0; self.layers.names.len()],
+            strip_vias: Vec::new(),
+        };
+        let fixed = |l: &List<'_>| {
+            let locked = l.atoms().any(|a| a.text == "locked")
+                || l.child("locked").and_then(|x| x.atom(0)).is_some_and(|a| a.text == "yes");
+            if locked { FixedState::UserFixed } else { FixedState::Unfixed }
+        };
+        for t in root.lists().filter(|t| t.head() == "segment" || t.head() == "arc") {
+            out.original_tracks += 1;
+            if let Some(l) = t.child("layer").and_then(|l| l.atom(0)).and_then(|a| self.layers.of(a.text)) {
+                out.tracks_on[l.idx()] += 1;
+            }
+            // Stripping removes the unlocked routing only: locked copper is the design's.
+            let f = fixed(t);
+            if opts.strip_routing && (f == FixedState::Unfixed || opts.strip_locked) {
+                continue;
+            }
+            let (Some(layer), Some(net)) =
+                (t.child("layer").and_then(|l| l.atom(0)).and_then(|a| self.layers.of(a.text)), self.nets.of(board, t))
+            else {
+                continue;
+            };
+            let w = t.child("width").and_then(|w| w.atom(0)).and_then(|a| r.mm(a).ok()).unwrap_or(0);
+            let pts = if t.head() == "arc" {
+                match (r.point(t.child("start")), r.point(t.child("mid")), r.point(t.child("end"))) {
+                    (Some(a), Some(m), Some(b)) => arc_points(a, m, b),
+                    _ => continue,
+                }
+            } else {
+                match (r.point(t.child("start")), r.point(t.child("end"))) {
+                    (Some(a), Some(b)) => vec![a, b],
+                    _ => continue,
+                }
+            };
+            let arc = t.head() == "arc";
+            for s in pts.windows(2).filter(|s| s[0] != s[1]) {
+                match board.add_track(net, layer, s[0], s[1], w.max(1), f) {
+                    Ok(id) if arc => {
+                        board.arc_tracks.insert(id);
+                    }
+                    Ok(_) => {}
+                    Err(e) => r.warn(Some(t), e.to_string()),
+                }
+            }
+        }
+        // Classes whose source vias ask for teardrops keep asking after a re-route.
+        let mut teardrop_nets: Vec<NetId> = Vec::new();
+        for v in root.children("via") {
+            out.original_vias += 1;
+            let enabled = v.child("teardrops").and_then(|t| t.child("enabled")).and_then(|e| e.atom(0));
+            if enabled.is_some_and(|a| a.text == "yes")
+                && let Some(n) = self.nets.of(board, v)
+            {
+                teardrop_nets.push(n);
+            }
+            if opts.strip_routing && (fixed(v) == FixedState::Unfixed || opts.strip_locked) {
+                continue;
+            }
+            let (Some(at), Some(net)) = (r.point(v.child("at")), self.nets.of(board, v)) else {
+                continue;
+            };
+            let d = v.child("size").and_then(|s| s.atom(0)).and_then(|a| r.mm(a).ok()).unwrap_or(0);
+            let drill = v.child("drill").and_then(|s| s.atom(0)).and_then(|a| r.mm(a).ok()).unwrap_or(d / 2);
+            let names: Vec<&str> = v.child("layers").map(|l| l.atoms().map(|a| a.text).collect()).unwrap_or_default();
+            let span: Vec<LayerId> = self.layers.set(&names).iter().collect();
+            let (Some(&lo), Some(&hi)) = (span.first(), span.last()) else { continue };
+            // KiCad says how the hole is made: `(via micro …)` is laser drilled, `(via blind …)`
+            // and KiCad 10's `(via buried …)` mechanical; a plain via is a through via.
+            let laser = v.atoms().find_map(|a| match a.text {
+                "micro" => Some(true),
+                "blind" | "buried" => Some(false),
+                _ => None,
+            });
+            let key = format!("via|{d}|{drill}|{}|{}|{laser:?}", lo.0, hi.0);
+            let ps = *self.padstacks.entry(key).or_insert_with(|| {
+                let mut p = Padstack::through(
+                    via_name(d, drill, lo.idx(), hi.idx()),
+                    LayerSet::span(lo, hi),
+                    Shape::circle(Point::ORIGIN, d / 2),
+                    drill,
+                );
+                p.laser = laser;
+                board.add_padstack(p)
+            });
+            match board.add_via(net, at, ps, None, fixed(v)) {
+                Ok(id) => {
+                    if yes_no(v.child("remove_unused_layers")) == Some(true) {
+                        out.strip_vias.push(id);
+                    }
+                    let (tented_top, tented_bottom) = tenting(v.child("tenting")).unwrap_or_default();
+                    let finish = ViaFinish {
+                        filled: yes_no(v.child("filling")),
+                        capped: yes_no(v.child("capping")),
+                        tented_top,
+                        tented_bottom,
+                    };
+                    if finish != ViaFinish::default() {
+                        board.set_via_finish(id, finish);
+                    }
+                }
+                Err(e) => r.warn(Some(v), e.to_string()),
+            }
+        }
+        for n in teardrop_nets {
+            let c = board.net(n).class;
+            let class = board.rules.class_mut(c);
+            class.teardrops = class.teardrops.or(Some(true));
+        }
+        let legacy = root.child("general").and_then(|g| g.child("legacy_teardrops")).and_then(|l| l.atom(0));
+        if legacy.is_some_and(|a| a.text == "yes") {
+            r.warn(
+                None,
+                "legacy_teardrops yes: KiCad keeps the old teardrops on refill instead of rebuilding them for new routes",
+            );
+        }
+        out
+    }
+}
+
+/// Keepouts from a footprint's pads, once their nets are known: the stroked copper of
+/// custom pads, and a ring around each pad whose clearance override exceeds its class's
+/// (only the pad's own net may enter either).
+fn pad_keepouts(
+    r: &mut Reader<'_>,
+    fp: &List<'_>,
+    board: &mut Board,
+    refdes: &str,
+    pads: &[router_core::ids::PadId],
+    strokes: &[(usize, Vec<Point>, Coord, LayerSet)],
+    clearances: &[PadClearance],
+) {
+    for (k, pts, w, layers) in strokes {
+        let p = board.pad(pads[*k]).clone();
+        for l in layers.iter() {
+            let cl = board.rules.class(board.class_of(p.net)).rule(l).clearance;
+            for seg in pts.windows(2) {
+                let _ = board.add_keepout(Keepout {
+                    name: Some(format!("{refdes}-{} copper", p.pin)),
+                    shape: Shape { inflate: (*w / 2).max(1) + cl, ..Shape::track(seg[0], seg[1], 0) },
+                    layers: LayerSet::single(l),
+                    kind: KeepoutKind::All,
+                    holes: Vec::new(),
+                    net: p.net,
+                });
+            }
+        }
+    }
+    // A pad clearance above its class's becomes a ring only its own net may enter.
+    for (&pad, (cl, per_layer)) in pads.iter().zip(clearances) {
+        let p = board.pad(pad).clone();
+        let st = board.stackup();
+        let (top, bottom) = (st.top(), st.bottom());
+        let names: Vec<String> = p.shapes.iter().map(|(l, _)| st.layer(*l).name.clone()).collect();
+        for ((layer, shape), name) in p.shapes.iter().zip(&names) {
+            // A padstack layer entry wins on its layer (`Inner`: every inner layer).
+            let inner = *layer != top && *layer != bottom;
+            let own = per_layer.iter().find(|(n, _)| n == name || (inner && n == "Inner")).map(|&(_, c)| c);
+            let Some(cl) = own.or(*cl) else { continue };
+            if cl <= board.rules.class(board.class_of(p.net)).rule(*layer).clearance {
+                continue;
+            }
+            let k = Keepout {
+                name: Some(format!("pad clearance: {refdes}-{}", p.pin)),
+                shape: Shape { core: shape.core.clone(), inflate: shape.inflate + cl },
+                layers: LayerSet::single(*layer),
+                kind: KeepoutKind::All,
+                holes: Vec::new(),
+                net: p.net,
+            };
+            if let Err(e) = board.add_keepout(k) {
+                r.warn(Some(fp), format!("{refdes}-{}: pad clearance: {e}", p.pin));
+            }
+        }
+    }
+}
+
+/// Pads connected inside the part: explicit jumper groups, or duplicate numbers.
+fn link_jumper_pads(fp: &List<'_>, board: &mut Board, pads: &[router_core::ids::PadId]) {
+    let pin_names: Vec<String> = pads.iter().map(|&p| board.pad(p).pin.clone()).collect();
+    let mut groups: Vec<Vec<String>> = fp
+        .child("jumper_pad_groups")
+        .map(|g| {
+            g.lists().map(|l| l.items.iter().filter_map(|n| n.as_atom()).map(|a| a.text.to_owned()).collect()).collect()
+        })
+        .unwrap_or_default();
+    if fp.child("duplicate_pad_numbers_are_jumpers").and_then(|d| d.atom(0)).is_some_and(|a| a.text == "yes") {
+        let mut names = pin_names.clone();
+        names.sort();
+        names.dedup();
+        groups.extend(names.into_iter().map(|n| vec![n]));
+    }
+    for g in &groups {
+        let members: Vec<_> = pads.iter().zip(&pin_names).filter(|(_, n)| g.contains(n)).map(|(&p, _)| p).collect();
+        for w in members.windows(2) {
+            board.link_pads(w[0], w[1]);
+        }
+    }
 }
 
 /// File version of KiCad 8, the first with per-item `(teardrops …)` settings.
@@ -1024,6 +1161,29 @@ struct Reader<'s> {
 }
 
 impl Reader<'_> {
+    /// `(setup …)`: IPC-4761 via protection defaults (KiCad 9: fill, capping, tenting) and
+    /// the solder mask's expansion and minimum web (a web of 0 means none set).
+    fn setup(&self, setup: &List<'_>, board: &mut Board) {
+        if let Some(f) = yes_no(setup.child("filling")) {
+            board.rules.limits.vias_filled = f;
+        }
+        if let Some(c) = yes_no(setup.child("capping")) {
+            board.rules.limits.vias_capped = c;
+        }
+        if let Some((top, bottom)) = tenting(setup.child("tenting")) {
+            board.rules.limits.vias_open_top = top == Some(false);
+            board.rules.limits.vias_open_bottom = bottom == Some(false);
+        }
+        if let Some(v) = setup.child("pad_to_mask_clearance").and_then(|c| c.atom(0)).and_then(|a| self.mm(a).ok()) {
+            board.rules.limits.mask_expansion = v;
+        }
+        if let Some(v) = setup.child("solder_mask_min_width").and_then(|c| c.atom(0)).and_then(|a| self.mm(a).ok()) {
+            if v > 0 {
+                board.rules.limits.min_mask_web = v;
+            }
+        }
+    }
+
     fn loc_of(&self, l: &List<'_>) -> Loc {
         let (line, col) = self.lines.line_col(l.span.start);
         Loc { line, col }
@@ -1523,15 +1683,7 @@ impl Reader<'_> {
 
     /// A zone: copper zone of a net → [`Zone`] per layer; rule area → keepouts.
     #[allow(clippy::too_many_arguments)]
-    fn zone(
-        &mut self,
-        z: &List<'_>,
-        board: &mut Board,
-        layer_set: &dyn Fn(&[&str]) -> LayerSet,
-        net_id: &mut dyn FnMut(&mut Board, &str) -> Option<NetId>,
-        net_name: &dyn Fn(&List<'_>) -> Option<String>,
-        fp: Option<(Point, i32)>,
-    ) {
+    fn zone(&mut self, z: &List<'_>, board: &mut Board, layers: &Layers, nets: &mut Nets, fp: Option<(Point, i32)>) {
         // Teardrops are generated by KiCad; they come back when the board is refilled.
         if z.child("attr").and_then(|a| a.child("teardrop")).is_some() {
             return;
@@ -1541,7 +1693,7 @@ impl Reader<'_> {
             .map(|l| l.atoms().map(|a| a.text).collect())
             .or_else(|| z.child("layer").map(|l| l.atoms().map(|a| a.text).collect()))
             .unwrap_or_default();
-        let layers = layer_set(&names);
+        let layers = layers.set(&names);
         if layers.is_empty() {
             return;
         }
@@ -1618,7 +1770,7 @@ impl Reader<'_> {
             let _ = board.add_keepout(Keepout { name, shape: Shape::polygon(outline), layers, kind, holes, net: None });
             return;
         }
-        let Some(net) = net_name(z).and_then(|n| net_id(board, &n)) else { return };
+        let Some(net) = nets.of(board, z) else { return };
         let priority = z.child("priority").and_then(|p| p.atom(0)).and_then(|a| a.text.parse().ok()).unwrap_or(0);
         let holes = self.holes(z, &rings[1..], "zone");
         let thermal = Some(self.zone_thermal(z));
