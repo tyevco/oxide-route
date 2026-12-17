@@ -195,6 +195,10 @@ struct RouteArgs {
     /// Route only these nets (default: every net not carried by a plane).
     #[arg(long, value_delimiter = ',')]
     route_nets: Vec<String>,
+    /// Route only the nets listed in this file, one name per line (names may contain
+    /// commas; blank lines and lines starting with `#` are skipped). Adds to `--route-nets`.
+    #[arg(long)]
+    route_nets_file: Option<PathBuf>,
     /// Route only nets whose name starts with this prefix.
     #[arg(long)]
     route_prefix: Option<String>,
@@ -664,9 +668,21 @@ fn routed_nets(board: &Board, args: &RouteArgs) -> Result<Vec<router_core::ids::
     for name in &args.route_nets {
         nets.push(board.net_by_name(name).with_context(|| format!("--route-nets: no net {name:?}"))?);
     }
+    if let Some(path) = &args.route_nets_file {
+        let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        for name in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            nets.push(
+                board
+                    .net_by_name(name)
+                    .with_context(|| format!("--route-nets-file {}: no net {name:?}", path.display()))?,
+            );
+        }
+    }
     if let Some(prefix) = &args.route_prefix {
         nets.extend(board.nets().filter(|(_, n)| n.name.starts_with(prefix.as_str())).map(|(id, _)| id));
     }
+    nets.sort();
+    nets.dedup();
     Ok(nets)
 }
 

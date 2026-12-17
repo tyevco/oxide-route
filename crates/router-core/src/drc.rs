@@ -3319,7 +3319,9 @@ fn check_items(board: &Board) -> Vec<Violation> {
         } else {
             (limits.min_via_drill, limits.min_via_pad)
         };
-        let drill_bad = v.drill.is_some_and(|d| d < min_drill);
+        // The via's own drill, else its padstack's (router vias carry it there).
+        let drill = v.drill.or(board.padstack(v.padstack).drill);
+        let drill_bad = drill.is_some_and(|d| d < min_drill);
         if drill_bad || pad < min_pad {
             out.push(Violation {
                 kind: ViolationKind::ViaSize,
@@ -3328,12 +3330,12 @@ fn check_items(board: &Board) -> Vec<Violation> {
                 b: None,
                 location: v.position,
                 required: if drill_bad { min_drill } else { min_pad },
-                actual: if drill_bad { v.drill.unwrap_or(0) as f64 } else { pad as f64 },
+                actual: if drill_bad { drill.unwrap_or(0) as f64 } else { pad as f64 },
                 message: format!(
                     "{} {} below fab minimum (drill {:.3} mm / pad {:.3} mm)",
                     if micro { "microvia" } else { "via" },
                     board.padstack(v.padstack).name,
-                    to_mm(v.drill.unwrap_or(0)),
+                    to_mm(drill.unwrap_or(0)),
                     to_mm(pad)
                 ),
             });

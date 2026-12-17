@@ -26,6 +26,7 @@
 //! | `length (min/max)` | a [`LengthWindow`] |
 //! | `track_width (min/opt/max)` | the nets' trace width, moved into the range |
 //! | `clearance (min)` | the nets' clearance; on pads, a clearance ring ([`Keepout::net`]) |
+//! | `via_diameter (min)`, `hole_size (min)` (board-wide or `A.Type == 'Via'`) | the fab via minimums; class vias below them are enlarged |
 //!
 //! A `track_width` / `clearance` rule over courtyards or rule areas (alone or with
 //! `A.Type == 'Track'` / `A.Type != 'Zone'`) makes those components neck-down courtyards
@@ -229,6 +230,11 @@ pub enum Constraint {
     HoleToHole(Coord),
     /// Copper to board edge (`min`; board-wide rules only).
     EdgeClearance(Coord),
+    /// Via pad diameter (`min`; board-wide or `A.Type == 'Via'` rules only).
+    ViaDiameter(Coord),
+    /// Drilled hole size (`min`; board-wide or `A.Type == 'Via'` rules only): the vias'
+    /// drill (pads are the designer's).
+    HoleSize(Coord),
 }
 
 /// One rule, as far as it was understood.
@@ -605,6 +611,8 @@ pub fn parse_custom_rules(src: &str) -> CustomRules {
                 "hole_to_hole" => r.min.map(Constraint::HoleToHole),
                 "hole_clearance" => r.min.map(Constraint::HoleClearance),
                 "edge_clearance" => r.min.map(Constraint::EdgeClearance),
+                "via_diameter" => r.min.map(Constraint::ViaDiameter),
+                "hole_size" => r.min.map(Constraint::HoleSize),
                 _ => None,
             };
             match parsed {
@@ -627,6 +635,12 @@ pub fn parse_custom_rules(src: &str) -> CustomRules {
             other => LayerScope::Named(other.to_owned()),
         });
         let condition = rule.child("condition").and_then(|c| c.atom(0)).map(|a| a.text);
+        // Via size rules on every via read like board-wide ones.
+        let vias_only = condition.is_some_and(|c| c.replace(' ', "").replace('"', "'") == "A.Type=='Via'");
+        if vias_only && constraints.iter().all(|c| matches!(c, Constraint::ViaDiameter(_) | Constraint::HoleSize(_))) {
+            out.rules.push(Rule { name, selectors: vec![Selector::Any], constraints, layer });
+            continue;
+        }
         match condition.map(selectors) {
             Some(Some(selectors)) => out.rules.push(Rule { name, selectors, constraints, layer }),
             Some(None) => {
@@ -1277,7 +1291,12 @@ pub fn apply_custom_rules_with(board: &mut Board, rules: &CustomRules, infer_cur
                     );
                     continue;
                 }
-                Constraint::HoleToHole(v) | Constraint::EdgeClearance(v) if !board_wide || rule.layer.is_some() => {
+                Constraint::HoleToHole(v)
+                | Constraint::EdgeClearance(v)
+                | Constraint::ViaDiameter(v)
+                | Constraint::HoleSize(v)
+                    if !board_wide || rule.layer.is_some() =>
+                {
                     let _ = v;
                     warn(
                         &mut warnings,
@@ -1292,6 +1311,19 @@ pub fn apply_custom_rules_with(board: &mut Board, rules: &CustomRules, infer_cur
                 }
                 Constraint::EdgeClearance(v) => {
                     board.rules.edge_clearance = board.rules.edge_clearance.max(v);
+                    continue;
+                }
+                // KiCad checks every via against these, microvias included.
+                Constraint::ViaDiameter(v) => {
+                    let lim = &mut board.rules.limits;
+                    lim.min_via_pad = lim.min_via_pad.max(v);
+                    lim.min_microvia_pad = lim.min_microvia_pad.max(v);
+                    continue;
+                }
+                Constraint::HoleSize(v) => {
+                    let lim = &mut board.rules.limits;
+                    lim.min_via_drill = lim.min_via_drill.max(v);
+                    lim.min_microvia_drill = lim.min_microvia_drill.max(v);
                     continue;
                 }
                 _ => {}
@@ -1365,7 +1397,10 @@ pub fn apply_custom_rules_with(board: &mut Board, rules: &CustomRules, infer_cur
                         l.clearance.insert(k, c);
                     }
                 }),
-                Constraint::HoleToHole(_) | Constraint::EdgeClearance(_) => unreachable!("handled above"),
+                Constraint::HoleToHole(_)
+                | Constraint::EdgeClearance(_)
+                | Constraint::ViaDiameter(_)
+                | Constraint::HoleSize(_) => unreachable!("handled above"),
                 Constraint::HoleClearance(_) => warn(
                     &mut warnings,
                     format!("custom rule `{}`: hole clearance applies to pads / footprints only", rule.name),
@@ -2039,6 +2074,23 @@ mod tests {
         let r = parse_custom_rules("(rule \"x\" (constraint length (min 1mm))");
         assert!(r.rules.is_empty());
         assert!(r.warnings[0].message.contains("cannot parse .kicad_dru"));
+    }
+
+    #[test]
+    fn via_size_rules_raise_the_fab_minimums() {
+        let src = r#"(version 1)
+(rule "Minimum via diameter" (constraint via_diameter (min 0.45mm)))
+(rule "Via hole" (condition "A.Type == 'Via'") (constraint hole_size (min 0.3mm) (max 6.3mm)))
+(rule "BGA vias" (condition "A.NetClass == 'HS'") (constraint via_diameter (min 0.6mm)))
+"#;
+        let r = parse_custom_rules(src);
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        let (mut b, ..) = hs_board();
+        let warnings = apply_custom_rules(&mut b, &r);
+        assert_eq!((b.rules.limits.min_via_pad, b.rules.limits.min_via_drill), (450 * UM, 300 * UM));
+        assert_eq!((b.rules.limits.min_microvia_pad, b.rules.limits.min_microvia_drill), (450 * UM, 300 * UM));
+        // A via rule on some nets only is reported, not applied.
+        assert!(warnings.iter().any(|w| w.message.contains("`BGA vias`")), "{warnings:?}");
     }
 
     #[test]

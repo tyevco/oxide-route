@@ -204,6 +204,24 @@ fn strip_routing_drops_unlocked_tracks_and_vias_only() {
     assert_eq!((kb.board.vias().count(), kb.board.tracks().count()), (0, 0));
 }
 
+/// A class via below a board-wide via rule is enlarged for routing, with a warning, and
+/// the fab minimums DRC checks are raised to match.
+#[test]
+fn class_vias_meet_the_custom_via_minimums() {
+    let src = std::fs::read_to_string(fixture("mini.kicad_pcb")).unwrap();
+    let pro = std::fs::read_to_string(fixture("mini.kicad_pro")).unwrap();
+    let dru = "(version 1)\n(rule \"via\" (constraint via_diameter (min 0.9mm)))\n(rule \"hole\" (constraint hole_size (min 0.45mm)))\n";
+    let kb = router_dsn::read_kicad_with_rules(&src, Some(&pro), Some(dru), &KicadOptions::default()).unwrap();
+    let b = &kb.board;
+    assert_eq!((b.rules.limits.min_via_pad, b.rules.limits.min_via_drill), (900 * UM, 450 * UM));
+    for (_, class) in b.rules.classes() {
+        let ps = b.padstack(class.via_padstack.expect("a class via"));
+        let d = ps.shapes.iter().map(|(_, s)| s.bbox().width()).max().unwrap();
+        assert!(d >= 900 * UM && ps.drill.unwrap() >= 450 * UM, "{}: {d} / {:?}", class.name, ps.drill);
+    }
+    assert!(kb.warnings.iter().any(|w| w.message.contains("below the board's via minimums")), "{:?}", kb.warnings);
+}
+
 #[test]
 fn written_board_reads_back_identically() {
     use router_dsn::write_kicad;
@@ -211,16 +229,29 @@ fn written_board_reads_back_identically() {
         let path = fixture(name);
         let src = std::fs::read_to_string(&path).unwrap();
         let kb = load(name);
+        // Nothing changed: every source item is kept as it was (arc and UUIDs included).
         let w = write_kicad(&kb.board, &kb.context, &src).unwrap();
-        assert_eq!(w.replaced, kb.original_tracks + kb.original_vias);
-        assert_eq!((w.segments, w.vias), (kb.board.tracks().count(), kb.board.vias().count()));
-        // Everything but the routing is untouched; the routing is in the file's net syntax.
+        assert_eq!((w.replaced, w.segments, w.vias), (0, 0, 0), "{name}");
+        assert_eq!(w.text.trim_end(), src.trim_end(), "{name}: an unchanged board writes the source back");
+        // One track moved: only it is dropped, and the board's copper for it is written new
+        // in the file's net syntax; the rest stays byte for byte.
+        let mut moved = kb.board.clone();
+        let (tid, t) = moved
+            .tracks()
+            .find(|(_, t)| t.fixed == FixedState::Unfixed)
+            .map(|(id, t)| (id, t.clone()))
+            .expect("an unlocked segment");
+        moved.remove_track(tid);
+        moved.add_track(t.net, t.layer, t.seg.a, t.seg.b, t.width + 10_000, t.fixed).unwrap();
+        let w = write_kicad(&moved, &kb.context, &src).unwrap();
+        assert_eq!((w.replaced, w.segments, w.vias), (1, 1, 0), "{name}");
         assert!(w.text.contains("(footprint \"Resistor_SMD:R_0402\""));
         if name.contains("v9") {
             assert!(w.text.contains("(net 1)") && !w.text.contains("(net \"SIG\")\n\t\t(uuid"));
         } else {
             assert!(w.text.contains("(net \"SIG\")"));
         }
+        let kb = router_dsn::KicadBoard { board: moved, ..kb };
         let back = router_dsn::read_kicad(
             &w.text,
             Some(&std::fs::read_to_string(path.with_extension("kicad_pro")).unwrap()),

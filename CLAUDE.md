@@ -133,10 +133,15 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   escape's stub left dangling past the point where the route joined it (or bypassed by
   a router via in its own pad), remove a supply net's drop via that reaches no other
   layer, plane or zone of its net (with its dog-bone), and shorten an escape's free end
-  for a mitre; never user-locked or system copper. A run that routes only some nets
-  (`--route-nets` / `--route-prefix`) holds every other net's unlocked copper locked for
-  the run (`router_engine::hold_other_nets`, released before output): it is the design's
-  to keep, and no stage may move, reshape, re-angle or delete it.
+  for a mitre; never user-locked or system copper (the tidy never splits or merges it). A
+  run that routes only some nets (`--route-nets`, `--route-nets-file` for names with
+  commas, `--route-prefix`) holds every other net's unlocked copper locked for the run
+  (`router_engine::hold_other_nets`, released before output), and a loaded board not
+  `--strip-routing`ed holds all its existing copper and routes only what is open: that
+  copper is the design's to keep, and no stage may move, reshape, re-angle or delete it.
+  `write_kicad` keeps every source `segment` / `arc` / `via` whose copper the board still
+  has exactly (net, layers, geometry, size, lock) byte for byte, UUID included, and writes
+  only the rest, so an unchanged board writes its source back.
 - DSN/SES numbers are converted with exact rational arithmetic (`router_dsn::units`), never
   `f64`. `.ses` output must use the input DSN's `(resolution …)` (`DsnContext`) and declare
   every via padstack it references in `(library_out …)`.
@@ -277,7 +282,11 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   footprints / pads rings their drills (plated pads, and `Board::plain_holes` for NPTH;
   `A.NetName == ''` selects pads without a net) with a keepout of `drill/2 + value` on its
   layers; a `B.NetName != 'X'` exclusion makes X the ring's own net (one net at most).
-  One between items of the same part is a relaxation DRC already grants. With
+  One between items of the same part is a relaxation DRC already grants. Board-wide
+  (or `A.Type == 'Via'`) `via_diameter` / `hole_size` minimums raise the fab via limits
+  (microvias too, as KiCad checks every via), and any class via below the board's via
+  minimums is enlarged for routing with a warning; DRC `ViaSize` takes a via's drill from
+  its padstack when the via has none of its own. With
   `KicadOptions::infer_current` (`--infer-current`) a net whose width rules cover only
   outer layers is drawn, on every routable layer, at the IPC-2221 width of its outer
   width's current (at most 3× the outer width; logged per net); no current is claimed, so

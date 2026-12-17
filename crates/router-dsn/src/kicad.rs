@@ -777,6 +777,41 @@ pub fn read_kicad_with_rules(
         r.warnings.extend(custom.warnings.iter().cloned());
         r.warnings.extend(crate::kicad_dru::apply_custom_rules_with(&mut board, &custom, opts.infer_current));
     }
+    // A class via below the board's via minimums (project or custom rules) would be
+    // rejected by KiCad's DRC: the router uses one that meets them.
+    let lim = board.rules.limits;
+    let n_layers = layer_names.len();
+    let ids: Vec<_> = board.rules.classes().map(|(id, _)| id).collect();
+    for id in ids {
+        let Some(ps) = board.rules.class(id).via_padstack else { continue };
+        let p = board.padstack(ps);
+        let d = p.shapes.iter().map(|(_, s)| s.bbox().width()).max().unwrap_or(0);
+        let drill = p.drill.unwrap_or(d / 2);
+        let drill2 = drill.max(lim.min_via_drill);
+        let d2 = d.max(lim.min_via_pad).max(drill2 + 2 * lim.min_annular_ring);
+        if (d2, drill2) == (d, drill) {
+            continue;
+        }
+        let name = board.rules.class(id).name.clone();
+        r.warnings.push(Diagnostic {
+            loc: None,
+            message: format!(
+                "class {name}: via {:.3}/{:.3} mm is below the board's via minimums; routing with {:.3}/{:.3} mm",
+                d as f64 / MM as f64,
+                drill as f64 / MM as f64,
+                d2 as f64 / MM as f64,
+                drill2 as f64 / MM as f64
+            ),
+        });
+        let all: LayerSet = board.stackup().ids().collect();
+        let np = board.add_padstack(Padstack::through(
+            via_name(d2, drill2, 0, n_layers - 1),
+            all,
+            Shape::circle(Point::ORIGIN, d2 / 2),
+            drill2,
+        ));
+        board.rules.class_mut(id).via_padstack = Some(np);
+    }
 
     Ok(KicadBoard { board, context: ctx, warnings: r.warnings, original_tracks, original_vias })
 }
@@ -1703,20 +1738,143 @@ pub struct KicadWrite {
     pub replaced: usize,
 }
 
-/// Writes `board`'s routing into a copy of the KiCad source it was read from: every
-/// top-level `segment`, `arc` and `via` of `src` is replaced by the board's tracks and vias
-/// (in the file's own net syntax); everything else is kept byte for byte. Imported arcs come
-/// back as the segments they were approximated by. Zones keep their old fill: refill them in
-/// KiCad (`B`) after opening.
+/// Writes `board`'s routing into a copy of the KiCad source it was read from. A top-level
+/// `segment`, `arc` or `via` of `src` whose copper the board still has exactly (same net,
+/// layer(s), geometry, size and lock state; an arc when every chord it was read as is
+/// there) is kept byte for byte, UUID included; the others are dropped, and the board's
+/// tracks and vias they do not account for are written after (in the file's own net
+/// syntax). Everything else is kept byte for byte. Zones keep their old fill: refill them
+/// in KiCad (`B`) after opening; teardrop zones go (KiCad rebuilds them).
 pub fn write_kicad(board: &Board, ctx: &KicadContext, src: &str) -> Result<KicadWrite, DsnError> {
     let root = sexpr::parse_kicad(src)?;
+    let lines = LineIndex::new(src);
+    let r = Reader { lines: &lines, warnings: Vec::new() };
+    let code_to_name: HashMap<String, &str> = ctx.net_codes.iter().map(|(n, c)| (c.to_string(), n.as_str())).collect();
+    let src_net = |l: &sexpr::List<'_>| -> Option<String> {
+        let n = l.child("net")?;
+        match (n.atom(0), n.atom(1)) {
+            (_, Some(name)) => Some(name.text.to_owned()),
+            (Some(a), None) if a.quoted => Some(a.text.to_owned()),
+            (Some(code), None) => code_to_name.get(code.text).map(|s| (*s).to_owned()),
+            _ => None,
+        }
+    };
+    let layer_idx = |name: &str| ctx.layer_names.iter().position(|n| n == name);
+    let src_locked = |l: &sexpr::List<'_>| {
+        l.child("locked").and_then(|x| x.atom(0)).is_some_and(|a| a.text == "yes")
+            || l.atoms().any(|a| a.text == "locked")
+    };
+    // The board's copper, by what a source item would have to match.
+    type TrackKey = (String, usize, (Coord, Coord), (Coord, Coord), Coord, bool);
+    let tkey = |net: &str, layer: usize, a: Point, b: Point, w: Coord, locked: bool| -> TrackKey {
+        let (p, q) = if (a.x, a.y) <= (b.x, b.y) { (a, b) } else { (b, a) };
+        (net.to_owned(), layer, (p.x, p.y), (q.x, q.y), w, locked)
+    };
+    let via_size = |v: &router_core::board::Via| v.shapes.iter().map(|(_, s)| s.bbox().width()).max().unwrap_or(0);
+    let via_drill =
+        |v: &router_core::board::Via| v.drill.or(board.padstack(v.padstack).drill).unwrap_or(via_size(v) / 2);
+    type ViaKey = (String, (Coord, Coord), Coord, Coord, usize, usize, bool);
+    let mut free_tracks: HashMap<TrackKey, Vec<router_core::ids::TrackId>> = HashMap::new();
+    for (id, t) in board.tracks() {
+        let k = tkey(&board.net(t.net).name, t.layer.idx(), t.seg.a, t.seg.b, t.width, t.fixed != FixedState::Unfixed);
+        free_tracks.entry(k).or_default().push(id);
+    }
+    let mut free_vias: HashMap<ViaKey, Vec<router_core::ids::ViaId>> = HashMap::new();
+    for (id, v) in board.vias() {
+        let span: Vec<LayerId> = v.layers.iter().collect();
+        let (Some(lo), Some(hi)) = (span.first(), span.last()) else { continue };
+        let k = (
+            board.net(v.net).name.clone(),
+            (v.position.x, v.position.y),
+            via_size(v),
+            via_drill(v),
+            lo.idx(),
+            hi.idx(),
+            v.fixed != FixedState::Unfixed,
+        );
+        free_vias.entry(k).or_default().push(id);
+    }
+    let mut kept_tracks: std::collections::HashSet<router_core::ids::TrackId> = Default::default();
+    let mut kept_vias: std::collections::HashSet<router_core::ids::ViaId> = Default::default();
+    // Whether a source routing item is still on the board as it is (claiming its copper).
+    let mut keep = |l: &sexpr::List<'_>| -> bool {
+        let Some(net) = src_net(l) else { return false };
+        let locked = src_locked(l);
+        match l.head() {
+            "segment" | "arc" => {
+                let Some(layer) = l.child("layer").and_then(|x| x.atom(0)).and_then(|a| layer_idx(a.text)) else {
+                    return false;
+                };
+                let Some(w) = l.child("width").and_then(|x| x.atom(0)).and_then(|a| r.mm(a).ok()) else {
+                    return false;
+                };
+                let pts = if l.head() == "arc" {
+                    match (r.point(l.child("start")), r.point(l.child("mid")), r.point(l.child("end"))) {
+                        (Some(a), Some(m), Some(b)) => arc_points(a, m, b),
+                        _ => return false,
+                    }
+                } else {
+                    match (r.point(l.child("start")), r.point(l.child("end"))) {
+                        (Some(a), Some(b)) => vec![a, b],
+                        _ => return false,
+                    }
+                };
+                let keys: Vec<TrackKey> = pts
+                    .windows(2)
+                    .filter(|s| s[0] != s[1])
+                    .map(|s| tkey(&net, layer, s[0], s[1], w.max(1), locked))
+                    .collect();
+                if keys.is_empty() {
+                    return false;
+                }
+                // Every piece must be there (counting repeats).
+                let mut need: HashMap<&TrackKey, usize> = HashMap::new();
+                for k in &keys {
+                    *need.entry(k).or_default() += 1;
+                }
+                if need.iter().any(|(k, &n)| free_tracks.get(*k).map_or(0, |v| v.len()) < n) {
+                    return false;
+                }
+                for k in &keys {
+                    if let Some(id) = free_tracks.get_mut(k).and_then(|v| v.pop()) {
+                        kept_tracks.insert(id);
+                    }
+                }
+                true
+            }
+            "via" => {
+                let (Some(at), Some(size)) =
+                    (r.point(l.child("at")), l.child("size").and_then(|x| x.atom(0)).and_then(|a| r.mm(a).ok()))
+                else {
+                    return false;
+                };
+                let drill = l.child("drill").and_then(|x| x.atom(0)).and_then(|a| r.mm(a).ok()).unwrap_or(size / 2);
+                let names: Vec<&str> =
+                    l.child("layers").map(|x| x.atoms().map(|a| a.text).collect()).unwrap_or_default();
+                let (Some(lo), Some(hi)) =
+                    (names.first().and_then(|n| layer_idx(n)), names.last().and_then(|n| layer_idx(n)))
+                else {
+                    return false;
+                };
+                let k = (net, (at.x, at.y), size, drill, lo.min(hi), lo.max(hi), locked);
+                match free_vias.get_mut(&k).and_then(|v| v.pop()) {
+                    Some(id) => {
+                        kept_vias.insert(id);
+                        true
+                    }
+                    None => false,
+                }
+            }
+            _ => false,
+        }
+    };
     // Spans of the routing to drop (with the indentation before them).
     // Teardrop zones go with the old tracks; KiCad rebuilds them on refill.
     let teardrop_zone =
         |l: &sexpr::List<'_>| l.head() == "zone" && l.child("attr").and_then(|a| a.child("teardrop")).is_some();
     let mut cut: Vec<(usize, usize)> = root
         .lists()
-        .filter(|l| matches!(l.head(), "segment" | "arc" | "via") || teardrop_zone(l))
+        .filter(|l| (matches!(l.head(), "segment" | "arc" | "via") && !keep(l)) || teardrop_zone(l))
         .map(|l| {
             let start = src[..l.span.start].rfind(|c: char| !c.is_whitespace()).map_or(0, |i| i + 1);
             (start, l.span.end)
@@ -1757,7 +1915,8 @@ pub fn write_kicad(board: &Board, ctx: &KicadContext, src: &str) -> Result<Kicad
     };
     let locked = |f: FixedState| if f == FixedState::Unfixed { "" } else { "\n\t\t(locked yes)" };
     let mut segments = 0;
-    let mut tracks: Vec<_> = board.tracks().map(|(_, t)| t.clone()).collect();
+    let mut tracks: Vec<_> =
+        board.tracks().filter(|(id, _)| !kept_tracks.contains(id)).map(|(_, t)| t.clone()).collect();
     tracks.sort_by_key(|t| (board.net(t.net).name.clone(), t.layer.0, t.seg.a.x, t.seg.a.y, t.seg.b.x, t.seg.b.y));
     for t in &tracks {
         segments += 1;
@@ -1774,7 +1933,7 @@ pub fn write_kicad(board: &Board, ctx: &KicadContext, src: &str) -> Result<Kicad
     }
     let n_layers = board.stackup().len();
     let mut vias = 0;
-    let mut list: Vec<_> = board.vias().map(|(_, v)| v.clone()).collect();
+    let mut list: Vec<_> = board.vias().filter(|(id, _)| !kept_vias.contains(id)).map(|(_, v)| v.clone()).collect();
     list.sort_by_key(|v| (board.net(v.net).name.clone(), v.position.x, v.position.y));
     for v in &list {
         vias += 1;
