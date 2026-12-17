@@ -434,10 +434,16 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   through a layer change of its own beside the partner's vias, kept only with equal
   counts, no acute corner, the via / stub / hole limits, clear of other copper, its
   delay within `BALANCE_SLACK_PS` of the partner's breakout and no more plane voids
-  crowded than the partner's hop; `clean_joins`: doubled-back segments folded,
-  acute corners cut by a chord or a straight shortcut, the partner kept at the pair
-  clearance); ribbon vertices are never removed and a shortened ribbon segment moves its
-  vertex in `PairRoute::legs`, which phase matching finds tracks by.
+  crowded than the partner's hop; `clean_joins`: vias that change no layer dropped,
+  self-crossing loops cut (again after the folds), off-grid links (a pair via's fan
+  joined straight to a ribbon turning at once) replaced by the corner of their
+  neighbours' lines, doubled-back segments folded (across width steps, the longer
+  piece's width kept), acute corners cut by a chord or an octilinear shortcut, the
+  partner kept at the pair clearance; directions are judged within DRC's 0.5° since
+  offset ribbon diagonals are a snap step off exact). It only runs on settled routes:
+  changing leg copper during the search (e.g. in `join_fan`) moves negotiation and can
+  cost connections. Ribbon vertices are never removed and a shortened ribbon segment
+  moves its vertex in `PairRoute::legs`, which phase matching finds tracks by.
 - Return planes come from `Stackup::return_planes` (a layer's `reference_plane`, else the
   nearest planes on each side); a via joining layers that share one keeps its return path
   and gets no stitching via (`stitch`). `--stitch-radius-mm` gives return-sensitive
