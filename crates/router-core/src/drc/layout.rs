@@ -24,6 +24,9 @@
 //! - `Dangling`: a track end or via that connects to nothing more.
 //! - `PourEdgeWrap`: a supply zone's outline (or a cut-out) passes within a via's radius plus 0.45 mm
 //!   of another net's via (the outline wraps around it).
+//! - `PourEdgeAngle`: an edge of a zone's outline or cut-out is off 0 / 45 / 90 / 135° by
+//!   more than 0.5°; runs of short chords that flatten an arc are not judged. Its own
+//!   check (`pour_edge_angles`), outside [`layout_rules`].
 //! - `PourSliver`: a zone's pour has a piece narrower than 0.4 mm, a neck under 0.4 mm, or
 //!   an island touching nothing of its net.
 //!
@@ -55,6 +58,14 @@ pub const POUR_MIN_WIDTH: Coord = 400_000;
 pub const ANGLE_TOLERANCE_DEG: f64 = 0.5;
 /// Off-grid angle under which a track counts as drifting off an axis or diagonal.
 pub const ANGLE_DRIFT_DEG: f64 = 10.0;
+/// Longest edge of a zone outline that can be a chord of a flattened arc (KiCad zone arcs
+/// come through `arc_points`, DSN plane polygons arrive flattened).
+pub const ARC_CHORD_MAX: Coord = 1_000_000;
+/// Largest turn between neighbouring chords of a flattened arc (degrees); a corner turning
+/// more is a corner the designer drew.
+pub const ARC_TURN_MAX_DEG: f64 = 20.0;
+/// Fewest consecutive arc-like edges that make an arc run (exempt from `PourEdgeAngle`).
+pub const ARC_RUN_MIN: usize = 3;
 
 /// All layout-quality warnings.
 pub fn layout_rules(board: &Board) -> Vec<Violation> {
@@ -161,8 +172,7 @@ fn angles(board: &Board) -> Vec<Violation> {
         if (v.x == 0 && v.y == 0) || board.arc_tracks.contains(&id) {
             continue;
         }
-        let deg = (v.y as f64).atan2(v.x as f64).to_degrees().rem_euclid(45.0);
-        let off = deg.min(45.0 - deg);
+        let off = off_grid_deg(v);
         if off <= ANGLE_TOLERANCE_DEG {
             continue;
         }
@@ -314,6 +324,12 @@ fn rays(board: &Board, ids: &[TrackId], p: Point) -> Vec<(TrackId, Point)> {
         }
     }
     out
+}
+
+/// How far direction `v` is off the nearest multiple of 45° (degrees, 0..=22.5).
+fn off_grid_deg(v: Point) -> f64 {
+    let deg = (v.y as f64).atan2(v.x as f64).to_degrees().rem_euclid(45.0);
+    deg.min(45.0 - deg)
 }
 
 fn angle_deg(u: Point, v: Point) -> f64 {
@@ -1114,6 +1130,102 @@ fn pours(board: &Board) -> Vec<Violation> {
     out
 }
 
+/// `PourEdgeAngle`: zone outline and cut-out edges off the octilinear directions. Edges
+/// in a run of at least [`ARC_RUN_MIN`] arc-like edges (each shorter than
+/// [`ARC_CHORD_MAX`], turning by a non-zero angle under [`ARC_TURN_MAX_DEG`] to at least
+/// one neighbour) flatten a rounded outline and are not judged. Zones are not indexed
+/// items, so a warning names a pad of the zone's net (as `PourEdgeWrap` does); zones of
+/// a net without pads are skipped.
+pub fn pour_edge_angles(board: &Board) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for (_, zone) in board.zones() {
+        let Some(&pad) = board.net(zone.net).pads.first() else { continue };
+        let name = net_name(board, zone.net);
+        let mut seen: HashSet<(Point, Point)> = HashSet::new();
+        let rings = std::iter::once((&zone.outline, "outline")).chain(zone.holes.iter().map(|h| (h, "cut-out")));
+        for (poly, what) in rings {
+            for (a, b) in off_grid_edges(poly.points()) {
+                let key = if (a.x, a.y) <= (b.x, b.y) { (a, b) } else { (b, a) };
+                if !seen.insert(key) {
+                    continue;
+                }
+                let off = off_grid_deg(b - a);
+                out.push(warn(
+                    board,
+                    ViolationKind::PourEdgeAngle,
+                    Some(zone.layer),
+                    ItemRef::Pad(pad),
+                    None,
+                    a.midpoint(b),
+                    off,
+                    format!(
+                        "a {:.3} mm {what} edge of {name}'s zone is {off:.1}° off 0/45/90°",
+                        crate::geom::Segment::new(a, b).length() / 1e6
+                    ),
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Edges of the closed ring `pts` off the octilinear directions by more than
+/// [`ANGLE_TOLERANCE_DEG`], outside arc runs (see [`pour_edge_angles`]).
+fn off_grid_edges(pts: &[Point]) -> Vec<(Point, Point)> {
+    let mut v: Vec<Point> = pts.to_vec();
+    v.dedup();
+    while v.len() > 1 && v.first() == v.last() {
+        v.pop();
+    }
+    let n = v.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    let edge = |i: usize| (v[i % n], v[(i + 1) % n]);
+    let dir = |i: usize| {
+        let (a, b) = edge(i);
+        b - a
+    };
+    // A gentle, non-zero turn between edges `i` and `i + 1`.
+    let gentle = |i: usize| {
+        let (u, w) = (dir(i), dir(i + 1));
+        u.cross(w) != 0 && angle_deg(u, w) < ARC_TURN_MAX_DEG
+    };
+    let arc_like: Vec<bool> = (0..n)
+        .map(|i| {
+            let (a, b) = edge(i);
+            crate::geom::Segment::new(a, b).length() < ARC_CHORD_MAX as f64 && (gentle(i + n - 1) || gentle(i))
+        })
+        .collect();
+    let mut exempt = vec![false; n];
+    if arc_like.iter().all(|&x| x) {
+        exempt.fill(true);
+    } else {
+        // Walk runs starting just after a non-arc edge, so a run wrapping the ring's
+        // start is counted whole.
+        let start = (0..n).find(|&i| !arc_like[i]).unwrap_or(0) + 1;
+        let mut k = 0;
+        while k < n {
+            let i = (start + k) % n;
+            if !arc_like[i] {
+                k += 1;
+                continue;
+            }
+            let mut len = 0;
+            while k + len < n && arc_like[(start + k + len) % n] {
+                len += 1;
+            }
+            if len >= ARC_RUN_MIN {
+                for j in 0..len {
+                    exempt[(start + k + j) % n] = true;
+                }
+            }
+            k += len;
+        }
+    }
+    (0..n).filter(|&i| !exempt[i] && off_grid_deg(dir(i)) > ANGLE_TOLERANCE_DEG).map(edge).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1286,5 +1398,60 @@ mod tests {
         let wraps: Vec<_> = pours(&b).into_iter().filter(|v| v.kind == ViolationKind::PourEdgeWrap).collect();
         assert_eq!(wraps.len(), 1, "{wraps:?}");
         assert_eq!(wraps[0].location, pt(8.6, 5.0));
+    }
+    /// `PourEdgeAngle` over a zone with `outline` and `holes` (mm), on a net with a pad.
+    fn pour_edge_angle_count(outline: &[(f64, f64)], holes: &[&[(f64, f64)]]) -> usize {
+        let (mut b, n) = board();
+        use crate::board::{Footprint, FootprintPin, Padstack, Placement};
+        let smd = b.add_padstack(Padstack::smd("P", LayerId(0), Shape::circle(Point::ORIGIN, 200 * UM)));
+        let fp = b.add_footprint(Footprint {
+            name: "P".into(),
+            pins: vec![FootprintPin { name: "1".into(), padstack: smd, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+            courtyard: None,
+        });
+        b.place_component("J1", fp, Placement::front(pt(18.0, 18.0), 0)).unwrap();
+        let pad = b.pad_by_pin("J1", "1").unwrap();
+        b.connect_pad(pad, n).unwrap();
+        let poly = |pts: &[(f64, f64)]| Polygon::new(pts.iter().map(|&(x, y)| pt(x, y)).collect());
+        b.add_zone(crate::board::Zone {
+            name: None,
+            net: n,
+            layer: LayerId(0),
+            outline: poly(outline),
+            priority: 0,
+            holes: holes.iter().map(|h| poly(h)).collect(),
+            thermal: None,
+            hatched: false,
+            clearance: None,
+            min_thickness: None,
+            remove_islands: None,
+        })
+        .unwrap();
+        let found = pour_edge_angles(&b);
+        assert!(found.iter().all(|v| v.kind == ViolationKind::PourEdgeAngle && v.a == ItemRef::Pad(pad)));
+        found.len()
+    }
+
+    #[test]
+    fn pour_edge_angles_flag_slanted_edges_but_not_flattened_arcs() {
+        let square: &[(f64, f64)] = &[(1.0, 1.0), (9.0, 1.0), (9.0, 9.0), (1.0, 9.0)];
+        assert_eq!(pour_edge_angle_count(square, &[]), 0, "axis-aligned");
+        // The right edge leans 30° off the vertical.
+        let leaning = &[(1.0, 1.0), (9.0, 1.0), (9.0 + 8.0 * 30f64.to_radians().tan() / 2.0, 5.0), (1.0, 5.0)];
+        assert_eq!(pour_edge_angle_count(leaning, &[]), 1, "a 30° edge");
+        let chamfered =
+            &[(2.0, 1.0), (8.0, 1.0), (9.0, 2.0), (9.0, 8.0), (8.0, 9.0), (2.0, 9.0), (1.0, 8.0), (1.0, 2.0)];
+        assert_eq!(pour_edge_angle_count(chamfered, &[]), 0, "45° chamfers");
+        // The top-right corner rounded by a 2 mm radius, flattened into 8 chords.
+        let mut rounded = vec![(1.0, 1.0), (9.0, 1.0), (9.0, 7.0)];
+        for k in 1..8 {
+            let a = (k as f64 * 90.0 / 8.0).to_radians();
+            rounded.push((7.0 + 2.0 * a.cos(), 7.0 + 2.0 * a.sin()));
+        }
+        rounded.extend([(7.0, 9.0), (1.0, 9.0)]);
+        assert_eq!(pour_edge_angle_count(&rounded, &[]), 0, "a flattened arc");
+        // A cut-out with one slanted edge.
+        let hole: &[(f64, f64)] = &[(3.0, 3.0), (6.0, 3.0), (5.0, 6.0), (3.0, 6.0)];
+        assert_eq!(pour_edge_angle_count(square, &[hole]), 1, "a slanted cut-out edge");
     }
 }
