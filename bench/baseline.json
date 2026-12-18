@@ -38,6 +38,8 @@
       "ExtraBends": 15,
       "Hairpin": 25,
       "LayerSkew": 3,
+      "PairBreakoutAsymmetry": 2,
+      "PairBreakoutLength": 4,
       "PairUncoupled": 3,
       "PairViaCount": 1,
       "PowerBranch": 1,
@@ -78,6 +80,8 @@
       "Dangling": 190,
       "Hairpin": 6,
       "LayerSkew": 2,
+      "PairBreakoutAsymmetry": 1,
+      "PairBreakoutLength": 2,
       "PairUncoupled": 1,
       "PairViaCount": 1,
       "StitchingCapacitor": 16
@@ -116,6 +120,7 @@
       "Dangling": 190,
       "Hairpin": 2,
       "LayerSkew": 2,
+      "PairBreakoutAsymmetry": 1,
       "PairUncoupled": 1,
       "PairViaCount": 1,
       "StitchingCapacitor": 16
@@ -155,6 +160,8 @@
       "DrillToCopper": 5,
       "Hairpin": 2,
       "LayerSkew": 2,
+      "PairBreakoutAsymmetry": 1,
+      "PairBreakoutLength": 1,
       "PairUncoupled": 1,
       "StitchingCapacitor": 9
     },
@@ -192,6 +199,7 @@
       "Dangling": 190,
       "Hairpin": 1,
       "LayerSkew": 2,
+      "PairBreakoutLength": 1,
       "PairUncoupled": 1,
       "StitchingCapacitor": 14
     },
@@ -229,6 +237,7 @@
       "DuplicateSegment": 1,
       "Hairpin": 1,
       "LayerSkew": 2,
+      "PairBreakoutAsymmetry": 1,
       "PairUncoupled": 2,
       "StitchingCapacitor": 4
     },
