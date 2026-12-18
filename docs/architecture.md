@@ -364,7 +364,15 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        boards, none on the caliper slider). After negotiation, `cleanup_reroute` routes
        nets with a hairpin, a branch off a pad or too many vias again alone on the
        finished board and keeps the better result (caliper slider: branches 12 → 8,
-       hairpins 12 → 10, via budget 31 → 26). What is left needs another net to move.
+       hairpins 12 → 10, via budget 31 → 26). It now takes nets with planes and zones
+       too (GND hairpins, supply branches): their own pours are poured once per net and
+       reused (a pour ignores its own net's copper), other nets' zones near the moved
+       copper must not split (at most four are poured per candidate), and ground vias
+       that stitched other nets' layer changes are laid again or the candidate is
+       refused. Decap drops stay off in that reroute (no with/without comparison there),
+       so a supply net whose capacitors share a branch keeps it. The fixtures have no
+       such warning on an area net; the payoff is on external boards with GND zones.
+       What is left needs another net to move.
     *  Hairpins are judged on every net; only the tuner's and phase matching's own
        meanders (`Board::meander_tracks`) are exempt. That shows the router's hairpins on
        pair and delay nets (kvm boards 7–18, mostly pair legs) and the delay detours' bumps

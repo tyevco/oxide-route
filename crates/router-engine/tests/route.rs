@@ -1,6 +1,6 @@
 //! Router behaviour on small purpose-built boards.
 
-use router_core::board::{Footprint, FootprintPin, Keepout, KeepoutKind, Padstack, Placement};
+use router_core::board::{Footprint, FootprintPin, Keepout, KeepoutKind, Padstack, Placement, Zone};
 use router_core::connectivity::ratsnest;
 use router_core::rules::{LayerRule, NetClass, Rules};
 use router_core::units::{MM, UM};
@@ -419,7 +419,6 @@ fn a_class_stub_limit_hops_on_a_layer_that_uses_the_whole_barrel() {
 /// F.Cu over a GND plane (In1, drawn as a zone) with a 1 mm slot from the bottom edge up to
 /// y = 8 mm at x = 10 mm; one net from (3, 3) to (17, 3) across it.
 fn slotted_plane(impedance: Option<f64>) -> (Board, router_engine::RouteReport) {
-    use router_core::board::Zone;
     use router_core::layer::Layer;
     let st = Stackup::new(vec![
         Layer::signal("F.Cu").with_thickness_below(100 * UM),
@@ -606,6 +605,87 @@ fn the_cleanup_reroutes_a_hairpin() {
     assert_eq!(n, 1);
     assert_eq!(hairpins(&b), 0);
     assert_clean_and_connected(&b);
+}
+
+/// A ground net with copper areas (a plane, a zone) is routed again too, judged with its
+/// pours: the hairpin goes, the net stays one island, and a signal layer change that had a
+/// ground via near it (the hairpin's own) keeps one.
+#[test]
+fn the_cleanup_reroutes_a_ground_hairpin_and_keeps_stitching() {
+    use router_core::layer::Layer;
+    let st = Stackup::new(vec![
+        Layer::signal("F.Cu").with_thickness_below(100 * UM),
+        Layer::plane("In1.Cu", Some("GND")),
+        Layer::signal("B.Cu"),
+    ]);
+    let rules = Rules::new(NetClass::new("default", LayerRule::new(150 * UM, 150 * UM)));
+    let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, mm(20.0, 20.0)));
+    let mut b = Board::new("gnd", st, rules, outline);
+    let all = b.stackup().all();
+    let via = b.add_padstack(Padstack::through("Via", all, Shape::circle(Point::ORIGIN, 250 * UM), 250 * UM));
+    let d = b.rules.default_class();
+    b.rules.class_mut(d).via_padstack = Some(via);
+    b.rules.class_mut(d).require_stitching_via_radius = Some(2_500 * UM);
+    let gnd = b.add_net("GND", None).unwrap();
+    assert_eq!(b.net(gnd).kind, router_core::NetKind::Ground);
+    tp(&mut b, "G1", mm(2.0, 5.0), 300 * UM, gnd);
+    tp(&mut b, "G2", mm(10.0, 5.0), 300 * UM, gnd);
+    b.add_zone(Zone {
+        name: None,
+        net: gnd,
+        layer: LayerId(0),
+        outline: Polygon::from_rect(&Rect::new(mm(9.0, 3.0), mm(12.0, 7.0))),
+        priority: 0,
+        holes: Vec::new(),
+        thermal: None,
+        hatched: false,
+        clearance: None,
+        min_thickness: None,
+        remove_islands: None,
+    })
+    .unwrap();
+    let (l0, l1, w, u) = (LayerId(0), LayerId(2), 150 * UM, FixedState::Unfixed);
+    for (p, q) in [
+        ((2.0, 5.0), (5.0, 5.0)),
+        ((5.0, 5.0), (5.0, 7.0)),
+        ((5.0, 7.0), (4.0, 7.0)),
+        ((4.0, 7.0), (4.0, 9.0)),
+        ((4.0, 9.0), (10.0, 9.0)),
+        ((10.0, 9.0), (10.0, 5.0)),
+    ] {
+        b.add_track(gnd, l0, mm(p.0, p.1), mm(q.0, q.1), w, u).unwrap();
+    }
+    for at in [mm(2.0, 5.0), mm(10.0, 5.0), mm(4.0, 9.0)] {
+        b.add_via(gnd, at, via, None, u).unwrap();
+    }
+    // A signal hopping to the back 2 mm from that ground via.
+    let s = b.add_net("S", None).unwrap();
+    tp(&mut b, "S1", mm(1.0, 11.0), 300 * UM, s);
+    tp(&mut b, "S2", mm(14.0, 11.0), 300 * UM, s);
+    b.add_track(s, l0, mm(1.0, 11.0), mm(4.0, 11.0), w, u).unwrap();
+    b.add_via(s, mm(4.0, 11.0), via, None, u).unwrap();
+    b.add_track(s, l1, mm(4.0, 11.0), mm(12.0, 11.0), w, u).unwrap();
+    b.add_via(s, mm(12.0, 11.0), via, None, u).unwrap();
+    b.add_track(s, l0, mm(12.0, 11.0), mm(14.0, 11.0), w, u).unwrap();
+    assert_clean_and_connected(&b);
+    let hairpins = |b: &Board| drc::check(b).warnings.iter().filter(|w| w.kind == drc::ViolationKind::Hairpin).count();
+    assert!(hairpins(&b) > 0);
+    let opts = RouteOptions { stitch_all: true, ..RouteOptions::default() };
+    // Not inside a pour-repair round.
+    let mut repair = b.clone();
+    assert_eq!(router_engine::cleanup_reroute(&mut repair, &RouteOptions { trust_pours: true, ..opts.clone() }), 0);
+    let n = router_engine::cleanup_reroute(&mut b, &opts);
+    assert_eq!(n, 1);
+    assert_eq!(hairpins(&b), 0);
+    assert_clean_and_connected(&b);
+    // The pads drop to the plane; the hairpin (and the via it joined there) is gone, and
+    // the ground via the signal had is laid again as a stitching via.
+    assert!(b.tracks().all(|(_, t)| t.net != gnd), "the hairpin stayed");
+    let r2 = (2_500 * UM) as i128 * (2_500 * UM) as i128;
+    assert!(
+        b.vias().any(|(_, v)| v.net == gnd && (v.position - mm(4.0, 11.0)).norm2() <= r2),
+        "the signal via lost its ground via"
+    );
 }
 
 /// Dead escape copper goes: a supply ball's drop via with no plane or zone of its net
@@ -1176,7 +1256,6 @@ fn crosstalk_rule_keeps_clear_of_fixed_tracks() {
 
 #[test]
 fn decoupling_drops_land_beside_the_pads() {
-    use router_core::board::Zone;
     use router_core::layer::Layer;
     let st = Stackup::new(vec![
         Layer::signal("F.Cu").with_thickness_below(100 * UM),
@@ -1310,7 +1389,6 @@ fn the_optimiser_removes_redundant_tee_stubs() {
 /// the pour's fill is only modelled and may not reach there (KiCad's may leave it out).
 #[test]
 fn the_optimiser_keeps_a_tee_whose_only_other_way_is_a_pour() {
-    use router_core::board::Zone;
     use router_core::{Polygon, Rect};
     let mut b = board(2, false);
     let a = b.add_net("A", None).unwrap();

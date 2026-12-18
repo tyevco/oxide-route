@@ -1035,15 +1035,23 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     report
 }
 
-/// Layout rules 6, 11, 12 and 13 after negotiation: each plain net (no delay, length,
-/// pair or return path to keep, no copper areas) with a `Hairpin`, `BranchOffPad`,
-/// `PowerBranch` or `ViaBudget` warning is routed again alone, with everything else
-/// fixed. Kept only if the net is as connected (with pours and on copper alone), those
-/// warnings of the net go down (no other net's go up), the board's `FabEdgeClearance` and
-/// `AntipadWeb` counts do not grow, and it has no more vias and at most 10 % (plus 1 mm)
-/// more copper. Everything else is hard, so what it commits is as clean as the router's own.
+/// Layout rules 6, 11, 12 and 13 after negotiation: each net (no pair or length window
+/// to keep; planes and zones are fine) with a `Hairpin`, `BranchOffPad`, `PowerBranch` or
+/// `ViaBudget` warning is routed again alone, with everything else fixed (no decap drops:
+/// the with/without comparison of `route_board` is not repeated here). Kept only if the
+/// net is as connected (with pours, its own poured once per net, and on copper alone),
+/// those warnings of the net go down (no other net's go up), the board's
+/// `FabEdgeClearance` and `AntipadWeb` counts do not grow, other nets' zones near the
+/// changed copper fall into no more pieces, layer changes that had a ground via near them
+/// still do (the ground net's lost stitching is laid again), and it has no more vias and
+/// at most 10 % (plus 1 mm) more copper. Everything else is hard, so what it commits is as
+/// clean as the router's own. Not run in pour-repair rounds (`trust_pours`).
 pub fn cleanup_reroute(board: &mut Board, opts: &RouteOptions) -> usize {
     use router_core::drc::{ViolationKind as K, layout};
+    if opts.trust_pours {
+        // Pour-repair rounds only add copper; the cleanup belongs to the whole result.
+        return 0;
+    }
     let per_net = |b: &Board| {
         let mut m: BTreeMap<NetId, usize> = BTreeMap::new();
         for v in layout::route_shape_rules(b) {
@@ -1073,7 +1081,6 @@ pub fn cleanup_reroute(board: &mut Board, opts: &RouteOptions) -> usize {
                 // geometry) or length windows (measured before tuning).
                 && !board.length_windows.iter().any(|w| w.nets.contains(&n))
                 && board.diff_pair_of(n).is_none()
-                && board.areas_of(n).is_empty()
                 && board.tracks().any(|(_, t)| t.net == n && t.fixed == FixedState::Unfixed)
         })
         .collect();
@@ -1097,12 +1104,33 @@ pub fn cleanup_reroute(board: &mut Board, opts: &RouteOptions) -> usize {
             .sum()
     };
     let mut cur_outside: Option<f64> = None;
+    // Return-path stitching: the layer changes in scope and the radius each needs a ground
+    // via within (`stitch`). Rerouting a ground net moves its vias, and any ground via
+    // counts as stitching, so coverage is checked again (and restored) on each candidate.
+    let scope: Vec<NetId> = opts.nets.clone().unwrap_or_else(|| board.nets().map(|(id, _)| id).collect());
+    let grid = Grid::aligned(board.outline().bbox(), opts.pitch, opts.grid_origin);
+    // Island counts of other nets' zones, on the board as it stands (reset when a
+    // candidate is kept).
+    let mut zone_islands: BTreeMap<NetId, usize> = BTreeMap::new();
     for (net, _) in warned {
         let before = cur.get(&net).copied().unwrap_or(0);
         if before == 0 {
             continue;
         }
-        let islands = (crate::optimize::islands_of(board, net), crate::optimize::copper_islands_of(board, net));
+        let ground = board.net(net).kind == router_core::NetKind::Ground;
+        let covered: Vec<(Point, Coord, NetId)> = if ground && opts.stitching_vias {
+            crate::stitch::stitch_needs(board, &scope, opts.stitch_radius, opts.stitch_all)
+                .into_iter()
+                .filter(|&(p, r, _)| crate::stitch::gnd_via_within(board, p, r))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // The net's own pours do not depend on its own copper (`Fill::of`): poured once
+        // here, they judge both this board and the candidate.
+        let fills = router_core::connectivity::zone_fills(board, net);
+        let islands =
+            (crate::optimize::islands_with(board, net, &fills), crate::optimize::copper_islands_of(board, net));
         let (len, vias) = copper(board, net);
         let mut scratch = board.clone();
         let sub = RouteOptions {
@@ -1118,6 +1146,19 @@ pub fn cleanup_reroute(board: &mut Board, opts: &RouteOptions) -> usize {
         if !rep.failed.is_empty() {
             continue;
         }
+        // Layer changes that had a ground via near them keep one: the ground net's own
+        // stitching is laid again where the reroute took it away (on this net only).
+        let lost: Vec<(Point, Coord, NetId)> =
+            covered.iter().copied().filter(|&(p, r, _)| !crate::stitch::gnd_via_within(&scratch, p, r)).collect();
+        if !lost.is_empty() {
+            if crate::stitch::stitch_net(&scratch) != Some(net) {
+                continue;
+            }
+            let (_, missing) = crate::stitch::place_stitches(&mut scratch, &grid, lost);
+            if missing > 0 {
+                continue;
+            }
+        }
         let (nlen, nvias) = copper(&scratch, net);
         let next = per_net(&scratch);
         let after = next.get(&net).copied().unwrap_or(0);
@@ -1131,8 +1172,9 @@ pub fn cleanup_reroute(board: &mut Board, opts: &RouteOptions) -> usize {
             && next_guard.1 <= cur_guard.1
             && nvias <= vias
             && (member || nlen <= 1.1 * len + 1e6)
-            && (crate::optimize::islands_of(&scratch, net), crate::optimize::copper_islands_of(&scratch, net))
+            && (crate::optimize::islands_with(&scratch, net, &fills), crate::optimize::copper_islands_of(&scratch, net))
                 <= islands
+            && other_pours_kept(board, &scratch, net, &mut zone_islands)
             && (!member || {
                 let before = *cur_outside.get_or_insert_with(|| tuned_outside_now(board));
                 let after = tuned_outside_now(&scratch);
@@ -1146,10 +1188,76 @@ pub fn cleanup_reroute(board: &mut Board, opts: &RouteOptions) -> usize {
             *board = scratch;
             cur = next;
             cur_guard = next_guard;
+            zone_islands.clear();
             done += 1;
         }
     }
     done
+}
+
+/// Most other nets' zones a cleanup candidate may reach into: each is poured twice to judge
+/// it, so a candidate touching more is refused unpoured (it keeps the fill work bounded).
+const CLEANUP_MAX_ZONES: usize = 4;
+
+/// `true` if rerouting `net` (from `board` to `scratch`) leaves every other net's zones in
+/// no more islands. Only zones near copper of the net that changed (removed or added,
+/// within the clearance a pour keeps from it) are poured; `before` caches their nets'
+/// counts on `board`.
+fn other_pours_kept(board: &Board, scratch: &Board, net: NetId, before: &mut BTreeMap<NetId, usize>) -> bool {
+    type TrackKey = (LayerId, Point, Point, Coord);
+    let tracks = |b: &Board| -> BTreeSet<TrackKey> {
+        b.tracks()
+            .filter(|(_, t)| t.net == net && t.fixed == FixedState::Unfixed)
+            .map(|(_, t)| (t.layer, t.seg.a, t.seg.b, t.width))
+            .collect()
+    };
+    let vias = |b: &Board| -> BTreeSet<(Point, Vec<LayerId>, Coord)> {
+        b.vias()
+            .filter(|(_, v)| v.net == net && v.fixed == FixedState::Unfixed)
+            .map(|(_, v)| {
+                let r = v.shapes.iter().map(|(_, s)| s.bbox().width().max(s.bbox().height()) / 2).max().unwrap_or(0);
+                (v.position, v.layers.iter().collect(), r)
+            })
+            .collect()
+    };
+    let (t0, t1) = (tracks(board), tracks(scratch));
+    let (v0, v1) = (vias(board), vias(scratch));
+    // Changed copper: (layers, bounding box).
+    let mut changed: Vec<(Vec<LayerId>, Rect)> = Vec::new();
+    for &(l, a, b, w) in t0.symmetric_difference(&t1) {
+        changed.push((vec![l], Rect::new(a, b).inflate(w / 2)));
+    }
+    for (p, ls, r) in v0.symmetric_difference(&v1) {
+        changed.push((ls.clone(), Rect::new(*p, *p).inflate(*r)));
+    }
+    if changed.is_empty() {
+        return true;
+    }
+    let half = board.rules.limits.min_trace_width / 2;
+    let mut zoned: Vec<NetId> = board.zones().map(|(_, z)| z.net).filter(|&n| n != net).collect();
+    zoned.sort();
+    zoned.dedup();
+    let mut nets: Vec<NetId> = Vec::new();
+    let mut zones = 0;
+    for n in zoned {
+        for area in board.areas_of(n).into_iter().filter(|a| a.zone.is_some()) {
+            let reach = board.rules.max_clearance().max(board.area_clearance(&area)) + half + router_core::fill::CELL;
+            let bb = area.outline.bbox().inflate(reach);
+            if changed.iter().any(|(ls, r)| ls.contains(&area.layer) && r.intersects(&bb)) {
+                zones += 1;
+                if !nets.contains(&n) {
+                    nets.push(n);
+                }
+            }
+        }
+    }
+    if zones > CLEANUP_MAX_ZONES {
+        return false;
+    }
+    nets.iter().all(|&n| {
+        let b = *before.entry(n).or_insert_with(|| crate::optimize::islands_of(board, n));
+        crate::optimize::islands_of(scratch, n) <= b
+    })
 }
 
 fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
@@ -1465,6 +1573,8 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
                         stitching_vias: false,
                         trust_pours: true,
                         pour_repairs: opts.pour_repairs - 1,
+                        // The repair only adds; the cleanup runs once, on the whole result.
+                        cleanup: false,
                         ..opts.clone()
                     },
                 );
@@ -1721,5 +1831,75 @@ fn pair_delay_detours(neg: &mut Negotiation<'_>, opts: &RouteOptions, report: &m
             neg.restore(settled);
             report.iterations.truncate(passes);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use router_core::Polygon;
+    use router_core::board::{Footprint, FootprintPin, Padstack, Placement, Zone};
+    use router_core::rules::{LayerRule, NetClass, Rules};
+
+    fn mm(x: i64, y: i64) -> Point {
+        Point::new(x * MM, y * MM)
+    }
+
+    /// A cleanup candidate that cuts another net's zone in two is refused; one that keeps
+    /// clear of it, or touches it without splitting it, is not.
+    #[test]
+    fn other_nets_pours_are_not_cut() {
+        let rules = Rules::new(NetClass::new("default", LayerRule::new(150 * UM, 150 * UM)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, mm(20, 20)));
+        let mut b = Board::new("t", router_core::Stackup::kicad_signal(2), rules, outline);
+        let ps = b.add_padstack(Padstack::smd("tp", LayerId(0), Shape::circle(Point::ORIGIN, 300 * UM)));
+        let fp = b.add_footprint(Footprint {
+            name: "TP".into(),
+            pins: vec![FootprintPin { name: "1".into(), padstack: ps, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+            courtyard: None,
+        });
+        let gnd = b.add_net("GND", None).unwrap();
+        let vcc = b.add_net("VCC", None).unwrap();
+        for (name, at) in [("V1", mm(7, 3)), ("V2", mm(7, 15))] {
+            let c = b.place_component(name, fp, Placement::front(at, 0)).unwrap();
+            let pad = b.component(c).pads[0];
+            b.connect_pad(pad, vcc).unwrap();
+        }
+        // VCC's zone: a band from y 1 to 17 between x 6 and 8, joining its two pads.
+        b.add_zone(Zone {
+            name: None,
+            net: vcc,
+            layer: LayerId(0),
+            outline: Polygon::from_rect(&Rect::new(mm(6, 1), mm(8, 17))),
+            priority: 0,
+            holes: Vec::new(),
+            thermal: None,
+            hatched: false,
+            clearance: None,
+            min_thickness: None,
+            remove_islands: None,
+        })
+        .unwrap();
+        let (w, u) = (150 * UM, FixedState::Unfixed);
+        b.add_track(gnd, LayerId(0), mm(2, 19), mm(18, 19), w, u).unwrap();
+        let mut cache = BTreeMap::new();
+        // Across the band: VCC falls apart.
+        let mut cut = b.clone();
+        cut.add_track(gnd, LayerId(0), mm(2, 9), mm(12, 9), w, u).unwrap();
+        assert!(!other_pours_kept(&b, &cut, gnd, &mut cache));
+        assert_eq!(cache.get(&vcc), Some(&1));
+        // On the other layer, or into the band's end without splitting it: kept.
+        let mut back = b.clone();
+        back.add_track(gnd, LayerId(1), mm(2, 9), mm(12, 9), w, u).unwrap();
+        assert!(other_pours_kept(&b, &back, gnd, &mut cache));
+        let mut nick = b.clone();
+        nick.add_track(gnd, LayerId(0), mm(2, 9), mm(6, 9), w, u).unwrap();
+        assert!(other_pours_kept(&b, &nick, gnd, &mut cache));
+        // Nothing changed near any zone: nothing poured.
+        let mut far = b.clone();
+        far.add_track(gnd, LayerId(0), mm(14, 2), mm(18, 2), w, u).unwrap();
+        let mut empty = BTreeMap::new();
+        assert!(other_pours_kept(&b, &far, gnd, &mut empty));
+        assert!(empty.is_empty());
     }
 }

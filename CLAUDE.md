@@ -466,11 +466,18 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   the nearest pad of its net by a simple route (plain nets, unfixed copper, ≤ 1.5× the
   branch + 0.5 mm), kept only with connectivity unchanged, fewer branch warnings and no
   other layout warning up but jogs. `pathfinder::cleanup_reroute` (`RouteOptions::cleanup`,
-  on by default, at the end of `route_board`) routes each net without copper areas (not
-  pairs or length-window nets) that has a `Hairpin`, `BranchOffPad`, `PowerBranch` or
+  on by default, at the end of `route_board`, never inside its pour-repair rounds) routes
+  each net (not pairs or length-window nets; nets with planes and zones too, without
+  decap drops) that has a `Hairpin`, `BranchOffPad`, `PowerBranch` or
   `ViaBudget` warning again alone on the finished board, kept only with connectivity
-  kept, those warnings down (no other net's up), the board's `FabEdgeClearance` /
-  `AntipadWeb` counts not up, no more vias and ≤ 10 % + 1 mm more copper; a match-group
+  kept (pours judged with the net's own fills poured once per net,
+  `connectivity::zone_fills` / `net_islands_with`: a pour does not depend on its own
+  net's copper), those warnings down (no other net's up), the board's `FabEdgeClearance` /
+  `AntipadWeb` counts not up, no other net's zone near the changed copper in more islands
+  (at most `CLEANUP_MAX_ZONES` such zones, else refused unpoured), every layer change
+  that had a ground via within its stitching radius still having one (`stitch_needs`;
+  lost ones laid again on the stitching ground net, `place_stitches`, else refused), no
+  more vias (stitching included) and ≤ 10 % + 1 mm more copper; a match-group
   member (whose detour it may drop) instead only if the board, tuned on a copy, ends no
   further outside tolerance (the tuner then lays tagged meanders); it judges with
   `drc::layout::route_shape_rules` (no pours, no `ExtraBends` search) to stay cheap.

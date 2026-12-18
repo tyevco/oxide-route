@@ -2,13 +2,15 @@
 //! (minimum spanning tree of air-wires between islands).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use slotmap::SecondaryMap;
 
 use crate::board::{Board, CopperArea};
+use crate::fill::Fill;
 use crate::geom::Point;
-use crate::ids::{ItemRef, NetId};
+use crate::ids::{ItemRef, NetId, ZoneId};
 
 /// An unrouted connection between two copper islands of the same net.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,14 +99,31 @@ pub fn islands(board: &Board, items: &[ItemRef]) -> Vec<Vec<ItemRef>> {
 /// plane fills are connected through it. Areas no item touches come last, as islands
 /// without items.
 pub fn net_islands(board: &Board, items: &[ItemRef]) -> Vec<Island> {
-    islands_where(board, items, &|_| true)
+    islands_where(board, items, &|_| true, None)
+}
+
+/// Zone pours computed once and reused, by zone. A zone's pour ([`Fill::of`]) does not
+/// depend on its own net's copper, so the fills of a net's zones stay valid while only
+/// that net's copper changes (a net routed again alone).
+pub type FillCache = HashMap<ZoneId, Arc<Fill>>;
+
+/// The pours of `net`'s zones on `board` as it stands, for [`net_islands_with`].
+pub fn zone_fills(board: &Board, net: NetId) -> FillCache {
+    board.areas_of(net).into_iter().filter_map(|a| a.zone.map(|z| (z, Arc::new(Fill::of(board, &a))))).collect()
+}
+
+/// [`net_islands`] with the zones' pours taken from `fills` where it has them (poured
+/// afresh otherwise). Valid while no other net's copper near the zones has changed since
+/// the fills were made.
+pub fn net_islands_with(board: &Board, items: &[ItemRef], fills: &FillCache) -> Vec<Island> {
+    islands_where(board, items, &|_| true, Some(fills))
 }
 
 /// [`islands`] without zone pours: only plane layers join items through copper areas.
 /// For stages that must not rely on a pour's modelled fill reaching a spot (KiCad's fill
 /// may leave it out after clearances).
 pub fn copper_islands(board: &Board, items: &[ItemRef]) -> Vec<Vec<ItemRef>> {
-    islands_where(board, items, &|a| a.zone.is_none())
+    islands_where(board, items, &|a| a.zone.is_none(), None)
         .into_iter()
         .filter(|i| !i.items.is_empty())
         .map(|i| i.items)
@@ -117,10 +136,15 @@ pub fn copper_islands(board: &Board, items: &[ItemRef]) -> Vec<Vec<ItemRef>> {
 /// is done.
 pub fn planning_islands(board: &Board, items: &[ItemRef]) -> Vec<Island> {
     let routable = board.stackup().routable();
-    islands_where(board, items, &|a| a.zone.is_none() || !routable.contains(a.layer))
+    islands_where(board, items, &|a| a.zone.is_none() || !routable.contains(a.layer), None)
 }
 
-fn islands_where(board: &Board, items: &[ItemRef], keep: &dyn Fn(&CopperArea) -> bool) -> Vec<Island> {
+fn islands_where(
+    board: &Board,
+    items: &[ItemRef],
+    keep: &dyn Fn(&CopperArea) -> bool,
+    fills: Option<&FillCache>,
+) -> Vec<Island> {
     let local: HashMap<ItemRef, usize> = items.iter().enumerate().map(|(i, &it)| (it, i)).collect();
     let mut uf = UnionFind::new(items.len());
     // Pads connected inside their component.
@@ -141,7 +165,10 @@ fn islands_where(board: &Board, items: &[ItemRef], keep: &dyn Fn(&CopperArea) ->
             areas.push(area);
             continue;
         }
-        let fill = std::sync::Arc::new(crate::fill::Fill::of(board, &area));
+        let fill = match area.zone.and_then(|z| fills?.get(&z)) {
+            Some(f) => f.clone(),
+            None => Arc::new(Fill::of(board, &area)),
+        };
         let mut touched: Vec<u32> = Vec::new();
         for other in board.query_rect(area.layer, area.outline.bbox()) {
             if !local.contains_key(&other) {
@@ -338,5 +365,65 @@ mod tests {
         let items = items_by_net(&b);
         assert_eq!(islands(&b, &items[n]).len(), 4);
         assert_eq!(ratsnest(&b).airwires.len(), 3, "dangling bottom track is its own island");
+    }
+
+    /// A zone's pour does not depend on its own net's copper, so fills cached before that
+    /// net changes still judge it afterwards (what the cleanup reroute relies on).
+    #[test]
+    fn cached_fills_survive_own_net_changes() {
+        use crate::board::Zone;
+        let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(30 * MM, 30 * MM)));
+        let mut b = Board::new("fills", Stackup::kicad_signal(2), rules, outline);
+        let ps = b.add_padstack(Padstack::smd("c", LayerId(0), Shape::circle(Point::ORIGIN, 300 * UM)));
+        let fp = b.add_footprint(Footprint {
+            name: "TP".into(),
+            pins: vec![FootprintPin { name: "1".into(), padstack: ps, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+            courtyard: None,
+        });
+        let n = b.add_net("N", None).unwrap();
+        let m = b.add_net("M", None).unwrap();
+        for (i, x) in [2, 28].into_iter().enumerate() {
+            b.place_component(format!("TP{i}"), fp, Placement::front(Point::new(x * MM, 5 * MM), 0)).unwrap();
+            let pad = b.pad_by_pin(&format!("TP{i}"), "1").unwrap();
+            b.connect_pad(pad, n).unwrap();
+        }
+        let zone = b
+            .add_zone(Zone {
+                name: None,
+                net: n,
+                layer: LayerId(0),
+                outline: Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(30 * MM, 10 * MM))),
+                priority: 0,
+                holes: Vec::new(),
+                thermal: None,
+                hatched: false,
+                clearance: None,
+                min_thickness: None,
+                remove_islands: None,
+            })
+            .unwrap();
+        // Another net's track cuts the pour in two.
+        let (l, w, u) = (LayerId(0), 100 * UM, FixedState::Unfixed);
+        b.add_track(m, l, Point::new(15 * MM, 0), Point::new(15 * MM, 10 * MM), w, u).unwrap();
+        let fills = zone_fills(&b, n);
+        assert_eq!(fills.len(), 1);
+        let count = |b: &Board| net_islands(b, &items_by_net(b)[n]).len();
+        let cached = |b: &Board| net_islands_with(b, &items_by_net(b)[n], &fills).len();
+        assert_eq!((count(&b), cached(&b)), (2, 2));
+        // The net's own copper changes: the cached pour still matches a fresh one.
+        b.add_track(n, l, Point::new(2 * MM, 5 * MM), Point::new(12 * MM, 5 * MM), w, u).unwrap();
+        b.add_track(n, LayerId(1), Point::new(2 * MM, 8 * MM), Point::new(28 * MM, 8 * MM), w, u).unwrap();
+        // (The back track touches nothing: an island of its own.)
+        assert_eq!((count(&b), cached(&b)), (3, 3));
+        let area = b.areas_of(n).into_iter().find(|a| a.zone == Some(zone)).unwrap();
+        let fresh = Fill::of(&b, &area);
+        let old = &fills[&zone];
+        for j in 0..100 {
+            for i in 0..300 {
+                let p = Point::new(i * 100 * UM + 50 * UM, j * 100 * UM + 50 * UM);
+                assert_eq!(fresh.piece_at(p), old.piece_at(p), "at {p:?}");
+            }
+        }
     }
 }

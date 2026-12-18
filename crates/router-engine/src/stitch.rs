@@ -13,7 +13,9 @@ use router_core::{Board, FixedState, ItemRef, LayerId, NetKind, Point};
 
 use crate::grid::{Grid, edge_ok};
 
-fn gnd_via_within(board: &Board, p: Point, r: i64) -> bool {
+/// `true` if a via of any ground net is within `r` of `p` (what [`stitch`] counts as a
+/// return path for a layer change there).
+pub(crate) fn gnd_via_within(board: &Board, p: Point, r: i64) -> bool {
     board
         .vias()
         .any(|(_, v)| board.net(v.net).kind == NetKind::Ground && (v.position - p).norm2() <= r as i128 * r as i128)
@@ -30,6 +32,17 @@ pub(crate) fn stitch(
     default_radius: Option<i64>,
     all: bool,
 ) -> (usize, usize) {
+    let needs = stitch_needs(board, nets, default_radius, all);
+    place_stitches(board, grid, needs)
+}
+
+/// The router's vias on `nets` that need a ground via near them: (position, radius, net).
+pub(crate) fn stitch_needs(
+    board: &Board,
+    nets: &[NetId],
+    default_radius: Option<i64>,
+    all: bool,
+) -> Vec<(Point, i64, NetId)> {
     let st = board.stackup();
     let needs: Vec<(Point, i64, NetId)> = board
         .vias()
@@ -64,15 +77,25 @@ pub(crate) fn stitch(
             (all || !kept).then_some((v.position, r, v.net))
         })
         .collect();
-    if needs.is_empty() {
-        return (0, 0);
-    }
-    let gnd = board
+    needs
+}
+
+/// The ground net stitching vias are laid on: the plane net first, then the most pads.
+pub(crate) fn stitch_net(board: &Board) -> Option<NetId> {
+    board
         .nets()
         .filter(|(_, n)| n.kind == NetKind::Ground)
         .max_by_key(|(id, n)| (crate::access::is_plane_net(board, *id), n.pads.len()))
-        .map(|(id, _)| id);
-    let Some(gnd) = gnd else { return (0, needs.len()) };
+        .map(|(id, _)| id)
+}
+
+/// Adds a ground via within reach of each need that has none yet. Returns (added, still
+/// missing).
+pub(crate) fn place_stitches(board: &mut Board, grid: &Grid, needs: Vec<(Point, i64, NetId)>) -> (usize, usize) {
+    if needs.is_empty() {
+        return (0, 0);
+    }
+    let Some(gnd) = stitch_net(board) else { return (0, needs.len()) };
     let rules = &board.rules;
     let Some(ps) = rules.class(board.net(gnd).class).via_padstack.or(rules.class(rules.default_class()).via_padstack)
     else {

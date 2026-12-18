@@ -476,15 +476,24 @@ fn strip_loose(board: &mut Board, net: NetId) -> usize {
 
 /// How many islands `net`'s copper makes, pours included.
 pub(crate) fn islands_of(board: &Board, net: NetId) -> usize {
-    let items: Vec<ItemRef> = board
+    router_core::connectivity::net_islands(board, &net_items(board, net)).len()
+}
+
+/// [`islands_of`] with the net's zone pours taken from `fills`
+/// (`connectivity::zone_fills`, valid while only this net's copper changes).
+pub(crate) fn islands_with(board: &Board, net: NetId, fills: &router_core::connectivity::FillCache) -> usize {
+    router_core::connectivity::net_islands_with(board, &net_items(board, net), fills).len()
+}
+
+fn net_items(board: &Board, net: NetId) -> Vec<ItemRef> {
+    board
         .net(net)
         .pads
         .iter()
         .map(|&p| ItemRef::Pad(p))
         .chain(board.tracks().filter(|(_, t)| t.net == net).map(|(id, _)| ItemRef::Track(id)))
         .chain(board.vias().filter(|(_, v)| v.net == net).map(|(id, _)| ItemRef::Via(id)))
-        .collect();
-    router_core::connectivity::net_islands(board, &items).len()
+        .collect()
 }
 
 /// How many islands `net`'s pads, tracks and vias make without zone pours.
