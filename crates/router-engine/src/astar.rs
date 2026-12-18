@@ -1237,8 +1237,9 @@ pub(crate) fn clean_joins(env: &Env<'_>, net: NetId, path: Path, ribbon: &mut [P
         let (fa, fb) =
             (ribbon.contains(&a.a) && ribbon.contains(&corner), ribbon.contains(&corner) && ribbon.contains(&b.b));
         let joint = a.b == b.a && a.layer == b.layer && a.width == b.width && !vias.contains(&corner) && !(fa && fb);
+        let square = |ua: Point, ub: Point| ua.x * ub.x + ua.y * ub.y == 0 && ua.x * ua.y == 0 && ub.x * ub.y == 0;
         if let (true, Some(ua), Some(ub)) = (joint, step(a.a - corner), step(b.b - corner))
-            && ua.x * ub.x + ua.y * ub.y > 0
+            && (ua.x * ub.x + ua.y * ub.y > 0 || square(ua, ub))
             && ua != ub
         {
             let la = (a.a - corner).x.abs().max((a.a - corner).y.abs());
@@ -1271,7 +1272,7 @@ pub(crate) fn clean_joins(env: &Env<'_>, net: NetId, path: Path, ribbon: &mut [P
             // Too short to cut: one straight segment from a's start to b's end, if neither
             // of its ends turns sharper than 90° into the segments beyond.
             // Only at 0/45/90°: no any-angle joins.
-            if !cut && a.a != b.b && !ribbon.contains(&corner) && step(b.b - a.a).is_some() {
+            if !cut && !square(ua, ub) && a.a != b.b && !ribbon.contains(&corner) && step(b.b - a.a).is_some() {
                 let obtuse = |o: Option<&Seg>, at: Point, away: Point| {
                     o.is_none_or(|o| {
                         let joined = o.layer == a.layer && (o.a == at || o.b == at) && !vias.contains(&at);
