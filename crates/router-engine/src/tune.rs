@@ -800,156 +800,12 @@ fn tune_pair(board: &mut Board, cx: &Ctx<'_>, p: NetId, n: NetId, mut need_ps: f
         if need_ps <= 0.02 {
             break;
         }
-        // Coupled sections: a P segment with a parallel N segment at the pair spacing.
-        let mut best: Option<(TrackId, TrackId, f64)> = None;
-        for (pid, pt) in board.tracks().filter(|(_, t)| t.net == p && t.fixed == FixedState::Unfixed) {
-            if tried.contains(&(pt.seg.a, pt.seg.b)) || dir_of(pt.seg.b - pt.seg.a).is_none() {
-                continue;
-            }
-            if pt.width < full_width(board, p, pt.layer) {
-                continue;
-            }
-            let rule = board.rules.class(class).rule(pt.layer);
-            let gap = board.rules.class(class).pair_gap(pt.layer);
-            let pitch = (rule.trace_width.max(board.rules.limits.min_trace_width) + gap) as f64;
-            let len = (pt.seg.b - pt.seg.a).length();
-            for (nid, nt) in
-                board.tracks().filter(|(_, t)| t.net == n && t.layer == pt.layer && t.fixed == FixedState::Unfixed)
-            {
-                let same = dir_of(nt.seg.b - nt.seg.a) == dir_of(pt.seg.b - pt.seg.a);
-                let rev = dir_of(nt.seg.a - nt.seg.b) == dir_of(pt.seg.b - pt.seg.a);
-                if !same && !rev {
-                    continue;
-                }
-                let d = pt.seg.dist_to_segment(&nt.seg);
-                if (d - pitch).abs() > 4.0 * cx.snap as f64 + 10.0 {
-                    continue;
-                }
-                let nl = (nt.seg.b - nt.seg.a).length();
-                if (nl - len).abs() > 0.2 * len {
-                    continue;
-                }
-                if best.is_none_or(|(_, _, bl)| len > bl) {
-                    best = Some((pid, nid, len));
-                }
-            }
-        }
-        let Some((pid, nid, _)) = best else { break };
+        let Some((pid, nid)) = coupled_section(board, cx, class, p, n, &tried) else { break };
         let (pt, nt) = (board.track(pid).clone(), board.track(nid).clone());
         tried.push((pt.seg.a, pt.seg.b));
-        // Orient N like P.
-        let (na, nb) = if dir_of(nt.seg.b - nt.seg.a) == dir_of(pt.seg.b - pt.seg.a) {
-            (nt.seg.a, nt.seg.b)
-        } else {
-            (nt.seg.b, nt.seg.a)
-        };
         let w = pt.width;
-        let Some((u0, l0)) = frame(pt.seg.a, pt.seg.b, true) else { continue };
-        let diag = u0.x != 0 && u0.y != 0;
-        let unit_len = if diag { std::f64::consts::SQRT_2 } else { 1.0 };
-        // N's line, in normal steps from P's line (signed: + is P's left).
-        let off = (na - pt.seg.a).x * l0.x + (na - pt.seg.a).y * l0.y;
-        let l2 = l0.x * l0.x + l0.y * l0.y;
-        if off == 0 || off % l2 != 0 {
-            continue;
-        }
-        let (n_side, k_steps) = (off.signum(), off.abs() / l2);
-        // The centre-line sits `kp` steps from P (on the grid), `k_steps - kp` from N.
-        let kp = cx.down(k_steps / 2).max(0);
-        let (ca, cb) = (pt.seg.a + l0 * (n_side * kp), pt.seg.b + l0 * (n_side * kp));
-        let half = k_steps as f64 * unit_len / 2.0;
-        let units = (cb - ca).x.abs().max((cb - ca).y.abs());
-        // N's ends must sit beside the accordion's straight leads.
-        let stagger = |q: Point, c: Point| ((q - c).x * u0.x + (q - c).y * u0.y).abs();
-        let Some((f0, f1)) = free_span(board, ca, u0, units, cx.up(50_000)) else { continue };
-        let s = cx.up((((2.0 * half + w as f64 + cx.gap_mult * w as f64) / unit_len).ceil()) as Coord);
-        // The inner leg's chamfers are shorter than the centre-line's by 2·tan(22.5°) per
-        // unit of offset: size them so that leg's still reach 1.5 widths.
-        let inner = (1.5 * w as f64 + 2.0 * (std::f64::consts::SQRT_2 - 1.0) * half) / std::f64::consts::SQRT_2;
-        let c = cx.up((half.max(inner) / unit_len).ceil() as Coord).min(s / 2);
-        let lead = cx.up(((2.0 * half + 2.0 * w as f64) / unit_len).ceil() as Coord).max(c);
-        let n_max = ((f1 - f0 - 2 * lead) / (2 * s)).max(0) as usize;
-        if n_max == 0 || stagger(na, ca).max(stagger(nb, cb)) * 2 > lead {
-            continue;
-        }
         let ps_per_nm = board.stackup().layer(pt.layer).ps_per_mm() / MM as f64;
-        // Every cycle turns left and right equally, so both legs gain what the centre-line
-        // gains.
-        let corner = 4.0 * c as f64 * (2.0 - std::f64::consts::SQRT_2);
-        let h_max = cx.down((cx.max_amp as f64 / unit_len) as Coord);
-        // The inner leg's chamfers need the bump to be at least 2c + the pair spacing high.
-        let h_min = cx.up(2 * c + (2.0 * half / unit_len).ceil() as Coord);
-        let need_steps = need_ps / ps_per_nm / unit_len;
-        let h_for = |k: usize| ((need_steps / k as f64 + corner) / 2.0).ceil() as Coord;
-        let mut caps = Vec::new();
-        let mut cap = h_max.min(cx.up(h_for(1).max(h_min)));
-        while cap >= h_min {
-            caps.push(cap);
-            cap = cx.down(cap * 3 / 5);
-        }
-        let gap = cx.up((cx.gap_mult * w as f64) as Coord);
-        let anchors = [pt.seg.a, pt.seg.b, na, nb];
-        let skip = [pid, nid];
-        let base_len = (pt.seg.b - pt.seg.a).length();
-        let dp = kp as f64 * unit_len;
-        let dn = (k_steps - kp) as f64 * unit_len;
-        // Both legs of a bump offset from its centre-line; `None` unless they clear and the
-        // gain stays within `over` of the need.
-        let legs = |centre: &[Point], over: f64| -> Option<(Vec<Point>, Vec<Point>)> {
-            let mut lp = offset_exact(centre, -n_side, dp, cx.snap)?;
-            let mut ln = offset_exact(centre, n_side, dn, cx.snap)?;
-            let (lp_len, ln_len) = (lp.len(), ln.len());
-            lp[0] = pt.seg.a;
-            lp[lp_len - 1] = pt.seg.b;
-            ln[0] = na;
-            ln[ln_len - 1] = nb;
-            if (poly_len(&lp) - base_len) * ps_per_nm > need_ps + over {
-                return None;
-            }
-            (poly_clear(board, p, pt.layer, w, &lp, &skip, gap, &[p, n], &anchors)
-                && poly_clear(board, n, pt.layer, nt.width, &ln, &skip, gap, &[p, n], &anchors))
-            .then_some((lp, ln))
-        };
-        // Variable-height bumps on the centre-line first (the probe covers both legs).
-        let comb = Comb { s, h_min, h_max, gap, corner };
-        let run = Run {
-            a: ca,
-            b: cb,
-            layer: pt.layer,
-            width: 2 * dp.max(dn).ceil() as Coord + w.max(nt.width),
-            nets: &[p, n],
-            skip: &skip,
-        };
-        let mut placed = skyline(board, cx, &run, (f0, f1), comb, lead.max(s), need_steps, |bumps, s| {
-            legs(&bump_line(ca, cb, u0, bumps, s, c), 0.5 * tol)
-        })
-        .map(|((lp, ln), k)| (lp, ln, k));
-        // An accordion's step is coarse (minimum height, grid rounding): first only one that
-        // lands within target + tolerance / 2 (as shoves for meanders), else one within
-        // target + tolerance (still matched).
-        'tier: for over in [0.5 * tol, tol] {
-            if placed.is_some() {
-                break;
-            }
-            for &cap in &caps {
-                let k = (1..=n_max).find(|&k| h_for(k) <= cap).unwrap_or(n_max);
-                let h = cx.up(h_for(k).max(h_min)).min(cap);
-                let lo = f0 + lead;
-                let spare = f1 - lead - 2 * s * k as Coord - lo;
-                let mut leads = vec![lo + cx.down(spare / 2), lo, lo + cx.down(spare)];
-                leads.dedup();
-                for left in [true, false] {
-                    let Some((u, o)) = frame(ca, cb, left) else { continue };
-                    for &at in &leads {
-                        let centre = accordion(ca, cb, u, o, at, k, h, s, c);
-                        if let Some((lp, ln)) = legs(&centre, over) {
-                            placed = Some((lp, ln, k));
-                            break 'tier;
-                        }
-                    }
-                }
-            }
-        }
+        let placed = pair_bump(board, cx, p, n, pid, nid, need_ps, tol);
         if let Some((lp, ln, k)) = placed {
             board.remove_track(pid);
             board.remove_track(nid);
@@ -970,6 +826,184 @@ fn tune_pair(board: &mut Board, cx: &Ctx<'_>, p: NetId, n: NetId, mut need_ps: f
         }
     }
     (added, cycles)
+}
+
+/// The longest untried coupled section of a pair: an unfixed full-width octilinear P
+/// segment with an N segment beside it at the pair pitch, parallel and of about its length.
+fn coupled_section(
+    board: &Board,
+    cx: &Ctx<'_>,
+    class: router_core::ids::NetClassId,
+    p: NetId,
+    n: NetId,
+    tried: &[(Point, Point)],
+) -> Option<(TrackId, TrackId)> {
+    // Coupled sections: a P segment with a parallel N segment at the pair spacing.
+    let mut best: Option<(TrackId, TrackId, f64)> = None;
+    for (pid, pt) in board.tracks().filter(|(_, t)| t.net == p && t.fixed == FixedState::Unfixed) {
+        if tried.contains(&(pt.seg.a, pt.seg.b)) || dir_of(pt.seg.b - pt.seg.a).is_none() {
+            continue;
+        }
+        if pt.width < full_width(board, p, pt.layer) {
+            continue;
+        }
+        let rule = board.rules.class(class).rule(pt.layer);
+        let gap = board.rules.class(class).pair_gap(pt.layer);
+        let pitch = (rule.trace_width.max(board.rules.limits.min_trace_width) + gap) as f64;
+        let len = (pt.seg.b - pt.seg.a).length();
+        for (nid, nt) in
+            board.tracks().filter(|(_, t)| t.net == n && t.layer == pt.layer && t.fixed == FixedState::Unfixed)
+        {
+            let same = dir_of(nt.seg.b - nt.seg.a) == dir_of(pt.seg.b - pt.seg.a);
+            let rev = dir_of(nt.seg.a - nt.seg.b) == dir_of(pt.seg.b - pt.seg.a);
+            if !same && !rev {
+                continue;
+            }
+            let d = pt.seg.dist_to_segment(&nt.seg);
+            if (d - pitch).abs() > 4.0 * cx.snap as f64 + 10.0 {
+                continue;
+            }
+            let nl = (nt.seg.b - nt.seg.a).length();
+            if (nl - len).abs() > 0.2 * len {
+                continue;
+            }
+            if best.is_none_or(|(_, _, bl)| len > bl) {
+                best = Some((pid, nid, len));
+            }
+        }
+    }
+    best.map(|(pid, nid, _)| (pid, nid))
+}
+
+/// A coupled accordion on one coupled section (`pid` beside `nid`): variable-height bumps
+/// on the pair's centre-line first, else uniform accordions, both legs offset from the
+/// centre-line and probed clear. The new P and N legs and the cycles, or `None`.
+#[allow(clippy::too_many_arguments)]
+fn pair_bump(
+    board: &Board,
+    cx: &Ctx<'_>,
+    p: NetId,
+    n: NetId,
+    pid: TrackId,
+    nid: TrackId,
+    need_ps: f64,
+    tol: f64,
+) -> Option<(Vec<Point>, Vec<Point>, usize)> {
+    let (pt, nt) = (board.track(pid).clone(), board.track(nid).clone());
+    // Orient N like P.
+    let (na, nb) = if dir_of(nt.seg.b - nt.seg.a) == dir_of(pt.seg.b - pt.seg.a) {
+        (nt.seg.a, nt.seg.b)
+    } else {
+        (nt.seg.b, nt.seg.a)
+    };
+    let w = pt.width;
+    let (u0, l0) = frame(pt.seg.a, pt.seg.b, true)?;
+    let diag = u0.x != 0 && u0.y != 0;
+    let unit_len = if diag { std::f64::consts::SQRT_2 } else { 1.0 };
+    // N's line, in normal steps from P's line (signed: + is P's left).
+    let off = (na - pt.seg.a).x * l0.x + (na - pt.seg.a).y * l0.y;
+    let l2 = l0.x * l0.x + l0.y * l0.y;
+    if off == 0 || off % l2 != 0 {
+        return None;
+    }
+    let (n_side, k_steps) = (off.signum(), off.abs() / l2);
+    // The centre-line sits `kp` steps from P (on the grid), `k_steps - kp` from N.
+    let kp = cx.down(k_steps / 2).max(0);
+    let (ca, cb) = (pt.seg.a + l0 * (n_side * kp), pt.seg.b + l0 * (n_side * kp));
+    let half = k_steps as f64 * unit_len / 2.0;
+    let units = (cb - ca).x.abs().max((cb - ca).y.abs());
+    // N's ends must sit beside the accordion's straight leads.
+    let stagger = |q: Point, c: Point| ((q - c).x * u0.x + (q - c).y * u0.y).abs();
+    let (f0, f1) = free_span(board, ca, u0, units, cx.up(50_000))?;
+    let s = cx.up((((2.0 * half + w as f64 + cx.gap_mult * w as f64) / unit_len).ceil()) as Coord);
+    // The inner leg's chamfers are shorter than the centre-line's by 2·tan(22.5°) per
+    // unit of offset: size them so that leg's still reach 1.5 widths.
+    let inner = (1.5 * w as f64 + 2.0 * (std::f64::consts::SQRT_2 - 1.0) * half) / std::f64::consts::SQRT_2;
+    let c = cx.up((half.max(inner) / unit_len).ceil() as Coord).min(s / 2);
+    let lead = cx.up(((2.0 * half + 2.0 * w as f64) / unit_len).ceil() as Coord).max(c);
+    let n_max = ((f1 - f0 - 2 * lead) / (2 * s)).max(0) as usize;
+    if n_max == 0 || stagger(na, ca).max(stagger(nb, cb)) * 2 > lead {
+        return None;
+    }
+    let ps_per_nm = board.stackup().layer(pt.layer).ps_per_mm() / MM as f64;
+    // Every cycle turns left and right equally, so both legs gain what the centre-line
+    // gains.
+    let corner = 4.0 * c as f64 * (2.0 - std::f64::consts::SQRT_2);
+    let h_max = cx.down((cx.max_amp as f64 / unit_len) as Coord);
+    // The inner leg's chamfers need the bump to be at least 2c + the pair spacing high.
+    let h_min = cx.up(2 * c + (2.0 * half / unit_len).ceil() as Coord);
+    let need_steps = need_ps / ps_per_nm / unit_len;
+    let h_for = |k: usize| ((need_steps / k as f64 + corner) / 2.0).ceil() as Coord;
+    let mut caps = Vec::new();
+    let mut cap = h_max.min(cx.up(h_for(1).max(h_min)));
+    while cap >= h_min {
+        caps.push(cap);
+        cap = cx.down(cap * 3 / 5);
+    }
+    let gap = cx.up((cx.gap_mult * w as f64) as Coord);
+    let anchors = [pt.seg.a, pt.seg.b, na, nb];
+    let skip = [pid, nid];
+    let base_len = (pt.seg.b - pt.seg.a).length();
+    let dp = kp as f64 * unit_len;
+    let dn = (k_steps - kp) as f64 * unit_len;
+    // Both legs of a bump offset from its centre-line; `None` unless they clear and the
+    // gain stays within `over` of the need.
+    let legs = |centre: &[Point], over: f64| -> Option<(Vec<Point>, Vec<Point>)> {
+        let mut lp = offset_exact(centre, -n_side, dp, cx.snap)?;
+        let mut ln = offset_exact(centre, n_side, dn, cx.snap)?;
+        let (lp_len, ln_len) = (lp.len(), ln.len());
+        lp[0] = pt.seg.a;
+        lp[lp_len - 1] = pt.seg.b;
+        ln[0] = na;
+        ln[ln_len - 1] = nb;
+        if (poly_len(&lp) - base_len) * ps_per_nm > need_ps + over {
+            return None;
+        }
+        (poly_clear(board, p, pt.layer, w, &lp, &skip, gap, &[p, n], &anchors)
+            && poly_clear(board, n, pt.layer, nt.width, &ln, &skip, gap, &[p, n], &anchors))
+        .then_some((lp, ln))
+    };
+    // Variable-height bumps on the centre-line first (the probe covers both legs).
+    let comb = Comb { s, h_min, h_max, gap, corner };
+    let run = Run {
+        a: ca,
+        b: cb,
+        layer: pt.layer,
+        width: 2 * dp.max(dn).ceil() as Coord + w.max(nt.width),
+        nets: &[p, n],
+        skip: &skip,
+    };
+    let mut placed = skyline(board, cx, &run, (f0, f1), comb, lead.max(s), need_steps, |bumps, s| {
+        legs(&bump_line(ca, cb, u0, bumps, s, c), 0.5 * tol)
+    })
+    .map(|((lp, ln), k)| (lp, ln, k));
+    // An accordion's step is coarse (minimum height, grid rounding): first only one that
+    // lands within target + tolerance / 2 (as shoves for meanders), else one within
+    // target + tolerance (still matched).
+    'tier: for over in [0.5 * tol, tol] {
+        if placed.is_some() {
+            break;
+        }
+        for &cap in &caps {
+            let k = (1..=n_max).find(|&k| h_for(k) <= cap).unwrap_or(n_max);
+            let h = cx.up(h_for(k).max(h_min)).min(cap);
+            let lo = f0 + lead;
+            let spare = f1 - lead - 2 * s * k as Coord - lo;
+            let mut leads = vec![lo + cx.down(spare / 2), lo, lo + cx.down(spare)];
+            leads.dedup();
+            for left in [true, false] {
+                let Some((u, o)) = frame(ca, cb, left) else { continue };
+                for &at in &leads {
+                    let centre = accordion(ca, cb, u, o, at, k, h, s, c);
+                    if let Some((lp, ln)) = legs(&centre, over) {
+                        placed = Some((lp, ln, k));
+                        break 'tier;
+                    }
+                }
+            }
+        }
+    }
+    placed
 }
 
 /// Lengthens every match group's members to the group's slowest member.
