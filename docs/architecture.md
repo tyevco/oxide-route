@@ -372,7 +372,7 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        than with tagged meanders; the cleanup reroute leaves those nets alone (their delays).
     *  `PourEdgeWrap` measures other nets' vias to the zone outline and cut-outs as drawn;
        `PourEdgeAngle` checks the outline's own edges are at 0/45/90° (flattened arcs,
-       runs of short chords turning under 20°, exempt; report-only). `PourSliver`
+       runs of chords turning under 20° within a 60 µm sagitta, exempt; report-only). `PourSliver`
        works on the 0.1 mm fill raster, judged as KiCad's refill leaves it (pieces under
        the zone's `min_thickness` and, unless the zone keeps them, islands are dropped);
        `StarvedThermal` checks thermal spokes as KiCad's `starved_thermal` does (0 on

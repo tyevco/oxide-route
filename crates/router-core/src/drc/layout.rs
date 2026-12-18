@@ -58,9 +58,14 @@ pub const POUR_MIN_WIDTH: Coord = 400_000;
 pub const ANGLE_TOLERANCE_DEG: f64 = 0.5;
 /// Off-grid angle under which a track counts as drifting off an axis or diagonal.
 pub const ANGLE_DRIFT_DEG: f64 = 10.0;
-/// Longest edge of a zone outline that can be a chord of a flattened arc (KiCad zone arcs
-/// come through `arc_points`, DSN plane polygons arrive flattened).
-pub const ARC_CHORD_MAX: Coord = 1_000_000;
+/// Largest sagitta (nm) of an edge of a zone outline that can be a chord of a flattened
+/// arc, the arc's radius taken from the chord's length and its turn to a neighbouring
+/// chord (`chord / 2 · tan(turn / 4)`). Rounded outlines arrive flattened (KiCad zone arcs
+/// through `arc_points`: 5 µm sagitta, or a 0.02 rad step on radii past ~25 mm, which
+/// stays under 54 µm on any radius within `MAX_COORD`; DSN plane polygons as drawn), so a
+/// bound on the sagitta, not on the chord's length, holds on every radius: a 1 mm chord
+/// on a 30 mm radius and a 20 mm one on a 1 m radius are both arc chords.
+pub const ARC_SAGITTA_MAX: Coord = 60_000;
 /// Largest turn between neighbouring chords of a flattened arc (degrees); a corner turning
 /// more is a corner the designer drew.
 pub const ARC_TURN_MAX_DEG: f64 = 20.0;
@@ -1131,9 +1136,9 @@ fn pours(board: &Board) -> Vec<Violation> {
 }
 
 /// `PourEdgeAngle`: zone outline and cut-out edges off the octilinear directions. Edges
-/// in a run of at least [`ARC_RUN_MIN`] arc-like edges (each shorter than
-/// [`ARC_CHORD_MAX`], turning by a non-zero angle under [`ARC_TURN_MAX_DEG`] to at least
-/// one neighbour) flatten a rounded outline and are not judged. Zones are not indexed
+/// in a run of at least [`ARC_RUN_MIN`] arc-like edges (each turning by a non-zero angle
+/// under [`ARC_TURN_MAX_DEG`] to a neighbour, with a sagitta on the arc that turn implies
+/// of at most [`ARC_SAGITTA_MAX`]) flatten a rounded outline and are not judged. Zones are not indexed
 /// items, so a warning names a pad of the zone's net (as `PourEdgeWrap` does); zones of
 /// a net without pads are skipped.
 pub fn pour_edge_angles(board: &Board) -> Vec<Violation> {
@@ -1186,15 +1191,22 @@ fn off_grid_edges(pts: &[Point]) -> Vec<(Point, Point)> {
         let (a, b) = edge(i);
         b - a
     };
-    // A gentle, non-zero turn between edges `i` and `i + 1`.
+    // The turn (degrees) between edges `i` and `i + 1` when it is gentle and non-zero.
     let gentle = |i: usize| {
         let (u, w) = (dir(i), dir(i + 1));
-        u.cross(w) != 0 && angle_deg(u, w) < ARC_TURN_MAX_DEG
+        let turn = angle_deg(u, w);
+        (u.cross(w) != 0 && turn < ARC_TURN_MAX_DEG).then_some(turn)
     };
+    // Edge `i` is a chord of the arc its turn to a neighbour implies, with a sagitta of
+    // `chord / 2 · tan(turn / 4)` on it.
     let arc_like: Vec<bool> = (0..n)
         .map(|i| {
             let (a, b) = edge(i);
-            crate::geom::Segment::new(a, b).length() < ARC_CHORD_MAX as f64 && (gentle(i + n - 1) || gentle(i))
+            let chord = crate::geom::Segment::new(a, b).length();
+            [gentle(i + n - 1), gentle(i)]
+                .into_iter()
+                .flatten()
+                .any(|turn| chord / 2.0 * (turn / 4.0).to_radians().tan() <= ARC_SAGITTA_MAX as f64)
         })
         .collect();
     let mut exempt = vec![false; n];
@@ -1450,6 +1462,19 @@ mod tests {
         }
         rounded.extend([(7.0, 9.0), (1.0, 9.0)]);
         assert_eq!(pour_edge_angle_count(&rounded, &[]), 0, "a flattened arc");
+        // A 30 mm radius corner flattened with KiCad `arc_points`' step (5 µm sagitta,
+        // 0.02 rad floor): 44 chords of ~1.1 mm, each turning ~2°.
+        let r = 30_000_000.0f64;
+        let step = (2.0 * (1.0 - (5_000.0 / r).min(1.0)).acos()).clamp(0.02, 0.26);
+        let chords = (std::f64::consts::FRAC_PI_2 / step).ceil() as usize;
+        let mut big = vec![(1.0, 1.0), (61.0, 1.0), (61.0, 31.0)];
+        for k in 1..chords {
+            let a = k as f64 * std::f64::consts::FRAC_PI_2 / chords as f64;
+            big.push((31.0 + 30.0 * a.cos(), 31.0 + 30.0 * a.sin()));
+        }
+        big.extend([(31.0, 61.0), (1.0, 61.0)]);
+        assert!(r * std::f64::consts::FRAC_PI_2 / chords as f64 > 1e6, "chords longer than 1 mm");
+        assert_eq!(pour_edge_angle_count(&big, &[]), 0, "a flattened 30 mm radius arc");
         // A cut-out with one slanted edge.
         let hole: &[(f64, f64)] = &[(3.0, 3.0), (6.0, 3.0), (5.0, 6.0), (3.0, 6.0)];
         assert_eq!(pour_edge_angle_count(square, &[hole]), 1, "a slanted cut-out edge");
