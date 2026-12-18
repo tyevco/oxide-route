@@ -468,10 +468,14 @@ fn naming_check(balls: &[Ball], rows: usize, cols: usize) -> Option<NamingCheck>
     Some(NamingCheck { matched, mismatches })
 }
 
-fn detect_component(board: &Board, cid: ComponentId, opts: &DetectOptions) -> Result<Option<BgaArray>, String> {
+/// A surface pad that may be a ball: its id, footprint-local offset and smaller side.
+type Candidate = (PadId, Point, Coord);
+
+/// The component's SMD pads on its busiest surface layer (ties: the lower layer id),
+/// with their footprint-local offsets (pads are created in footprint pin order).
+fn surface_pads(board: &Board, cid: ComponentId) -> Option<(LayerId, Vec<Candidate>)> {
     let comp = board.component(cid);
     let fp = board.footprint(comp.footprint);
-    // Surface pads with their local offsets (pads are created in footprint pin order).
     let mut layer_count: HashMap<LayerId, usize> = HashMap::new();
     for &pid in &comp.pads {
         let pad = board.pad(pid);
@@ -481,10 +485,8 @@ fn detect_component(board: &Board, cid: ComponentId, opts: &DetectOptions) -> Re
             }
         }
     }
-    let Some((&surface, _)) = layer_count.iter().max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0))) else {
-        return Ok(None);
-    };
-    let mut cand: Vec<(PadId, Point, Coord)> = Vec::new();
+    let (&surface, _) = layer_count.iter().max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))?;
+    let mut cand: Vec<Candidate> = Vec::new();
     for (k, &pid) in comp.pads.iter().enumerate() {
         let pad = board.pad(pid);
         if !pad.is_smd() || pad.layers.first() != Some(surface) {
@@ -496,16 +498,29 @@ fn detect_component(board: &Board, cid: ComponentId, opts: &DetectOptions) -> Re
         });
         cand.push((pid, fp.pins[k].offset, size));
     }
-    if cand.len() < opts.min_balls {
-        return Ok(None);
-    }
-    if cand.len() > 5_000 {
-        return Err(format!("{} pads is more than the 5000 the detector handles", cand.len()));
-    }
-    let pts: Vec<Point> = cand.iter().map(|c| c.1).collect();
+    Some((surface, cand))
+}
+
+/// The ball grid the candidates were fitted to: pitches, smallest ball, the occupied
+/// cells (absolute row, column → candidate index), their bounds, and the pads off it.
+struct GridFit {
+    pitch_x: Coord,
+    pitch_y: Coord,
+    ball_size: Coord,
+    cells: HashMap<(usize, usize), usize>,
+    rmin: usize,
+    cmin: usize,
+    rows: usize,
+    cols: usize,
+    off_grid: Vec<PadId>,
+}
+
+/// Fits the candidates' offsets to a rectangular grid and checks it is an area array
+/// (`opts`: pitch, size, ball count and fill); the error says why not.
+fn fit_grid(cand: &[Candidate], pts: &[Point], opts: &DetectOptions) -> Result<GridFit, String> {
     let ball_size = cand.iter().map(|c| c.2).filter(|&s| s > 0).min().unwrap_or(0);
     let tol = (ball_size / 4).max(1_000);
-    let (Some(px), Some(py)) = (axis_pitch(&pts, tol, true), axis_pitch(&pts, tol, false)) else {
+    let (Some(px), Some(py)) = (axis_pitch(pts, tol, true), axis_pitch(pts, tol, false)) else {
         return Err("pads do not form rows and columns".into());
     };
     if px.max(py) > opts.max_pitch {
@@ -551,17 +566,18 @@ fn detect_component(board: &Board, cid: ComponentId, opts: &DetectOptions) -> Re
             fill * 100.0
         ));
     }
+    Ok(GridFit { pitch_x: px, pitch_y: py, ball_size, cells, rmin, cmin, rows, cols, off_grid })
+}
 
-    // Origin: local position of cell (0, 0).
-    let (k0, &first) = cells.iter().min_by_key(|(k, _)| **k).map(|(k, v)| (*k, v)).expect("non-empty");
-    let p0 = pts[first];
-    let origin = Point::new(p0.x - (k0.1 - cmin) as Coord * px, p0.y + (k0.0 - rmin) as Coord * py);
-    let transform = comp.placement.transform();
-
-    let mut balls: Vec<Ball> = cells
+/// The balls of the fitted grid, in row-major order: grid position, ring, escape side
+/// (from the board placement) and role.
+fn make_balls(board: &Board, cand: &[Candidate], g: &GridFit, transform: Transform, opts: &DetectOptions) -> Vec<Ball> {
+    let (rows, cols) = (g.rows, g.cols);
+    let mut balls: Vec<Ball> = g
+        .cells
         .iter()
         .map(|(&(r, c), &k)| {
-            let (row, col) = (r - rmin, c - cmin);
+            let (row, col) = (r - g.rmin, c - g.cmin);
             let pad = board.pad(cand[k].0);
             let side = Side::of_vector(transform.apply_vector(local_quadrant(row, col, rows, cols) * 1_000));
             Ball {
@@ -578,8 +594,12 @@ fn detect_component(board: &Board, cid: ComponentId, opts: &DetectOptions) -> Re
         })
         .collect();
     balls.sort_by_key(|b| (b.row, b.col));
+    balls
+}
 
-    // Missing cells, holes (empty cells not reachable from outside) and corners.
+/// The empty cells of a `rows` × `cols` array, its holes (runs of empty cells not
+/// reachable from outside the array, as bounding rectangles) and its missing corners.
+fn gaps(balls: &[Ball], rows: usize, cols: usize) -> (Vec<(usize, usize)>, Vec<CellRect>, Vec<Corner>) {
     let occupied = |r: usize, c: usize| balls.binary_search_by_key(&(r, c), |b| (b.row, b.col)).is_ok();
     let mut missing = Vec::new();
     for r in 0..rows {
@@ -589,31 +609,8 @@ fn detect_component(board: &Board, cid: ComponentId, opts: &DetectOptions) -> Re
             }
         }
     }
-    let (h, w) = (rows + 2, cols + 2);
-    let mut outside = vec![false; h * w];
-    let mut stack = vec![(0usize, 0usize)];
-    while let Some((r, c)) = stack.pop() {
-        if outside[r * w + c] {
-            continue;
-        }
-        let in_grid = (1..=rows).contains(&r) && (1..=cols).contains(&c);
-        if in_grid && occupied(r - 1, c - 1) {
-            continue;
-        }
-        outside[r * w + c] = true;
-        if r > 0 {
-            stack.push((r - 1, c));
-        }
-        if r + 1 < h {
-            stack.push((r + 1, c));
-        }
-        if c > 0 {
-            stack.push((r, c - 1));
-        }
-        if c + 1 < w {
-            stack.push((r, c + 1));
-        }
-    }
+    let outside = outside_cells(rows, cols, &occupied);
+    let w = cols + 2;
     let mut seen = vec![false; rows * cols];
     let mut holes = Vec::new();
     for &(r, c) in &missing {
@@ -653,6 +650,64 @@ fn detect_component(board: &Board, cid: ComponentId, opts: &DetectOptions) -> Re
     .filter(|&(_, r, c)| !occupied(r, c))
     .map(|(k, _, _)| k)
     .collect();
+    (missing, holes, missing_corners)
+}
+
+/// Cells reachable from outside the array without crossing a ball, on the array padded
+/// by one cell all round (`(rows + 2) × (cols + 2)`, row-major).
+fn outside_cells(rows: usize, cols: usize, occupied: &dyn Fn(usize, usize) -> bool) -> Vec<bool> {
+    let (h, w) = (rows + 2, cols + 2);
+    let mut outside = vec![false; h * w];
+    let mut stack = vec![(0usize, 0usize)];
+    while let Some((r, c)) = stack.pop() {
+        if outside[r * w + c] {
+            continue;
+        }
+        let in_grid = (1..=rows).contains(&r) && (1..=cols).contains(&c);
+        if in_grid && occupied(r - 1, c - 1) {
+            continue;
+        }
+        outside[r * w + c] = true;
+        if r > 0 {
+            stack.push((r - 1, c));
+        }
+        if r + 1 < h {
+            stack.push((r + 1, c));
+        }
+        if c > 0 {
+            stack.push((r, c - 1));
+        }
+        if c + 1 < w {
+            stack.push((r, c + 1));
+        }
+    }
+    outside
+}
+
+/// One component as an area array: its surface pads fitted to a grid ([`fit_grid`]),
+/// the balls ([`make_balls`]), the gaps ([`gaps`]) and the naming check. `Ok(None)`: too
+/// few pads to be one; `Err`: why it is not one.
+fn detect_component(board: &Board, cid: ComponentId, opts: &DetectOptions) -> Result<Option<BgaArray>, String> {
+    let Some((surface, cand)) = surface_pads(board, cid) else {
+        return Ok(None);
+    };
+    if cand.len() < opts.min_balls {
+        return Ok(None);
+    }
+    if cand.len() > 5_000 {
+        return Err(format!("{} pads is more than the 5000 the detector handles", cand.len()));
+    }
+    let pts: Vec<Point> = cand.iter().map(|c| c.1).collect();
+    let g = fit_grid(&cand, &pts, opts)?;
+    let (px, py, rows, cols) = (g.pitch_x, g.pitch_y, g.rows, g.cols);
+    // Origin: local position of cell (0, 0).
+    let (k0, &first) = g.cells.iter().min_by_key(|(k, _)| **k).map(|(k, v)| (*k, v)).expect("non-empty");
+    let p0 = pts[first];
+    let origin = Point::new(p0.x - (k0.1 - g.cmin) as Coord * px, p0.y + (k0.0 - g.rmin) as Coord * py);
+    let comp = board.component(cid);
+    let transform = comp.placement.transform();
+    let balls = make_balls(board, &cand, &g, transform, opts);
+    let (missing, holes, missing_corners) = gaps(&balls, rows, cols);
     let naming = naming_check(&balls, rows, cols);
     Ok(Some(BgaArray {
         component: cid,
@@ -668,8 +723,8 @@ fn detect_component(board: &Board, cid: ComponentId, opts: &DetectOptions) -> Re
         holes,
         missing_corners,
         surface,
-        ball_size,
-        off_grid,
+        ball_size: g.ball_size,
+        off_grid: g.off_grid,
         naming,
     }))
 }

@@ -1096,8 +1096,6 @@ pub const STUB_RISE_FRACTION: f64 = 0.2;
 /// path when fewer lead on; the rest are stubs. A daisy chain (pins on the path) has none.
 /// Nets with copper areas are skipped.
 pub fn topology_stubs(board: &Board) -> Vec<Violation> {
-    use std::collections::HashMap;
-    let st = board.stackup();
     let mut out = Vec::new();
     for (net_id, net) in board.nets() {
         let Some(rise) = board.rules.class(net.class).rise_time_ps else { continue };
@@ -1109,105 +1107,10 @@ pub fn topology_stubs(board: &Board) -> Vec<Violation> {
         if tracks.len() < 2 {
             continue;
         }
-        // Nodes: (point, layer) keys merged by vias and pads (union-find).
-        let mut key: HashMap<(Point, LayerId), usize> = HashMap::new();
-        let mut parent: Vec<usize> = Vec::new();
-        let mut node = |p: Point, l: LayerId, parent: &mut Vec<usize>| -> usize {
-            *key.entry((p, l)).or_insert_with(|| {
-                parent.push(parent.len());
-                parent.len() - 1
-            })
-        };
-        fn root(parent: &mut [usize], mut i: usize) -> usize {
-            while parent[i] != i {
-                parent[i] = parent[parent[i]];
-                i = parent[i];
-            }
-            i
-        }
-        // Track pieces, split at other track ends lying on their interior.
-        let mut edges: Vec<(usize, usize, f64, crate::ids::TrackId, Point)> = Vec::new();
-        for &(id, t) in &tracks {
-            let mut cuts: Vec<Point> = vec![t.seg.a, t.seg.b];
-            for &(oid, o) in &tracks {
-                if oid == id || o.layer != t.layer {
-                    continue;
-                }
-                for q in [o.seg.a, o.seg.b] {
-                    if q != t.seg.a && q != t.seg.b && t.seg.contains_point(q) {
-                        cuts.push(q);
-                    }
-                }
-            }
-            cuts.sort_by_key(|&q| (q - t.seg.a).norm2());
-            cuts.dedup();
-            for w in cuts.windows(2) {
-                let (i, j) = (node(w[0], t.layer, &mut parent), node(w[1], t.layer, &mut parent));
-                edges.push((i, j, st.segment_delay_ps(t.layer, w[0], w[1]), id, w[0]));
-            }
-        }
-        let keys: Vec<((Point, LayerId), usize)> = key.iter().map(|(k, v)| (*k, *v)).collect();
-        for (_, v) in board.vias().filter(|(_, v)| v.net == net_id) {
-            let at: Vec<usize> =
-                keys.iter().filter(|((p, l), _)| *p == v.position && v.layers.contains(*l)).map(|x| x.1).collect();
-            for w in at.windows(2) {
-                let (a, b) = (root(&mut parent, w[0]), root(&mut parent, w[1]));
-                parent[a] = b;
-            }
-        }
-        for (_, pad) in board.pads().filter(|(_, p)| p.net == Some(net_id)) {
-            let at: Vec<usize> = keys
-                .iter()
-                .filter(|((p, l), _)| pad.shape_on(*l).is_some_and(|s| s.contains_point(*p)))
-                .map(|x| x.1)
-                .collect();
-            for w in at.windows(2) {
-                let (a, b) = (root(&mut parent, w[0]), root(&mut parent, w[1]));
-                parent[a] = b;
-            }
-        }
-        let n = parent.len();
-        // Adjacency on merged nodes.
-        let mut adj: Vec<Vec<(usize, f64, usize)>> = vec![Vec::new(); n];
-        for (k, &(a, b, d, _, _)) in edges.iter().enumerate() {
-            let (a, b) = (root(&mut parent, a), root(&mut parent, b));
-            if a != b {
-                adj[a].push((b, d, k));
-                adj[b].push((a, d, k));
-            }
-        }
+        let g = stub_graph(board, net_id, &tracks);
         let limit = STUB_RISE_FRACTION * rise;
-        let mut worst: Option<(f64, usize)> = None;
-        for j in 0..n {
-            if adj[j].len() < 3 {
-                continue;
-            }
-            // Walk each branch through degree-2 nodes; (delay, leaf, first edge).
-            let mut branches: Vec<(f64, bool, usize)> = Vec::new();
-            for &(next, d, k) in &adj[j] {
-                let (mut at, mut delay, mut edge) = (next, d, k);
-                let mut steps = 0;
-                while adj[at].len() == 2 && at != j && steps < edges.len() {
-                    let &(nx, nd, nk) = adj[at].iter().find(|e| e.2 != edge).unwrap_or(&adj[at][0]);
-                    at = nx;
-                    delay += nd;
-                    edge = nk;
-                    steps += 1;
-                }
-                branches.push((delay, adj[at].len() == 1, k));
-            }
-            let through = branches.iter().filter(|b| !b.1).count();
-            let mut leaves: Vec<(f64, usize)> = branches.iter().filter(|b| b.1).map(|b| (b.0, b.2)).collect();
-            leaves.sort_by(|a, b| b.0.total_cmp(&a.0));
-            // The longest leaves carry the path where fewer than two branches lead on.
-            for &(delay, k) in leaves.iter().skip(2usize.saturating_sub(through)) {
-                if delay > limit && worst.is_none_or(|w| delay > w.0) {
-                    worst = Some((delay, k));
-                }
-            }
-        }
-        let Some((delay, k)) = worst else { continue };
-        let (_, _, _, id, at) = edges[k];
+        let Some((delay, k)) = worst_stub(&g, limit) else { continue };
+        let (_, _, _, id, at) = g.edges[k];
         out.push(Violation {
             kind: ViolationKind::TopologyStub,
             layer: Some(board.track(id).layer),
@@ -1224,6 +1127,129 @@ pub fn topology_stubs(board: &Board) -> Vec<Violation> {
         });
     }
     out
+}
+
+/// A net's copper as a graph for [`topology_stubs`]: track pieces (merged ends, delay in
+/// ps, track, start point) and the adjacency on merged nodes.
+struct StubGraph {
+    edges: Vec<(usize, usize, f64, crate::ids::TrackId, Point)>,
+    adj: Vec<Vec<(usize, f64, usize)>>,
+}
+
+/// The graph of one net's tracks: ends by point and layer, merged by vias and pads, tracks
+/// split where another track's end lands on them.
+fn stub_graph(
+    board: &Board,
+    net_id: crate::ids::NetId,
+    tracks: &[(crate::ids::TrackId, &crate::board::Track)],
+) -> StubGraph {
+    use std::collections::HashMap;
+    let st = board.stackup();
+    // Nodes: (point, layer) keys merged by vias and pads (union-find).
+    let mut key: HashMap<(Point, LayerId), usize> = HashMap::new();
+    let mut parent: Vec<usize> = Vec::new();
+    let mut node = |p: Point, l: LayerId, parent: &mut Vec<usize>| -> usize {
+        *key.entry((p, l)).or_insert_with(|| {
+            parent.push(parent.len());
+            parent.len() - 1
+        })
+    };
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    // Track pieces, split at other track ends lying on their interior.
+    let mut edges: Vec<(usize, usize, f64, crate::ids::TrackId, Point)> = Vec::new();
+    for &(id, t) in tracks {
+        let mut cuts: Vec<Point> = vec![t.seg.a, t.seg.b];
+        for &(oid, o) in tracks {
+            if oid == id || o.layer != t.layer {
+                continue;
+            }
+            for q in [o.seg.a, o.seg.b] {
+                if q != t.seg.a && q != t.seg.b && t.seg.contains_point(q) {
+                    cuts.push(q);
+                }
+            }
+        }
+        cuts.sort_by_key(|&q| (q - t.seg.a).norm2());
+        cuts.dedup();
+        for w in cuts.windows(2) {
+            let (i, j) = (node(w[0], t.layer, &mut parent), node(w[1], t.layer, &mut parent));
+            edges.push((i, j, st.segment_delay_ps(t.layer, w[0], w[1]), id, w[0]));
+        }
+    }
+    let keys: Vec<((Point, LayerId), usize)> = key.iter().map(|(k, v)| (*k, *v)).collect();
+    for (_, v) in board.vias().filter(|(_, v)| v.net == net_id) {
+        let at: Vec<usize> =
+            keys.iter().filter(|((p, l), _)| *p == v.position && v.layers.contains(*l)).map(|x| x.1).collect();
+        for w in at.windows(2) {
+            let (a, b) = (root(&mut parent, w[0]), root(&mut parent, w[1]));
+            parent[a] = b;
+        }
+    }
+    for (_, pad) in board.pads().filter(|(_, p)| p.net == Some(net_id)) {
+        let at: Vec<usize> = keys
+            .iter()
+            .filter(|((p, l), _)| pad.shape_on(*l).is_some_and(|s| s.contains_point(*p)))
+            .map(|x| x.1)
+            .collect();
+        for w in at.windows(2) {
+            let (a, b) = (root(&mut parent, w[0]), root(&mut parent, w[1]));
+            parent[a] = b;
+        }
+    }
+    let n = parent.len();
+    // Adjacency on merged nodes.
+    let mut adj: Vec<Vec<(usize, f64, usize)>> = vec![Vec::new(); n];
+    for (k, &(a, b, d, _, _)) in edges.iter().enumerate() {
+        let (a, b) = (root(&mut parent, a), root(&mut parent, b));
+        if a != b {
+            adj[a].push((b, d, k));
+            adj[b].push((a, d, k));
+        }
+    }
+    StubGraph { edges, adj }
+}
+
+/// The longest stub over `limit` (ps): at each junction the branches that lead on to other
+/// junctions are the path (the two longest leaves when fewer lead on); the rest are stubs.
+/// Its delay and first edge.
+fn worst_stub(g: &StubGraph, limit: f64) -> Option<(f64, usize)> {
+    let n = g.adj.len();
+    let mut worst: Option<(f64, usize)> = None;
+    for j in 0..n {
+        if g.adj[j].len() < 3 {
+            continue;
+        }
+        // Walk each branch through degree-2 nodes; (delay, leaf, first edge).
+        let mut branches: Vec<(f64, bool, usize)> = Vec::new();
+        for &(next, d, k) in &g.adj[j] {
+            let (mut at, mut delay, mut edge) = (next, d, k);
+            let mut steps = 0;
+            while g.adj[at].len() == 2 && at != j && steps < g.edges.len() {
+                let &(nx, nd, nk) = g.adj[at].iter().find(|e| e.2 != edge).unwrap_or(&g.adj[at][0]);
+                at = nx;
+                delay += nd;
+                edge = nk;
+                steps += 1;
+            }
+            branches.push((delay, g.adj[at].len() == 1, k));
+        }
+        let through = branches.iter().filter(|b| !b.1).count();
+        let mut leaves: Vec<(f64, usize)> = branches.iter().filter(|b| b.1).map(|b| (b.0, b.2)).collect();
+        leaves.sort_by(|a, b| b.0.total_cmp(&a.0));
+        // The longest leaves carry the path where fewer than two branches lead on.
+        for &(delay, k) in leaves.iter().skip(2usize.saturating_sub(through)) {
+            if delay > limit && worst.is_none_or(|w| delay > w.0) {
+                worst = Some((delay, k));
+            }
+        }
+    }
+    worst
 }
 
 /// The longest track (nm) a net's class loss budget allows: what the budget leaves after

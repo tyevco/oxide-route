@@ -229,6 +229,28 @@ fn aspect_ratios_follow_the_drilled_depth() {
 }
 
 #[test]
+fn via_stubs_are_the_barrel_past_the_layers_used() {
+    let (mut b, a) = via_board();
+    b.rules.limits.min_via_drill = 100 * UM;
+    let ps = b.add_padstack(Padstack::through("v", LayerSet::all(4), Shape::circle(Point::ORIGIN, 200 * UM), 150 * UM));
+    let at = Point::new(5 * MM, 5 * MM);
+    b.add_via(a, at, ps, None, FixedState::Unfixed).unwrap();
+    // Joined on the top two layers only: the barrel from layer 1 down is stub.
+    b.add_track(a, LayerId(0), Point::new(2 * MM, 5 * MM), at, 100 * UM, FixedState::Unfixed).unwrap();
+    b.add_track(a, LayerId(1), at, Point::new(8 * MM, 5 * MM), 100 * UM, FixedState::Unfixed).unwrap();
+    assert_eq!(check(&b).count(ViolationKind::ViaStub), 0, "unlimited by default");
+    let class = b.net(a).class;
+    let stub = b.stackup().via_stub(LayerSet::all(4), b.via_layers_used(b.vias().next().unwrap().1));
+    assert!(stub > 0);
+    b.rules.class_mut(class).max_via_stub = Some(stub - 1);
+    let r = check(&b);
+    assert_eq!(r.count(ViolationKind::ViaStub), 1, "{:#?}", r.violations);
+    assert!(r.violations.iter().any(|v| v.kind == ViolationKind::ViaStub && v.actual == stub as f64));
+    b.rules.class_mut(class).max_via_stub = Some(stub);
+    assert_eq!(check(&b).count(ViolationKind::ViaStub), 0);
+}
+
+#[test]
 fn microvia_stacks_deeper_than_allowed_are_flagged_once() {
     let (mut b, a) = via_board();
     b.rules.limits.max_microvia_aspect_ratio = 0.0;

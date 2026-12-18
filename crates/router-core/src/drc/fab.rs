@@ -14,139 +14,168 @@ use super::*;
 /// per pair.
 pub fn solder_mask(board: &Board) -> Vec<Violation> {
     let st = board.stackup();
-    let lim = &board.rules.limits;
-    let web = lim.min_mask_web;
     let mut out = Vec::new();
     let sides = [(st.top(), true), (st.bottom(), false)];
     for (layer, top) in sides {
         if top && layer == st.bottom() && st.len() > 1 {
             continue;
         }
-        let opening = |id: crate::ids::PadId| -> Option<(&Shape, Coord)> {
-            let p = board.pad(id);
-            let shape = p.shape_on(layer)?;
-            let open = p.mask.is_none_or(|m| if top { m.top } else { m.bottom });
-            open.then(|| (shape, p.mask.and_then(|m| m.margin).unwrap_or(lim.mask_expansion)))
-        };
-        let side = st.layer(layer).name.clone();
-        for (a, pa) in board.pads() {
-            let Some((sa, ma)) = opening(a) else { continue };
-            let reach = sa.bbox().inflate(ma.max(0) + web + lim.mask_expansion.max(0) + 500_000);
-            for item in board.query_rect(layer, reach) {
-                match item {
-                    ItemRef::Pad(b) if b > a => {
-                        let pb = board.pad(b);
-                        if pa.net.is_some() && pa.net == pb.net {
-                            continue;
-                        }
-                        let Some((sb, mb)) = opening(b) else { continue };
-                        let left = sa.gap(sb) - (ma + mb) as f64;
-                        if left >= web as f64 {
-                            continue;
-                        }
-                        let (ca, cb) = (board.component(pa.component), board.component(pb.component));
-                        let what = if left <= 0.0 {
-                            "merge".to_string()
-                        } else {
-                            format!("leave a {:.3} mm web (minimum {:.3} mm)", left / 1e6, to_mm(web))
-                        };
+        let m = MaskSide { layer, top, side: st.layer(layer).name.clone() };
+        out.extend(pad_openings(board, &m));
+        out.extend(bare_vias(board, &m));
+    }
+    out
+}
+
+/// One outer side of the board for the solder-mask checks.
+struct MaskSide {
+    layer: LayerId,
+    top: bool,
+    /// The layer's name, for messages.
+    side: String,
+}
+
+impl MaskSide {
+    /// A pad's mask opening on this side: its copper and its mask expansion (the pad's
+    /// own margin, else the board's), if the mask is open there.
+    fn opening<'b>(&self, board: &'b Board, id: crate::ids::PadId) -> Option<(&'b Shape, Coord)> {
+        let p = board.pad(id);
+        let shape = p.shape_on(self.layer)?;
+        let open = p.mask.is_none_or(|m| if self.top { m.top } else { m.bottom });
+        open.then(|| (shape, p.mask.and_then(|m| m.margin).unwrap_or(board.rules.limits.mask_expansion)))
+    }
+}
+
+/// Pad openings on one side: the web to other nets' openings, and other nets' tracks
+/// bare inside an opening.
+fn pad_openings(board: &Board, m: &MaskSide) -> Vec<Violation> {
+    let lim = &board.rules.limits;
+    let web = lim.min_mask_web;
+    let (layer, side) = (m.layer, &m.side);
+    let mut out = Vec::new();
+    for (a, pa) in board.pads() {
+        let Some((sa, ma)) = m.opening(board, a) else { continue };
+        let reach = sa.bbox().inflate(ma.max(0) + web + lim.mask_expansion.max(0) + 500_000);
+        for item in board.query_rect(layer, reach) {
+            match item {
+                ItemRef::Pad(b) if b > a => {
+                    let pb = board.pad(b);
+                    if pa.net.is_some() && pa.net == pb.net {
+                        continue;
+                    }
+                    let Some((sb, mb)) = m.opening(board, b) else { continue };
+                    let left = sa.gap(sb) - (ma + mb) as f64;
+                    if left >= web as f64 {
+                        continue;
+                    }
+                    let (ca, cb) = (board.component(pa.component), board.component(pb.component));
+                    let what = if left <= 0.0 {
+                        "merge".to_string()
+                    } else {
+                        format!("leave a {:.3} mm web (minimum {:.3} mm)", left / 1e6, to_mm(web))
+                    };
+                    out.push(Violation {
+                        kind: ViolationKind::SolderMask,
+                        layer: Some(layer),
+                        a: ItemRef::Pad(a),
+                        b: Some(ItemRef::Pad(b)),
+                        location: Point::new((pa.position.x + pb.position.x) / 2, (pa.position.y + pb.position.y) / 2),
+                        required: web,
+                        actual: left,
+                        message: format!(
+                            "solder mask: the openings of {}-{} and {}-{} on {side} {what}",
+                            ca.refdes, pa.pin, cb.refdes, pb.pin
+                        ),
+                    });
+                }
+                ItemRef::Track(t) if ma > 0 => {
+                    let tr = board.track(t);
+                    if Some(tr.net) == pa.net {
+                        continue;
+                    }
+                    if tr.shape().gap(sa) < ma as f64 {
+                        let c = board.component(pa.component);
                         out.push(Violation {
                             kind: ViolationKind::SolderMask,
                             layer: Some(layer),
                             a: ItemRef::Pad(a),
-                            b: Some(ItemRef::Pad(b)),
-                            location: Point::new(
-                                (pa.position.x + pb.position.x) / 2,
-                                (pa.position.y + pb.position.y) / 2,
-                            ),
-                            required: web,
-                            actual: left,
+                            b: Some(item),
+                            location: pa.position,
+                            required: ma,
+                            actual: tr.shape().gap(sa),
                             message: format!(
-                                "solder mask: the openings of {}-{} and {}-{} on {side} {what}",
-                                ca.refdes, pa.pin, cb.refdes, pb.pin
+                                "solder mask: {} copper lies bare in the opening of {}-{} on {side}",
+                                board.net(tr.net).name,
+                                c.refdes,
+                                pa.pin
                             ),
                         });
                     }
-                    ItemRef::Track(t) if ma > 0 => {
-                        let tr = board.track(t);
-                        if Some(tr.net) == pa.net {
-                            continue;
-                        }
-                        if tr.shape().gap(sa) < ma as f64 {
-                            let c = board.component(pa.component);
-                            out.push(Violation {
-                                kind: ViolationKind::SolderMask,
-                                layer: Some(layer),
-                                a: ItemRef::Pad(a),
-                                b: Some(item),
-                                location: pa.position,
-                                required: ma,
-                                actual: tr.shape().gap(sa),
-                                message: format!(
-                                    "solder mask: {} copper lies bare in the opening of {}-{} on {side}",
-                                    board.net(tr.net).name,
-                                    c.refdes,
-                                    pa.pin
-                                ),
-                            });
-                        }
-                    }
-                    _ => {}
                 }
+                _ => {}
             }
         }
-        // Bare (untented) vias: their opening needs the web to every pad opening of
-        // another net (bridging) and to soldered pads of their own net (solder runs down
-        // the hole: a dog-bone needs a mask dam).
-        for (vid, v) in board.vias() {
-            if !board.via_mask_open(v, top) {
-                continue;
-            }
-            let Some(sv) = v.shape_on(layer) else { continue };
-            let mv = lim.mask_expansion;
-            let sealed = board.via_filled_and_capped(v);
-            let reach = sv.bbox().inflate(mv.max(0) + web + lim.mask_expansion.max(0) + 500_000);
-            for item in board.query_rect(layer, reach) {
-                let ItemRef::Pad(b) = item else { continue };
-                let pb = board.pad(b);
-                let Some((sb, mb)) = opening(b) else { continue };
-                if pb.net == Some(v.net) {
-                    let soldered = pb.mask.is_none_or(|m| if top { m.paste_top } else { m.paste_bottom });
-                    // A via drilled into the pad is `OpenViaInPad`'s.
-                    let inside =
-                        v.drill.is_some_and(|d| sb.dist_cmp(&Shape::circle(v.position, d / 2), 0) == Ordering::Less);
-                    if sealed || !soldered || inside || pb.drill.is_some() {
-                        continue;
-                    }
-                }
-                let left = sv.gap(sb) - (mv + mb) as f64;
-                if left >= web as f64 {
+    }
+    out
+}
+
+/// Bare (untented) vias on one side.
+fn bare_vias(board: &Board, m: &MaskSide) -> Vec<Violation> {
+    let lim = &board.rules.limits;
+    let web = lim.min_mask_web;
+    let (layer, top, side) = (m.layer, m.top, &m.side);
+    let mut out = Vec::new();
+    // Bare (untented) vias: their opening needs the web to every pad opening of
+    // another net (bridging) and to soldered pads of their own net (solder runs down
+    // the hole: a dog-bone needs a mask dam).
+    for (vid, v) in board.vias() {
+        if !board.via_mask_open(v, top) {
+            continue;
+        }
+        let Some(sv) = v.shape_on(layer) else { continue };
+        let mv = lim.mask_expansion;
+        let sealed = board.via_filled_and_capped(v);
+        let reach = sv.bbox().inflate(mv.max(0) + web + lim.mask_expansion.max(0) + 500_000);
+        for item in board.query_rect(layer, reach) {
+            let ItemRef::Pad(b) = item else { continue };
+            let pb = board.pad(b);
+            let Some((sb, mb)) = m.opening(board, b) else { continue };
+            if pb.net == Some(v.net) {
+                let soldered = pb.mask.is_none_or(|m| if top { m.paste_top } else { m.paste_bottom });
+                // A via drilled into the pad is `OpenViaInPad`'s.
+                let inside =
+                    v.drill.is_some_and(|d| sb.dist_cmp(&Shape::circle(v.position, d / 2), 0) == Ordering::Less);
+                if sealed || !soldered || inside || pb.drill.is_some() {
                     continue;
                 }
-                let cb = board.component(pb.component);
-                let what = if left <= 0.0 {
-                    "merges with".to_string()
-                } else {
-                    format!("leaves a {:.3} mm web (minimum {:.3} mm) to", left / 1e6, to_mm(web))
-                };
-                out.push(Violation {
-                    kind: ViolationKind::SolderMask,
-                    layer: Some(layer),
-                    a: ItemRef::Via(vid),
-                    b: Some(item),
-                    location: v.position,
-                    required: web,
-                    actual: left,
-                    message: format!(
-                        "solder mask: the bare {} via at ({:.3}, {:.3}) mm {what} the opening of {}-{} on {side}",
-                        board.net(v.net).name,
-                        to_mm(v.position.x),
-                        board.report_y(v.position.y),
-                        cb.refdes,
-                        pb.pin
-                    ),
-                });
             }
+            let left = sv.gap(sb) - (mv + mb) as f64;
+            if left >= web as f64 {
+                continue;
+            }
+            let cb = board.component(pb.component);
+            let what = if left <= 0.0 {
+                "merges with".to_string()
+            } else {
+                format!("leaves a {:.3} mm web (minimum {:.3} mm) to", left / 1e6, to_mm(web))
+            };
+            out.push(Violation {
+                kind: ViolationKind::SolderMask,
+                layer: Some(layer),
+                a: ItemRef::Via(vid),
+                b: Some(item),
+                location: v.position,
+                required: web,
+                actual: left,
+                message: format!(
+                    "solder mask: the bare {} via at ({:.3}, {:.3}) mm {what} the opening of {}-{} on {side}",
+                    board.net(v.net).name,
+                    to_mm(v.position.x),
+                    board.report_y(v.position.y),
+                    cb.refdes,
+                    pb.pin
+                ),
+            });
         }
     }
     out
