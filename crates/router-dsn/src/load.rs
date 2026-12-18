@@ -5,14 +5,14 @@ use std::path::Path;
 
 use router_core::board::{Footprint, FootprintPin, Keepout, Padstack, Placement, Zone};
 use router_core::geom::{Core, Point, Polygon, Rect, Segment, Shape, Transform, orient};
-use router_core::ids::{NetId, PadId, PadstackId};
+use router_core::ids::{FootprintId, NetId, PadId, PadstackId};
 use router_core::layer::{Layer, LayerKind, LayerSet, MAX_LAYERS, Stackup};
 use router_core::rules::{LayerRule, NetClass, Rules};
 use router_core::units::{Coord, MM, UM};
 use router_core::{Board, BoardError, LayerId};
 
 use crate::error::{Diagnostic, DsnError, Loc};
-use crate::model::{Design, LayerShape, LayerType, PadstackSpec, ParserInfo, PinRef, ShapeSpec};
+use crate::model::{Design, ImageSpec, LayerShape, LayerType, PadstackSpec, ParserInfo, PinRef, ShapeSpec};
 use crate::parse_dsn;
 use crate::units::{DsnUnit, Resolution, parse_scaled};
 
@@ -379,338 +379,429 @@ pub fn load_board(d: &Design, opts: &LoadOptions) -> Result<LoadedBoard, DsnErro
     let mut ld = Loader { d, opts: *opts, warnings: d.warnings.clone() };
     let stackup = ld.stackup()?;
     let outline = ld.outline()?;
-
-    let width = d.rule.width.unwrap_or_else(|| {
-        ld.warn(None, "no structure `(rule (width …))`; using 0.25 mm");
-        FALLBACK_WIDTH
-    });
-    let clearance = d.rule.clearance.unwrap_or_else(|| {
-        ld.warn(None, "no structure `(rule (clearance …))`; using 0.2 mm");
-        FALLBACK_CLEARANCE
-    });
-    let default_name =
-        ["kicad_default", "default"].into_iter().find(|n| d.classes.iter().any(|c| c.name == *n)).unwrap_or("default");
-    let rules = Rules::new(NetClass::new(default_name, LayerRule::new(width, clearance)));
+    let (width, clearance, rules) = ld.default_rules();
     let mut board = Board::new(board_name(&d.name), stackup.clone(), rules, outline);
-
-    // Padstacks.
-    let mut padstacks: HashMap<&str, PadstackId> = HashMap::new();
-    for (k, spec) in d.padstacks.iter().enumerate() {
-        if padstacks.contains_key(spec.name.as_str()) {
-            // The first definition stands. A repeat of it is harmless; a different shape
-            // under the same name (KiCad names a custom pad by its size, so the two
-            // halves of a solder jumper collide) puts the first one's copper on the
-            // pins that meant the second: an error unless lenient.
-            let first = d.padstacks[..k].iter().find(|p| p.name == spec.name);
-            let same = |a: &[LayerShape], b: &[LayerShape]| {
-                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.layer == y.layer && x.shape == y.shape)
-            };
-            if first.is_some_and(|f| same(&f.shapes, &spec.shapes) && f.attach == spec.attach) {
-                ld.warn(Some(spec.loc), format!("padstack `{}` is defined twice", spec.name));
-            } else {
-                ld.strict(
-                    spec.loc,
-                    format!("duplicate padstack `{}` with a different shape (the first one is used)", spec.name),
-                )?;
-            }
-            continue;
-        }
-        let ps = ld.padstack(&stackup, spec);
-        padstacks.insert(&spec.name, board.add_padstack(ps));
-    }
-
-    // Net classes.
-    for c in &d.classes {
-        let mut class = NetClass::new(
-            c.name.clone(),
-            LayerRule::new(c.rule.width.unwrap_or(width), c.rule.clearance.unwrap_or(clearance)),
-        );
-        if let Some(v) = &c.via {
-            class.via_padstack = padstacks.get(v.as_str()).copied();
-            if class.via_padstack.is_none() {
-                ld.warn(Some(c.loc), format!("class `{}`: unknown via padstack `{v}`", c.name));
-            }
-        }
-        board.rules.add_class(class);
-    }
-    let default_class = board.rules.default_class();
-    if board.rules.class(default_class).via_padstack.is_none() {
-        board.rules.class_mut(default_class).via_padstack =
-            d.vias.iter().find_map(|v| padstacks.get(v.as_str()).copied());
-    }
-    for v in &d.vias {
-        if !padstacks.contains_key(v.as_str()) {
-            ld.warn(None, format!("structure `(via …)` names unknown padstack `{v}`"));
-        }
-    }
-    // A Specctra file carries no fabrication limits, and the vias it declares are the ones
-    // its designer allows: the default limits give way to them (a sidecar can still set
-    // its own), so the router's vias are not reported as below the fab minimum.
-    let declared: Vec<PadstackId> = d
-        .vias
-        .iter()
-        .filter_map(|v| padstacks.get(v.as_str()).copied())
-        .chain(board.rules.classes().filter_map(|(_, c)| c.via_padstack))
-        .collect();
-    for ps in declared {
-        let p = board.padstack(ps);
-        let layers: Vec<LayerId> = p.shapes.iter().map(|(l, _)| *l).collect();
-        let micro = layers.len() == 2 && layers[0].0.abs_diff(layers[1].0) == 1 && stackup.ids().count() > 2;
-        let pad = p.shapes.iter().map(|(_, s)| s.bbox().width().min(s.bbox().height())).min();
-        let (name, drill) = (p.name.clone(), p.drill);
-        let limits = &mut board.rules.limits;
-        let (min_drill, min_pad) = if micro {
-            (&mut limits.min_microvia_drill, &mut limits.min_microvia_pad)
-        } else {
-            (&mut limits.min_via_drill, &mut limits.min_via_pad)
-        };
-        let before = (*min_drill, *min_pad);
-        *min_drill = drill.map_or(*min_drill, |d| d.min(*min_drill));
-        *min_pad = pad.map_or(*min_pad, |d| d.min(*min_pad));
-        if (*min_drill, *min_pad) != before {
-            ld.warn(None, format!("via `{name}` is below the default fabrication limits: limits lowered to it"));
-        }
-    }
-
-    // Images → footprints.
-    let mut footprints = HashMap::new();
-    for img in &d.images {
-        if footprints.contains_key(img.name.as_str()) {
-            return Err(DsnError::invalid(img.loc, format!("duplicate image `{}`", img.name)));
-        }
-        let mut pins = Vec::with_capacity(img.pins.len());
-        let mut bbox: Option<Rect> = None;
-        for p in &img.pins {
-            let Some(&ps) = padstacks.get(p.padstack.as_str()) else {
-                return Err(DsnError::invalid(
-                    p.loc,
-                    format!("image `{}`: unknown padstack `{}`", img.name, p.padstack),
-                ));
-            };
-            if pins.iter().any(|q: &FootprintPin| q.name == p.name) {
-                ld.warn(Some(p.loc), format!("image `{}`: duplicate pin name `{}`", img.name, p.name));
-            }
-            let t = Transform::new(p.offset, p.rotation_mdeg, false);
-            for (_, s) in &board.padstack(ps).shapes {
-                let b = s.transformed(&t).bbox();
-                bbox = Some(bbox.map_or(b, |acc| acc.union(&b)));
-            }
-            pins.push(FootprintPin {
-                name: p.name.clone(),
-                padstack: ps,
-                offset: p.offset,
-                rotation_mdeg: p.rotation_mdeg,
-            });
-        }
-        let courtyard = bbox.map(|b| Polygon::from_rect(&b.inflate(COURTYARD_MARGIN)));
-        footprints.insert(
-            img.name.as_str(),
-            (board.add_footprint(Footprint { name: img.name.clone(), pins, courtyard }), img),
-        );
-    }
-
-    // Placement.
-    for p in &d.placements {
-        let Some(&(fp, img)) = footprints.get(p.image.as_str()) else {
-            return Err(DsnError::invalid(p.loc, format!("component `{}` uses unknown image `{}`", p.refdes, p.image)));
-        };
-        let Some(position) = p.position else {
-            ld.warn(Some(p.loc), format!("component `{}` is not placed; skipped", p.refdes));
-            continue;
-        };
-        let placement = Placement { position, rotation_mdeg: p.rotation_mdeg, side: p.side };
-        let cid = board.place_component(p.refdes.clone(), fp, placement).map_err(|e| board_error(p.loc, e))?;
-        if let Some(pn) = &p.part_number {
-            board.set_component_part_number(cid, pn.clone());
-        }
-        let t = placement.transform();
-        for k in &img.keepouts {
-            let what = format!("keepout of `{}`", p.refdes);
-            if let Some((shape, layers)) = ld.shape_on_layers(&stackup, &k.shape, &what) {
-                let layers = if p.side == router_core::board::Side::Back { stackup.flip_set(layers) } else { layers };
-                let k = Keepout {
-                    name: k.name.clone(),
-                    shape: shape.transformed(&t),
-                    layers,
-                    kind: k.kind,
-                    holes: Vec::new(),
-                    net: None,
-                };
-                board.add_keepout(k).map_err(|e| board_error(p.loc, e))?;
-            }
-        }
-    }
-
-    // Network.
-    let mut pins: HashMap<String, HashMap<String, PadId>> = HashMap::new();
-    for (id, pad) in board.pads() {
-        let refdes = board.component(pad.component).refdes.clone();
-        pins.entry(refdes).or_default().entry(pad.pin.clone()).or_insert(id);
-    }
-    for n in &d.nets {
-        if n.name.is_empty() {
-            continue;
-        }
-        let net = match board.add_net(n.name.clone(), None) {
-            Ok(id) => id,
-            Err(BoardError::DuplicateNet(name)) => {
-                ld.strict(n.loc, format!("duplicate net `{name}`"))?;
-                board.net_by_name(&name).expect("duplicate net exists")
-            }
-            Err(e) => return Err(board_error(n.loc, e)),
-        };
-        for r in &n.pins {
-            let Some(pad) = resolve_pin(&pins, r) else {
-                ld.strict(r.loc, format!("net `{}`: unknown pin `{}`", n.name, r.text()))?;
-                continue;
-            };
-            match board.connect_pad(pad, net) {
-                Ok(()) => {}
-                Err(BoardError::PadAlreadyConnected { pad, existing, requested }) => {
-                    if opts.lenient {
-                        ld.warn(
-                            Some(r.loc),
-                            format!("netlist short: pad {pad} stays in net `{existing}`, ignoring its listing in `{requested}`"),
-                        );
-                    } else {
-                        return Err(DsnError::NetlistShort { loc: r.loc, pad, existing, requested });
-                    }
-                }
-                Err(e) => return Err(board_error(r.loc, e)),
-            }
-        }
-    }
-    let mut class_of: HashMap<NetId, &str> = HashMap::new();
-    for c in &d.classes {
-        let cid = board.rules.class_by_name(&c.name).expect("class registered above");
-        for name in c.nets.iter().filter(|n| !n.is_empty()) {
-            let Some(net) = board.net_by_name(name) else {
-                ld.warn(Some(c.loc), format!("class `{}`: unknown net `{name}`", c.name));
-                continue;
-            };
-            if let Some(prev) = class_of.insert(net, &c.name) {
-                if prev != c.name {
-                    ld.warn(
-                        Some(c.loc),
-                        format!("net `{name}` is in classes `{prev}` and `{}`; using `{}`", c.name, c.name),
-                    );
-                }
-            }
-            board.set_net_class(net, cid);
-        }
-    }
-
-    // Planes. On a `power` layer a plane is the layer's net. On a signal layer it is a
-    // zone with its own outline (KiCad exports every zone as a plane, pours on routing
-    // layers included, several to a layer): taking those as whole-layer planes made the
-    // last one on a layer stand for all of them, over the whole board.
-    for p in &d.planes {
-        let Some(l) = stackup.by_name(&p.shape.layer) else {
-            ld.warn(Some(p.shape.loc), format!("plane `{}`: unknown layer `{}`", p.net, p.shape.layer));
-            continue;
-        };
-        let net = board.net_by_name(&p.net);
-        if net.is_none() {
-            ld.warn(Some(p.shape.loc), format!("plane on {}: unknown net `{}`", p.shape.layer, p.net));
-        }
-        let what = format!("plane `{}`", p.net);
-        let outline = match ld.shape_on_layers(&stackup, &p.shape, &what).map(|(s, _)| s.core) {
-            Some(Core::Polygon(poly)) => Some(poly),
-            _ => None,
-        };
-        match (board.stackup().layer(l).kind, net, outline) {
-            (LayerKind::Signal | LayerKind::Mixed, Some(net), Some(outline)) => {
-                let holes = ld.windows(&stackup, &p.windows, &what);
-                let zone = Zone {
-                    name: None,
-                    net,
-                    layer: l,
-                    outline,
-                    priority: 0,
-                    holes,
-                    thermal: None,
-                    hatched: false,
-                    clearance: None,
-                    min_thickness: None,
-                    remove_islands: None,
-                };
-                board.add_zone(zone).map_err(|e| board_error(p.shape.loc, e))?;
-            }
-            _ => {
-                let layer = board.stackup_mut().layer_mut(l);
-                layer.plane_net = Some(p.net.clone());
-                if layer.kind == LayerKind::Signal {
-                    layer.kind = LayerKind::Mixed;
-                }
-            }
-        }
-    }
-
-    // Board keepouts.
-    for k in &d.keepouts {
-        let what = format!("keepout `{}`", k.name.as_deref().unwrap_or(""));
-        if let Some((shape, layers)) = ld.shape_on_layers(&stackup, &k.shape, &what) {
-            let holes = ld.windows(&stackup, &k.windows, &what);
-            let keepout = Keepout { name: k.name.clone(), shape, layers, kind: k.kind, holes, net: None };
-            // A keepout for tracks cannot be meant to cover pins that have nets: nothing
-            // could reach them. KiCad writes a rule area that only keeps copper pours out
-            // (under a memory's pin rows, say) as a plain keepout, so one that covers
-            // connected pads is taken as that and not applied.
-            let covered = board
-                .pads()
-                .filter(|(_, p)| p.net.is_some() && p.layers.iter().any(|l| layers.contains(l)))
-                .filter(|(_, p)| keepout.blocks(&Shape::circle(p.position, 1)))
-                .count();
-            if covered > 0 && keepout.kind != router_core::board::KeepoutKind::Via {
-                ld.warn(
-                    Some(k.shape.loc),
-                    format!("{what} covers {covered} connected pads: taken as a pour keep-out, not applied to routing"),
-                );
-                continue;
-            }
-            board.add_keepout(keepout).map_err(|e| board_error(k.shape.loc, e))?;
-        }
-    }
-
-    // Pre-existing wiring.
-    for w in &d.wires {
-        let Some(net) = w.net.as_deref().and_then(|n| board.net_by_name(n)) else {
-            ld.warn(
-                Some(w.loc),
-                format!("wire with unknown or missing net `{}` skipped", w.net.as_deref().unwrap_or("")),
-            );
-            continue;
-        };
-        let Some(layer) = stackup.by_name(&w.shape.layer) else {
-            ld.warn(Some(w.loc), format!("wire on unknown layer `{}` skipped", w.shape.layer));
-            continue;
-        };
-        let ShapeSpec::Path { width, points } = &w.shape.shape else { continue };
-        if points.len() < 2 {
-            ld.warn(Some(w.loc), "single-point wire skipped");
-        }
-        for seg in points.windows(2).filter(|s| s[0] != s[1]) {
-            board.add_track(net, layer, seg[0], seg[1], *width, w.fixed).map_err(|e| board_error(w.loc, e))?;
-        }
-    }
-    for v in &d.wire_vias {
-        let Some(&ps) = padstacks.get(v.padstack.as_str()) else {
-            ld.warn(Some(v.loc), format!("via with unknown padstack `{}` skipped", v.padstack));
-            continue;
-        };
-        let Some(net) = v.net.as_deref().and_then(|n| board.net_by_name(n)) else {
-            ld.warn(
-                Some(v.loc),
-                format!("via with unknown or missing net `{}` skipped", v.net.as_deref().unwrap_or("")),
-            );
-            continue;
-        };
-        board.add_via(net, v.position, ps, None, v.fixed).map_err(|e| board_error(v.loc, e))?;
-    }
-
+    let padstacks = ld.padstacks(&mut board, &stackup)?;
+    ld.net_classes(&mut board, &padstacks, width, clearance);
+    ld.relax_via_limits(&mut board, &stackup, &padstacks);
+    let footprints = ld.footprints(&mut board, &padstacks)?;
+    ld.place(&mut board, &stackup, &footprints)?;
+    ld.netlist(&mut board)?;
+    ld.class_members(&mut board);
+    ld.planes(&mut board, &stackup)?;
+    ld.board_keepouts(&mut board, &stackup)?;
+    ld.wiring(&mut board, &stackup, &padstacks)?;
     let context =
         DsnContext { design_name: d.name.clone(), resolution: d.resolution, unit: d.unit, parser: d.parser.clone() };
     Ok(LoadedBoard { board, context, warnings: ld.warnings })
+}
+
+impl<'d> Loader<'d> {
+    /// The structure `(rule …)`: the default class's width and clearance (with fallbacks)
+    /// and the rules it starts; the default class is named after a `kicad_default` class
+    /// when present.
+    fn default_rules(&mut self) -> (Coord, Coord, Rules) {
+        let d = self.d;
+        let width = d.rule.width.unwrap_or_else(|| {
+            self.warn(None, "no structure `(rule (width …))`; using 0.25 mm");
+            FALLBACK_WIDTH
+        });
+        let clearance = d.rule.clearance.unwrap_or_else(|| {
+            self.warn(None, "no structure `(rule (clearance …))`; using 0.2 mm");
+            FALLBACK_CLEARANCE
+        });
+        let default_name = ["kicad_default", "default"]
+            .into_iter()
+            .find(|n| d.classes.iter().any(|c| c.name == *n))
+            .unwrap_or("default");
+        (width, clearance, Rules::new(NetClass::new(default_name, LayerRule::new(width, clearance))))
+    }
+
+    /// Padstacks, by name (the first definition of a name stands).
+    fn padstacks(&mut self, board: &mut Board, stackup: &Stackup) -> Result<HashMap<&'d str, PadstackId>, DsnError> {
+        let d = self.d;
+        let mut padstacks: HashMap<&str, PadstackId> = HashMap::new();
+        for (k, spec) in d.padstacks.iter().enumerate() {
+            if padstacks.contains_key(spec.name.as_str()) {
+                // The first definition stands. A repeat of it is harmless; a different shape
+                // under the same name (KiCad names a custom pad by its size, so the two
+                // halves of a solder jumper collide) puts the first one's copper on the
+                // pins that meant the second: an error unless lenient.
+                let first = d.padstacks[..k].iter().find(|p| p.name == spec.name);
+                let same = |a: &[LayerShape], b: &[LayerShape]| {
+                    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.layer == y.layer && x.shape == y.shape)
+                };
+                if first.is_some_and(|f| same(&f.shapes, &spec.shapes) && f.attach == spec.attach) {
+                    self.warn(Some(spec.loc), format!("padstack `{}` is defined twice", spec.name));
+                } else {
+                    self.strict(
+                        spec.loc,
+                        format!("duplicate padstack `{}` with a different shape (the first one is used)", spec.name),
+                    )?;
+                }
+                continue;
+            }
+            let ps = self.padstack(stackup, spec);
+            padstacks.insert(&spec.name, board.add_padstack(ps));
+        }
+        Ok(padstacks)
+    }
+
+    /// Net classes with their width / clearance (the structure rule's where a class gives
+    /// none) and via; the default class takes the first structure via if it has none.
+    fn net_classes(
+        &mut self,
+        board: &mut Board,
+        padstacks: &HashMap<&'d str, PadstackId>,
+        width: Coord,
+        clearance: Coord,
+    ) {
+        let d = self.d;
+        for c in &d.classes {
+            let mut class = NetClass::new(
+                c.name.clone(),
+                LayerRule::new(c.rule.width.unwrap_or(width), c.rule.clearance.unwrap_or(clearance)),
+            );
+            if let Some(v) = &c.via {
+                class.via_padstack = padstacks.get(v.as_str()).copied();
+                if class.via_padstack.is_none() {
+                    self.warn(Some(c.loc), format!("class `{}`: unknown via padstack `{v}`", c.name));
+                }
+            }
+            board.rules.add_class(class);
+        }
+        let default_class = board.rules.default_class();
+        if board.rules.class(default_class).via_padstack.is_none() {
+            board.rules.class_mut(default_class).via_padstack =
+                d.vias.iter().find_map(|v| padstacks.get(v.as_str()).copied());
+        }
+        for v in &d.vias {
+            if !padstacks.contains_key(v.as_str()) {
+                self.warn(None, format!("structure `(via …)` names unknown padstack `{v}`"));
+            }
+        }
+    }
+
+    /// A Specctra file carries no fabrication limits, and the vias it declares are the ones
+    /// its designer allows: the default limits give way to them (a sidecar can still set
+    /// its own), so the router's vias are not reported as below the fab minimum.
+    fn relax_via_limits(&mut self, board: &mut Board, stackup: &Stackup, padstacks: &HashMap<&'d str, PadstackId>) {
+        let d = self.d;
+        let declared: Vec<PadstackId> = d
+            .vias
+            .iter()
+            .filter_map(|v| padstacks.get(v.as_str()).copied())
+            .chain(board.rules.classes().filter_map(|(_, c)| c.via_padstack))
+            .collect();
+        for ps in declared {
+            let p = board.padstack(ps);
+            let layers: Vec<LayerId> = p.shapes.iter().map(|(l, _)| *l).collect();
+            let micro = layers.len() == 2 && layers[0].0.abs_diff(layers[1].0) == 1 && stackup.ids().count() > 2;
+            let pad = p.shapes.iter().map(|(_, s)| s.bbox().width().min(s.bbox().height())).min();
+            let (name, drill) = (p.name.clone(), p.drill);
+            let limits = &mut board.rules.limits;
+            let (min_drill, min_pad) = if micro {
+                (&mut limits.min_microvia_drill, &mut limits.min_microvia_pad)
+            } else {
+                (&mut limits.min_via_drill, &mut limits.min_via_pad)
+            };
+            let before = (*min_drill, *min_pad);
+            *min_drill = drill.map_or(*min_drill, |d| d.min(*min_drill));
+            *min_pad = pad.map_or(*min_pad, |d| d.min(*min_pad));
+            if (*min_drill, *min_pad) != before {
+                self.warn(None, format!("via `{name}` is below the default fabrication limits: limits lowered to it"));
+            }
+        }
+    }
+
+    /// Images become footprints; courtyards are the pads' bounding box grown by
+    /// [`COURTYARD_MARGIN`].
+    #[allow(clippy::type_complexity)]
+    fn footprints(
+        &mut self,
+        board: &mut Board,
+        padstacks: &HashMap<&'d str, PadstackId>,
+    ) -> Result<HashMap<&'d str, (FootprintId, &'d ImageSpec)>, DsnError> {
+        let d = self.d;
+        let mut footprints = HashMap::new();
+        for img in &d.images {
+            if footprints.contains_key(img.name.as_str()) {
+                return Err(DsnError::invalid(img.loc, format!("duplicate image `{}`", img.name)));
+            }
+            let mut pins = Vec::with_capacity(img.pins.len());
+            let mut bbox: Option<Rect> = None;
+            for p in &img.pins {
+                let Some(&ps) = padstacks.get(p.padstack.as_str()) else {
+                    return Err(DsnError::invalid(
+                        p.loc,
+                        format!("image `{}`: unknown padstack `{}`", img.name, p.padstack),
+                    ));
+                };
+                if pins.iter().any(|q: &FootprintPin| q.name == p.name) {
+                    self.warn(Some(p.loc), format!("image `{}`: duplicate pin name `{}`", img.name, p.name));
+                }
+                let t = Transform::new(p.offset, p.rotation_mdeg, false);
+                for (_, s) in &board.padstack(ps).shapes {
+                    let b = s.transformed(&t).bbox();
+                    bbox = Some(bbox.map_or(b, |acc| acc.union(&b)));
+                }
+                pins.push(FootprintPin {
+                    name: p.name.clone(),
+                    padstack: ps,
+                    offset: p.offset,
+                    rotation_mdeg: p.rotation_mdeg,
+                });
+            }
+            let courtyard = bbox.map(|b| Polygon::from_rect(&b.inflate(COURTYARD_MARGIN)));
+            footprints.insert(
+                img.name.as_str(),
+                (board.add_footprint(Footprint { name: img.name.clone(), pins, courtyard }), img),
+            );
+        }
+        Ok(footprints)
+    }
+
+    /// Places the components, with their images' keepouts (mirrored for the back side).
+    fn place(
+        &mut self,
+        board: &mut Board,
+        stackup: &Stackup,
+        footprints: &HashMap<&'d str, (FootprintId, &'d ImageSpec)>,
+    ) -> Result<(), DsnError> {
+        let d = self.d;
+        for p in &d.placements {
+            let Some(&(fp, img)) = footprints.get(p.image.as_str()) else {
+                return Err(DsnError::invalid(
+                    p.loc,
+                    format!("component `{}` uses unknown image `{}`", p.refdes, p.image),
+                ));
+            };
+            let Some(position) = p.position else {
+                self.warn(Some(p.loc), format!("component `{}` is not placed; skipped", p.refdes));
+                continue;
+            };
+            let placement = Placement { position, rotation_mdeg: p.rotation_mdeg, side: p.side };
+            let cid = board.place_component(p.refdes.clone(), fp, placement).map_err(|e| board_error(p.loc, e))?;
+            if let Some(pn) = &p.part_number {
+                board.set_component_part_number(cid, pn.clone());
+            }
+            let t = placement.transform();
+            for k in &img.keepouts {
+                let what = format!("keepout of `{}`", p.refdes);
+                if let Some((shape, layers)) = self.shape_on_layers(stackup, &k.shape, &what) {
+                    let layers =
+                        if p.side == router_core::board::Side::Back { stackup.flip_set(layers) } else { layers };
+                    let k = Keepout {
+                        name: k.name.clone(),
+                        shape: shape.transformed(&t),
+                        layers,
+                        kind: k.kind,
+                        holes: Vec::new(),
+                        net: None,
+                    };
+                    board.add_keepout(k).map_err(|e| board_error(p.loc, e))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The network: nets and the pins they connect (shorts and unknown pins are errors
+    /// unless lenient).
+    fn netlist(&mut self, board: &mut Board) -> Result<(), DsnError> {
+        let d = self.d;
+        let mut pins: HashMap<String, HashMap<String, PadId>> = HashMap::new();
+        for (id, pad) in board.pads() {
+            let refdes = board.component(pad.component).refdes.clone();
+            pins.entry(refdes).or_default().entry(pad.pin.clone()).or_insert(id);
+        }
+        for n in &d.nets {
+            if n.name.is_empty() {
+                continue;
+            }
+            let net = match board.add_net(n.name.clone(), None) {
+                Ok(id) => id,
+                Err(BoardError::DuplicateNet(name)) => {
+                    self.strict(n.loc, format!("duplicate net `{name}`"))?;
+                    board.net_by_name(&name).expect("duplicate net exists")
+                }
+                Err(e) => return Err(board_error(n.loc, e)),
+            };
+            for r in &n.pins {
+                let Some(pad) = resolve_pin(&pins, r) else {
+                    self.strict(r.loc, format!("net `{}`: unknown pin `{}`", n.name, r.text()))?;
+                    continue;
+                };
+                match board.connect_pad(pad, net) {
+                    Ok(()) => {}
+                    Err(BoardError::PadAlreadyConnected { pad, existing, requested }) => {
+                        if self.opts.lenient {
+                            self.warn(
+                                Some(r.loc),
+                                format!("netlist short: pad {pad} stays in net `{existing}`, ignoring its listing in `{requested}`"),
+                            );
+                        } else {
+                            return Err(DsnError::NetlistShort { loc: r.loc, pad, existing, requested });
+                        }
+                    }
+                    Err(e) => return Err(board_error(r.loc, e)),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Class membership (a net in two classes takes the later).
+    fn class_members(&mut self, board: &mut Board) {
+        let d = self.d;
+        let mut class_of: HashMap<NetId, &str> = HashMap::new();
+        for c in &d.classes {
+            let cid = board.rules.class_by_name(&c.name).expect("class registered above");
+            for name in c.nets.iter().filter(|n| !n.is_empty()) {
+                let Some(net) = board.net_by_name(name) else {
+                    self.warn(Some(c.loc), format!("class `{}`: unknown net `{name}`", c.name));
+                    continue;
+                };
+                if let Some(prev) = class_of.insert(net, &c.name) {
+                    if prev != c.name {
+                        self.warn(
+                            Some(c.loc),
+                            format!("net `{name}` is in classes `{prev}` and `{}`; using `{}`", c.name, c.name),
+                        );
+                    }
+                }
+                board.set_net_class(net, cid);
+            }
+        }
+    }
+
+    /// Planes. On a `power` layer a plane is the layer's net. On a signal layer it is a
+    /// zone with its own outline (KiCad exports every zone as a plane, pours on routing
+    /// layers included, several to a layer): taking those as whole-layer planes made the
+    /// last one on a layer stand for all of them, over the whole board.
+    fn planes(&mut self, board: &mut Board, stackup: &Stackup) -> Result<(), DsnError> {
+        let d = self.d;
+        for p in &d.planes {
+            let Some(l) = stackup.by_name(&p.shape.layer) else {
+                self.warn(Some(p.shape.loc), format!("plane `{}`: unknown layer `{}`", p.net, p.shape.layer));
+                continue;
+            };
+            let net = board.net_by_name(&p.net);
+            if net.is_none() {
+                self.warn(Some(p.shape.loc), format!("plane on {}: unknown net `{}`", p.shape.layer, p.net));
+            }
+            let what = format!("plane `{}`", p.net);
+            let outline = match self.shape_on_layers(stackup, &p.shape, &what).map(|(s, _)| s.core) {
+                Some(Core::Polygon(poly)) => Some(poly),
+                _ => None,
+            };
+            match (board.stackup().layer(l).kind, net, outline) {
+                (LayerKind::Signal | LayerKind::Mixed, Some(net), Some(outline)) => {
+                    let holes = self.windows(stackup, &p.windows, &what);
+                    let zone = Zone {
+                        name: None,
+                        net,
+                        layer: l,
+                        outline,
+                        priority: 0,
+                        holes,
+                        thermal: None,
+                        hatched: false,
+                        clearance: None,
+                        min_thickness: None,
+                        remove_islands: None,
+                    };
+                    board.add_zone(zone).map_err(|e| board_error(p.shape.loc, e))?;
+                }
+                _ => {
+                    let layer = board.stackup_mut().layer_mut(l);
+                    layer.plane_net = Some(p.net.clone());
+                    if layer.kind == LayerKind::Signal {
+                        layer.kind = LayerKind::Mixed;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Board keepouts (a keepout over connected pads is taken as a pour keep-out and not
+    /// applied).
+    fn board_keepouts(&mut self, board: &mut Board, stackup: &Stackup) -> Result<(), DsnError> {
+        let d = self.d;
+        for k in &d.keepouts {
+            let what = format!("keepout `{}`", k.name.as_deref().unwrap_or(""));
+            if let Some((shape, layers)) = self.shape_on_layers(stackup, &k.shape, &what) {
+                let holes = self.windows(stackup, &k.windows, &what);
+                let keepout = Keepout { name: k.name.clone(), shape, layers, kind: k.kind, holes, net: None };
+                // A keepout for tracks cannot be meant to cover pins that have nets: nothing
+                // could reach them. KiCad writes a rule area that only keeps copper pours out
+                // (under a memory's pin rows, say) as a plain keepout, so one that covers
+                // connected pads is taken as that and not applied.
+                let covered = board
+                    .pads()
+                    .filter(|(_, p)| p.net.is_some() && p.layers.iter().any(|l| layers.contains(l)))
+                    .filter(|(_, p)| keepout.blocks(&Shape::circle(p.position, 1)))
+                    .count();
+                if covered > 0 && keepout.kind != router_core::board::KeepoutKind::Via {
+                    self.warn(
+                        Some(k.shape.loc),
+                        format!(
+                            "{what} covers {covered} connected pads: taken as a pour keep-out, not applied to routing"
+                        ),
+                    );
+                    continue;
+                }
+                board.add_keepout(keepout).map_err(|e| board_error(k.shape.loc, e))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Pre-existing wiring (`(type protect)` keeps its lock).
+    fn wiring(
+        &mut self,
+        board: &mut Board,
+        stackup: &Stackup,
+        padstacks: &HashMap<&'d str, PadstackId>,
+    ) -> Result<(), DsnError> {
+        let d = self.d;
+        for w in &d.wires {
+            let Some(net) = w.net.as_deref().and_then(|n| board.net_by_name(n)) else {
+                self.warn(
+                    Some(w.loc),
+                    format!("wire with unknown or missing net `{}` skipped", w.net.as_deref().unwrap_or("")),
+                );
+                continue;
+            };
+            let Some(layer) = stackup.by_name(&w.shape.layer) else {
+                self.warn(Some(w.loc), format!("wire on unknown layer `{}` skipped", w.shape.layer));
+                continue;
+            };
+            let ShapeSpec::Path { width, points } = &w.shape.shape else { continue };
+            if points.len() < 2 {
+                self.warn(Some(w.loc), "single-point wire skipped");
+            }
+            for seg in points.windows(2).filter(|s| s[0] != s[1]) {
+                board.add_track(net, layer, seg[0], seg[1], *width, w.fixed).map_err(|e| board_error(w.loc, e))?;
+            }
+        }
+        for v in &d.wire_vias {
+            let Some(&ps) = padstacks.get(v.padstack.as_str()) else {
+                self.warn(Some(v.loc), format!("via with unknown padstack `{}` skipped", v.padstack));
+                continue;
+            };
+            let Some(net) = v.net.as_deref().and_then(|n| board.net_by_name(n)) else {
+                self.warn(
+                    Some(v.loc),
+                    format!("via with unknown or missing net `{}` skipped", v.net.as_deref().unwrap_or("")),
+                );
+                continue;
+            };
+            board.add_via(net, v.position, ps, None, v.fixed).map_err(|e| board_error(v.loc, e))?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
