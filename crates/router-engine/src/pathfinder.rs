@@ -1002,6 +1002,17 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         };
         nets.iter().any(|&n| crate::access::plans_decap_drops(board, n, by_net.get(n).map_or(&[][..], |v| &v[..])))
     };
+    // Nets with copper areas this run does not route (held): the routes must not cut their
+    // pours apart (`spare_held_pours`).
+    let held: Vec<NetId> = match &opts.nets {
+        Some(ns) if opts.pour_repairs > 0 && !opts.trust_pours => board
+            .nets()
+            .map(|(id, _)| id)
+            .filter(|id| !ns.contains(id) && board.zones().any(|(_, z)| z.net == *id))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let held_base: BTreeMap<NetId, usize> = held.iter().map(|&n| (n, island_count(board, n))).collect();
     let report = if drops {
         // Drops lean on a pour the routes may cut up: keep them only if the board is no
         // more open than without them.
@@ -1029,10 +1040,274 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         let n = cleanup_reroute(board, opts);
         tracing::info!(phase = "route", rerouted = n, "cleanup reroute");
     }
+    if !held.is_empty() {
+        let (rerouted, left) = spare_held_pours(board, opts, &held_base);
+        if rerouted + left > 0 {
+            tracing::info!(phase = "route", rerouted, pours_still_cut = left, "held pours spared");
+        }
+    }
     // Vias the router drilled into soldered pads (plane drops at decoupling capacitors)
     // are specified filled and capped.
     router_core::drc::seal_vias_in_pads(board, |id, _| !before.contains(&id));
     report
+}
+
+/// Islands of `net`'s copper, its pours as poured (`connectivity::net_islands`).
+fn island_count(board: &Board, net: NetId) -> usize {
+    router_core::connectivity::islands(board, &net_items(board, net)).len()
+}
+
+/// `net`'s pads, tracks and vias.
+fn net_items(board: &Board, net: NetId) -> Vec<ItemRef> {
+    let mut items: Vec<ItemRef> = board.net(net).pads.iter().map(|&p| ItemRef::Pad(p)).collect();
+    items.extend(board.tracks().filter(|(_, t)| t.net == net).map(|(id, _)| ItemRef::Track(id)));
+    items.extend(board.vias().filter(|(_, v)| v.net == net).map(|(id, _)| ItemRef::Via(id)));
+    items
+}
+
+/// Rounds of [`spare_held_pours`].
+const POUR_SPARE_ROUNDS: usize = 3;
+/// How far from a split-off piece of a held net's copper the cutting routes are looked for.
+const POUR_SPARE_REACH: Coord = 1_500 * UM;
+
+/// A run that routes some nets lays tracks across the pours of nets it holds (planning
+/// does not count pours on routable layers: routing cuts them), and the pour repair may
+/// not add copper to a held net. Here each held net with copper areas whose islands grew
+/// since the run started (its pours refilled around the new copper) has the routed nets
+/// whose new copper near the split-off pieces cuts it found (taking that copper off joins
+/// the islands again); those nets are routed again with that copper's places forbidden
+/// on the pour's layers (temporary keepouts), kept only if no held net ends with more
+/// islands, the held nets' islands go down overall, and the rerouted nets are as
+/// connected. Returns (nets rerouted, held nets still cut).
+fn spare_held_pours(board: &mut Board, opts: &RouteOptions, base: &BTreeMap<NetId, usize>) -> (usize, usize) {
+    let routed: Vec<NetId> = opts.nets.clone().unwrap_or_default();
+    let counts = |b: &Board| -> BTreeMap<NetId, usize> { base.keys().map(|&n| (n, island_count(b, n))).collect() };
+    let cut = |c: &BTreeMap<NetId, usize>| -> usize { c.iter().map(|(n, &k)| k.saturating_sub(base[n])).sum() };
+    let mut now = counts(board);
+    let mut rerouted = 0;
+    for _ in 0..POUR_SPARE_ROUNDS {
+        if cut(&now) == 0 {
+            break;
+        }
+        // Culprit nets with the copper of theirs to forbid: (layer, shape).
+        let mut forbid: BTreeMap<NetId, Vec<(LayerId, Shape)>> = BTreeMap::new();
+        for (&victim, &k) in &now {
+            if k <= base[&victim] {
+                continue;
+            }
+            let cand = cut_candidates(board, victim, &routed);
+            let nets: Vec<NetId> = cand.keys().copied().collect();
+            let found = culprits(board, victim, k, &nets, &cand);
+            for &net in &found {
+                // Within the net, only the copper that cuts (the rest of the culprits off
+                // alongside, for cuts several nets make together).
+                let others: Vec<ItemRef> =
+                    found.iter().filter(|&&n| n != net).flat_map(|n| cand[n].iter().map(|c| c.2)).collect();
+                let mine: Vec<ItemRef> = cand[&net].iter().map(|c| c.2).collect();
+                let cutting = cutting_items(board, victim, k, &mine, &others);
+                let keep = if cutting.is_empty() { mine } else { cutting };
+                let items = cand[&net].iter().filter(|c| keep.contains(&c.2)).map(|(l, sh, _)| (*l, sh.clone()));
+                forbid.entry(net).or_default().extend(items);
+            }
+        }
+        if forbid.is_empty() {
+            break;
+        }
+        let before = cut(&now);
+        // One culprit at a time, most-cutting first is not known cheaply: in net order.
+        for (net, shapes) in forbid {
+            let mut trial = board.clone();
+            let clear = trial.rules.max_clearance();
+            let ids: Vec<_> = shapes
+                .iter()
+                .filter_map(|(l, sh)| {
+                    trial
+                        .add_keepout(router_core::board::Keepout {
+                            name: Some("pour spare".into()),
+                            shape: Shape { core: sh.core.clone(), inflate: sh.inflate + clear },
+                            layers: LayerSet::single(*l),
+                            kind: router_core::board::KeepoutKind::All,
+                            holes: Vec::new(),
+                            net: None,
+                        })
+                        .ok()
+                })
+                .collect();
+            let open_before = island_count(board, net);
+            let _ = route_board_unsealed(
+                &mut trial,
+                &RouteOptions {
+                    nets: Some(vec![net]),
+                    remove_existing: true,
+                    pour_repairs: 0,
+                    cleanup: false,
+                    ..opts.clone()
+                },
+            );
+            for id in ids {
+                trial.remove_keepout(id);
+            }
+            let after = counts(&trial);
+            let open_after = island_count(&trial, net);
+            let worse = after.iter().any(|(n, &k)| k > now[n].max(base[n]));
+            tracing::debug!(net = %board.net(net).name, cut_before = cut(&now), cut_after = cut(&after), open_before, open_after, worse, "pour spare: trial");
+            if !worse && cut(&after) < cut(&now) && open_after <= open_before {
+                *board = trial;
+                now = after;
+                rerouted += 1;
+            }
+        }
+        if cut(&now) >= before {
+            break;
+        }
+    }
+    (rerouted, now.iter().filter(|&(n, &k)| k > base[n]).count())
+}
+
+/// Routed copper (by net) near the pieces `victim`'s copper split into, on its pour
+/// layers: track and via shapes there, not those touching the net's own pads (its way in
+/// and out of them stays open).
+fn cut_candidates(board: &Board, victim: NetId, routed: &[NetId]) -> BTreeMap<NetId, Vec<(LayerId, Shape, ItemRef)>> {
+    let layers: LayerSet = board.zones().filter(|(_, z)| z.net == victim).fold(LayerSet::EMPTY, |mut s, (_, z)| {
+        s.insert(z.layer);
+        s
+    });
+    let items = net_items(board, victim);
+    let mut isl = router_core::connectivity::islands(board, &items);
+    isl.sort_by_key(|i| std::cmp::Reverse(i.len()));
+    let near: Vec<Rect> = isl
+        .iter()
+        .skip(1)
+        .filter_map(|piece| Rect::from_points(piece.iter().map(|&it| board.item_anchor(it))))
+        .map(|r| r.inflate(POUR_SPARE_REACH))
+        .collect();
+    let on_own_pad = |net: NetId, layer: LayerId, sh: &Shape| {
+        board.net(net).pads.iter().any(|&p| board.pad(p).shape_on(layer).is_some_and(|ps| ps.intersects(sh)))
+    };
+    let mut cand: BTreeMap<NetId, Vec<(LayerId, Shape, ItemRef)>> = BTreeMap::new();
+    for (tid, t) in board.tracks() {
+        if t.fixed != FixedState::Unfixed || !routed.contains(&t.net) || !layers.contains(t.layer) {
+            continue;
+        }
+        let sh = t.shape();
+        if near.iter().any(|r| r.intersects(&sh.bbox())) && !on_own_pad(t.net, t.layer, &sh) {
+            cand.entry(t.net).or_default().push((t.layer, sh, ItemRef::Track(tid)));
+        }
+    }
+    for (vid, v) in board.vias() {
+        if v.fixed != FixedState::Unfixed || !routed.contains(&v.net) {
+            continue;
+        }
+        for (l, sh) in &v.shapes {
+            if layers.contains(*l) && near.iter().any(|r| r.intersects(&sh.bbox())) && !on_own_pad(v.net, *l, sh) {
+                cand.entry(v.net).or_default().push((*l, sh.clone(), ItemRef::Via(vid)));
+            }
+        }
+    }
+    cand
+}
+
+/// Board without `items` (tracks and vias).
+fn without(board: &Board, items: &[ItemRef]) -> Board {
+    let mut b = board.clone();
+    for &it in items {
+        match it {
+            ItemRef::Track(t) => {
+                b.remove_track(t);
+            }
+            ItemRef::Via(v) => {
+                b.remove_via(v);
+            }
+            _ => {}
+        }
+    }
+    b
+}
+
+/// The items among `items` whose removal (with `others` off too) joins some of `victim`'s
+/// `k` islands, found by halving like [`culprits`]; empty when `items` cannot.
+fn cutting_items(board: &Board, victim: NetId, k: usize, items: &[ItemRef], others: &[ItemRef]) -> Vec<ItemRef> {
+    let joins = |g: &[ItemRef]| island_count(&without(board, &[g, others].concat()), victim) < k;
+    let mut out = Vec::new();
+    let mut stack: Vec<(Vec<ItemRef>, Vec<ItemRef>)> =
+        if items.is_empty() || !joins(items) { Vec::new() } else { vec![(items.to_vec(), Vec::new())] };
+    while let Some((group, with)) = stack.pop() {
+        if group.len() == 1 {
+            out.push(group[0]);
+            continue;
+        }
+        let (l, r) = group.split_at(group.len() / 2);
+        let off = |g: &[ItemRef]| [g, &with[..]].concat();
+        let (jl, jr) = (joins(&off(l)), joins(&off(r)));
+        if jl {
+            stack.push((l.to_vec(), with.clone()));
+        }
+        if jr {
+            stack.push((r.to_vec(), with.clone()));
+        }
+        if !jl && !jr {
+            stack.push((l.to_vec(), off(r)));
+            stack.push((r.to_vec(), off(l)));
+        }
+    }
+    out
+}
+
+/// The nets among `nets` whose candidate copper, taken off, joins some of `victim`'s
+/// `k` islands: found by halving (one pour per test of a group), so a few culprits
+/// among many candidates cost a few pours each.
+fn culprits(
+    board: &Board,
+    victim: NetId,
+    k: usize,
+    nets: &[NetId],
+    cand: &BTreeMap<NetId, Vec<(LayerId, Shape, ItemRef)>>,
+) -> Vec<NetId> {
+    let joins = |group: &[NetId]| {
+        let mut b = board.clone();
+        for n in group {
+            for &(_, _, it) in &cand[n] {
+                match it {
+                    ItemRef::Track(t) => {
+                        b.remove_track(t);
+                    }
+                    ItemRef::Via(v) => {
+                        b.remove_via(v);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        island_count(&b, victim) < k
+    };
+    // Groups to split, each with the candidates taken off alongside it (a cut two nets
+    // make side by side joins only when both are off).
+    let mut out = Vec::new();
+    let mut stack: Vec<(Vec<NetId>, Vec<NetId>)> =
+        if nets.is_empty() || !joins(nets) { Vec::new() } else { vec![(nets.to_vec(), Vec::new())] };
+    while let Some((group, with)) = stack.pop() {
+        if group.len() == 1 {
+            out.push(group[0]);
+            continue;
+        }
+        let (l, r) = group.split_at(group.len() / 2);
+        let off = |g: &[NetId]| [g, &with[..]].concat();
+        let (jl, jr) = (joins(&off(l)), joins(&off(r)));
+        if jl {
+            stack.push((l.to_vec(), with.clone()));
+        }
+        if jr {
+            stack.push((r.to_vec(), with.clone()));
+        }
+        if !jl && !jr {
+            // Each half matters only with the other off: search each with the other taken off.
+            stack.push((l.to_vec(), off(r)));
+            stack.push((r.to_vec(), off(l)));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Layout rules 6, 11, 12 and 13 after negotiation: each plain net (no delay, length,

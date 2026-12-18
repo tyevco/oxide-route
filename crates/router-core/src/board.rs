@@ -1539,6 +1539,17 @@ impl Board {
         Ok(id)
     }
 
+    /// Removes a keepout region (and its index entries).
+    pub fn remove_keepout(&mut self, id: KeepoutId) -> Option<Keepout> {
+        let k = self.keepouts.remove(id)?;
+        let bbox = k.shape.bbox();
+        for l in k.layers.iter() {
+            let removed = self.index.remove(l, bbox, ItemRef::Keepout(id));
+            debug_assert!(removed, "spatial index out of sync");
+        }
+        Some(k)
+    }
+
     /// Keepout by id.
     #[inline]
     pub fn keepout(&self, id: KeepoutId) -> &Keepout {
