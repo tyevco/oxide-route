@@ -320,15 +320,13 @@ fn search(
         }
         let mut env = Env::new(board, grid, soft, cong, tn);
         let li = env.layer_index(layer)?;
-        env.layers = vec![layer];
-        env.delay = vec![env.delay[li]];
-        env.bias = vec![env.bias[li]];
         env.avoid = avoid.clone();
         env.avoid_gap = gap;
         env.narrow = narrow;
         let ends: Vec<&Access> = src.iter().chain(&dst).collect();
         env.pin_necks = pin_necks(board, net, &ends);
         env.prefs.for_job(board, &job);
+        one_layer(&mut env, li);
         if let Some(path) = route(&env, net, &src, &dst) {
             return Some(path);
         }
@@ -336,9 +334,55 @@ fn search(
     None
 }
 
+/// Cuts `env` down to its routable layer index `li`: every vector indexed by routable
+/// layer (the layers, their delays and biases, and the preferences' fab edge clearances
+/// and crosstalk couplings) keeps that layer's entry alone, so index 0 is that layer's.
+/// Call it after `Preferences::for_job`, which builds the couplings over every layer.
+fn one_layer(env: &mut Env<'_>, li: usize) {
+    env.layers = vec![env.layers[li]];
+    env.delay = vec![env.delay[li]];
+    env.bias = vec![env.bias[li]];
+    env.prefs.fab_edge = vec![env.prefs.fab_edge[li]];
+    if let Some((_, near)) = env.prefs.parallel.as_mut() {
+        *near = vec![std::mem::take(&mut near[li])];
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The search's one-layer `Env` keeps that layer's preferences, not the first
+    /// routable layer's: an inner layer's fab edge clearance and crosstalk couplings.
+    #[test]
+    fn one_layer_keeps_that_layers_preferences() {
+        use router_core::{
+            Polygon, Rect, Stackup,
+            rules::{FAB_INNER_EDGE_CLEARANCE, FAB_OUTER_EDGE_CLEARANCE, LayerRule, NetClass, Rules},
+            units::{MM, UM},
+        };
+        let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
+        let mut b = Board::new("one", Stackup::kicad_signal(4), rules, outline);
+        let net = b.add_net("A", None).unwrap();
+        let grid = Grid::aligned(b.outline().bbox(), 200 * UM, Point::ORIGIN);
+        let soft = SoftIndex::new(b.stackup().len(), b.rules.max_clearance());
+        let cong = Congestion::default();
+        let mut env = Env::new(&b, &grid, &soft, &cong, tune(&RouteOptions::default()));
+        let (inner, li) = (LayerId(1), env.layer_index(LayerId(1)).unwrap());
+        assert_eq!(env.prefs.fab_edge.len(), 4);
+        assert_eq!(env.prefs.fab_edge[0], FAB_OUTER_EDGE_CLEARANCE + 50 * UM);
+        let couplings: Vec<Vec<(LayerId, Coord)>> =
+            (0..4).map(|k| vec![(LayerId(k), (k as Coord + 1) * 100 * UM)]).collect();
+        env.prefs.parallel = Some(([net, net], couplings));
+        let (delay, bias) = (env.delay[li], env.bias[li]);
+        one_layer(&mut env, li);
+        assert_eq!(env.layers, vec![inner]);
+        assert_eq!(env.delay, vec![delay]);
+        assert_eq!(env.bias, vec![bias]);
+        assert_eq!(env.prefs.fab_edge, vec![FAB_INNER_EDGE_CLEARANCE + 50 * UM]);
+        assert_eq!(env.prefs.parallel.as_ref().unwrap().1, vec![vec![(inner, 200 * UM)]]);
+    }
 
     #[test]
     fn clipping_keeps_what_lies_outside_the_discs() {
