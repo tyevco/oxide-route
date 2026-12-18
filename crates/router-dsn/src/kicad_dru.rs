@@ -1359,128 +1359,168 @@ fn apply_net_rule(
     }
     let mut pairs: Vec<DiffPairId> = hit.iter().filter_map(|&n| board.diff_pair_of(n)).collect();
     pairs.dedup();
+    let sel = NetSel { hit: &hit, pairs: &pairs, keys };
+    for c in &rule.constraints {
+        if !board_limit(board, rule, c, &pairs, acc, warnings) {
+            net_constraint(board, rule, c, &sel, env, acc, warnings);
+        }
+    }
+}
+
+/// The nets a net rule selected, their pairs and the layer keys it applies to.
+struct NetSel<'a> {
+    hit: &'a [NetId],
+    pairs: &'a [DiffPairId],
+    keys: &'a [Option<u8>],
+}
+
+/// A constraint of a net rule that is not per net: a pair's leg-to-leg clearance
+/// (`AB.isCoupledDiffPair()`), a board-wide clearance (left to the classes), and the
+/// board-wide hole / edge / via limits, which raise the board's limits at once. `false`:
+/// a per-net constraint, for [`net_constraint`].
+fn board_limit(
+    board: &mut Board,
+    rule: &Rule,
+    c: &Constraint,
+    pairs: &[DiffPairId],
+    acc: &mut Collected,
+    warnings: &mut Vec<Diagnostic>,
+) -> bool {
     let board_wide = rule.selectors == [Selector::Any];
     let coupled = rule.selectors.iter().any(Selector::is_coupled);
-    for c in &rule.constraints {
-        match *c {
-            // A clearance between the legs of one pair (`NetClass::diff_pair_clearance`);
-            // it must not lower the pair nets' clearance to everything else.
-            Constraint::Clearance(c) if coupled => {
-                for &p in &pairs {
-                    acc.pair(p).legs = Some(c);
-                }
-                continue;
+    match *c {
+        // A clearance between the legs of one pair (`NetClass::diff_pair_clearance`);
+        // it must not lower the pair nets' clearance to everything else.
+        Constraint::Clearance(c) if coupled => {
+            for &p in pairs {
+                acc.pair(p).legs = Some(c);
             }
-            // Board-wide clearance is the project's minimum and the classes'.
-            Constraint::Clearance(_) if board_wide => {
-                warn(warnings, format!("custom rule `{}`: board-wide clearance not applied (classes rule)", rule.name));
-                continue;
-            }
-            Constraint::HoleToHole(v)
-            | Constraint::EdgeClearance(v)
-            | Constraint::ViaDiameter(v)
-            | Constraint::HoleSize(v)
-                if !board_wide || rule.layer.is_some() =>
-            {
-                let _ = v;
-                warn(warnings, format!("custom rule `{}`: only board-wide hole / edge rules are applied", rule.name));
-                continue;
-            }
-            Constraint::HoleToHole(v) => {
-                let lim = &mut board.rules.limits;
-                lim.min_hole_to_hole = lim.min_hole_to_hole.max(v);
-                continue;
-            }
-            Constraint::EdgeClearance(v) => {
-                board.rules.edge_clearance = board.rules.edge_clearance.max(v);
-                continue;
-            }
-            // KiCad checks every via against these, microvias included.
-            Constraint::ViaDiameter(v) => {
-                let lim = &mut board.rules.limits;
-                lim.min_via_pad = lim.min_via_pad.max(v);
-                lim.min_microvia_pad = lim.min_microvia_pad.max(v);
-                continue;
-            }
-            Constraint::HoleSize(v) => {
-                let lim = &mut board.rules.limits;
-                lim.min_via_drill = lim.min_via_drill.max(v);
-                lim.min_microvia_drill = lim.min_microvia_drill.max(v);
-                continue;
-            }
-            _ => {}
+            true
         }
-        let mut on_pairs = |f: &dyn Fn(&mut PairLimits)| {
-            if pairs.is_empty() {
-                warn(warnings, format!("custom rule `{}`: no differential pair among its nets", rule.name));
+        // Board-wide clearance is the project's minimum and the classes'.
+        Constraint::Clearance(_) if board_wide => {
+            warn(warnings, format!("custom rule `{}`: board-wide clearance not applied (classes rule)", rule.name));
+            true
+        }
+        Constraint::HoleToHole(v)
+        | Constraint::EdgeClearance(v)
+        | Constraint::ViaDiameter(v)
+        | Constraint::HoleSize(v)
+            if !board_wide || rule.layer.is_some() =>
+        {
+            let _ = v;
+            warn(warnings, format!("custom rule `{}`: only board-wide hole / edge rules are applied", rule.name));
+            true
+        }
+        Constraint::HoleToHole(v) => {
+            let lim = &mut board.rules.limits;
+            lim.min_hole_to_hole = lim.min_hole_to_hole.max(v);
+            true
+        }
+        Constraint::EdgeClearance(v) => {
+            board.rules.edge_clearance = board.rules.edge_clearance.max(v);
+            true
+        }
+        // KiCad checks every via against these, microvias included.
+        Constraint::ViaDiameter(v) => {
+            let lim = &mut board.rules.limits;
+            lim.min_via_pad = lim.min_via_pad.max(v);
+            lim.min_microvia_pad = lim.min_microvia_pad.max(v);
+            true
+        }
+        Constraint::HoleSize(v) => {
+            let lim = &mut board.rules.limits;
+            lim.min_via_drill = lim.min_via_drill.max(v);
+            lim.min_microvia_drill = lim.min_microvia_drill.max(v);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// A per-net constraint of a net rule: pair gap / uncoupled length / skew into the pairs'
+/// limits, cross-net skew as a match group, length as a window, width and clearance into
+/// the nets' limits (collected in `acc`, per layer key).
+fn net_constraint(
+    board: &mut Board,
+    rule: &Rule,
+    c: &Constraint,
+    sel: &NetSel<'_>,
+    env: &Facts,
+    acc: &mut Collected,
+    warnings: &mut Vec<Diagnostic>,
+) {
+    let (hit, pairs, keys) = (sel.hit, sel.pairs, sel.keys);
+    let mut on_pairs = |f: &dyn Fn(&mut PairLimits)| {
+        if pairs.is_empty() {
+            warn(warnings, format!("custom rule `{}`: no differential pair among its nets", rule.name));
+        }
+        for &p in pairs {
+            f(acc.pair(p));
+        }
+    };
+    match *c {
+        Constraint::DiffPairGap(r) => on_pairs(&|l| {
+            for &k in keys {
+                l.gap.insert(k, r);
             }
-            for &p in &pairs {
-                f(acc.pair(p));
+        }),
+        Constraint::DiffPairUncoupled(max) => on_pairs(&|l| l.uncoupled = Some(max)),
+        Constraint::Skew { max, within_diff_pairs: true } => on_pairs(&|l| l.skew = Some(max)),
+        Constraint::Skew { max, within_diff_pairs: false } => {
+            // KiCad's cross-net skew is a match group; a length on the fastest layer
+            // is the tightest reading of it as a delay.
+            if !env.fastest.is_finite() {
+                return;
             }
-        };
-        match *c {
-            Constraint::DiffPairGap(r) => on_pairs(&|l| {
+            board.match_groups.retain(|g| g.name != rule.name);
+            board.match_groups.push(MatchGroup {
+                name: rule.name.clone(),
+                reference: None,
+                nets: hit.to_vec(),
+                tolerance_ps: max as f64 / 1e6 * env.fastest,
+                meander_gap_multiplier: 3.0,
+                by_length: true,
+            });
+        }
+        Constraint::Length(r) => {
+            if rule.layer.is_some() {
+                warn(warnings, format!("custom rule `{}`: length is per net, layer ignored", rule.name));
+            }
+            // A later rule replaces an earlier window on the same nets.
+            for w in &mut board.length_windows {
+                w.nets.retain(|n| !hit.contains(n));
+            }
+            board.length_windows.retain(|w| !w.nets.is_empty());
+            board.length_windows.push(LengthWindow {
+                name: rule.name.clone(),
+                nets: hit.to_vec(),
+                min: r.min,
+                max: r.max,
+            });
+        }
+        Constraint::TrackWidth(r) => {
+            for &n in hit {
+                let l = acc.net(n);
                 for &k in keys {
-                    l.gap.insert(k, r);
-                }
-            }),
-            Constraint::DiffPairUncoupled(max) => on_pairs(&|l| l.uncoupled = Some(max)),
-            Constraint::Skew { max, within_diff_pairs: true } => on_pairs(&|l| l.skew = Some(max)),
-            Constraint::Skew { max, within_diff_pairs: false } => {
-                // KiCad's cross-net skew is a match group; a length on the fastest layer
-                // is the tightest reading of it as a delay.
-                if !env.fastest.is_finite() {
-                    continue;
-                }
-                board.match_groups.retain(|g| g.name != rule.name);
-                board.match_groups.push(MatchGroup {
-                    name: rule.name.clone(),
-                    reference: None,
-                    nets: hit.clone(),
-                    tolerance_ps: max as f64 / 1e6 * env.fastest,
-                    meander_gap_multiplier: 3.0,
-                    by_length: true,
-                });
-            }
-            Constraint::Length(r) => {
-                if rule.layer.is_some() {
-                    warn(warnings, format!("custom rule `{}`: length is per net, layer ignored", rule.name));
-                }
-                // A later rule replaces an earlier window on the same nets.
-                for w in &mut board.length_windows {
-                    w.nets.retain(|n| !hit.contains(n));
-                }
-                board.length_windows.retain(|w| !w.nets.is_empty());
-                board.length_windows.push(LengthWindow {
-                    name: rule.name.clone(),
-                    nets: hit.clone(),
-                    min: r.min,
-                    max: r.max,
-                });
-            }
-            Constraint::TrackWidth(r) => {
-                for &n in &hit {
-                    let l = acc.net(n);
-                    for &k in keys {
-                        l.width.insert(k, r);
-                    }
+                    l.width.insert(k, r);
                 }
             }
-            Constraint::Clearance(c) => {
-                for &n in &hit {
-                    let l = acc.net(n);
-                    for &k in keys {
-                        l.clearance.insert(k, c);
-                    }
+        }
+        Constraint::Clearance(c) => {
+            for &n in hit {
+                let l = acc.net(n);
+                for &k in keys {
+                    l.clearance.insert(k, c);
                 }
             }
-            Constraint::HoleToHole(_)
-            | Constraint::EdgeClearance(_)
-            | Constraint::ViaDiameter(_)
-            | Constraint::HoleSize(_) => unreachable!("handled above"),
-            Constraint::HoleClearance(_) => {
-                warn(warnings, format!("custom rule `{}`: hole clearance applies to pads / footprints only", rule.name))
-            }
+        }
+        Constraint::HoleToHole(_)
+        | Constraint::EdgeClearance(_)
+        | Constraint::ViaDiameter(_)
+        | Constraint::HoleSize(_) => unreachable!("handled above"),
+        Constraint::HoleClearance(_) => {
+            warn(warnings, format!("custom rule `{}`: hole clearance applies to pads / footprints only", rule.name))
         }
     }
 }
