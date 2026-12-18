@@ -307,8 +307,20 @@ pub(super) fn check_items(board: &Board) -> Vec<Violation> {
 }
 
 /// Manufacturability of plated holes: annular rings (vias and through-hole pads, every
-/// layer with copper), drill aspect ratios (vias), and microvia stack depth.
+/// layer with copper), drill aspect ratios (vias), via and pin stubs, and microvia stack
+/// depth.
 pub(super) fn check_holes(board: &Board) -> Vec<Violation> {
+    let mut out = annular_rings(board);
+    out.extend(aspect_ratios(board));
+    out.extend(via_stubs(board));
+    out.extend(pin_stubs(board));
+    out.extend(stacked_microvias(board));
+    out
+}
+
+/// Annular rings of plated pads (`min_pad_annular_ring`) and vias (`min_annular_ring`):
+/// the thinnest ring over the layers with copper.
+fn annular_rings(board: &Board) -> Vec<Violation> {
     let lim = board.rules.limits;
     let st = board.stackup();
     let mut out = Vec::new();
@@ -344,6 +356,14 @@ pub(super) fn check_holes(board: &Board) -> Vec<Violation> {
         let pads: Vec<(LayerId, Shape)> = v.pad_shapes().cloned().collect();
         ring(ItemRef::Via(id), &pads, v.position, v.drill, lim.min_annular_ring);
     }
+    out
+}
+
+/// Drilled depth over drill (`max_aspect_ratio`; microvias `max_microvia_aspect_ratio`).
+fn aspect_ratios(board: &Board) -> Vec<Violation> {
+    let lim = board.rules.limits;
+    let st = board.stackup();
+    let mut out = Vec::new();
     for (id, v) in board.vias() {
         let (Some(d), Some(a), Some(b)) = (v.drill.filter(|&d| d > 0), v.layers.first(), v.layers.last()) else {
             continue;
@@ -371,6 +391,13 @@ pub(super) fn check_holes(board: &Board) -> Vec<Violation> {
             });
         }
     }
+    out
+}
+
+/// The unused barrel of every via of a class with `max_via_stub`.
+fn via_stubs(board: &Board) -> Vec<Violation> {
+    let st = board.stackup();
+    let mut out = Vec::new();
     for (id, v) in board.vias() {
         let Some(max) = board.rules.class(board.net(v.net).class).max_via_stub else { continue };
         let used = board.via_layers_used(v);
@@ -395,6 +422,12 @@ pub(super) fn check_holes(board: &Board) -> Vec<Violation> {
             });
         }
     }
+    out
+}
+
+/// Through-hole pins of a class with `max_via_stub`.
+fn pin_stubs(board: &Board) -> Vec<Violation> {
+    let mut out = Vec::new();
     // Through-hole pins: the barrel beyond the layers the net leaves on, counted from the
     // component's side (a connector pin entered from the near layer is all stub).
     for (id, pad) in board.pads() {
@@ -427,6 +460,13 @@ pub(super) fn check_holes(board: &Board) -> Vec<Violation> {
             });
         }
     }
+    out
+}
+
+/// Microvias stacked deeper than `max_stacked_microvias`.
+fn stacked_microvias(board: &Board) -> Vec<Violation> {
+    let lim = board.rules.limits;
+    let mut out = Vec::new();
     if lim.max_stacked_microvias > 0 {
         // Microvias of one net whose drills overlap in plan, chained through consecutive
         // dielectrics, form a stack.
