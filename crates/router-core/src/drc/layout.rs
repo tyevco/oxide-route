@@ -13,6 +13,12 @@
 //! - `ExtraBends`: a chain of a net without delay or impedance to keep has more than one
 //!   bend beyond the geometric minimum (0 when its ends line up at 0/45/90°, else 1), or is
 //!   over 3 % longer than the octilinear distance between its ends.
+//! - `Jogs`: a net (differential pairs excepted) with more than [`MAX_JOGS`] jogs: a chain
+//!   segment shorter than [`JOG_SHORT`] between two turns of at least [`JOG_MIN_TURN_DEG`]
+//!   that undo each other (opposite signs: an offset or zig-zag) or reverse (summing past
+//!   100°: a hairpin). Collinear pieces and a source arc's chords count as one segment; a
+//!   45° + 45° chamfered corner is not a jog ([`jogs_of`], the board checker's
+//!   `TRACK_JOGS` measure).
 //! - `Corner90`: two tracks meet at a right angle away from pads and vias.
 //! - `MidTrackTee`: a track ends on the inside of another track of its net.
 //! - `BranchOffPad`: a signal net branches at a free point or at a via.
@@ -84,6 +90,7 @@ pub fn layout_rules(board: &Board) -> Vec<Violation> {
     out.extend(tees(board, &nets));
     out.extend(junctions(board, &nets));
     out.extend(chain_rules(board, &nets, true));
+    out.extend(jogs(board, &nets));
     out.extend(via_budgets(board, &nets));
     out.extend(dangling(board, &nets));
     out.extend(pours(board));
@@ -162,6 +169,117 @@ fn warn(
         actual,
         message: format!("{kind:?}: {what}{on} at {}", board.at_mm(at)),
     }
+}
+
+/// A jog's middle segment is shorter than this.
+pub const JOG_SHORT: Coord = 500_000;
+/// Both of a jog's turns are at least this sharp (degrees).
+pub const JOG_MIN_TURN_DEG: f64 = 20.0;
+/// A net may have this many jogs (one unavoidable offset at each end).
+pub const MAX_JOGS: usize = 2;
+
+/// Signed turn from direction `u` to `v`, degrees in (-180, 180].
+fn turn_deg(u: Point, v: Point) -> f64 {
+    (u.cross(v) as f64).atan2(u.dot(v) as f64).to_degrees()
+}
+
+/// The polyline with collinear pieces merged (turns under 1°) and runs of `arc` chords
+/// (segment `i` from `pts[i]` to `pts[i + 1]`) joined into one segment.
+pub fn merged_polyline(pts: &[Point], arc: &dyn Fn(usize) -> bool) -> Vec<Point> {
+    let mut out: Vec<Point> = Vec::new();
+    let mut prev_arc = false;
+    for (i, w) in pts.windows(2).enumerate() {
+        let (a, b) = (w[0], w[1]);
+        // Ends within a micron are one point (the board checker's coincidence).
+        if (b - a).x.abs().max((b - a).y.abs()) < 1_000 {
+            if let Some(last) = out.last_mut() {
+                *last = b;
+            }
+            continue;
+        }
+        if out.is_empty() {
+            out.push(a);
+            out.push(b);
+            prev_arc = arc(i);
+            continue;
+        }
+        let n = out.len();
+        let (p0, p1) = (out[n - 2], out[n - 1]);
+        let is_arc = arc(i);
+        if (prev_arc && is_arc) || turn_deg(p1 - p0, b - a).abs() < 1.0 {
+            out[n - 1] = b;
+        } else {
+            out.push(b);
+        }
+        prev_arc = is_arc;
+    }
+    out
+}
+
+/// Jogs of a merged polyline ([`merged_polyline`]): for each, the index of its middle
+/// segment (from `pts[i]` to `pts[i + 1]`) and that segment's length.
+pub fn jogs_of(pts: &[Point]) -> Vec<(usize, f64)> {
+    let mut out = Vec::new();
+    for i in 1..pts.len().saturating_sub(2) {
+        let (u, m, v) = (pts[i] - pts[i - 1], pts[i + 1] - pts[i], pts[i + 2] - pts[i + 1]);
+        let len = (m.x as f64).hypot(m.y as f64);
+        let (t1, t2) = (turn_deg(u, m), turn_deg(m, v));
+        if len < JOG_SHORT as f64
+            && t1.abs() >= JOG_MIN_TURN_DEG
+            && t2.abs() >= JOG_MIN_TURN_DEG
+            && (t1 * t2 < 0.0 || (t1 + t2).abs() > 100.0)
+        {
+            out.push((i, len));
+        }
+    }
+    out
+}
+
+/// `Jogs`: nets (differential pairs excepted) whose chains hold more than [`MAX_JOGS`]
+/// jogs; one warning per net, at its shortest jog.
+fn jogs(board: &Board, nets: &NetTracks) -> Vec<Violation> {
+    // Per net: jog count and its shortest jog (length, start, layer, a track of its chain).
+    type Worst = Option<(f64, Point, LayerId, TrackId)>;
+    let mut per: BTreeMap<NetId, (usize, Worst)> = BTreeMap::new();
+    for c in chains(board, nets) {
+        if board.diff_pair_of(c.net).is_some() {
+            continue;
+        }
+        let arc = |i: usize| c.tracks.get(i).is_some_and(|t| board.arc_tracks.contains(t));
+        let m = merged_polyline(&c.pts, &arc);
+        let found = jogs_of(&m);
+        if found.is_empty() {
+            continue;
+        }
+        let e = per.entry(c.net).or_default();
+        e.0 += found.len();
+        for (i, len) in found {
+            if e.1.is_none_or(|w| len < w.0) {
+                e.1 = Some((len, m[i], c.layer, c.first));
+            }
+        }
+    }
+    per.into_iter()
+        .filter(|(_, (n, _))| *n > MAX_JOGS)
+        .filter_map(|(net, (n, worst))| {
+            let (len, at, layer, t) = worst?;
+            Some(warn(
+                board,
+                ViolationKind::Jogs,
+                Some(layer),
+                ItemRef::Track(t),
+                None,
+                at,
+                n as f64,
+                format!(
+                    "{} jogs {n} times (offsets / zig-zags under {} mm, at most {MAX_JOGS}); shortest jog {:.3} mm",
+                    net_name(board, net),
+                    JOG_SHORT as f64 / 1e6,
+                    len / 1e6
+                ),
+            ))
+        })
+        .collect()
 }
 
 /// The pad or via of `net` whose copper on `layer` covers `p`.

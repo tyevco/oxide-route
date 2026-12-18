@@ -31,6 +31,9 @@ pub struct OptimizeReport {
     pub doubled_removed: usize,
     /// Chains rebuilt with fewer bends (see [`straighten`]).
     pub straightened: usize,
+    /// Jogs (`Jogs`: short offsets between turns that undo each other) taken out of
+    /// chains by [`dejog`].
+    pub dejogged: usize,
     /// Branches at a free point or a via moved to start from a pad of the net instead
     /// (layout rule 11, [`rejoin_branches`]).
     pub rejoined: usize,
@@ -1101,6 +1104,7 @@ pub fn optimize_on(
         (vias_removed, doubled_removed)
     };
     let straightened = straighten(board, &all, snap.max(1));
+    let dejogged = dejog(board, &all, snap.max(1));
     let (corners_mitred, corners_kept) = mitre(board, &all, snap.max(1));
     let dangling_removed = remove_dangling(board, &all);
     OptimizeReport {
@@ -1112,6 +1116,7 @@ pub fn optimize_on(
         dangling_removed,
         doubled_removed,
         straightened,
+        dejogged,
         rejoined,
         branches_rerouted,
     }
@@ -1311,6 +1316,104 @@ pub fn straighten(board: &mut Board, nets: &[NetId], snap: Coord) -> usize {
         }
         if ok && (islands_of(board, net), copper_islands_of(board, net)) == before {
             done += 1;
+        } else {
+            *board = saved;
+        }
+    }
+    done
+}
+
+/// Most jogs one chain is worked on per pass.
+const DEJOG_TRIES: usize = 8;
+/// A dejogged chain may grow by this much.
+const DEJOG_SLACK: f64 = 100_000.0;
+
+/// Layout rule "no jogs" (the board checker's `TRACK_JOGS`; `drc::layout::jogs_of`): in
+/// unfixed chains of one width (nets without delay, length or return path to keep), the
+/// few segments around each jog are replaced by the simplest octilinear route between
+/// the same two points (straight, one 45° bend, two: `drc::layout::simple_routes`),
+/// widening the window up to four segments each side. A replacement is kept only if the
+/// chain has fewer jogs, no turn of it is sharper than 90°, it crosses no segment of its
+/// own, the new piece is clear (`drc::layout::route_legal`), the chain grows by at most
+/// [`DEJOG_SLACK`], and the net stays as connected. Returns the jogs taken out.
+pub fn dejog(board: &mut Board, nets: &[NetId], snap: Coord) -> usize {
+    use router_core::drc::layout::{jogs_of, merged_polyline, route_legal, simple_routes};
+    if !board.partitions.is_empty() {
+        return 0;
+    }
+    let no_arc = |_: usize| false;
+    let len = |p: &[Point]| p.windows(2).map(|w| w[0].dist(w[1])).sum::<f64>();
+    let sharp = |p: &[Point]| {
+        p.windows(3).any(|w| {
+            let (u, v) = (w[1] - w[0], w[2] - w[1]);
+            u.dot(v) < 0 // a turn past 90°
+        })
+    };
+    let crosses = |p: &[Point]| {
+        let segs: Vec<router_core::geom::Segment> =
+            p.windows(2).map(|w| router_core::geom::Segment::new(w[0], w[1])).collect();
+        (0..segs.len()).any(|i| (i + 2..segs.len()).any(|j| segs[i].intersects(&segs[j])))
+    };
+    let mut done = 0;
+    for chain in router_core::drc::layout::plain_chains(board) {
+        let net = chain.net;
+        if !nets.contains(&net) || chain.tracks.is_empty() || board.diff_pair_of(net).is_some() {
+            continue;
+        }
+        let width = board.track(chain.tracks[0]).width;
+        if chain.tracks.iter().any(|&t| board.track(t).fixed != FixedState::Unfixed || board.track(t).width != width) {
+            continue;
+        }
+        let mut pts = merged_polyline(&chain.pts, &no_arc);
+        let start = jogs_of(&pts).len();
+        if start == 0 {
+            continue;
+        }
+        let old_len = len(&pts);
+        let ids = chain.tracks.clone();
+        for _ in 0..DEJOG_TRIES {
+            let jogs = jogs_of(&pts);
+            let Some(&(i, _)) = jogs.first() else { break };
+            let mut better: Option<Vec<Point>> = None;
+            'window: for k in 0..4 {
+                let s = i.saturating_sub(1 + k);
+                let e = (i + 2 + k).min(pts.len() - 1);
+                for r in simple_routes(pts[s], pts[e], snap, width) {
+                    let mut cand: Vec<Point> = pts[..s].to_vec();
+                    cand.extend_from_slice(&r);
+                    cand.extend_from_slice(&pts[e + 1..]);
+                    let cand = merged_polyline(&cand, &no_arc);
+                    if jogs_of(&cand).len() < jogs.len()
+                        && !sharp(&cand)
+                        && !crosses(&cand)
+                        && len(&cand) <= old_len + DEJOG_SLACK
+                        && route_legal(board, net, chain.layer, width, &ids, &r)
+                    {
+                        better = Some(cand);
+                        break 'window;
+                    }
+                }
+            }
+            match better {
+                Some(c) => pts = c,
+                None => break,
+            }
+        }
+        let left = jogs_of(&pts).len();
+        if left >= start {
+            continue;
+        }
+        let before = (islands_of(board, net), copper_islands_of(board, net));
+        let saved = board.clone();
+        for &t in &ids {
+            board.remove_track(t);
+        }
+        let mut ok = true;
+        for w in pts.windows(2) {
+            ok &= board.add_track(net, chain.layer, w[0], w[1], width, FixedState::Unfixed).is_ok();
+        }
+        if ok && (islands_of(board, net), copper_islands_of(board, net)) == before {
+            done += start - left;
         } else {
             *board = saved;
         }

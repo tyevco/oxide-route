@@ -172,6 +172,9 @@ pub enum ViolationKind {
     Hairpin,
     /// A low-speed chain bends more than needed or runs long.
     ExtraBends,
+    /// A net's route jogs: more than `layout::MAX_JOGS` short segments between two turns
+    /// that undo each other (a sideways offset, a zig-zag, a hairpin).
+    Jogs,
     /// Two tracks meet at a right angle away from pads and vias.
     Corner90,
     /// A track ends on the inside of another track of its net.
