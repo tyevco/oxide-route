@@ -335,8 +335,14 @@ pub(crate) fn net_connections(
     items: &[ItemRef],
     trust_pours: bool,
     decap_drops: bool,
+    bare_areas: bool,
 ) -> Vec<Conn> {
     let mut groups = if trust_pours { net_islands(board, items) } else { planning_islands(board, items) };
+    // Pieces of copper area that hold no item need no connection when they are not asked
+    // for (a pour's loose pieces: the EDA tool drops them on refill).
+    if !bare_areas {
+        groups.retain(|g| !g.items.is_empty());
+    }
     if groups.len() < 2 {
         return Vec::new();
     }

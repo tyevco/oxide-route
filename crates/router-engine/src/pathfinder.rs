@@ -83,6 +83,12 @@ pub struct RouteOptions {
     /// and what a pour no longer joins (pads behind a track that now crosses it) is
     /// connected. Each round routes only nets with zones that are still open.
     pub pour_repairs: usize,
+    /// Plan supply nets that have a pour on a routable layer on their pours as poured
+    /// (`pour_fed`): only what no pour reaches gets a track. Off by default: planning
+    /// leaves routable-layer pours out (routes cut them) and decoupling drops are planned
+    /// on that basis; on boards whose rails are carried by pours, this keeps the router
+    /// from threading narrow tracks between pads the pour already joins.
+    pub plan_on_supply_pours: bool,
     /// Plan connections counting pours on routable layers as copper. Off by default:
     /// routing cuts such pours up, and a pad that relied on one can end up boxed in with
     /// no way left to connect it, so every pad of a zone net is connected for real (a via
@@ -125,6 +131,7 @@ impl Default for RouteOptions {
             delay_passes: 16,
             pair_vias: true,
             pour_repairs: 3,
+            plan_on_supply_pours: false,
             trust_pours: false,
             decap_drops: true,
             cleanup: true,
@@ -1052,6 +1059,17 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     report
 }
 
+/// A supply net with a pour on a routable layer is fed by that pour: its connections are
+/// planned on the pours as poured (`connectivity::net_islands`), so only what no pour
+/// reaches gets a track, rather than a tree of tracks between pads the pour already joins
+/// (thin, since full width rarely fits, and a rail carrying amps belongs in copper area:
+/// the board checker's `RAIL_DISTRIBUTION`, a current path judged by max-flow through
+/// pours). What later routes cut is reconnected by the pour repair.
+fn pour_fed(board: &Board, net: NetId) -> bool {
+    let routable = board.stackup().routable();
+    board.net(net).kind.is_supply() && board.zones().any(|(_, z)| z.net == net && routable.contains(z.layer))
+}
+
 /// Islands of `net`'s copper, its pours as poured (`connectivity::net_islands`).
 fn island_count(board: &Board, net: NetId) -> usize {
     router_core::connectivity::islands(board, &net_items(board, net)).len()
@@ -1459,7 +1477,9 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     let mut conns: Vec<Conn> = Vec::new();
     for &n in &nets {
         let items = by_net.get(n).map_or(&[][..], |v| &v[..]);
-        conns.extend(net_connections(board, n, items, opts.trust_pours, opts.decap_drops));
+        // A pour-fed supply net plans on its pours; their loose pieces need nothing.
+        let fed = opts.plan_on_supply_pours && !opts.trust_pours && pour_fed(board, n);
+        conns.extend(net_connections(board, n, items, opts.trust_pours || fed, opts.decap_drops, !fed));
     }
     let (pairs, singles, skipped_pairs): (Vec<PairJob>, Vec<Conn>, Vec<(DiffPairId, String)>) =
         if opts.diff_pairs { pair_jobs(board, conns) } else { (Vec::new(), conns, Vec::new()) };

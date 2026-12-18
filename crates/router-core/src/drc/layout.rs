@@ -13,7 +13,7 @@
 //! - `ExtraBends`: a chain of a net without delay or impedance to keep has more than one
 //!   bend beyond the geometric minimum (0 when its ends line up at 0/45/90°, else 1), or is
 //!   over 3 % longer than the octilinear distance between its ends.
-//! - `Jogs`: a net (differential pairs excepted) with more than [`MAX_JOGS`] jogs: a chain
+//! - `Jogs`: a net (tuned nets excepted: pairs, match groups, length windows) with more than [`MAX_JOGS`] jogs: a chain
 //!   segment shorter than [`JOG_SHORT`] between two turns of at least [`JOG_MIN_TURN_DEG`]
 //!   that undo each other (opposite signs: an offset or zig-zag) or reverse (summing past
 //!   100°: a hairpin). Collinear pieces and a source arc's chords count as one segment; a
@@ -242,7 +242,9 @@ fn jogs(board: &Board, nets: &NetTracks) -> Vec<Violation> {
     type Worst = Option<(f64, Point, LayerId, TrackId)>;
     let mut per: BTreeMap<NetId, (usize, Worst)> = BTreeMap::new();
     for c in chains(board, nets) {
-        if board.diff_pair_of(c.net).is_some() {
+        // Pairs, match groups and length windows carry deliberate tuning bumps (the
+        // checker's skip_diff_pairs / exclude_nets for tuned nets).
+        if tuned(board, c.net) {
             continue;
         }
         let arc = |i: usize| c.tracks.get(i).is_some_and(|t| board.arc_tracks.contains(t));

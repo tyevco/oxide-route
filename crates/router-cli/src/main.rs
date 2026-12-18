@@ -222,6 +222,11 @@ struct RouteArgs {
     /// (with no `--stitch-radius-mm`, within 1 mm).
     #[arg(long)]
     stitch_all: bool,
+    /// Plan supply nets that have a pour on a routable layer on that pour: only pads the
+    /// pour does not reach get tracks (rails carried by pours rather than a tree of narrow
+    /// tracks).
+    #[arg(long)]
+    plan_on_supply_pours: bool,
     /// Do not detour match-group members that are short of their group's target delay
     /// (by default they are re-routed through bumps that land just under it).
     #[arg(long)]
@@ -613,6 +618,7 @@ fn build_pipeline(
                     .or(args.stitch_all.then_some(DEFAULT_STITCH_RADIUS_MM))
                     .map(|mm| (mm * 1e6).round() as i64),
                 stitch_all: args.stitch_all,
+                plan_on_supply_pours: args.plan_on_supply_pours,
                 remove_existing: !keep_existing,
                 ..router_engine::RouteOptions::default()
             },

@@ -30,13 +30,13 @@
     "window_nets": 0,
     "window_misses": 0,
     "warnings": {
-      "AcuteAngle": 1,
       "AntipadSize": 2,
       "AntipadWeb": 139,
       "BranchOffPad": 3,
-      "Corner90": 17,
-      "ExtraBends": 15,
-      "Hairpin": 25,
+      "Corner90": 16,
+      "ExtraBends": 14,
+      "Hairpin": 24,
+      "Jogs": 9,
       "LayerSkew": 3,
       "PairBreakoutAsymmetry": 2,
       "PairBreakoutLength": 4,
@@ -47,7 +47,7 @@
       "ViaBudget": 6
     },
     "vias": 157,
-    "length_mm": 2451.6826919050577,
+    "length_mm": 2451.6647597691785,
     "converged": true,
     "route_s": 25.339291171,
     "total_s": 25.495028931,
@@ -141,11 +141,11 @@
     "router_drc": 0,
     "pairs_coupled": 1,
     "pairs": 1,
-    "worst_skew_ps": 0.0008255721011201089,
+    "worst_skew_ps": 0.00014744374269248794,
     "groups": [
       {
         "name": "DDR_BYTE_LANE_0",
-        "spread_ps": 1.42465440145655,
+        "spread_ps": 2.834493710884786,
         "within": true
       }
     ],
@@ -166,7 +166,7 @@
       "StitchingCapacitor": 9
     },
     "vias": 13,
-    "length_mm": 174.47432678719716,
+    "length_mm": 173.72343042416372,
     "converged": true,
     "route_s": 5.737009501,
     "total_s": 5.757709611,
@@ -181,11 +181,11 @@
     "router_drc": 0,
     "pairs_coupled": 1,
     "pairs": 1,
-    "worst_skew_ps": 0.0006755614327715875,
+    "worst_skew_ps": 7.41419185068537e-06,
     "groups": [
       {
         "name": "DDR_BYTE_LANE_0",
-        "spread_ps": 0.9951614169920617,
+        "spread_ps": 3.5656122257941263,
         "within": true
       }
     ],
@@ -197,14 +197,13 @@
       "AntipadWeb": 1102,
       "Corner90": 2,
       "Dangling": 190,
-      "Hairpin": 1,
       "LayerSkew": 2,
       "PairBreakoutLength": 1,
       "PairUncoupled": 1,
       "StitchingCapacitor": 14
     },
     "vias": 17,
-    "length_mm": 164.39537607588085,
+    "length_mm": 163.52711912010852,
     "converged": true,
     "route_s": 1.663763739,
     "total_s": 1.687470184,
@@ -219,7 +218,7 @@
     "router_drc": 0,
     "pairs_coupled": 2,
     "pairs": 2,
-    "worst_skew_ps": 0.17237772363193926,
+    "worst_skew_ps": 0.00030704246688806336,
     "groups": [
       {
         "name": "DDR_BYTE_LANE_0",
@@ -234,15 +233,13 @@
       "AntipadSize": 2,
       "AntipadWeb": 4,
       "Corner90": 1,
-      "DuplicateSegment": 1,
-      "Hairpin": 1,
       "LayerSkew": 2,
       "PairBreakoutAsymmetry": 1,
       "PairUncoupled": 2,
       "StitchingCapacitor": 4
     },
     "vias": 23,
-    "length_mm": 256.03907612365344,
+    "length_mm": 256.2107151422418,
     "converged": true,
     "route_s": 1.318676403,
     "total_s": 1.325186562,
