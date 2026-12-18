@@ -1765,3 +1765,34 @@ fn check_names_are_unique_and_unknown_names_are_reported() {
     let o = DrcOptions { skip: ["acute_angles".into(), "no_such_check".into()].into(), ..Default::default() };
     assert_eq!(o.unknown_checks(), vec!["no_such_check"]);
 }
+
+#[test]
+fn net_topology_rules_judge_one_nets_copper_as_the_layout_rules_do() {
+    let mut b = board();
+    let (a, c) = (b.add_net("A", None).unwrap(), b.add_net("C", None).unwrap());
+    let (l, w, u) = (LayerId(0), 150 * UM, FixedState::Unfixed);
+    let p = |x: f64, y: f64| Point::new((x * MM as f64) as i64, (y * MM as f64) as i64);
+    // A: two crossing tracks (four dangling ends); C: one track dangling at both ends.
+    b.add_track(a, l, p(1.0, 1.0), p(3.0, 3.0), w, u).unwrap();
+    b.add_track(a, l, p(1.0, 3.0), p(3.0, 1.0), w, u).unwrap();
+    b.add_track(c, l, p(5.0, 1.0), p(6.0, 1.0), w, u).unwrap();
+    let kinds = [
+        ViolationKind::SelfCrossing,
+        ViolationKind::MidTrackTee,
+        ViolationKind::Dangling,
+        ViolationKind::DuplicateSegment,
+    ];
+    for net in [a, c] {
+        let mut want: Vec<_> = layout::layout_rules(&b)
+            .into_iter()
+            .filter(|v| kinds.contains(&v.kind) && b.item_net(v.a) == Some(net))
+            .map(|v| (v.kind, v.a, v.location))
+            .collect();
+        let mut got: Vec<_> =
+            layout::net_topology_rules(&b, net).into_iter().map(|v| (v.kind, v.a, v.location)).collect();
+        want.sort();
+        got.sort();
+        assert!(!got.is_empty());
+        assert_eq!(got, want);
+    }
+}

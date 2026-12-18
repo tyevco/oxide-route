@@ -34,6 +34,9 @@ pub struct OptimizeReport {
     /// Branches at a free point or a via moved to start from a pad of the net instead
     /// (layout rule 11, [`rejoin_branches`]).
     pub rejoined: usize,
+    /// Branches the simple routes could not move, joined pad to pad by a lattice search
+    /// instead ([`optimize_on`] with a lattice; `branches::reroute_branches`).
+    pub branches_rerouted: usize,
 }
 
 /// Where segment `b` crosses segment `a` at a single point inside both, when that point
@@ -1000,6 +1003,18 @@ fn fix_acute(board: &mut Board, nets: &[NetId], snap: Coord) -> usize {
 /// Mitres 90° corners and removes redundant vias on `nets` (all nets when `None`).
 /// Computed points stay on the `snap` grid.
 pub fn optimize(board: &mut Board, nets: Option<&[NetId]>, snap: Coord) -> OptimizeReport {
+    optimize_on(board, nets, snap, None)
+}
+
+/// [`optimize`]; with the routing `lattice` (pitch, origin), branches the simple routes
+/// of [`rejoin_branches`] leave are then searched pad to pad on it
+/// (`branches::reroute_branches`), before the straightening and the mitres.
+pub fn optimize_on(
+    board: &mut Board,
+    nets: Option<&[NetId]>,
+    snap: Coord,
+    lattice: Option<(Coord, Point)>,
+) -> OptimizeReport {
     let all: Vec<NetId> = match nets {
         Some(n) => n.to_vec(),
         None => board.nets().map(|(id, _)| id).collect(),
@@ -1014,7 +1029,9 @@ pub fn optimize(board: &mut Board, nets: Option<&[NetId]>, snap: Coord) -> Optim
     // end past it dangling; trimming that leaves corners to mitre.
     let doubled_removed = doubled_removed + tidy(board, &all);
     let rejoined = rejoin_branches(board, &all, snap.max(1));
-    let (vias_removed, doubled_removed) = if rejoined > 0 {
+    let branches_rerouted =
+        lattice.map_or(0, |(pitch, origin)| crate::branches::reroute_branches(board, &all, snap.max(1), pitch, origin));
+    let (vias_removed, doubled_removed) = if rejoined + branches_rerouted > 0 {
         // A via left joining one layer, and straight pieces to merge.
         (vias_removed + remove_redundant_vias(board, &all), doubled_removed + tidy(board, &all))
     } else {
@@ -1033,7 +1050,72 @@ pub fn optimize(board: &mut Board, nets: Option<&[NetId]>, snap: Coord) -> Optim
         doubled_removed,
         straightened,
         rejoined,
+        branches_rerouted,
     }
+}
+
+/// A branch of a net: unfixed tracks on one layer running from a junction to a pad.
+pub(crate) struct Branch {
+    /// Length (nm).
+    pub len: f64,
+    /// The tracks, from the junction to the pad.
+    pub tracks: Vec<TrackId>,
+    pub layer: LayerId,
+    /// The pad the branch ends on.
+    pub pad: router_core::ids::PadId,
+    /// The widest of its tracks.
+    pub width: Coord,
+}
+
+/// Branches of `net` leaving `p` (on the via's layers, or on every layer with track ends
+/// there) that run, through no via, pad or fork, to a pad of the net, wholly of unfixed
+/// tracks; shortest first.
+pub(crate) fn branches_to_pads(board: &Board, net: NetId, p: Point) -> Vec<Branch> {
+    let mut cands: Vec<Branch> = Vec::new();
+    let starts: Vec<(TrackId, LayerId)> = board
+        .tracks()
+        .filter(|(_, t)| t.net == net && (t.seg.a == p || t.seg.b == p))
+        .map(|(id, t)| (id, t.layer))
+        .collect();
+    for &(t0, layer) in &starts {
+        let (mut ids, mut cur, mut t) = (Vec::new(), p, t0);
+        let end = loop {
+            ids.push(t);
+            let seg = board.track(t).seg;
+            let next = if seg.a == cur { seg.b } else { seg.a };
+            let on_item = board.vias().any(|(_, v)| v.net == net && v.position == next)
+                || board
+                    .net(net)
+                    .pads
+                    .iter()
+                    .any(|&pd| board.pad(pd).shape_on(layer).is_some_and(|s| s.contains_point(next)));
+            let more: Vec<TrackId> = board
+                .tracks()
+                .filter(|(id, x)| *id != t && x.net == net && x.layer == layer && (x.seg.a == next || x.seg.b == next))
+                .map(|(id, _)| id)
+                .collect();
+            if on_item || more.len() != 1 || ids.len() > 64 || ids.contains(&more[0]) {
+                break next;
+            }
+            (cur, t) = (next, more[0]);
+        };
+        let Some(&pad) = board
+            .net(net)
+            .pads
+            .iter()
+            .find(|&&pd| board.pad(pd).shape_on(layer).is_some_and(|s| s.contains_point(end)))
+        else {
+            continue;
+        };
+        if ids.iter().any(|&x| board.track(x).fixed != FixedState::Unfixed) {
+            continue;
+        }
+        let len: f64 = ids.iter().map(|&x| board.track(x).seg.length()).sum();
+        let width = ids.iter().map(|&x| board.track(x).width).max().unwrap_or(0);
+        cands.push(Branch { len, tracks: ids, layer, pad, width });
+    }
+    cands.sort_by(|x, y| x.len.total_cmp(&y.len));
+    cands
 }
 
 /// Rule 11 of the layout review (signals branch only at pads; supply nets at pads or
@@ -1071,55 +1153,9 @@ pub fn rejoin_branches(board: &mut Board, nets: &[NetId], snap: Coord) -> usize 
     for (net, p) in points {
         let base = counts(board);
         let base_branch = branchy(&base);
-        // Branches leaving `p`: on the via's layers, or on every layer with track ends there.
-        let mut cands: Vec<(f64, Vec<TrackId>, LayerId, router_core::ids::PadId, Coord)> = Vec::new();
-        let starts: Vec<(TrackId, LayerId)> = board
-            .tracks()
-            .filter(|(_, t)| t.net == net && (t.seg.a == p || t.seg.b == p))
-            .map(|(id, t)| (id, t.layer))
-            .collect();
-        for &(t0, layer) in &starts {
-            let (mut ids, mut cur, mut t) = (Vec::new(), p, t0);
-            let end = loop {
-                ids.push(t);
-                let seg = board.track(t).seg;
-                let next = if seg.a == cur { seg.b } else { seg.a };
-                let on_item = board.vias().any(|(_, v)| v.net == net && v.position == next)
-                    || board
-                        .net(net)
-                        .pads
-                        .iter()
-                        .any(|&pd| board.pad(pd).shape_on(layer).is_some_and(|s| s.contains_point(next)));
-                let more: Vec<TrackId> = board
-                    .tracks()
-                    .filter(|(id, x)| {
-                        *id != t && x.net == net && x.layer == layer && (x.seg.a == next || x.seg.b == next)
-                    })
-                    .map(|(id, _)| id)
-                    .collect();
-                if on_item || more.len() != 1 || ids.len() > 64 || ids.contains(&more[0]) {
-                    break next;
-                }
-                (cur, t) = (next, more[0]);
-            };
-            let Some(&pad) = board
-                .net(net)
-                .pads
-                .iter()
-                .find(|&&pd| board.pad(pd).shape_on(layer).is_some_and(|s| s.contains_point(end)))
-            else {
-                continue;
-            };
-            if ids.iter().any(|&x| board.track(x).fixed != FixedState::Unfixed) {
-                continue;
-            }
-            let len: f64 = ids.iter().map(|&x| board.track(x).seg.length()).sum();
-            let width = ids.iter().map(|&x| board.track(x).width).max().unwrap_or(0);
-            cands.push((len, ids, layer, pad, width));
-        }
-        cands.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let cands = branches_to_pads(board, net, p);
         let before = (islands_of(board, net), copper_islands_of(board, net));
-        'cand: for (len, ids, layer, pad, width) in cands {
+        'cand: for Branch { len, tracks: ids, layer, pad, width } in cands {
             let from = board.pad(pad).position;
             let mut targets: Vec<(Coord, router_core::ids::PadId)> = board
                 .net(net)

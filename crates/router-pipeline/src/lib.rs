@@ -342,7 +342,9 @@ impl Stage for Optimize {
 
     fn run(&mut self, board: &mut Board, ctx: &Context) -> Result<StageReport, StageError> {
         let nets = (!self.nets.is_empty()).then_some(self.nets.as_slice());
-        Ok(StageReport::Optimize(router_engine::optimize(board, nets, ctx.snap)))
+        // The lattice lets branches the simple routes cannot move be searched pad to pad.
+        let lattice = ctx.lattice.resolve(board, ctx.snap);
+        Ok(StageReport::Optimize(router_engine::optimize_on(board, nets, ctx.snap, Some(lattice))))
     }
 }
 

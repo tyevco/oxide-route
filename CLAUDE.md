@@ -465,7 +465,17 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   shortest branch from a free-point or via junction to a pad off and joins that pad to
   the nearest pad of its net by a simple route (plain nets, unfixed copper, ≤ 1.5× the
   branch + 0.5 mm), kept only with connectivity unchanged, fewer branch warnings and no
-  other layout warning up but jogs. `pathfinder::cleanup_reroute` (`RouteOptions::cleanup`,
+  other layout warning up but jogs. Given the routing lattice (`optimize_on`; the
+  pipeline's optimise stage passes it), what the simple routes leave goes to
+  `branches::reroute_branches`: the branch is taken off and its pad searched on the
+  lattice, on the branch's layer only (no via), to the pads of the piece the branch hung
+  from (never a via or free end; the net's other copper is an `Env::avoid` clipped round
+  the end pads, committed copper hard), plain nets without copper areas, ≤ 2× the branch
+  + 2 mm; judged with `route_shape_rules`, `drc::layout::net_topology_rules` (per-net
+  `SelfCrossing` / `DuplicateSegment` / `MidTrackTee` / `Dangling`), acute junctions and
+  per-net jogs after `straighten` (never `drc::check` in the loop), kept only with
+  connectivity unchanged, the net's branch warnings down, none of those up and the
+  board's `FabEdgeClearance` / `AntipadWeb` counts not up. `pathfinder::cleanup_reroute` (`RouteOptions::cleanup`,
   on by default, at the end of `route_board`) routes each net without copper areas (not
   pairs or length-window nets) that has a `Hairpin`, `BranchOffPad`, `PowerBranch` or
   `ViaBudget` warning again alone on the finished board, kept only with connectivity
