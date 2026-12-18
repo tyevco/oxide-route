@@ -364,7 +364,15 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        boards, none on the caliper slider). After negotiation, `cleanup_reroute` routes
        nets with a hairpin, a branch off a pad or too many vias again alone on the
        finished board and keeps the better result (caliper slider: branches 12 → 8,
-       hairpins 12 → 10, via budget 31 → 26). What is left needs another net to move.
+       hairpins 12 → 10, via budget 31 → 26). Branches the simple routes leave are then
+       searched pad to pad on the routing lattice (`branches::reroute_branches`, in the
+       optimise stage after `rejoin_branches`: one layer, no via, ending only at pads of
+       the other piece, the net's own copper kept at clearance; plain nets without copper
+       areas), kept only if nothing else the cheap per-net rules see gets worse (jogs
+       included, after the straightening). On the fixtures it moves nothing: the one
+       candidate (synthetic BGA, `VDD_CORE`) would trade its `PowerBranch` for a jog on
+       locked escape copper and is refused; the external boards are the real test. What
+       is left needs another net to move.
     *  Hairpins are judged on every net; only the tuner's and phase matching's own
        meanders (`Board::meander_tracks`) are exempt. That shows the router's hairpins on
        pair and delay nets (kvm boards 7–18, mostly pair legs) and the delay detours' bumps

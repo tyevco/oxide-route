@@ -101,18 +101,42 @@ pub fn route_shape_rules(board: &Board) -> Vec<Violation> {
     out
 }
 
+/// The hard topology rules (`SelfCrossing`, `DuplicateSegment`, `MidTrackTee`,
+/// `Dangling`) over one net's copper only: cheap enough to judge each candidate route of
+/// that net with.
+pub fn net_topology_rules(board: &Board, net: NetId) -> Vec<Violation> {
+    let nets = NetTracks::of(board, Some(net));
+    let mut out = self_crossings(board, &nets);
+    out.extend(duplicates(board, &nets));
+    out.extend(tees(board, &nets));
+    out.extend(dangling(board, &nets));
+    out
+}
+
+/// The chain rules (`Hairpin`, `ExtraBends` with its simpler-route search) over one
+/// net's copper only (`Corner90` is a junction rule: `route_shape_rules`).
+pub fn net_chain_rules(board: &Board, net: NetId) -> Vec<Violation> {
+    chain_rules(board, &NetTracks::of(board, Some(net)), true)
+}
+
 /// A net's tracks on one layer.
 struct NetTracks {
     groups: BTreeMap<(NetId, LayerId), Vec<TrackId>>,
+    /// Only this net's copper is judged (`None`: every net's).
+    only: Option<NetId>,
 }
 
 impl NetTracks {
     fn new(board: &Board) -> Self {
+        Self::of(board, None)
+    }
+
+    fn of(board: &Board, only: Option<NetId>) -> Self {
         let mut groups: BTreeMap<(NetId, LayerId), Vec<TrackId>> = BTreeMap::new();
-        for (id, t) in board.tracks() {
+        for (id, t) in board.tracks().filter(|(_, t)| only.is_none_or(|n| n == t.net)) {
             groups.entry((t.net, t.layer)).or_default().push(id);
         }
-        NetTracks { groups }
+        NetTracks { groups, only }
     }
 }
 
@@ -1032,7 +1056,7 @@ fn dangling(board: &Board, nets: &NetTracks) -> Vec<Violation> {
             }
         }
     }
-    for (vid, v) in board.vias() {
+    for (vid, v) in board.vias().filter(|(_, v)| nets.only.is_none_or(|n| n == v.net)) {
         let net = v.net;
         let mut layers = 0usize;
         for l in v.layers.iter() {

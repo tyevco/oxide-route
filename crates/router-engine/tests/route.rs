@@ -662,6 +662,94 @@ fn the_optimiser_moves_free_point_branches_onto_pads() {
     assert_clean_and_connected(&b);
 }
 
+/// Rule 11 on the lattice: a branch no simple route can move (another net walls every
+/// 0–2-bend route in) is joined pad to pad by a search on the routing lattice, given one.
+#[test]
+fn the_optimiser_reroutes_walled_in_branches_on_the_lattice() {
+    let mut b = board(2, false);
+    let a = b.add_net("A", None).unwrap();
+    let c = b.add_net("B", None).unwrap();
+    let (l, w, u) = (LayerId(0), 150 * UM, FixedState::Unfixed);
+    tp(&mut b, "A1", mm(2.0, 5.0), 300 * UM, a);
+    tp(&mut b, "A2", mm(10.0, 5.0), 300 * UM, a);
+    tp(&mut b, "A3", mm(6.0, 10.0), 300 * UM, a);
+    for (p, q) in [((2.0, 5.0), (6.0, 5.0)), ((6.0, 5.0), (10.0, 5.0)), ((6.0, 5.0), (6.0, 10.0))] {
+        b.add_track(a, l, mm(p.0, p.1), mm(q.0, q.1), w, u).unwrap();
+    }
+    // Another net's wall across the board, with a gap where the branch passes.
+    for (p, q) in [((0.5, 7.5), (5.4, 7.5)), ((6.6, 7.5), (19.5, 7.5))] {
+        b.add_track(c, l, mm(p.0, p.1), mm(q.0, q.1), w, FixedState::UserFixed).unwrap();
+    }
+    let branches = |b: &router_core::Board| {
+        drc::check(b).warnings.iter().filter(|w| w.kind == drc::ViolationKind::BranchOffPad).count()
+    };
+    assert_eq!(branches(&b), 1);
+    assert!(drc::check(&b).is_clean());
+    // Simple routes alone leave it.
+    let mut plain = b.clone();
+    let r = router_engine::optimize(&mut plain, None, 10 * UM);
+    assert_eq!((r.rejoined, r.branches_rerouted), (0, 0), "{r:?}");
+    assert_eq!(branches(&plain), 1);
+    // On the lattice it goes.
+    let r = router_engine::optimize_on(&mut b, None, 10 * UM, Some((200 * UM, Point::ORIGIN)));
+    assert_eq!((r.rejoined, r.branches_rerouted), (0, 1), "{r:?}");
+    assert_eq!(branches(&b), 0);
+    let hard = [
+        drc::ViolationKind::SelfCrossing,
+        drc::ViolationKind::MidTrackTee,
+        drc::ViolationKind::Dangling,
+        drc::ViolationKind::DuplicateSegment,
+    ];
+    // (The wall's own ends dangle by design.)
+    assert!(!drc::check(&b).warnings.iter().any(|w| hard.contains(&w.kind) && b.item_net(w.a) == Some(a)));
+    // Every vertex on the snap grid, and the wall untouched.
+    assert!(b.tracks().all(|(_, t)| [t.seg.a, t.seg.b].iter().all(|p| p.x % (10 * UM) == 0 && p.y % (10 * UM) == 0)));
+    assert_eq!(b.tracks().filter(|(_, t)| t.net == c).count(), 2);
+    assert_clean_and_connected(&b);
+}
+
+/// The same on B.Cu: the lattice search runs on the branch's own layer, with that
+/// layer's preferences (not the first routable layer's).
+#[test]
+fn the_optimiser_reroutes_walled_in_branches_on_the_back() {
+    let mut b = board(2, false);
+    let a = b.add_net("A", None).unwrap();
+    let c = b.add_net("B", None).unwrap();
+    let (l, w, u) = (LayerId(1), 150 * UM, FixedState::Unfixed);
+    let ps = b.add_padstack(Padstack::smd("tp300", LayerId(0), Shape::circle(Point::ORIGIN, 300 * UM)));
+    let fp = b.add_footprint(Footprint {
+        name: "TP".into(),
+        pins: vec![FootprintPin { name: "1".into(), padstack: ps, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+        courtyard: None,
+    });
+    for (name, at) in [("A1", mm(2.0, 5.0)), ("A2", mm(10.0, 5.0)), ("A3", mm(6.0, 10.0))] {
+        let comp = b.place_component(name, fp, Placement::back(at, 0)).unwrap();
+        let pad = b.component(comp).pads[0];
+        assert!(b.pad(pad).shape_on(l).is_some() && b.pad(pad).shape_on(LayerId(0)).is_none());
+        b.connect_pad(pad, a).unwrap();
+    }
+    for (p, q) in [((2.0, 5.0), (6.0, 5.0)), ((6.0, 5.0), (10.0, 5.0)), ((6.0, 5.0), (6.0, 10.0))] {
+        b.add_track(a, l, mm(p.0, p.1), mm(q.0, q.1), w, u).unwrap();
+    }
+    for (p, q) in [((0.5, 7.5), (5.4, 7.5)), ((6.6, 7.5), (19.5, 7.5))] {
+        b.add_track(c, l, mm(p.0, p.1), mm(q.0, q.1), w, FixedState::UserFixed).unwrap();
+    }
+    let branches = |b: &router_core::Board| {
+        drc::check(b).warnings.iter().filter(|w| w.kind == drc::ViolationKind::BranchOffPad).count()
+    };
+    assert_eq!(branches(&b), 1);
+    assert!(drc::check(&b).is_clean());
+    let r = router_engine::optimize_on(&mut b, None, 10 * UM, Some((200 * UM, Point::ORIGIN)));
+    assert_eq!((r.rejoined, r.branches_rerouted), (0, 1), "{r:?}");
+    assert_eq!(branches(&b), 0);
+    // All on B.Cu, on the snap grid, the wall untouched.
+    assert!(b.tracks().all(|(_, t)| t.layer == l));
+    assert!(b.tracks().all(|(_, t)| [t.seg.a, t.seg.b].iter().all(|p| p.x % (10 * UM) == 0 && p.y % (10 * UM) == 0)));
+    assert_eq!(b.tracks().filter(|(_, t)| t.net == c).count(), 2);
+    assert_eq!(b.vias().count(), 0);
+    assert_clean_and_connected(&b);
+}
+
 #[test]
 fn the_optimiser_tidies_doubled_and_crossing_copper() {
     let mut b = board(2, false);

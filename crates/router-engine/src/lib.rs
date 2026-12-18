@@ -15,6 +15,7 @@
 
 mod access;
 mod astar;
+mod branches;
 mod delay;
 mod elongate;
 mod fx;
@@ -32,7 +33,7 @@ mod via_array;
 
 pub use delay::{NetDelay, WindowNet, WindowReport, length_windows, net_delay, net_delays};
 pub use elongate::DetourReport;
-pub use optimize::{OptimizeReport, optimize};
+pub use optimize::{OptimizeReport, optimize, optimize_on};
 pub use pathfinder::{
     ConnReport, IterationReport, PairReport, RouteOptions, RouteReport, cleanup_reroute, route_board,
 };
