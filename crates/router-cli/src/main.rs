@@ -982,6 +982,52 @@ fn read_kicad_as_loaded(
 
 fn load(a: &LoadArgs) -> Result<RunSummary> {
     let t = Instant::now();
+    let (mut lb, kicad_ctx) = read_input(a)?;
+    let mut input = loaded_summary(a, &lb, t);
+    let mut bga_cfg: BTreeMap<String, BgaConfig> = BTreeMap::new();
+    if let Some(path) = &a.constraints {
+        bga_cfg = apply_constraints(path, &mut lb.board, &mut input)?;
+    }
+    if !a.no_infer_pairs {
+        input.inferred_pairs = lb.board.infer_diff_pairs().len();
+    }
+    input.stackup_advice = lb.board.stackup().advice();
+    for m in &input.stackup_advice {
+        info!(phase = "stackup", "{m}");
+    }
+    if a.impedance {
+        input.impedance = impedance_report(&lb.board);
+    }
+    if let Some(path) = &a.import_ses {
+        import_session(&mut lb.board, path, a.lenient)?;
+        input.imported_ses = Some(path.display().to_string());
+    }
+    let windows = zoom_windows(&lb.board, &a.zoom)?;
+    // Route on the design's own resolution grid so the `.ses` reproduces it exactly.
+    let snap = lb.context.resolution.nm_per_count().unwrap_or(1);
+    let mut st = run_stages(&mut lb.board, &a.fanout, &a.route, &bga_cfg, snap, !a.strip_routing)?;
+    if let Some(r) = &mut st.route {
+        r.remeasure_pairs(&lb.board);
+    }
+    let mut summary = analyze_and_render("load", &lb.board, &a.render, &windows, st.overlays)?;
+    summary.fanout = st.fanout;
+    summary.route = st.route;
+    summary.optimize = st.optimize;
+    summary.tune = st.tune;
+    if let Some(path) = &a.ses {
+        write_ses_output(path, &lb, &mut summary)?;
+    }
+    if let (Some(out), Some(ctx)) = (&a.kicad_out, &kicad_ctx) {
+        write_kicad_output(out, ctx, &a.dsn, &lb.board, &mut summary)?;
+    }
+    summary.input = Some(input);
+    summary.elapsed_ms = t.elapsed().as_secs_f64() * 1e3;
+    Ok(summary)
+}
+
+/// `load`'s input: a `.kicad_pcb` (with its context, for `--kicad-out`) or a DSN, with
+/// `--strip-routing` applied to a DSN here (the KiCad reader strips its own).
+fn read_input(a: &LoadArgs) -> Result<(router_dsn::LoadedBoard, Option<router_dsn::KicadContext>)> {
     let opts = LoadOptions { lenient: a.lenient };
     let kicad = a.dsn.extension().is_some_and(|e| e == "kicad_pcb");
     let mut kicad_ctx = None;
@@ -1007,6 +1053,11 @@ fn load(a: &LoadArgs) -> Result<RunSummary> {
             lb.board.remove_via(id);
         });
     }
+    Ok((lb, kicad_ctx))
+}
+
+/// Logs the loaded design and starts the run's input summary.
+fn loaded_summary(a: &LoadArgs, lb: &router_dsn::LoadedBoard, t: Instant) -> InputSummary {
     info!(
         phase = "dsn",
         file = %a.dsn.display(),
@@ -1019,76 +1070,79 @@ fn load(a: &LoadArgs) -> Result<RunSummary> {
     for w in lb.warnings.iter().take(50) {
         warn!(phase = "dsn", "{w}");
     }
-    let mut input = InputSummary {
+    InputSummary {
         dsn: a.dsn.display().to_string(),
         resolution: lb.context.resolution.to_string(),
         unit: lb.context.unit.to_string(),
         warnings: lb.warnings.iter().map(ToString::to_string).collect(),
         ..InputSummary::default()
-    };
-    let mut bga_cfg: BTreeMap<String, BgaConfig> = BTreeMap::new();
-    if let Some(path) = &a.constraints {
-        let c = Constraints::from_file(path)?;
-        let applied = c.apply(&mut lb.board);
-        info!(
-            phase = "constraints",
-            file = %path.display(),
-            classes = applied.class_members.len(),
-            pairs = lb.board.diff_pairs().count(),
-            match_groups = lb.board.match_groups.len(),
-            warnings = applied.warnings.len(),
-            "constraints applied"
-        );
-        for w in &applied.warnings {
-            warn!(phase = "constraints", "{w}");
-        }
-        input.constraints = Some(path.display().to_string());
-        input.constraint_warnings = applied.warnings.iter().map(ToString::to_string).collect();
-        input.class_members = applied.class_members;
-        bga_cfg = applied.bga;
     }
-    if !a.no_infer_pairs {
-        input.inferred_pairs = lb.board.infer_diff_pairs().len();
-    }
-    input.stackup_advice = lb.board.stackup().advice();
-    for m in &input.stackup_advice {
-        info!(phase = "stackup", "{m}");
-    }
-    if a.impedance {
-        let t = Instant::now();
-        let rows = router_core::impedance::class_report(&lb.board);
-        if rows.is_empty() {
-            warn!(phase = "impedance", "the stackup gives no dielectric εr / thickness: nothing to solve");
-        }
-        eprintln!("{}", router_cli::report::impedance_table(&rows));
-        info!(
-            phase = "impedance",
-            rows = rows.len(),
-            off_target = rows.iter().filter(|r| r.off_target).count(),
-            elapsed_ms = t.elapsed().as_secs_f64() * 1e3,
-            "impedance solved"
-        );
-        input.impedance = rows;
-    }
-    if let Some(path) = &a.import_ses {
-        let session = router_dsn::read_ses_file(path).with_context(|| format!("reading {}", path.display()))?;
-        let stats = router_dsn::apply_session(
-            &mut lb.board,
-            &session,
-            &ApplyOptions { lenient: a.lenient, ..ApplyOptions::default() },
-        )
-        .with_context(|| format!("applying {}", path.display()))?;
-        info!(phase = "ses", file = %path.display(), tracks = stats.tracks, vias = stats.vias, "session imported");
-        for w in &stats.warnings {
-            warn!(phase = "ses", "{w}");
-        }
-        input.imported_ses = Some(path.display().to_string());
-    }
+}
 
+/// Applies the `constraints.toml` sidecar at `path`; returns its BGA sections (fanout
+/// options).
+fn apply_constraints(
+    path: &std::path::Path,
+    board: &mut Board,
+    input: &mut InputSummary,
+) -> Result<BTreeMap<String, BgaConfig>> {
+    let c = Constraints::from_file(path)?;
+    let applied = c.apply(board);
+    info!(
+        phase = "constraints",
+        file = %path.display(),
+        classes = applied.class_members.len(),
+        pairs = board.diff_pairs().count(),
+        match_groups = board.match_groups.len(),
+        warnings = applied.warnings.len(),
+        "constraints applied"
+    );
+    for w in &applied.warnings {
+        warn!(phase = "constraints", "{w}");
+    }
+    input.constraints = Some(path.display().to_string());
+    input.constraint_warnings = applied.warnings.iter().map(ToString::to_string).collect();
+    input.class_members = applied.class_members;
+    Ok(applied.bga)
+}
+
+/// `--impedance`: solves every class on every routable layer, prints the table and logs it.
+fn impedance_report(board: &Board) -> Vec<router_core::impedance::ReportRow> {
+    let t = Instant::now();
+    let rows = router_core::impedance::class_report(board);
+    if rows.is_empty() {
+        warn!(phase = "impedance", "the stackup gives no dielectric εr / thickness: nothing to solve");
+    }
+    eprintln!("{}", router_cli::report::impedance_table(&rows));
+    info!(
+        phase = "impedance",
+        rows = rows.len(),
+        off_target = rows.iter().filter(|r| r.off_target).count(),
+        elapsed_ms = t.elapsed().as_secs_f64() * 1e3,
+        "impedance solved"
+    );
+    rows
+}
+
+/// `--import-ses`: applies a Specctra session to the board.
+fn import_session(board: &mut Board, path: &std::path::Path, lenient: bool) -> Result<()> {
+    let session = router_dsn::read_ses_file(path).with_context(|| format!("reading {}", path.display()))?;
+    let stats = router_dsn::apply_session(board, &session, &ApplyOptions { lenient, ..ApplyOptions::default() })
+        .with_context(|| format!("applying {}", path.display()))?;
+    info!(phase = "ses", file = %path.display(), tracks = stats.tracks, vias = stats.vias, "session imported");
+    for w in &stats.warnings {
+        warn!(phase = "ses", "{w}");
+    }
+    Ok(())
+}
+
+/// `--zoom`: a window around each named component (its courtyard, else 5 mm square, plus
+/// half a millimetre).
+fn zoom_windows<'z>(board: &Board, zoom: &'z [String]) -> Result<Vec<(&'z str, Rect)>> {
     let mut windows = Vec::new();
-    for refdes in &a.zoom {
-        let cid = lb.board.component_by_refdes(refdes).with_context(|| format!("--zoom: no component {refdes:?}"))?;
-        let c = lb.board.component(cid);
+    for refdes in zoom {
+        let cid = board.component_by_refdes(refdes).with_context(|| format!("--zoom: no component {refdes:?}"))?;
+        let c = board.component(cid);
         let bbox = c
             .courtyard
             .as_ref()
@@ -1096,68 +1150,67 @@ fn load(a: &LoadArgs) -> Result<RunSummary> {
             .unwrap_or_else(|| Rect::from_center(c.placement.position, 5 * MM, 5 * MM));
         windows.push((refdes.as_str(), bbox.inflate(MM / 2)));
     }
-    // Route on the design's own resolution grid so the `.ses` reproduces it exactly.
-    let snap = lb.context.resolution.nm_per_count().unwrap_or(1);
-    let mut st = run_stages(&mut lb.board, &a.fanout, &a.route, &bga_cfg, snap, !a.strip_routing)?;
-    if let Some(r) = &mut st.route {
-        r.remeasure_pairs(&lb.board);
+    Ok(windows)
+}
+
+/// `--ses`: writes the board's routing as a Specctra session at `path`.
+fn write_ses_output(path: &std::path::Path, lb: &router_dsn::LoadedBoard, summary: &mut RunSummary) -> Result<()> {
+    let out = router_dsn::write_ses(&lb.board, &lb.context, &SesOptions::default());
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
-    let mut summary = analyze_and_render("load", &lb.board, &a.render, &windows, st.overlays)?;
-    summary.fanout = st.fanout;
-    summary.route = st.route;
-    summary.optimize = st.optimize;
-    summary.tune = st.tune;
-    if let Some(path) = &a.ses {
-        let out = router_dsn::write_ses(&lb.board, &lb.context, &SesOptions::default());
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        }
-        std::fs::write(path, &out.text).with_context(|| format!("writing {}", path.display()))?;
-        info!(
-            phase = "ses",
-            file = %path.display(),
-            wires = out.wires,
-            vias = out.vias,
-            padstacks = out.declared_padstacks.len(),
-            off_grid = out.off_grid,
-            "session written"
-        );
-        summary.outputs.push(path.display().to_string());
-        summary.ses = Some(SesSummary {
-            path: path.display().to_string(),
-            wires: out.wires,
-            segments: out.segments,
-            vias: out.vias,
-            declared_padstacks: out.declared_padstacks,
-            off_grid: out.off_grid,
-        });
+    std::fs::write(path, &out.text).with_context(|| format!("writing {}", path.display()))?;
+    info!(
+        phase = "ses",
+        file = %path.display(),
+        wires = out.wires,
+        vias = out.vias,
+        padstacks = out.declared_padstacks.len(),
+        off_grid = out.off_grid,
+        "session written"
+    );
+    summary.outputs.push(path.display().to_string());
+    summary.ses = Some(SesSummary {
+        path: path.display().to_string(),
+        wires: out.wires,
+        segments: out.segments,
+        vias: out.vias,
+        declared_padstacks: out.declared_padstacks,
+        off_grid: out.off_grid,
+    });
+    Ok(())
+}
+
+/// `--kicad-out`: writes the board's routing into a copy of the KiCad source `src_path`.
+fn write_kicad_output(
+    out: &std::path::Path,
+    ctx: &router_dsn::KicadContext,
+    src_path: &std::path::Path,
+    board: &Board,
+    summary: &mut RunSummary,
+) -> Result<()> {
+    let src = std::fs::read_to_string(src_path).with_context(|| format!("reading {}", src_path.display()))?;
+    let w = router_dsn::write_kicad(board, ctx, &src)?;
+    if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
-    if let (Some(out), Some(ctx)) = (&a.kicad_out, &kicad_ctx) {
-        let src = std::fs::read_to_string(&a.dsn).with_context(|| format!("reading {}", a.dsn.display()))?;
-        let w = router_dsn::write_kicad(&lb.board, ctx, &src)?;
-        if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        }
-        std::fs::write(out, &w.text).with_context(|| format!("writing {}", out.display()))?;
-        info!(
-            phase = "kicad",
-            file = %out.display(),
-            segments = w.segments,
-            vias = w.vias,
-            replaced = w.replaced,
-            "routed KiCad board written"
-        );
-        summary.outputs.push(out.display().to_string());
-        summary.kicad = Some(router_cli::report::KicadSummary {
-            path: out.display().to_string(),
-            segments: w.segments,
-            vias: w.vias,
-            replaced: w.replaced,
-        });
-    }
-    summary.input = Some(input);
-    summary.elapsed_ms = t.elapsed().as_secs_f64() * 1e3;
-    Ok(summary)
+    std::fs::write(out, &w.text).with_context(|| format!("writing {}", out.display()))?;
+    info!(
+        phase = "kicad",
+        file = %out.display(),
+        segments = w.segments,
+        vias = w.vias,
+        replaced = w.replaced,
+        "routed KiCad board written"
+    );
+    summary.outputs.push(out.display().to_string());
+    summary.kicad = Some(router_cli::report::KicadSummary {
+        path: out.display().to_string(),
+        segments: w.segments,
+        vias: w.vias,
+        replaced: w.replaced,
+    });
+    Ok(())
 }
 
 fn run(cli: &Cli) -> Result<RunSummary> {
