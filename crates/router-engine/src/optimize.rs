@@ -761,7 +761,7 @@ fn net_loops(board: &Board, net: NetId) -> Vec<TrackId> {
 
 /// Removes vias of `nets` that connect copper on at most one layer (never ground or plane
 /// nets, whose lone vias are deliberate stitching / plane drops).
-fn remove_redundant_vias(board: &mut Board, nets: &[NetId]) -> usize {
+pub(crate) fn remove_redundant_vias(board: &mut Board, nets: &[NetId]) -> usize {
     let mut touch: HashMap<(NetId, Point), Vec<LayerId>> = HashMap::new();
     for (_, t) in board.tracks() {
         touch.entry((t.net, t.seg.a)).or_default().push(t.layer);
@@ -839,7 +839,7 @@ fn away(corner: Point, other: Point) -> Option<Point> {
 /// Chamfers 90° corners between two tracks of the same net, layer and width: both
 /// unfixed, or one of them the end of a locked escape (the fanout's own copper, which
 /// keeps its state and loses the chamfer's length at that end; never user-locked copper).
-fn mitre(board: &mut Board, nets: &[NetId], snap: Coord) -> (usize, usize) {
+pub(crate) fn mitre(board: &mut Board, nets: &[NetId], snap: Coord) -> (usize, usize) {
     let mut ends: HashMap<(NetId, LayerId, Point), Vec<TrackId>> = HashMap::new();
     for (id, t) in board.tracks() {
         if nets.contains(&t.net) {

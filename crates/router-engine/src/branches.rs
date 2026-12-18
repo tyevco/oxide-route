@@ -33,18 +33,33 @@ const LENGTH_FACTOR: f64 = 2.0;
 const LENGTH_SLACK: f64 = 2_000_000.0;
 
 /// Per net: its `BranchOffPad` + `PowerBranch` warnings, and the other route-shape
-/// warnings that must not grow (`Hairpin`, `ViaBudget`), from the cheap shape rules.
-fn shape_counts(board: &Board) -> BTreeMap<NetId, (usize, usize)> {
-    let mut m: BTreeMap<NetId, (usize, usize)> = BTreeMap::new();
+/// warnings that must not grow, each kind on its own (`Hairpin`, `ViaBudget`,
+/// `Corner90`: a branch rerouted away can leave its two other tracks meeting at 90°, and
+/// a hairpin removed in the same move does not pay for that), from the cheap shape rules.
+fn shape_counts(board: &Board) -> BTreeMap<NetId, (usize, [usize; 3])> {
+    let mut m: BTreeMap<NetId, (usize, [usize; 3])> = BTreeMap::new();
     for v in layout::route_shape_rules(board) {
         let Some(n) = board.item_net(v.a) else { continue };
+        let e = m.entry(n).or_default();
         match v.kind {
-            K::BranchOffPad | K::PowerBranch => m.entry(n).or_default().0 += 1,
-            K::Hairpin | K::ViaBudget => m.entry(n).or_default().1 += 1,
+            K::BranchOffPad | K::PowerBranch => e.0 += 1,
+            K::Hairpin => e.1[0] += 1,
+            K::ViaBudget => e.1[1] += 1,
+            K::Corner90 => e.1[2] += 1,
             _ => {}
         }
     }
     m
+}
+
+/// The optimiser's passes after the reroute (a via left joining one layer, the tidy's
+/// merges, the straightening, the mitres), applied to `net` alone: a candidate is judged
+/// as it will be left.
+fn finish(board: &mut Board, net: NetId, snap: Coord) {
+    crate::optimize::remove_redundant_vias(board, &[net]);
+    crate::optimize::tidy(board, &[net]);
+    crate::optimize::straighten(board, &[net], snap);
+    crate::optimize::mitre(board, &[net], snap);
 }
 
 /// Hard topology warnings, acute junctions and jogs (`ExtraBends`) of `net`'s copper.
@@ -104,8 +119,9 @@ fn clip_outside(a: Point, b: Point, discs: &[(Point, f64)]) -> Vec<(Point, Point
 /// (no delay, length, pair or return path to keep: `layout::high_speed`, `tuned`), nets
 /// without copper areas (pours would need the slow fill to judge), boards without
 /// partitions. A replacement is kept only if the net stays as connected, its branch
-/// warnings go down, and, after the straightening (`optimize::straighten`) applied to it,
-/// its `Hairpin` / `ViaBudget` warnings, hard topology warnings
+/// warnings go down and, with the passes after it applied to the net (`finish`: via pass,
+/// tidy, straightening, mitres) both with and without it,
+/// its `Hairpin` / `ViaBudget` / `Corner90` warnings, hard topology warnings
 /// (`layout::net_topology_rules`), acute junctions and jogs (`ExtraBends`) do not go up, the
 /// board's `FabEdgeClearance` / `AntipadWeb` counts do not grow, and the new track is at
 /// most [`LENGTH_FACTOR`] times the branch (plus [`LENGTH_SLACK`]). The search stays on
@@ -148,12 +164,20 @@ pub(crate) fn reroute_branches(board: &mut Board, nets: &[NetId], snap: Coord, p
     let mut cur_guard: Option<(usize, usize)> = None;
     let mut done = 0;
     for (net, p) in points {
-        let (branchy, others) = cur.get(&net).copied().unwrap_or_default();
-        if branchy == 0 {
+        if cur.get(&net).is_none_or(|c| c.0 == 0) {
             continue;
         }
         let islands = (islands_of(board, net), copper_islands_of(board, net));
-        let faults = net_faults(board, net);
+        // The net as the passes after this one leave it without the reroute: a candidate is
+        // judged against that, both sides finished alike (the mitre takes square corners
+        // the straightening leaves, but not one where a junction lost its branch).
+        let mut base = board.clone();
+        finish(&mut base, net, snap);
+        let (branchy, others) = shape_counts(&base).get(&net).copied().unwrap_or_default();
+        if branchy == 0 {
+            continue;
+        }
+        let faults = net_faults(&base, net);
         for br in branches_to_pads(board, net, p).into_iter().take(BRANCHES_PER_JUNCTION) {
             let mut scratch = board.clone();
             for &t in &br.tracks {
@@ -165,9 +189,7 @@ pub(crate) fn reroute_branches(board: &mut Board, nets: &[NetId], snap: Coord, p
                 continue;
             }
             commit(&mut scratch, [&JobRoute::Single(net, path)]);
-            // The straightening after this pass, applied to the net now: it is judged as
-            // it will be left.
-            crate::optimize::straighten(&mut scratch, &[net], snap);
+            finish(&mut scratch, net, snap);
             if (islands_of(&scratch, net), copper_islands_of(&scratch, net)) != islands {
                 continue;
             }
@@ -190,8 +212,12 @@ pub(crate) fn reroute_branches(board: &mut Board, nets: &[NetId], snap: Coord, p
             }
             let next = shape_counts(&scratch);
             let (b2, o2) = next.get(&net).copied().unwrap_or_default();
-            let others_ok = next.iter().all(|(n, c)| *n == net || c.0 + c.1 <= cur.get(n).map_or(0, |x| x.0 + x.1));
-            if !(b2 < branchy && o2 <= others && others_ok) {
+            let not_up = |a: [usize; 3], b: [usize; 3]| a.iter().zip(&b).all(|(x, y)| x <= y);
+            let others_ok = next.iter().all(|(n, c)| {
+                let was = cur.get(n).copied().unwrap_or_default();
+                *n == net || (c.0 <= was.0 && not_up(c.1, was.1))
+            });
+            if !(b2 < branchy && not_up(o2, others) && others_ok) {
                 continue;
             }
             let f2 = net_faults(&scratch, net);

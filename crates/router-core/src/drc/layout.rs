@@ -95,8 +95,8 @@ pub fn net_topology_rules(board: &Board, net: NetId) -> Vec<Violation> {
     out
 }
 
-/// The chain rules (`Hairpin`, `ExtraBends` with its simpler-route search, `Corner90`)
-/// over one net's copper only.
+/// The chain rules (`Hairpin`, `ExtraBends` with its simpler-route search) over one
+/// net's copper only (`Corner90` is a junction rule: `route_shape_rules`).
 pub fn net_chain_rules(board: &Board, net: NetId) -> Vec<Violation> {
     chain_rules(board, &NetTracks::of(board, Some(net)), true)
 }
