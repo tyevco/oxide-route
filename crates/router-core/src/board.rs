@@ -943,6 +943,18 @@ impl Board {
         self.outline_index.clear_of_edges(p, clear)
     }
 
+    /// `true` if the whole segment `a`–`b` is inside the outline and at least `clear`
+    /// from every outline edge (exact). Both ends inside is not enough on a concave
+    /// outline: a straight piece can cut across a notch between them.
+    pub fn segment_edge_ok(&self, a: Point, b: Point, clear: Coord) -> bool {
+        let seg = crate::geom::Segment::new(a, b);
+        self.edge_ok(a, clear)
+            && self.edge_ok(b, clear)
+            && self.outline_index.polygon().edges().all(|e| {
+                crate::geom::segment::segment_segment_dist_cmp(&seg, &e, clear) != std::cmp::Ordering::Less
+            })
+    }
+
     /// Bounding box of the outline.
     #[inline]
     pub fn bbox(&self) -> Rect {
@@ -2221,6 +2233,23 @@ mod tests {
         let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
         let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
         Board::new("tiny", stackup, rules, outline)
+    }
+
+    #[test]
+    fn segment_edge_ok_sees_a_notch_between_its_ends() {
+        // A 20 mm square with a 2 mm wide, 10 mm deep notch cut down from the top.
+        let pts = [(0, 0), (20, 0), (20, 20), (11, 20), (11, 10), (9, 10), (9, 20), (0, 20)];
+        let outline = Polygon::new(pts.iter().map(|&(x, y)| Point::new(x * MM, y * MM)).collect());
+        let b = Board::new("notch", Stackup::kicad_signal(2), tiny_board().rules.clone(), outline);
+        let (a, c) = (Point::new(5 * MM, 15 * MM), Point::new(15 * MM, 15 * MM));
+        assert!(b.edge_ok(a, 300 * UM) && b.edge_ok(c, 300 * UM));
+        assert!(!b.segment_edge_ok(a, c, 300 * UM), "the straight piece crosses the notch");
+        let (a2, c2) = (Point::new(5 * MM, 5 * MM), Point::new(15 * MM, 5 * MM));
+        assert!(b.segment_edge_ok(a2, c2, 300 * UM));
+        // Passing 1 mm under the notch's floor: clear at 0.3 mm, not at 1.5 mm.
+        let (a3, c3) = (Point::new(5 * MM, 9 * MM), Point::new(15 * MM, 9 * MM));
+        assert!(b.segment_edge_ok(a3, c3, 300 * UM));
+        assert!(!b.segment_edge_ok(a3, c3, 1500 * UM));
     }
 
     #[test]

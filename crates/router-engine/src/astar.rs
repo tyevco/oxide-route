@@ -886,8 +886,7 @@ pub(crate) fn clean_joins(env: &Env<'_>, net: NetId, path: Path, ribbon: &mut [P
             !board.has_conflict(&shape, layer, Some(net), ProbeKind::Track)
                 && env.avoid_ok(&shape, layer)
                 && env.overlaps(&shape, layer, net) == 0
-                && crate::grid::edge_ok(board, pa, board.edge_clearance(layer) + width / 2)
-                && crate::grid::edge_ok(board, pb, board.edge_clearance(layer) + width / 2)
+                && board.segment_edge_ok(pa, pb, board.edge_clearance(layer) + width / 2)
         }
     };
     // Loops: two segments of the path on one layer, with no via between them, crossing
@@ -1099,8 +1098,7 @@ pub(crate) fn clean_joins(env: &Env<'_>, net: NetId, path: Path, ribbon: &mut [P
                 !board.has_conflict(&shape, a.layer, Some(net), ProbeKind::Track)
                     && env.avoid_ok(&shape, a.layer)
                     && env.overlaps(&shape, a.layer, net) == 0
-                    && crate::grid::edge_ok(board, pa, board.edge_clearance(a.layer) + a.width / 2)
-                    && crate::grid::edge_ok(board, pb, board.edge_clearance(a.layer) + a.width / 2)
+                    && board.segment_edge_ok(pa, pb, board.edge_clearance(a.layer) + a.width / 2)
             };
             let mut c = (3 * a.width).min(la * 9 / 20).min(lb * 9 / 20) / snap * snap;
             let mut cut = false;
