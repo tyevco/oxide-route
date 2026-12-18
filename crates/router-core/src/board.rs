@@ -950,9 +950,11 @@ impl Board {
         let seg = crate::geom::Segment::new(a, b);
         self.edge_ok(a, clear)
             && self.edge_ok(b, clear)
-            && self.outline_index.polygon().edges().all(|e| {
-                crate::geom::segment::segment_segment_dist_cmp(&seg, &e, clear) != std::cmp::Ordering::Less
-            })
+            && self
+                .outline_index
+                .polygon()
+                .edges()
+                .all(|e| crate::geom::segment::segment_segment_dist_cmp(&seg, &e, clear) != std::cmp::Ordering::Less)
     }
 
     /// Bounding box of the outline.
