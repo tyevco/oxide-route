@@ -37,7 +37,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use super::{Violation, ViolationKind};
 use crate::board::Board;
 use crate::geom::{Point, Rect, Shape};
-use crate::ids::{ItemRef, NetId, TrackId};
+use crate::ids::{ItemRef, NetId, PadId, TrackId};
 use crate::layer::LayerId;
 use crate::units::Coord;
 
@@ -64,6 +64,8 @@ pub const ANGLE_DRIFT_DEG: f64 = 10.0;
 /// through `arc_points`: 5 µm sagitta, or a 0.02 rad step on radii past ~25 mm, which
 /// stays under 54 µm on any radius within `MAX_COORD`; DSN plane polygons as drawn), so a
 /// bound on the sagitta, not on the chord's length, holds on every radius: a 1 mm chord
+/// Zone edges shorter than this are slivers nobody sees: `PourEdgeAngle` does not judge them.
+pub const POUR_EDGE_MIN: Coord = 10_000;
 /// on a 30 mm radius and a 20 mm one on a 1 m radius are both arc chords.
 pub const ARC_SAGITTA_MAX: Coord = 60_000;
 /// Largest turn between neighbouring chords of a flattened arc (degrees); a corner turning
@@ -1138,40 +1140,63 @@ fn pours(board: &Board) -> Vec<Violation> {
 /// `PourEdgeAngle`: zone outline and cut-out edges off the octilinear directions. Edges
 /// in a run of at least [`ARC_RUN_MIN`] arc-like edges (each turning by a non-zero angle
 /// under [`ARC_TURN_MAX_DEG`] to a neighbour, with a sagitta on the arc that turn implies
-/// of at most [`ARC_SAGITTA_MAX`]) flatten a rounded outline and are not judged. Zones are not indexed
-/// items, so a warning names a pad of the zone's net (as `PourEdgeWrap` does); zones of
-/// a net without pads are skipped.
+/// of at most [`ARC_SAGITTA_MAX`]) flatten a rounded outline and are not judged, nor are
+/// slivers shorter than [`POUR_EDGE_MIN`]. An edge a net's zones share on several layers
+/// (one zone drawn on many layers) is reported once, naming its layers. Zones are not
+/// indexed items, so a warning names a pad of the zone's net (as `PourEdgeWrap` does);
+/// zones of a net without pads are skipped.
+/// An off-grid zone edge: net, a pad of it, the edge's ends, the ring kind and its layers.
+type EdgeHit<'a> = (NetId, PadId, Point, Point, &'a str, Vec<LayerId>);
+
 pub fn pour_edge_angles(board: &Board) -> Vec<Violation> {
-    let mut out = Vec::new();
+    // (net, edge, ring kind) → index in `found`, so an edge on several layers is one item.
+    let mut index: HashMap<(NetId, Point, Point, &str), usize> = HashMap::new();
+    let mut found: Vec<EdgeHit<'_>> = Vec::new();
     for (_, zone) in board.zones() {
         let Some(&pad) = board.net(zone.net).pads.first() else { continue };
-        let name = net_name(board, zone.net);
-        let mut seen: HashSet<(Point, Point)> = HashSet::new();
         let rings = std::iter::once((&zone.outline, "outline")).chain(zone.holes.iter().map(|h| (h, "cut-out")));
         for (poly, what) in rings {
             for (a, b) in off_grid_edges(poly.points()) {
-                let key = if (a.x, a.y) <= (b.x, b.y) { (a, b) } else { (b, a) };
-                if !seen.insert(key) {
+                if crate::geom::Segment::new(a, b).length() < POUR_EDGE_MIN as f64 {
                     continue;
                 }
-                let off = off_grid_deg(b - a);
-                out.push(warn(
-                    board,
-                    ViolationKind::PourEdgeAngle,
-                    Some(zone.layer),
-                    ItemRef::Pad(pad),
-                    None,
-                    a.midpoint(b),
-                    off,
-                    format!(
-                        "a {:.3} mm {what} edge of {name}'s zone is {off:.1}° off 0/45/90°",
-                        crate::geom::Segment::new(a, b).length() / 1e6
-                    ),
-                ));
+                let (a, b) = if (a.x, a.y) <= (b.x, b.y) { (a, b) } else { (b, a) };
+                match index.get(&(zone.net, a, b, what)) {
+                    Some(&k) => {
+                        if !found[k].5.contains(&zone.layer) {
+                            found[k].5.push(zone.layer);
+                        }
+                    }
+                    None => {
+                        index.insert((zone.net, a, b, what), found.len());
+                        found.push((zone.net, pad, a, b, what, vec![zone.layer]));
+                    }
+                }
             }
         }
     }
-    out
+    found
+        .into_iter()
+        .map(|(net, pad, a, b, what, layers)| {
+            let off = off_grid_deg(b - a);
+            let names: Vec<&str> = layers.iter().map(|&l| board.stackup().layer(l).name.as_str()).collect();
+            warn(
+                board,
+                ViolationKind::PourEdgeAngle,
+                Some(layers[0]),
+                ItemRef::Pad(pad),
+                None,
+                a.midpoint(b),
+                off,
+                format!(
+                    "a {:.3} mm {what} edge of {}'s zone{} is {off:.1}° off 0/45/90°",
+                    crate::geom::Segment::new(a, b).length() / 1e6,
+                    net_name(board, net),
+                    if names.len() > 1 { format!(" (also on {})", names[1..].join(", ")) } else { String::new() }
+                ),
+            )
+        })
+        .collect()
 }
 
 /// Edges of the closed ring `pts` off the octilinear directions by more than
