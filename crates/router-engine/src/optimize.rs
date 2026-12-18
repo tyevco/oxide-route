@@ -385,6 +385,69 @@ pub(crate) fn tidy_nets(board: &mut Board, nets: &[NetId], pairs: bool, bypass: 
     removed
 }
 
+/// The tidy's escape clean-up for a coupled pair's two nets, run on the committed board
+/// before phase matching (the optimiser's own [`tidy`] would only keep it if the skew it
+/// moves stayed in tolerance, and by then the pair is matched): where a leg runs back
+/// along its own escape (its breakout via sits on the escape), the escape is split at the
+/// joins on it, the router copy of the doubled piece goes (the locked copy stays) and the
+/// escape's stub past the via is trimmed, with what that leaves dangling. Only escape
+/// copper is split and nothing is merged, so the ribbon's tracks, which phase matching
+/// finds by the leg's polyline, are untouched. Kept only if a doubled piece went and no
+/// net's islands (with pours and on copper alone) grow. Returns the items removed.
+pub(crate) fn tidy_pair_escapes(board: &mut Board, nets: [NetId; 2]) -> usize {
+    let doubled = |b: &Board, net: NetId| {
+        let escapes: Vec<&router_core::board::Track> =
+            b.tracks().map(|(_, t)| t).filter(|t| t.net == net && t.fixed == FixedState::EscapeLocked).collect();
+        b.tracks().any(|(_, t)| {
+            t.net == net
+                && t.fixed == FixedState::Unfixed
+                && t.seg.a != t.seg.b
+                && escapes
+                    .iter()
+                    .any(|e| e.layer == t.layer && e.seg.contains_point(t.seg.a) && e.seg.contains_point(t.seg.b))
+        })
+    };
+    if !nets.iter().any(|&n| doubled(board, n)) {
+        return 0;
+    }
+    let mut scratch = board.clone();
+    let mut dups = 0;
+    let mut n = 0;
+    for &u in &nets {
+        for (id, points) in join_cuts(&scratch, u) {
+            if scratch.track(id).fixed != FixedState::EscapeLocked {
+                continue;
+            }
+            let Some(t) = scratch.remove_track(id) else { continue };
+            let mut prev = t.seg.a;
+            for p in points.into_iter().chain([t.seg.b]) {
+                let _ = scratch.add_track(t.net, t.layer, prev, p, t.width, t.fixed);
+                prev = p;
+            }
+        }
+        dups += drop_duplicates(&mut scratch, u);
+        loop {
+            let stubs = escape_stubs(&scratch, u, false);
+            let loose = strip_loose(&mut scratch, u);
+            n += loose + stubs.len();
+            if stubs.is_empty() && loose == 0 {
+                break;
+            }
+            for t in stubs {
+                scratch.remove_track(t);
+            }
+        }
+    }
+    let connected = nets.iter().all(|&u| {
+        islands_of(&scratch, u) <= islands_of(board, u) && copper_islands_of(&scratch, u) <= copper_islands_of(board, u)
+    });
+    if dups == 0 || !connected {
+        return 0;
+    }
+    *board = scratch;
+    dups + n
+}
+
 /// Removes `Unfixed` copper that joins nothing (KiCad `track_dangling` / `via_dangling`):
 /// a track with an end touching no other copper of its net (track, T-join, pad, via or
 /// copper area), and a via its net's copper reaches on at most one layer, repeated until
@@ -1217,4 +1280,73 @@ pub fn straighten(board: &mut Board, nets: &[NetId], snap: Coord) -> usize {
         }
     }
     done
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use router_core::board::{Footprint, FootprintPin, Padstack, Placement};
+    use router_core::connectivity::ratsnest;
+    use router_core::rules::{LayerRule, NetClass, Rules};
+    use router_core::units::UM;
+    use router_core::{Polygon, Rect, Stackup};
+
+    fn mm(x: f64, y: f64) -> Point {
+        Point::new((x * 1e6).round() as Coord, (y * 1e6).round() as Coord)
+    }
+
+    /// A one-pad part on `layer` at `at`, joined to `net`.
+    fn pad(b: &mut Board, name: &str, at: Point, layer: LayerId, net: NetId) {
+        let ps = b.add_padstack(Padstack::smd(format!("p{name}"), layer, Shape::circle(Point::ORIGIN, 150 * UM)));
+        let fp = b.add_footprint(Footprint {
+            name: name.into(),
+            pins: vec![FootprintPin { name: "1".into(), padstack: ps, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+            courtyard: None,
+        });
+        let c = b.place_component(name, fp, Placement::front(at, 0)).unwrap();
+        let pad = b.component(c).pads[0];
+        b.connect_pad(pad, net).unwrap();
+    }
+
+    /// A pair leg laid back along its escape to a breakout via on it: the router's copy of
+    /// the doubled piece and the escape's stub past the via go, the net stays connected,
+    /// and the rest of the escape stays locked. A leg that leaves the escape's end is left
+    /// alone.
+    #[test]
+    fn pair_escape_doubled_back_to_its_via_is_trimmed() {
+        let build = |doubled: bool| {
+            let rules = Rules::new(NetClass::new("default", LayerRule::new(75 * UM, 100 * UM)));
+            let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, mm(20.0, 20.0)));
+            let mut b = Board::new("t", Stackup::kicad_signal(2), rules, outline);
+            let n = b.add_net("D_N", None).unwrap();
+            let p = b.add_net("D_P", None).unwrap();
+            pad(&mut b, "A", mm(2.0, 5.0), LayerId(0), n);
+            pad(&mut b, "B", mm(12.0, 5.0), LayerId(1), n);
+            let all = b.stackup().all();
+            let via = b.add_padstack(Padstack::through("v", all, Shape::circle(Point::ORIGIN, 150 * UM), 100 * UM));
+            let w = 75 * UM;
+            b.add_track(n, LayerId(0), mm(2.0, 5.0), mm(4.0, 5.0), w, FixedState::EscapeLocked).unwrap();
+            let at = if doubled {
+                b.add_track(n, LayerId(0), mm(4.0, 5.0), mm(3.6, 5.0), w, FixedState::Unfixed).unwrap();
+                mm(3.6, 5.0)
+            } else {
+                mm(4.0, 5.0)
+            };
+            b.add_via(n, at, via, None, FixedState::Unfixed).unwrap();
+            b.add_track(n, LayerId(1), at, mm(12.0, 5.0), w, FixedState::Unfixed).unwrap();
+            (b, [p, n])
+        };
+        let (mut b, nets) = build(true);
+        assert_eq!(ratsnest(&b).incomplete_nets, 0);
+        assert!(tidy_pair_escapes(&mut b, nets) > 0);
+        let top: Vec<_> =
+            b.tracks().filter(|(_, t)| t.layer == LayerId(0)).map(|(_, t)| (t.seg.a, t.seg.b, t.fixed)).collect();
+        assert_eq!(top, vec![(mm(2.0, 5.0), mm(3.6, 5.0), FixedState::EscapeLocked)]);
+        assert_eq!(b.vias().count(), 1);
+        assert_eq!(ratsnest(&b).incomplete_nets, 0);
+        let (mut b, nets) = build(false);
+        let tracks = b.tracks().count();
+        assert_eq!(tidy_pair_escapes(&mut b, nets), 0);
+        assert_eq!(b.tracks().count(), tracks);
+    }
 }

@@ -760,6 +760,62 @@ pub fn bends(pts: &[Point]) -> (usize, usize) {
     (n, least)
 }
 
+/// A hairpin found by [`hairpins`]: the window starts at vertex `start` and reaches
+/// [`HAIRPIN_TURN_DEG`] of total turn at vertex `end`; `turn` is that signed total
+/// (degrees) and `span` the polyline length between the two vertices (nm).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HairpinSpan {
+    pub start: usize,
+    pub end: usize,
+    pub turn: f64,
+    pub span: f64,
+}
+
+/// The hairpins of polyline `pts` (the `Hairpin` rule): from each inner vertex, the
+/// signed turns are summed along at most [`HAIRPIN_WINDOW`] of length until they reach
+/// [`HAIRPIN_TURN_DEG`]; a hit restarts the search past its last vertex. A window stops
+/// at a vertex `exempt` says is not judged (the tuner's meanders). Shared by DRC and the
+/// router's pair clean-up, so both judge a curl the same way.
+pub fn hairpins(pts: &[Point], exempt: impl Fn(usize) -> bool) -> Vec<HairpinSpan> {
+    let mut out = Vec::new();
+    if pts.len() < 3 {
+        return out;
+    }
+    // Arc length at each vertex, signed turn at each inner vertex.
+    let mut s = vec![0.0f64; pts.len()];
+    for i in 1..pts.len() {
+        s[i] = s[i - 1] + pts[i - 1].dist(pts[i]);
+    }
+    let turn = |i: usize| {
+        let (u, v) = (pts[i] - pts[i - 1], pts[i + 1] - pts[i]);
+        (u.cross(v) as f64).atan2(u.dot(v) as f64).to_degrees()
+    };
+    let mut i = 1;
+    while i + 1 < pts.len() {
+        let mut sum = 0.0;
+        let mut hit = None;
+        let mut j = i;
+        while j + 1 < pts.len() && s[j] - s[i] <= HAIRPIN_WINDOW as f64 {
+            if exempt(j) {
+                break;
+            }
+            sum += turn(j);
+            if sum.abs() >= HAIRPIN_TURN_DEG - 1e-6 {
+                hit = Some(j);
+                break;
+            }
+            j += 1;
+        }
+        if let Some(j) = hit {
+            out.push(HairpinSpan { start: i, end: j, turn: sum, span: s[j] - s[i] });
+            i = j + 1;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
 /// `Hairpin` and `ExtraBends`.
 fn chain_rules(board: &Board, nets: &NetTracks, extra_bends: bool) -> Vec<Violation> {
     let mut out = Vec::new();
@@ -769,51 +825,20 @@ fn chain_rules(board: &Board, nets: &NetTracks, extra_bends: bool) -> Vec<Violat
             continue;
         }
         let name = net_name(board, c.net);
-        // Arc length at each vertex, signed turn at each inner vertex.
-        let mut s = vec![0.0f64; pts.len()];
-        for i in 1..pts.len() {
-            s[i] = s[i - 1] + pts[i - 1].dist(pts[i]);
-        }
-        let turn = |i: usize| {
-            let (u, v) = (pts[i] - pts[i - 1], pts[i + 1] - pts[i]);
-            (u.cross(v) as f64).atan2(u.dot(v) as f64).to_degrees()
-        };
         // Every net is judged; only turns at the tuner's own (tagged) meanders are exempt.
         let meander =
             |j: usize| board.meander_tracks.contains(&c.tracks[j - 1]) || board.meander_tracks.contains(&c.tracks[j]);
-        {
-            let mut i = 1;
-            while i + 1 < pts.len() {
-                let mut sum = 0.0;
-                let mut hit = None;
-                let mut j = i;
-                while j + 1 < pts.len() && s[j] - s[i] <= HAIRPIN_WINDOW as f64 {
-                    if meander(j) {
-                        break;
-                    }
-                    sum += turn(j);
-                    if sum.abs() >= HAIRPIN_TURN_DEG - 1e-6 {
-                        hit = Some(j);
-                        break;
-                    }
-                    j += 1;
-                }
-                if let Some(j) = hit {
-                    out.push(warn(
-                        board,
-                        ViolationKind::Hairpin,
-                        Some(c.layer),
-                        ItemRef::Track(c.first),
-                        None,
-                        pts[i],
-                        sum.abs(),
-                        format!("{name} turns by {:.0}° within {:.1} mm", sum.abs(), (s[j] - s[i]) / 1e6),
-                    ));
-                    i = j + 1;
-                } else {
-                    i += 1;
-                }
-            }
+        for h in hairpins(pts, meander) {
+            out.push(warn(
+                board,
+                ViolationKind::Hairpin,
+                Some(c.layer),
+                ItemRef::Track(c.first),
+                None,
+                pts[h.start],
+                h.turn.abs(),
+                format!("{name} turns by {:.0}° within {:.1} mm", h.turn.abs(), h.span / 1e6),
+            ));
         }
         if !extra_bends || high_speed(board, c.net) {
             continue;
@@ -822,7 +847,7 @@ fn chain_rules(board: &Board, nets: &NetTracks, extra_bends: bool) -> Vec<Violat
         let (dx, dy) = ((b.x - a.x).abs(), (b.y - a.y).abs());
         let octile = dx.max(dy) as f64 + (std::f64::consts::SQRT_2 - 1.0) * dx.min(dy) as f64;
         let (bends, least) = bends(pts);
-        let len = s[pts.len() - 1];
+        let len: f64 = pts.windows(2).map(|w| w[0].dist(w[1])).sum();
         let extra = len - octile;
         let chain = PlainChain { net: c.net, layer: c.layer, pts: c.pts.clone(), tracks: c.tracks.clone() };
         if (bends > least + 1 || extra > EXTRA_LENGTH * octile + 1_000.0)

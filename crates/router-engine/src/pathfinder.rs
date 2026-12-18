@@ -1269,14 +1269,19 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     // connections are dropped (reported unrouted) until the rest is conflict-free, so the
     // router never leaves shorts or clearance violations (an open net can be finished by
     // hand, a short makes the board unusable).
-    // Pair legs' joins are cleaned once, on the settled routes (before phase matching).
+    // Pair legs' joins are cleaned once, on the settled routes (before phase matching),
+    // curls into vias cut short (not on delay-detoured pairs).
     // Then the leg with fewer vias at a crossed end gets a layer change of its own (#9).
     for (k, r) in routes.iter_mut().enumerate() {
         if let Some(JobRoute::Pair(pr)) = r
             && pr.coupled
         {
             let env = Env::new(board, &grid, &soft, &cong, neg_tune);
-            crate::pair::clean_route(&env, pr);
+            // A pair sent round a wall for delay (`pair_delay_detours`) keeps its curls:
+            // they may be the length it was given.
+            let detoured = matches!(&jobs[k], Job::Pair(pj)
+                if report.detours.iter().any(|d| d.net == board.diff_pair(pj.pair).name));
+            crate::pair::clean_route(&env, pr, !detoured);
             if let Job::Pair(pj) = &jobs[k] {
                 crate::pair::balance_route(&env, pj, pr);
             }
