@@ -25,10 +25,10 @@ fn full_synthetic_board() {
     assert_eq!(ratsnest(&fx.board).incomplete_nets, 0, "every net connected, plane nets included");
     let ddr: Vec<_> = rep.pairs.iter().filter(|p| p.name.starts_with("DDR")).collect();
     assert!(ddr.len() == 3 && ddr.iter().all(|p| p.coupled && p.skew_ps.abs() <= 0.5), "{ddr:#?}");
-    // USB has no pair gap, so it routes uncoupled; its legs are still phase-matched pin to
-    // pin (within the default 1 ps) with serpentines on the shorter one.
+    // USB has no pair gap, so it routes coupled at its class clearance (`NetClass::pair_gap`);
+    // its escapes leave skew, which phase matching takes out pin to pin (within 1 ps).
     let usb = rep.pairs.iter().find(|p| p.name == "USB_D").expect("USB pair");
-    assert!(!usb.coupled && usb.skew_ps_before.abs() > 1.0 && usb.skew_ps.abs() <= 1.0, "{usb:#?}");
+    assert!(usb.coupled && usb.skew_ps_before.abs() > 1.0 && usb.skew_ps.abs() <= 1.0, "{usb:#?}");
     let d = router_engine::net_delays(
         &fx.board,
         &[fx.board.net_by_name("USB_D+").unwrap(), fx.board.net_by_name("USB_D-").unwrap()],

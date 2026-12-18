@@ -223,7 +223,7 @@ centre-to-centre).** — **Done.**
   (0° or 90°, collinear tracks merged, `drc::longest_weave_run`) for longer. 45° runs cross
   warp and fill alike and do not count. `[board] weave_rotated` (the fab rotates the
   artwork 10–35° on the panel, TI's first option) turns the check off.
-- The router zig-zags such pairs: their axis-aligned moves cost double (`astar::Env::weave`),
+- The router zig-zags such pairs: their axis-aligned moves cost double (`prefs::Preferences::weave`),
   so a long run goes at 45° across warp and fill alike, turning back through short axis
   steps.
 - Missing: the 10–35° angles TI prefers (the router is octilinear, and 45° costs about
@@ -453,7 +453,7 @@ or 10H (Russ).** — **Done.**
   `Board::partitions`. A partition class's signal nets belong inside it; signal nets of
   classes no partition names stay out of all of them (Ott pp 684–686, one ground plane
   with sections). The router prices moves ending outside a job's section like the edge
-  margin, a preference (`astar::Sections`). DRC `Partition` (`drc::partitions`) reports
+  margin, a preference (`prefs::Sections`). DRC `Partition` (`drc::partitions`) reports
   each net's stray track length. Power, ground and area nets go anywhere.
 - Already covered: a trace over a split plane is priced and reported through the
   reference-plane gaps (`reference::ReferenceMap`), which is what a bridge avoids.
@@ -488,7 +488,7 @@ capacitors.** — **Partial.**
 - DRC `DecouplingViaAtEnd` (`drc::decoupling_via_ends`, Ott pp 480–481) warns at a
   capacitor whose pad drops by a via off its end (within 45° of the part's axis) rather
   than beside it. As designed: dial-me-spinner main 29, caliper slider 17. The router
-  prices moves off the end of a capacitor pad on its way to a plane (`Env::decap`):
+  prices moves off the end of a capacitor pad on its way to a plane (`prefs::Preferences::decap`):
   routed from scratch the main board goes from 26 to 5 (and shared vias from 3 to 2),
   the slider from 7 to 4.
 - On boards whose GND areas are pours on routing layers (two-layer boards), routing
@@ -581,7 +581,7 @@ capacitors.** — **Partial.**
 - Without a requirement, the handbook's 10 mil outer and 15 mil inner are advice. DRC
   warns (`drc::fab_edge_clearances`, `FabEdgeClearance`) on tracks and vias inside them;
   pads are left out, since edge fingers sit at the edge by design. The router prices
-  tracks inside them like an edge margin (`Env::fab_edge`), on boards without match
+  tracks inside them like an edge margin (`prefs::Preferences::fab_edge`), on boards without match
   groups or length windows: the routed caliper slider goes from 3 warnings to 1 (a via;
   pricing via sites too cost it a connection).
 - Enforcing 15 mil inner by default cost the narrow card tabs connections and coupled
@@ -623,10 +623,10 @@ capacitors.** — **Partial.**
   cross-hatched: zones carry `hatched` from KiCad's `(fill (mode hatch))`, since a solid
   flood does not bend (SC 07 pp 14–15).
 - The router prices moves inside a bend that do not cross its fold line square (within
-  1°) like the edge margin (`astar::Env::bends`), so tracks cross it at right angles where
+  1°) like the edge margin (`prefs::Preferences::bends`), so tracks cross it at right angles where
   there is room; a fold line no octilinear move crosses square is not priced.
 - Conductors are staggered: DRC warns at tracks in a bend lying over a track on another
-  layer, and the router prices such moves like the edge margin (`astar::Env::stagger`,
+  layer, and the router prices such moves like the edge margin (`prefs::Preferences::stagger`,
   against other nets' tentative tracks; SC 07 pp 15, 22).
 - Note: bends come only from the sidecar (KiCad has no bend-area object).
 

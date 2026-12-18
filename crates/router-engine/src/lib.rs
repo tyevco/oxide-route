@@ -23,6 +23,7 @@ mod guide;
 mod optimize;
 mod pair;
 mod pathfinder;
+mod prefs;
 mod shove;
 mod soft;
 mod stitch;

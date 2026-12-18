@@ -30,6 +30,7 @@ use router_core::{Board, LayerId, LayerSet, NetKind, Point, Rect, Shape};
 use crate::access::Access;
 use crate::fx::FxMap;
 use crate::grid::{DIRS, Grid, dir_of, doglegs, edge_ok, octile, turn};
+use crate::prefs::Preferences;
 use crate::soft::{SoftIndex, SoftItem};
 
 /// Preferred routing direction of a layer.
@@ -328,66 +329,12 @@ pub(crate) struct Env<'a> {
     /// Gaps in the reference planes, for connections that need a continuous return path
     /// (pairs, match groups, impedance-controlled classes): moves over a gap cost more.
     pub refmap: Option<&'a router_core::reference::ReferenceMap>,
-    /// The class's `edge_margin` (0: none): moves ending closer to the board edge cost more.
-    pub edge_margin: Coord,
-    /// Per routable layer: the distance from the edge (to a track's centre) inside which
-    /// a track keeps the design's edge clearance but not the fab's recommended one
-    /// (`drc::fab_edge_clearances`); 0 where the design's already holds it. Priced like
-    /// the edge margin, a preference. Vias are not priced: on a crowded board that cost
-    /// connections. All 0 on boards with match groups or length windows, like `planes`
-    /// (a USB board lost a connection and a coupled pair).
-    pub fab_edge: Vec<Coord>,
-    /// Mixed-signal sections (`Board::partitions`): moves ending outside every `home`
-    /// section (when there are any) or inside an `away` one cost more.
-    pub sections: Sections<'a>,
-    /// Flex bend areas whose fold line an octilinear move can cross square: (outline,
-    /// angle of the crossing direction in radians, modulo π). Moves inside one in any
-    /// other direction cost more (Sierra Circuits, *Flex Design Guide* pp 14–15).
-    pub bends: Vec<(&'a router_core::Polygon, f64)>,
-    /// Crosstalk: the job's nets and, per routable layer, the layers a move there couples
-    /// to with the lateral gap (nm, edge to edge) within which another net's parallel
-    /// track makes it cost more: its own layer at the rule's gap, and adjacent routable
-    /// layers with no plane between (broadside) at what the separation leaves of it
-    /// (`drc::parallel_rule`; Bogatin, *SI/PI Simplified* pp 516–518).
-    pub parallel: Option<Coupling>,
-    /// Fibre weave: the job is a pair whose class bounds straight runs along the glass
-    /// weave (`max_weave_run`, unless the fab rotates the artwork): moves along an axis
-    /// cost more, so long runs zig-zag at 45° across warp and fill alike (TI, *High-Speed
-    /// Interface Layout Guidelines* pp 3–5).
-    pub weave: bool,
-    /// The job's nets when the board has flex bends: inside one, a move over another
-    /// net's tentative track on any other layer costs more, so conductors are staggered
-    /// rather than stacked (Sierra Circuits, *Flex Design Guide* pp 15, 22).
-    pub stagger: Option<[NetId; 2]>,
-    /// A decoupling capacitor pad's plane drop: the pad's centre and the capacitor's axis
-    /// outward from it. Moves ending off the pad's end (within 45° of the axis, inside
-    /// `drc::DECAP_REACH`) cost more, so the drop via lands beside the pad (Ott, *EMC
-    /// Engineering* pp 480–481).
-    pub decap: Option<(Point, Point)>,
+    /// Soft preferences: what a move costs beyond length, congestion and reference
+    /// plane (see [`crate::prefs`]).
+    pub prefs: Preferences<'a>,
     /// Plane layers (`Plane` / `Mixed`) and their nets, for the antipad price of vias;
     /// empty on boards with match groups or length windows.
     planes: Vec<(LayerId, Option<NetId>, Coord)>,
-}
-
-/// A job's nets and, per routable layer, the layers a move there couples to with their
-/// lateral crosstalk gaps (`Env::parallel`).
-pub(crate) type Coupling = ([NetId; 2], Vec<Vec<(LayerId, Coord)>>);
-
-/// The job's mixed-signal sections: where its signals belong, and where they do not.
-#[derive(Clone, Default)]
-pub(crate) struct Sections<'a> {
-    pub home: Vec<&'a router_core::Polygon>,
-    pub away: Vec<&'a router_core::Polygon>,
-    /// The job's ends lie in different partitions and the board declares bridges: a move
-    /// between partitions off every bridge costs `BRIDGE_COST`.
-    pub crosser: bool,
-}
-
-impl Sections<'_> {
-    /// `true` if `p` is where the job's signals should not be.
-    fn stray(&self, p: Point) -> bool {
-        (!self.home.is_empty() && !self.home.iter().any(|h| h.contains(p))) || self.away.iter().any(|a| a.contains(p))
-    }
 }
 
 impl<'a> Env<'a> {
@@ -416,19 +363,7 @@ impl<'a> Env<'a> {
         // Preferences that reshuffle routes stay off where the delay stage, tuner and
         // length repair balance them.
         let quiet = board.match_groups.is_empty() && board.length_windows.is_empty();
-        let fab_edge = layers
-            .iter()
-            .map(|&l| {
-                let design = board.edge_clearance(l);
-                let fab = if l == st.top() || l == st.bottom() {
-                    router_core::rules::FAB_OUTER_EDGE_CLEARANCE
-                } else {
-                    router_core::rules::FAB_INNER_EDGE_CLEARANCE
-                };
-                let half = board.rules.class(board.rules.default_class()).rule(l).trace_width / 2;
-                if fab > design && quiet { fab + half } else { 0 }
-            })
-            .collect();
+        let prefs = Preferences::new(board, &layers, quiet);
         let planes = st
             .ids()
             .filter(|_| board.rules.limits.antipad_price.unwrap_or(quiet) && tune.antipad_price)
@@ -471,22 +406,7 @@ impl<'a> Env<'a> {
             ribbon_boost: 1,
             guide_span: GUIDE_MIN_SPAN,
             refmap: None,
-            edge_margin: 0,
-            fab_edge,
-            sections: Sections::default(),
-            bends: board
-                .bend_areas
-                .iter()
-                .filter_map(|b| {
-                    let perp = ((b.axis_mdeg as f64 / 1000.0 + 90.0).rem_euclid(180.0)).to_radians();
-                    let step = std::f64::consts::FRAC_PI_4;
-                    ((perp / step).round() * step - perp).abs().le(&BEND_SQUARE).then_some((&b.outline, perp))
-                })
-                .collect(),
-            parallel: None,
-            weave: false,
-            stagger: None,
-            decap: None,
+            prefs,
             planes,
         }
     }
@@ -524,14 +444,7 @@ impl<'a> Env<'a> {
             ribbon_boost: self.ribbon_boost,
             guide_span: self.guide_span,
             refmap: self.refmap,
-            edge_margin: self.edge_margin,
-            fab_edge: self.fab_edge.clone(),
-            sections: self.sections.clone(),
-            bends: self.bends.clone(),
-            parallel: self.parallel.clone(),
-            weave: self.weave,
-            stagger: self.stagger,
-            decap: self.decap,
+            prefs: self.prefs.clone(),
             planes: self.planes.clone(),
         }
     }
@@ -687,7 +600,15 @@ impl<'a> Env<'a> {
     /// `true` if a track already on the board (escapes, locked wiring) of a net other than
     /// `own` runs parallel to `a→b` on `layer`, overlapping it along its length, within
     /// `gap` edge to edge (`half`: half the new track's width).
-    fn fixed_beside(&self, layer: LayerId, a: Point, b: Point, half: Coord, gap: Coord, own: [NetId; 2]) -> bool {
+    pub(crate) fn fixed_beside(
+        &self,
+        layer: LayerId,
+        a: Point,
+        b: Point,
+        half: Coord,
+        gap: Coord,
+        own: [NetId; 2],
+    ) -> bool {
         // Board tracks are at most a few mm wide: half of one is within a millimetre.
         let reach = gap + half + router_core::units::MM;
         let area =
@@ -811,89 +732,14 @@ impl<'a> Env<'a> {
         // Over a gap in the reference plane the return current detours: priced per length.
         let gap = self.refmap.map_or(0.0, |m| m.gap_length(self.layers[li], a, b));
         let reference = if len > 0.0 { 1.0 + REF_GAP_COST * gap / len } else { 1.0 };
-        // Inside the class's edge margin: kept off where there is another way.
-        let fab = self.fab_edge[li];
-        let edge = if self.edge_margin > 0 && !edge_ok(self.board, b, self.edge_margin)
-            || fab > 0 && !edge_ok(self.board, b, fab)
-        {
-            1.0 + EDGE_COST
-        } else {
-            1.0
-        };
-        // Outside its mixed-signal section: priced like the edge margin, a preference.
-        let edge = if self.sections.stray(b) { edge * (1.0 + EDGE_COST) } else { edge };
-        // Stacked over another net's track on another layer inside a flex bend.
-        let edge = match self.stagger {
-            Some(own) if self.bends.iter().any(|&(o, _)| o.contains(a) || o.contains(b)) => {
-                let half = self.board.rules.limits.min_trace_width / 2;
-                let stacked = self
-                    .layers
-                    .iter()
-                    .enumerate()
-                    .any(|(k, &l)| k != li && self.soft.runs_beside(l, a, b, half, 0, own));
-                if stacked { edge * (1.0 + EDGE_COST) } else { edge }
-            }
-            _ => edge,
-        };
-        // Off the end of a decoupling capacitor's pad, on the way to its plane drop.
-        let edge = match self.decap {
-            Some((c, out)) => {
-                let d = b - c;
-                let (dot, cross) = (out.dot(d) as f64, out.cross(d) as f64);
-                let near = d.norm2() <= (router_core::drc::DECAP_REACH as i128).pow(2);
-                if near && dot > 0.0 && cross.abs() < dot { edge * (1.0 + EDGE_COST) } else { edge }
-            }
-            None => edge,
-        };
-        // Across a flex bend: square to the fold line, else priced like the edge margin.
-        let edge = if self.bends.iter().any(|&(o, perp)| {
-            (o.contains(a) || o.contains(b)) && {
-                let d = b - a;
-                let ang = (d.y as f64).atan2(d.x as f64).rem_euclid(std::f64::consts::PI);
-                let off = (ang - perp).abs();
-                off.min(std::f64::consts::PI - off) > BEND_SQUARE
-            }
-        }) {
-            edge * (1.0 + EDGE_COST)
-        } else {
-            edge
-        };
-        // Beside another net's track within the class's crosstalk gap: priced, a preference.
-        let edge = match &self.parallel {
-            Some((own, near))
-                if near[li].iter().any(|&(l, g)| {
-                    let half = self.board.rules.limits.min_trace_width / 2;
-                    self.soft.runs_beside(l, a, b, half, g, *own) || self.fixed_beside(l, a, b, half, g, *own)
-                }) =>
-            {
-                edge * (1.0 + PARALLEL_COST)
-            }
-            _ => edge,
-        };
-        let d = b - a;
-        let edge = if self.weave && (d.x == 0 || d.y == 0) { edge * (1.0 + WEAVE_COST) } else { edge };
-        // Between sections of a split ground off its bridge: a flat price, so the crossing
-        // moves onto the bridge where there is a way, and stays routable where there is not.
-        // Sampled along the move as DRC does (`drc::bridge_crossings`), so a diagonal leaving
-        // a bridge's corner does not cross just off it.
-        let cross = if self.sections.crosser && self.board.partition_set(a) != self.board.partition_set(b) {
-            let n = ((len / 100_000.0).ceil() as i64).clamp(1, 32);
-            let d = b - a;
-            let at = |k: i64| a + Point::new(d.x * k / n, d.y * k / n);
-            let off = (1..=n).any(|k| {
-                let (p, q) = (at(k - 1), at(k));
-                self.board.partition_set(p) != self.board.partition_set(q)
-                    && !self.board.on_bridge(p)
-                    && !self.board.on_bridge(q)
-            });
-            if off { BRIDGE_COST } else { 0.0 }
-        } else {
-            0.0
-        };
+        // Soft preferences (edge, sections, flex, decoupling, crosstalk, weave), then the
+        // flat-priced ones (split-ground bridge crossings).
+        let prefs = crate::prefs::factor(self, li, a, b);
+        let cross = crate::prefs::surcharge(self, li, a, b, len);
         len * self.delay[li]
             * bias
             * reference
-            * edge
+            * prefs
             * (1.0 + self.cong.hist(li, node.0, node.1))
             * (1.0 + self.cong.pf * self.tune.pf_scale * overlaps as f64)
             + cross
@@ -1404,19 +1250,6 @@ pub(crate) const GUIDE_MIN_SPAN: Coord = Coord::MAX;
 /// Extra cost per unit length of a move over a gap in its reference plane (a crossing
 /// costs as much as this many times its length elsewhere, plus one).
 pub(crate) const REF_GAP_COST: f64 = 10.0;
-/// Price of crossing between sections of a split ground off its bridges (nm of track):
-/// a detour up to this long to reach a bridge is preferred.
-pub(crate) const BRIDGE_COST: f64 = 50_000_000.0;
-/// Extra cost per unit length of a move ending inside its class's edge margin.
-pub(crate) const EDGE_COST: f64 = 4.0;
-/// Extra cost per unit length of a move running beside another net's track within the
-/// class's crosstalk gap.
-pub(crate) const PARALLEL_COST: f64 = 4.0;
-/// Extra cost per unit length of an axis-aligned move for a pair bounded by the fibre
-/// weave: above √2 − 1, so a 45° zig-zag beats a straight run along the weave.
-pub(crate) const WEAVE_COST: f64 = 1.0;
-/// How far from square to a flex bend's fold line a move may run (1°, as `drc::flex_bends`).
-const BEND_SQUARE: f64 = std::f64::consts::PI / 180.0;
 
 /// Routes `net` from any of `src` to any of `dst`.
 pub(crate) fn route(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Access]) -> Option<Path> {

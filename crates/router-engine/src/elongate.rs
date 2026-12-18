@@ -76,13 +76,18 @@ struct Shortfall {
 /// Members (single-ended) short of their group's target by more than `frac` of the group
 /// tolerance (and at least 0.5 ps), from the routes as they stand (whole nets: escapes
 /// included).
-fn shortfalls(board: &Board, routes: &[Option<JobRoute>], frac: f64) -> Vec<Shortfall> {
+fn shortfalls<'r>(board: &Board, routes: impl IntoIterator<Item = &'r JobRoute>, frac: f64) -> Vec<Shortfall> {
     unit_shortfalls(board, routes, frac, false)
 }
 
 /// [`shortfalls`] of single-ended members, or with `pairs` of differential pairs (a pair
 /// unit's delay is its slower leg's; `net` is its P net).
-fn unit_shortfalls(board: &Board, routes: &[Option<JobRoute>], frac: f64, pairs: bool) -> Vec<Shortfall> {
+fn unit_shortfalls<'r>(
+    board: &Board,
+    routes: impl IntoIterator<Item = &'r JobRoute>,
+    frac: f64,
+    pairs: bool,
+) -> Vec<Shortfall> {
     if board.match_groups.is_empty() {
         return Vec::new();
     }
@@ -282,7 +287,7 @@ struct Candidate {
 pub(crate) fn plans(neg: &Negotiation<'_>, frac: f64) -> Vec<Option<Plan>> {
     let board = neg.board;
     let mut out: Vec<Option<Plan>> = vec![None; neg.jobs.len()];
-    for sf in shortfalls(board, &neg.routes, frac) {
+    for sf in shortfalls(board, neg.routes(), frac) {
         let Some(k) = (0..neg.jobs.len()).find(|&k| matches!(&neg.jobs[k], Job::Single(c) if c.net == sf.net)) else {
             continue;
         };
@@ -296,7 +301,7 @@ pub(crate) fn plans(neg: &Negotiation<'_>, frac: f64) -> Vec<Option<Plan>> {
 fn plan(neg: &Negotiation<'_>, k: usize, sf: &Shortfall) -> Option<Plan> {
     let board = neg.board;
     let pitch = neg.grid.pitch;
-    let (Job::Single(conn), Some(JobRoute::Single(_, cur))) = (&neg.jobs[k], &neg.routes[k]) else { return None };
+    let (Job::Single(conn), Some(JobRoute::Single(_, cur))) = (&neg.jobs[k], &neg.state[k].route) else { return None };
     let (e1, e2) = free_ends(cur, &neg.zone)?;
     let (e1, e2) = (neg.grid.snap(e1), neg.grid.snap(e2));
     let v = e2 - e1;
@@ -572,11 +577,11 @@ pub(crate) fn elongate(neg: &mut Negotiation<'_>) -> usize {
                 }
             }
             if let Some(c) = best {
-                neg.routes[k] = Some(JobRoute::Single(plan.net, c.path));
+                neg.state[k].route = Some(JobRoute::Single(plan.net, c.path));
                 changed = true;
                 changed_total += 1;
             }
-            if let Some(JobRoute::Single(_, p)) = &neg.routes[k] {
+            if let Some(JobRoute::Single(_, p)) = &neg.state[k].route {
                 register(neg.board, &mut neg.soft, k, plan.net, p);
             }
         }
@@ -592,7 +597,7 @@ pub(crate) fn reports(neg: &Negotiation<'_>, before: &[(usize, Plan)]) -> Vec<De
     let board = neg.board;
     let mut out = Vec::new();
     for (k, plan) in before {
-        let Some(JobRoute::Single(_, p)) = &neg.routes[*k] else { continue };
+        let Some(JobRoute::Single(_, p)) = &neg.state[*k].route else { continue };
         let full = plan.offset + plan.copper.delay_with(board, p);
         let added = full - plan.full0;
         if added > 0.5 {
@@ -698,14 +703,14 @@ fn node_free(neg: &Negotiation<'_>, net: NetId, p: Point, w: Coord) -> bool {
 
 /// How far the pair whose P net is `net` falls short of its group's target (ps), if it is
 /// short by more than 0.5 ps.
-pub(crate) fn pair_shortfall(board: &Board, routes: &[Option<JobRoute>], net: NetId) -> f64 {
+pub(crate) fn pair_shortfall<'r>(board: &Board, routes: impl IntoIterator<Item = &'r JobRoute>, net: NetId) -> f64 {
     unit_shortfalls(board, routes, 0.0, true).into_iter().find(|s| s.net == net).map_or(0.0, |s| s.short_ps)
 }
 
 /// Jobs of coupled pairs short of their group's target by more than half the tolerance,
 /// the pair furthest short first.
 pub(crate) fn short_pairs(neg: &Negotiation<'_>) -> Vec<usize> {
-    let mut sf = unit_shortfalls(neg.board, &neg.routes, 0.5, true);
+    let mut sf = unit_shortfalls(neg.board, neg.routes(), 0.5, true);
     sf.sort_by(|a, b| b.short_ps.total_cmp(&a.short_ps));
     sf.iter()
         .filter_map(|s| (0..neg.jobs.len()).find(|&k| matches!(&neg.jobs[k], Job::Pair(pj) if pj.p.net == s.net)))
@@ -729,8 +734,8 @@ pub(crate) fn pair_detours(
     present_factor: f64,
 ) -> Vec<(crate::pair::PairRoute, usize, DetourReport)> {
     let board = neg.board;
-    let (Job::Pair(pj), Some(JobRoute::Pair(pr))) = (&neg.jobs[k], &neg.routes[k]) else { return Vec::new() };
-    let Some(sf) = unit_shortfalls(board, &neg.routes, 0.5, true).into_iter().find(|s| s.net == pj.p.net) else {
+    let (Job::Pair(pj), Some(JobRoute::Pair(pr))) = (&neg.jobs[k], &neg.state[k].route) else { return Vec::new() };
+    let Some(sf) = unit_shortfalls(board, neg.routes(), 0.5, true).into_iter().find(|s| s.net == pj.p.net) else {
         return Vec::new();
     };
     let (Some(layer), Some((leg_p, leg_n)), true) = (pr.layer, pr.legs.as_ref(), pr.coupled) else {
