@@ -375,8 +375,9 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        phase matching (`optimize::tidy_pair_escapes`): the fixtures' three pair-leg
        hairpins are gone. Curls through a pair via (the kvm ones) would need both legs
        folded together (a turning pair via), not built.
-    *  `PourEdgeWrap` measures other nets' vias to the zone outline and cut-outs as drawn,
-       not the outline's own angles (straight / 45° edges are not checked). `PourSliver`
+    *  `PourEdgeWrap` measures other nets' vias to the zone outline and cut-outs as drawn;
+       `PourEdgeAngle` checks the outline's own edges are at 0/45/90° (flattened arcs,
+       runs of chords turning under 20° within a 60 µm sagitta, exempt; report-only). `PourSliver`
        works on the 0.1 mm fill raster, judged as KiCad's refill leaves it (pieces under
        the zone's `min_thickness` and, unless the zone keeps them, islands are dropped);
        `StarvedThermal` checks thermal spokes as KiCad's `starved_thermal` does (0 on

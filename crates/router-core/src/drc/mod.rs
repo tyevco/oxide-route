@@ -182,6 +182,9 @@ pub enum ViolationKind {
     Dangling,
     /// A supply pour's outer edge wraps around another net's via.
     PourEdgeWrap,
+    /// A zone outline or cut-out edge off 0/45/90/135° by more than
+    /// [`layout::ANGLE_TOLERANCE_DEG`] (flattened arcs exempt); a warning.
+    PourEdgeAngle,
     /// A pour piece narrower than 0.4 mm, a neck under it, or an island.
     PourSliver,
 }
@@ -286,6 +289,7 @@ pub const CHECKS: &[Check] = &[
     Check { name: "pair_uncoupled", run: pair_uncoupled },
     Check { name: "layer_skews", run: layer_skews },
     Check { name: "layout_rules", run: layout::layout_rules },
+    Check { name: "pour_edge_angles", run: layout::pour_edge_angles },
 ];
 
 /// Which warning checks run, and which count as errors. The default runs every check
