@@ -1234,248 +1234,30 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         refmap: router_core::reference::ReferenceMap::new(board),
     };
     report.converged = neg.run((0..jobs.len()).collect(), opts.max_iterations.max(1), opts, &mut report);
-    // Second chance. A job given up while the board was still in flux (out of retries) may
-    // fit now that the rest has settled: its retry ladder restarts and the board negotiates
-    // again, transactionally, kept only if it converges with more connections and no fewer
-    // coupled pairs.
+    // Second chance for jobs given up before the board settled.
     if report.converged {
-        let lost: Vec<usize> = (0..jobs.len()).filter(|&k| neg.state[k].route.is_none()).collect();
-        if !lost.is_empty() {
-            let score = |neg: &Negotiation<'_>| neg.routed_and_coupled();
-            let before = score(&neg);
-            let settled = neg.checkpoint();
-            let passes = report.iterations.len();
-            for &k in &lost {
-                neg.state[k].boost = 1;
-                neg.state[k].reverse = false;
-            }
-            // Vias that keep plane voids apart are a preference: where single-ended nets
-            // that avoided vias crowded a connection out, they may take vias again.
-            neg.tune.antipad_price = false;
-            let ok = neg.run(lost, SECOND_CHANCE_PASSES, opts, &mut report);
-            neg.tune.antipad_price = true;
-            let after = score(&neg);
-            if !ok || after.0 <= before.0 || after.1 < before.1 {
-                neg.restore(settled);
-                report.iterations.truncate(passes);
-            }
-        }
+        second_chance(&mut neg, opts, &mut report);
     }
-    // Length repair. A pair that came out over its length window's maximum cannot be
-    // fixed afterwards (the tuner only adds length). Bounding every pair's search from the
-    // start packs them onto the same short corridors and someone loses (on the KVM bridge:
-    // more nets outside, pairs uncoupled). So the bound is applied after the board has
-    // settled, to the pairs that need it, and the negotiation that follows is kept only
-    // if the board is strictly better: no fewer connections or coupled pairs, and less
-    // over-length. A bounded pair pays a capped present factor (at the settled one it
-    // cannot afford to cross anything), in rounds of falling price: a gentle round often
-    // helps a little and converges, a cheap one helps more where it converges at all. A
-    // round stops as soon as it gives a connection up.
+    // Length repair: pairs and nets over their length ceiling, re-routed with a bound.
     let ceilings = !board.length_windows.is_empty() || board.rules.classes().any(|(_, c)| c.loss_budget_db.is_some());
     if report.converged && ceilings {
-        // Single-ended nets: their connections' routes together against the net's room.
-        let rooms: BTreeMap<NetId, f64> = jobs
-            .iter()
-            .filter_map(|j| match j {
-                Job::Single(c) => Some(c.net),
-                Job::Pair(_) => None,
-            })
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .filter_map(|n| crate::pair::single_room(board, n).map(|r| (n, r)))
-            .collect();
-        let over = |neg: &Negotiation<'_>| -> Vec<(usize, f64)> {
-            let mut used: BTreeMap<NetId, f64> = BTreeMap::new();
-            for (k, j) in jobs.iter().enumerate() {
-                if let (Job::Single(c), Some(JobRoute::Single(_, p))) = (j, &neg.state[k].route) {
-                    if rooms.contains_key(&c.net) {
-                        *used.entry(c.net).or_default() += crate::pair::path_nm(board, p);
-                    }
-                }
-            }
-            (0..jobs.len())
-                .filter_map(|k| match (&jobs[k], &neg.state[k].route) {
-                    (Job::Pair(pj), Some(JobRoute::Pair(r))) => {
-                        Some((k, crate::pair::over_window(board, pj, r))).filter(|x| x.1 > 0.0)
-                    }
-                    (Job::Single(c), Some(JobRoute::Single(..))) => {
-                        let o = used.get(&c.net).zip(rooms.get(&c.net)).map_or(0.0, |(u, r)| u - r);
-                        Some((k, o)).filter(|x| x.1 > 0.0)
-                    }
-                    _ => None,
-                })
-                .collect()
-        };
-        let score = |neg: &Negotiation<'_>| {
-            let o = over(neg);
-            (
-                neg.state.len() - neg.routed(),
-                neg.uncoupled(),
-                o.len(),
-                o.iter().map(|x| x.1).sum::<f64>().round() as i64,
-            )
-        };
-        for &price in &LENGTH_REPAIR_PF {
-            let todo: Vec<usize> = over(&neg).into_iter().map(|x| x.0).collect();
-            if todo.is_empty() {
-                break;
-            }
-            let settled = neg.checkpoint();
-            let (passes, before) = (report.iterations.len(), score(&neg));
-            for &k in &todo {
-                neg.state[k].bounded = true;
-            }
-            neg.bound_pf = price;
-            neg.max_lost = Some(before.0);
-            let ok = neg.run(todo, LENGTH_REPAIR_PASSES, opts, &mut report);
-            if !ok || score(&neg) >= before {
-                neg.restore(settled);
-                report.iterations.truncate(passes);
-            }
-        }
-        neg.bound_pf = f64::INFINITY;
-        neg.max_lost = None;
+        length_repair(&mut neg, opts, &mut report);
     }
     if report.converged {
         neg.recouple();
     }
-    // Pairs still uncoupled: a coupled route that overlaps something was refused above.
-    // Here they search again with a larger ribbon budget and the board negotiates around
-    // them, transactionally: kept only if it converges with no connection lost and more
-    // pairs coupled.
+    // Pairs still uncoupled: a longer ribbon search, renegotiated.
     if report.converged {
-        let todo: Vec<usize> = (0..jobs.len())
-            .filter(|&k| matches!(jobs[k], Job::Pair(_)) && neg.state[k].uncoupled && neg.state[k].route.is_some())
-            .collect();
-        if !todo.is_empty() {
-            let score = |neg: &Negotiation<'_>| neg.routed_and_coupled();
-            let before = score(&neg);
-            let settled = neg.checkpoint();
-            let passes = report.iterations.len();
-            for &k in &todo {
-                neg.state[k].uncoupled = false;
-                neg.state[k].boost = RIBBON_RETRY_MAX;
-                neg.state[k].ribbon_memory = (None, LayerSet::EMPTY);
-            }
-            neg.ribbon_scale = RECOUPLE_RIBBON_SCALE;
-            neg.max_lost = Some(jobs.len() - before.0);
-            let ok = neg.run(todo, SECOND_CHANCE_PASSES, opts, &mut report);
-            neg.ribbon_scale = 1;
-            neg.max_lost = None;
-            let after = score(&neg);
-            if !ok || after.0 < before.0 || after.1 <= before.1 {
-                neg.restore(settled);
-                report.iterations.truncate(passes);
-            }
-        }
+        recouple_renegotiated(&mut neg, opts, &mut report);
     }
 
-    // Short match-group members detour towards their group's target: first negotiated
-    // (detours priced against congestion, so the corridor can reorganise), then greedy,
-    // conflict-free top-ups. If the negotiated stage cannot converge it is abandoned.
+    // Delay detours for short match-group members.
     if opts.delay_detours && report.converged {
-        let plans = crate::elongate::plans(&neg, 0.5);
-        let planned: Vec<(usize, crate::elongate::Plan)> =
-            plans.iter().enumerate().filter_map(|(k, p)| p.clone().map(|p| (k, p))).collect();
-        if !planned.is_empty() {
-            // Abandoning this stage restores the routes only (not a full `Checkpoint`).
-            let plain: Vec<_> = neg.state.iter().map(|s| (s.route.clone(), s.error.clone())).collect();
-            // Group members without a goal keep their routes, so no target moves.
-            let grouped = crate::elongate::group_jobs(&neg);
-            for ((s, plan), g) in neg.state.iter_mut().zip(plans).zip(grouped) {
-                s.frozen = g && plan.is_none();
-                s.goal = plan;
-                s.shape = None;
-            }
-            neg.cong.pf = opts.present_factor;
-            let todo: Vec<usize> = planned.iter().map(|(k, _)| *k).collect();
-            let ok = neg.run(todo, opts.delay_passes, opts, &mut report);
-            for s in &mut neg.state {
-                s.goal = None;
-                s.frozen = false;
-            }
-            if !ok {
-                let (conflicts, _) = neg.soft.conflict_set(board);
-                let settled = conflicts.is_empty()
-                    || neg.run(conflicts.into_iter().collect(), opts.max_iterations, opts, &mut report);
-                if !settled {
-                    for (s, (route, error)) in neg.state.iter_mut().zip(plain) {
-                        s.route = route;
-                        s.error = error;
-                    }
-                    neg.reregister();
-                }
-            }
-            crate::elongate::elongate(&mut neg);
-            report.detours = crate::elongate::reports(&neg, &planned);
-        }
+        delay_stage(&mut neg, opts, &mut report);
     }
-    // Pairs short of their group's target: ribbons sent round walls (#7). One pair at a
-    // time, transactionally: the detour is frozen while what it overlaps renegotiates, and
-    // it is kept only if that converges with no connection or coupled pair lost and the
-    // groups' total shortfall shrinks.
+    // Pairs short of their group's target: ribbons sent round walls (#7).
     if opts.delay_detours && report.converged {
-        // Outside tolerance after tuning for the routes as they stand (reset when a detour
-        // is kept).
-        let short_pairs = crate::elongate::short_pairs(&neg);
-        let mut settled_outside =
-            if short_pairs.is_empty() { None } else { Some(tuned_outside(board, neg.routes(), opts.snap)) };
-        for k in short_pairs {
-            // Only pairs the tuner leaves outside tolerance need a detour.
-            let Some((_, per)) = &settled_outside else { break };
-            let Job::Pair(pj) = &jobs[k] else { continue };
-            if per.iter().find(|x| x.0 == board.net(pj.p.net).name).is_none_or(|x| x.1 <= PAIR_DETOUR_MIN_GAIN_PS) {
-                continue;
-            }
-            neg.soft.remove_conn(k);
-            let found = crate::elongate::pair_detours(&neg, k, opts.present_factor);
-            neg.reregister_job(k);
-            for (route, overlaps, detour) in found {
-                if overlaps > PAIR_DETOUR_MAX_OVERLAPS {
-                    continue;
-                }
-                let score = |neg: &Negotiation<'_>| neg.routed_and_coupled();
-                let before = score(&neg);
-                let Job::Pair(pj) = &jobs[k] else { unreachable!() };
-                let short = crate::elongate::pair_shortfall(board, neg.routes(), pj.p.net);
-                let outside0 = settled_outside.as_ref().map_or(0.0, |x| x.0);
-                let settled = neg.checkpoint();
-                let passes = report.iterations.len();
-                neg.soft.remove_conn(k);
-                neg.state[k].route = Some(JobRoute::Pair(route));
-                neg.reregister_job(k);
-                let mut ok = true;
-                if overlaps > 0 {
-                    neg.state[k].frozen = true;
-                    neg.max_lost = Some(jobs.len() - before.0);
-                    let (conflicts, _) = neg.soft.conflict_set(board);
-                    let todo: Vec<usize> = conflicts.into_iter().filter(|&c| c != k).collect();
-                    ok = neg.run(todo, SECOND_CHANCE_PASSES, opts, &mut report);
-                    for s in &mut neg.state {
-                        s.frozen = false;
-                    }
-                    neg.max_lost = None;
-                }
-                let after = score(&neg);
-                let kept = ok
-                    && neg.soft.conflict_set(board).0.is_empty()
-                    && after.0 >= before.0
-                    && after.1 >= before.1
-                    && crate::elongate::pair_shortfall(board, neg.routes(), pj.p.net) < short;
-                // Judged after tuning, as the board will be: members the detour displaced
-                // may lose delay the tuner gives back, or may not.
-                let judged = kept.then(|| tuned_outside(board, neg.routes(), opts.snap));
-                let outside = judged.as_ref().map_or(f64::INFINITY, |x| x.0);
-                let kept = kept && outside < outside0 - PAIR_DETOUR_MIN_GAIN_PS;
-                if kept {
-                    settled_outside = judged;
-                    report.detours.push(detour);
-                    break;
-                }
-                neg.restore(settled);
-                report.iterations.truncate(passes);
-            }
-        }
+        pair_delay_detours(&mut neg, opts, &mut report);
     }
 
     let Negotiation { state, grid, mut soft, cong, tune: neg_tune, .. } = neg;
@@ -1697,4 +1479,247 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         }
     }
     report
+}
+
+/// Second chance. A job given up while the board was still in flux (out of retries) may
+/// fit now that the rest has settled: its retry ladder restarts and the board negotiates
+/// again, transactionally, kept only if it converges with more connections and no fewer
+/// coupled pairs.
+fn second_chance(neg: &mut Negotiation<'_>, opts: &RouteOptions, report: &mut RouteReport) {
+    let jobs = neg.jobs;
+    let lost: Vec<usize> = (0..jobs.len()).filter(|&k| neg.state[k].route.is_none()).collect();
+    if !lost.is_empty() {
+        let score = |neg: &Negotiation<'_>| neg.routed_and_coupled();
+        let before = score(neg);
+        let settled = neg.checkpoint();
+        let passes = report.iterations.len();
+        for &k in &lost {
+            neg.state[k].boost = 1;
+            neg.state[k].reverse = false;
+        }
+        // Vias that keep plane voids apart are a preference: where single-ended nets
+        // that avoided vias crowded a connection out, they may take vias again.
+        neg.tune.antipad_price = false;
+        let ok = neg.run(lost, SECOND_CHANCE_PASSES, opts, report);
+        neg.tune.antipad_price = true;
+        let after = score(neg);
+        if !ok || after.0 <= before.0 || after.1 < before.1 {
+            neg.restore(settled);
+            report.iterations.truncate(passes);
+        }
+    }
+}
+
+/// Length repair. A pair that came out over its length window's maximum cannot be
+/// fixed afterwards (the tuner only adds length). Bounding every pair's search from the
+/// start packs them onto the same short corridors and someone loses (on the KVM bridge:
+/// more nets outside, pairs uncoupled). So the bound is applied after the board has
+/// settled, to the pairs that need it, and the negotiation that follows is kept only
+/// if the board is strictly better: no fewer connections or coupled pairs, and less
+/// over-length. A bounded pair pays a capped present factor (at the settled one it
+/// cannot afford to cross anything), in rounds of falling price: a gentle round often
+/// helps a little and converges, a cheap one helps more where it converges at all. A
+/// round stops as soon as it gives a connection up.
+fn length_repair(neg: &mut Negotiation<'_>, opts: &RouteOptions, report: &mut RouteReport) {
+    let (jobs, board) = (neg.jobs, neg.board);
+    // Single-ended nets: their connections' routes together against the net's room.
+    let rooms: BTreeMap<NetId, f64> = jobs
+        .iter()
+        .filter_map(|j| match j {
+            Job::Single(c) => Some(c.net),
+            Job::Pair(_) => None,
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|n| crate::pair::single_room(board, n).map(|r| (n, r)))
+        .collect();
+    let over = |neg: &Negotiation<'_>| -> Vec<(usize, f64)> {
+        let mut used: BTreeMap<NetId, f64> = BTreeMap::new();
+        for (k, j) in jobs.iter().enumerate() {
+            if let (Job::Single(c), Some(JobRoute::Single(_, p))) = (j, &neg.state[k].route) {
+                if rooms.contains_key(&c.net) {
+                    *used.entry(c.net).or_default() += crate::pair::path_nm(board, p);
+                }
+            }
+        }
+        (0..jobs.len())
+            .filter_map(|k| match (&jobs[k], &neg.state[k].route) {
+                (Job::Pair(pj), Some(JobRoute::Pair(r))) => {
+                    Some((k, crate::pair::over_window(board, pj, r))).filter(|x| x.1 > 0.0)
+                }
+                (Job::Single(c), Some(JobRoute::Single(..))) => {
+                    let o = used.get(&c.net).zip(rooms.get(&c.net)).map_or(0.0, |(u, r)| u - r);
+                    Some((k, o)).filter(|x| x.1 > 0.0)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let score = |neg: &Negotiation<'_>| {
+        let o = over(neg);
+        (neg.state.len() - neg.routed(), neg.uncoupled(), o.len(), o.iter().map(|x| x.1).sum::<f64>().round() as i64)
+    };
+    for &price in &LENGTH_REPAIR_PF {
+        let todo: Vec<usize> = over(neg).into_iter().map(|x| x.0).collect();
+        if todo.is_empty() {
+            break;
+        }
+        let settled = neg.checkpoint();
+        let (passes, before) = (report.iterations.len(), score(neg));
+        for &k in &todo {
+            neg.state[k].bounded = true;
+        }
+        neg.bound_pf = price;
+        neg.max_lost = Some(before.0);
+        let ok = neg.run(todo, LENGTH_REPAIR_PASSES, opts, report);
+        if !ok || score(neg) >= before {
+            neg.restore(settled);
+            report.iterations.truncate(passes);
+        }
+    }
+    neg.bound_pf = f64::INFINITY;
+    neg.max_lost = None;
+}
+
+/// Pairs still uncoupled: a coupled route that overlaps something was refused by the negotiation.
+/// Here they search again with a larger ribbon budget and the board negotiates around
+/// them, transactionally: kept only if it converges with no connection lost and more
+/// pairs coupled.
+fn recouple_renegotiated(neg: &mut Negotiation<'_>, opts: &RouteOptions, report: &mut RouteReport) {
+    let jobs = neg.jobs;
+    let todo: Vec<usize> = (0..jobs.len())
+        .filter(|&k| matches!(jobs[k], Job::Pair(_)) && neg.state[k].uncoupled && neg.state[k].route.is_some())
+        .collect();
+    if !todo.is_empty() {
+        let score = |neg: &Negotiation<'_>| neg.routed_and_coupled();
+        let before = score(neg);
+        let settled = neg.checkpoint();
+        let passes = report.iterations.len();
+        for &k in &todo {
+            neg.state[k].uncoupled = false;
+            neg.state[k].boost = RIBBON_RETRY_MAX;
+            neg.state[k].ribbon_memory = (None, LayerSet::EMPTY);
+        }
+        neg.ribbon_scale = RECOUPLE_RIBBON_SCALE;
+        neg.max_lost = Some(jobs.len() - before.0);
+        let ok = neg.run(todo, SECOND_CHANCE_PASSES, opts, report);
+        neg.ribbon_scale = 1;
+        neg.max_lost = None;
+        let after = score(neg);
+        if !ok || after.0 < before.0 || after.1 <= before.1 {
+            neg.restore(settled);
+            report.iterations.truncate(passes);
+        }
+    }
+}
+
+/// Short match-group members detour towards their group's target: first negotiated
+/// (detours priced against congestion, so the corridor can reorganise), then greedy,
+/// conflict-free top-ups. If the negotiated stage cannot converge it is abandoned.
+fn delay_stage(neg: &mut Negotiation<'_>, opts: &RouteOptions, report: &mut RouteReport) {
+    let board = neg.board;
+    let plans = crate::elongate::plans(neg, 0.5);
+    let planned: Vec<(usize, crate::elongate::Plan)> =
+        plans.iter().enumerate().filter_map(|(k, p)| p.clone().map(|p| (k, p))).collect();
+    if !planned.is_empty() {
+        // Abandoning this stage restores the routes only (not a full `Checkpoint`).
+        let plain: Vec<_> = neg.state.iter().map(|s| (s.route.clone(), s.error.clone())).collect();
+        // Group members without a goal keep their routes, so no target moves.
+        let grouped = crate::elongate::group_jobs(neg);
+        for ((s, plan), g) in neg.state.iter_mut().zip(plans).zip(grouped) {
+            s.frozen = g && plan.is_none();
+            s.goal = plan;
+            s.shape = None;
+        }
+        neg.cong.pf = opts.present_factor;
+        let todo: Vec<usize> = planned.iter().map(|(k, _)| *k).collect();
+        let ok = neg.run(todo, opts.delay_passes, opts, report);
+        for s in &mut neg.state {
+            s.goal = None;
+            s.frozen = false;
+        }
+        if !ok {
+            let (conflicts, _) = neg.soft.conflict_set(board);
+            let settled =
+                conflicts.is_empty() || neg.run(conflicts.into_iter().collect(), opts.max_iterations, opts, report);
+            if !settled {
+                for (s, (route, error)) in neg.state.iter_mut().zip(plain) {
+                    s.route = route;
+                    s.error = error;
+                }
+                neg.reregister();
+            }
+        }
+        crate::elongate::elongate(neg);
+        report.detours = crate::elongate::reports(neg, &planned);
+    }
+}
+
+/// Pairs short of their group's target: ribbons sent round walls (#7). One pair at a
+/// time, transactionally: the detour is frozen while what it overlaps renegotiates, and
+/// it is kept only if that converges with no connection or coupled pair lost and the
+/// groups' total shortfall shrinks.
+fn pair_delay_detours(neg: &mut Negotiation<'_>, opts: &RouteOptions, report: &mut RouteReport) {
+    let (board, jobs) = (neg.board, neg.jobs);
+    // Outside tolerance after tuning for the routes as they stand (reset when a detour
+    // is kept).
+    let short_pairs = crate::elongate::short_pairs(neg);
+    let mut settled_outside =
+        if short_pairs.is_empty() { None } else { Some(tuned_outside(board, neg.routes(), opts.snap)) };
+    for k in short_pairs {
+        // Only pairs the tuner leaves outside tolerance need a detour.
+        let Some((_, per)) = &settled_outside else { break };
+        let Job::Pair(pj) = &jobs[k] else { continue };
+        if per.iter().find(|x| x.0 == board.net(pj.p.net).name).is_none_or(|x| x.1 <= PAIR_DETOUR_MIN_GAIN_PS) {
+            continue;
+        }
+        neg.soft.remove_conn(k);
+        let found = crate::elongate::pair_detours(neg, k, opts.present_factor);
+        neg.reregister_job(k);
+        for (route, overlaps, detour) in found {
+            if overlaps > PAIR_DETOUR_MAX_OVERLAPS {
+                continue;
+            }
+            let score = |neg: &Negotiation<'_>| neg.routed_and_coupled();
+            let before = score(neg);
+            let Job::Pair(pj) = &jobs[k] else { unreachable!() };
+            let short = crate::elongate::pair_shortfall(board, neg.routes(), pj.p.net);
+            let outside0 = settled_outside.as_ref().map_or(0.0, |x| x.0);
+            let settled = neg.checkpoint();
+            let passes = report.iterations.len();
+            neg.soft.remove_conn(k);
+            neg.state[k].route = Some(JobRoute::Pair(route));
+            neg.reregister_job(k);
+            let mut ok = true;
+            if overlaps > 0 {
+                neg.state[k].frozen = true;
+                neg.max_lost = Some(jobs.len() - before.0);
+                let (conflicts, _) = neg.soft.conflict_set(board);
+                let todo: Vec<usize> = conflicts.into_iter().filter(|&c| c != k).collect();
+                ok = neg.run(todo, SECOND_CHANCE_PASSES, opts, report);
+                for s in &mut neg.state {
+                    s.frozen = false;
+                }
+                neg.max_lost = None;
+            }
+            let after = score(neg);
+            let kept = ok
+                && neg.soft.conflict_set(board).0.is_empty()
+                && after.0 >= before.0
+                && after.1 >= before.1
+                && crate::elongate::pair_shortfall(board, neg.routes(), pj.p.net) < short;
+            // Judged after tuning, as the board will be: members the detour displaced
+            // may lose delay the tuner gives back, or may not.
+            let judged = kept.then(|| tuned_outside(board, neg.routes(), opts.snap));
+            let outside = judged.as_ref().map_or(f64::INFINITY, |x| x.0);
+            let kept = kept && outside < outside0 - PAIR_DETOUR_MIN_GAIN_PS;
+            if kept {
+                settled_outside = judged;
+                report.detours.push(detour);
+                break;
+            }
+            neg.restore(settled);
+            report.iterations.truncate(passes);
+        }
+    }
 }
