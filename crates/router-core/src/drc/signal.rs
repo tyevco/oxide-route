@@ -480,11 +480,17 @@ fn breakout(
         }
     }
     let pd = board.pad(pad);
+    // The walk starts at track ends inside the pad and at vias in the pad (a via-in-pad
+    // escape, or a router via in its own pad, whose leg leaves on another layer).
     let starts: Vec<usize> = ends
         .iter()
         .enumerate()
         .filter(|(_, (l, q))| pd.shape_on(*l).is_some_and(|s| covers(s, *q)))
         .map(|(i, _)| i)
+        .chain(via_node.iter().filter_map(|(&k, &vid)| {
+            let v = board.via(vid);
+            pd.shapes.iter().any(|(l, s)| v.shape_on(*l).is_some() && covers(s, v.position)).then_some(k)
+        }))
         .collect();
     // Dijkstra from the pad until no coupling point can be nearer.
     let mut dist = vec![f64::INFINITY; adj.len()];
@@ -540,6 +546,10 @@ fn breakout(
             Edge::Via(_) => {}
         }
         at = from;
+    }
+    // A walk that starts at a via in the pad passes that via first.
+    if let Some(&v) = via_node.get(&at) {
+        steps.push(Step::Via(v));
     }
     steps.reverse();
     let ct = board.track(coupled);
