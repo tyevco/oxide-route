@@ -134,7 +134,12 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   escape's stub left dangling past the point where the route joined it (or bypassed by
   a router via in its own pad), remove a supply net's drop via that reaches no other
   layer, plane or zone of its net (with its dog-bone), and shorten an escape's free end
-  for a mitre; never user-locked or system copper (the tidy never splits or merges it). A
+  for a mitre; never user-locked or system copper (the tidy never splits or merges it).
+  The router's own pair escape tidy (`optimize::tidy_pair_escapes`, in `finish_pair`
+  before phase matching, coupled pairs only) may do the same where a leg runs back
+  along its own escape to a breakout via on it: split the escape at joins, drop the
+  router's copy of the doubled piece and trim the stub past the via (never merging, so
+  ribbon tracks stay; kept only with no island added). A
   run that routes only some nets (`--route-nets`, `--route-nets-file` for names with
   commas, `--route-prefix`) holds every other net's unlocked copper locked for the run
   (`router_engine::hold_other_nets`, released before output), and a loaded board not
@@ -493,7 +498,9 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   joined straight to a ribbon turning at once) replaced by the corner of their
   neighbours' lines, doubled-back segments folded (across width steps, the longer
   piece's width kept), U-turns (an axis run back beside itself within four widths, no
-  via in it) replaced by one 45° step across, ribbon vertices sliding to it, acute corners cut by a chord or an octilinear shortcut, square corners off the ribbon chamfered by a chord, the
+  via in it) replaced by one 45° step across, ribbon vertices sliding to it, acute corners cut by a chord or an octilinear shortcut, square corners off the ribbon chamfered by a chord, a run curling into a via
+  (`drc::layout::hairpins`, DRC's measure) cut short into it along one of its own
+  segments with a 45° turn (`shortcut_curls`; not on `pair_delay_detours` pairs), the
   partner kept at the pair clearance; directions are judged within DRC's 0.5° since
   offset ribbon diagonals are a snap step off exact). It only runs on settled routes:
   changing leg copper during the search (e.g. in `join_fan`) moves negotiation and can

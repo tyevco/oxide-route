@@ -370,6 +370,11 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        pair and delay nets (kvm boards 7–18, mostly pair legs) and the delay detours' bumps
        (about half of the synthetic BGA's 38), which add delay by reshaping a route rather
        than with tagged meanders; the cleanup reroute leaves those nets alone (their delays).
+       Pair legs curling into a breakout via are cut short into it (`clean_joins`'s
+       `shortcut_curls`) and a leg doubled back along its own escape is tidied before
+       phase matching (`optimize::tidy_pair_escapes`): the fixtures' three pair-leg
+       hairpins are gone. Curls through a pair via (the kvm ones) would need both legs
+       folded together (a turning pair via), not built.
     *  `PourEdgeWrap` measures other nets' vias to the zone outline and cut-outs as drawn,
        not the outline's own angles (straight / 45° edges are not checked). `PourSliver`
        works on the 0.1 mm fill raster, judged as KiCad's refill leaves it (pieces under

@@ -327,9 +327,10 @@ type ViaLeg = (Vec<Point>, Point, Vec<Point>);
 /// fan-out does not fit in the steps.
 /// Cleans the joins of a finished coupled route's legs (`astar::clean_joins`: doubled-back
 /// segments folded, acute corners cut), each leg kept at the pair clearance from the
-/// other. Run once on the routes negotiation settled, before they are committed and phase
-/// matched, so it never changes which candidates negotiation picks.
-pub(crate) fn clean_route(env: &Env<'_>, r: &mut PairRoute) {
+/// other; with `curls`, a leg curling into a via is cut short into it. Run once on the
+/// routes negotiation settled, before they are committed and phase matched, so it never
+/// changes which candidates negotiation picks.
+pub(crate) fn clean_route(env: &Env<'_>, r: &mut PairRoute, curls: bool) {
     let Some((leg_p, leg_n)) = r.legs.as_mut() else { return };
     let board = env.board;
     let copper = |p: &Path| -> Vec<Avoid> {
@@ -350,9 +351,9 @@ pub(crate) fn clean_route(env: &Env<'_>, r: &mut PairRoute) {
         e.avoid_other_net = true;
         e.avoid_gaps = gaps.clone();
         if k == 0 {
-            r.p = crate::astar::clean_joins(&e, r.p_net, std::mem::take(&mut r.p), leg_p);
+            r.p = crate::astar::clean_joins(&e, r.p_net, std::mem::take(&mut r.p), leg_p, curls);
         } else {
-            r.n = crate::astar::clean_joins(&e, r.n_net, std::mem::take(&mut r.n), leg_n);
+            r.n = crate::astar::clean_joins(&e, r.n_net, std::mem::take(&mut r.n), leg_n, curls);
         }
     }
 }
@@ -2447,6 +2448,12 @@ pub(crate) fn finish_pair(
             note: Some(err.unwrap_or("not routed").to_owned()),
         };
     };
+    // A leg laid back along its own escape (a breakout via on the escape): the doubled
+    // copper and the escape's stub past the via go now, so phase matching sees the copper
+    // the board keeps.
+    if r.coupled {
+        crate::optimize::tidy_pair_escapes(board, [r.p_net, r.n_net]);
+    }
     // Pin-to-pin skew: whole nets, so the BGA escapes and via barrels on either side of the
     // routed section count too.
     let d = crate::delay::net_delays(board, &[r.p_net, r.n_net]);
