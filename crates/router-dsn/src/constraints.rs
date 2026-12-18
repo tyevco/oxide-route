@@ -931,43 +931,9 @@ impl Constraints {
     ) -> BTreeMap<&str, NetClassId> {
         let mut class_ids: BTreeMap<&str, NetClassId> = BTreeMap::new();
         let layer_names: Vec<String> = board.stackup().ids().map(|l| board.stackup().layer(l).name.clone()).collect();
-        #[allow(clippy::type_complexity)]
-        let mut solved_cache: Vec<((LayerId, LayerRule, (bool, bool)), Option<impedance::SolvedRule>)> = Vec::new();
+        let mut solved = SolveCache::default();
         for (name, spec) in &self.net_classes {
-            let existing = board
-                .rules
-                .class_by_name(name)
-                .or_else(|| name.eq_ignore_ascii_case("default").then(|| board.rules.default_class()));
-            let base = board.rules.class(board.rules.default_class()).default_rule;
-            let id = match existing {
-                Some(id) => id,
-                None => {
-                    let gap =
-                        spec.diff_pair_gap_nm.or_else(|| spec.layers.values().filter_map(|r| r.diff_pair_gap_nm).max());
-                    let rule = LayerRule {
-                        trace_width: spec.trace_width_nm.unwrap_or(base.trace_width),
-                        clearance: spec.clearance_nm.unwrap_or(base.clearance),
-                        diff_pair_gap: gap,
-                    };
-                    if spec.trace_width_nm.is_none() || spec.clearance_nm.is_none() {
-                        let uncovered: Vec<String> = board
-                            .stackup()
-                            .routable()
-                            .iter()
-                            .filter(|&l| !spec.layers.contains_key(&board.stackup().layer(l).name))
-                            .map(|l| board.stackup().layer(l).name.clone())
-                            .collect();
-                        if !uncovered.is_empty() {
-                            warn(format!(
-                                "net class `{name}` has no rule for {} and no class-wide width/clearance; \
-                                 using the default class values there",
-                                uncovered.join(", ")
-                            ));
-                        }
-                    }
-                    board.rules.add_class(NetClass::new(name.clone(), rule))
-                }
-            };
+            let id = class_for(board, name, spec, warn);
             let via = spec.via_padstack.as_ref().and_then(|v| {
                 let found = board.padstack_by_name(v);
                 if found.is_none() {
@@ -982,173 +948,28 @@ impl Constraints {
                     None => warn(format!("net class `{name}`: layer `{lname}` is not in the design; ignored")),
                 }
             }
-            // Classes a `.kicad_dru` derived from this one (`NAME+rules`, `NAME+rules2`, …) take
-            // the sidecar's settings too: the sidecar is applied last and wins.
-            let stem = format!("{name}+rules");
-            let derived: Vec<NetClassId> = board
-                .rules
-                .classes()
-                .filter(|(_, c)| c.name.strip_prefix(&stem).is_some_and(|k| k.chars().all(|ch| ch.is_ascii_digit())))
-                .map(|(cid, _)| cid)
-                .collect();
-            let targets = Targets { z0: spec.impedance_ohm, z_diff: spec.diff_impedance_ohm };
-            let geoms: Vec<(LayerId, Option<LayerGeometry>)> = if targets.z0.is_some() || targets.z_diff.is_some() {
-                // A class with a rise time is sized where its edges live: the dielectrics'
-                // εr at its knee frequency rather than where they were quoted.
-                let rise = spec.rise_time_ps.or(board.rules.class(id).rise_time_ps);
-                let st = match rise {
-                    Some(t) => std::borrow::Cow::Owned(board.stackup().at_frequency(router_core::loss::knee_ghz(t))),
-                    None => std::borrow::Cow::Borrowed(board.stackup()),
-                };
-                let st = st.as_ref();
-                st.routable().iter().map(|l| (l, LayerGeometry::of(st, l))).collect()
-            } else {
-                Vec::new()
+            let sizing = Sizing {
+                name,
+                spec,
+                id,
+                limits,
+                layer_names: &layer_names,
+                layer_rules: &layer_rules,
+                targets: Targets { z0: spec.impedance_ohm, z_diff: spec.diff_impedance_ohm },
             };
+            let geoms = sizing.geometries(board);
             let mut unsolved: Vec<String> = Vec::new();
-            let stackup = board.stackup().clone();
-            let routable: Vec<LayerId> = stackup.routable().iter().collect();
-            for cid in std::iter::once(id).chain(derived) {
+            // Classes a `.kicad_dru` derived from this one take the sidecar's settings too:
+            // the sidecar is applied last and wins.
+            for cid in std::iter::once(id).chain(derived_classes(board, name)) {
                 let class = board.rules.class_mut(cid);
-                if let Some(w) = spec.trace_width_nm {
-                    class.default_rule.trace_width = w;
-                }
-                if let Some(c) = spec.clearance_nm {
-                    class.default_rule.clearance = c;
-                }
-                if let Some(g) = spec.diff_pair_gap_nm {
-                    class.default_rule.diff_pair_gap = Some(g);
-                }
-                for &(l, r) in &layer_rules {
-                    let cur = class.rule(l);
-                    let rule = LayerRule {
-                        trace_width: r.trace_width_nm.unwrap_or(cur.trace_width),
-                        clearance: r.clearance_nm.unwrap_or(cur.clearance),
-                        diff_pair_gap: r.diff_pair_gap_nm.or(cur.diff_pair_gap),
-                    };
-                    class.set_layer_rule(l, rule);
-                }
-                class.max_vias = spec.max_vias.or(class.max_vias);
-                class.max_uncoupled_length = spec.max_uncoupled_length_nm.or(class.max_uncoupled_length);
-                class.max_via_stub = spec.max_via_stub_nm.or(class.max_via_stub);
-                class.teardrops = spec.teardrops.or(class.teardrops);
-                class.max_parallel_length = spec.max_parallel_length_nm.or(class.max_parallel_length);
-                class.max_weave_run = spec.max_weave_run_nm.or(class.max_weave_run);
-                class.parallel_gap = spec.parallel_gap_nm.or(class.parallel_gap);
-                class.edge_margin = spec.edge_margin_nm.or(class.edge_margin);
-                class.reference_margin = spec.reference_margin_nm.or(class.reference_margin);
-                class.loss_budget_db = spec.loss_budget_db.or(class.loss_budget_db);
-                class.loss_frequency_ghz = spec.loss_frequency_ghz.or(class.loss_frequency_ghz);
-                class.loss_fixed_db = spec.loss_fixed_db.or(class.loss_fixed_db);
-                class.loss_per_via_db = spec.loss_per_via_db.or(class.loss_per_via_db);
-                class.rise_time_ps = spec.rise_time_ps.or(class.rise_time_ps);
-                if class.max_parallel_length.is_some() && class.parallel_gap.is_none() {
-                    class.parallel_gap = Some(2 * class.max_clearance());
-                }
-                class.intra_pair_skew_tolerance_ps =
-                    spec.intra_pair_skew_tolerance_ps.or(class.intra_pair_skew_tolerance_ps);
-                class.require_stitching_via_radius =
-                    spec.require_stitching_via_radius_nm.or(class.require_stitching_via_radius);
-                class.via_padstack = via.or(class.via_padstack);
-                if targets.z0.is_some() || targets.z_diff.is_some() {
-                    class.impedance = targets.z0;
-                    class.diff_impedance = targets.z_diff;
-                }
-                // Impedance targets: width / gap per routable layer from the stackup (values
-                // given for that layer in the sidecar are kept).
-                for (l, g) in &geoms {
-                    let Some(g) = g else {
-                        let lname = &layer_names[l.idx()];
-                        if !unsolved.contains(lname) {
-                            unsolved.push(lname.clone());
-                        }
-                        continue;
-                    };
-                    let given = layer_rules.iter().find(|(k, _)| k == l).map(|(_, r)| *r).unwrap_or_default();
-                    let cur = class.rule(*l);
-                    let keep = (given.trace_width_nm.is_some(), given.diff_pair_gap_nm.is_some());
-                    let key = (*l, cur, keep);
-                    let solved = match solved_cache.iter().find(|(k, _)| *k == key) {
-                        Some((_, v)) => v.clone(),
-                        None => {
-                            let v = impedance::solve_rule(
-                                g,
-                                cur,
-                                targets,
-                                (limits.min_trace_width, limits.min_clearance),
-                                keep,
-                                1_000,
-                            );
-                            solved_cache.push((key, v.clone()));
-                            v
-                        }
-                    };
-                    let Some(solved) = solved else { continue };
-                    class.set_layer_rule(*l, solved.rule);
-                    if cid == id {
-                        let lname = &layer_names[l.idx()];
-                        out.impedance.push(ImpedanceRow {
-                            class: name.clone(),
-                            layer: lname.clone(),
-                            trace_width: solved.rule.trace_width,
-                            diff_pair_gap: solved.rule.diff_pair_gap.filter(|_| targets.z_diff.is_some()),
-                            z0: solved.z0,
-                            z_diff: solved.z_diff,
-                        });
-                        for note in &solved.notes {
-                            warn(format!("net class `{name}` on {lname}: {note}"));
-                        }
-                    }
-                }
+                spec.set_on(class, &layer_rules, via);
+                sizing.impedance(class, cid, &geoms, &mut solved, &mut unsolved, out, warn);
             }
-            for cid in std::iter::once(id).chain(
-                board
-                    .rules
-                    .classes()
-                    .filter(|(_, c)| {
-                        c.name.strip_prefix(&stem).is_some_and(|k| k.chars().all(|ch| ch.is_ascii_digit()))
-                    })
-                    .map(|(cid, _)| cid)
-                    .collect::<Vec<_>>(),
-            ) {
+            let stackup = board.stackup().clone();
+            for cid in std::iter::once(id).chain(derived_classes(board, name)) {
                 let lims = board.rules.limits;
-                let class = board.rules.class_mut(cid);
-                class.min_trace_width = spec.min_trace_width_nm.or(class.min_trace_width);
-                class.current_a = spec.current_a.or(class.current_a);
-                class.temperature_rise_c = spec.temperature_rise_c.or(class.temperature_rise_c);
-                class.current_derating = spec.current_derating.or(class.current_derating);
-                class.voltage = spec.voltage_v.or(class.voltage);
-                // Current: no layer narrower than IPC-2221 asks for (it wins over impedance).
-                let current = class.current_a.is_some();
-                for &l in routable.iter().filter(|_| current) {
-                    let need = class.current_width(&stackup, l, &lims);
-                    let mut r = class.rule(l);
-                    if r.trace_width < need {
-                        if cid == id {
-                            let um = |v: Coord| v as f64 / 1000.0;
-                            warn(format!(
-                                "net class `{name}` on {}: widened from {} µm to {} µm for {} A",
-                                layer_names[l.idx()],
-                                um(r.trace_width),
-                                um(need),
-                                class.current_a.unwrap_or(0.0)
-                            ));
-                        }
-                        r.trace_width = need;
-                        class.set_layer_rule(l, r);
-                    }
-                }
-                // Crosstalk spacing: k widths edge to edge, on the final widths.
-                if let Some(k) = spec.clearance_widths {
-                    for &l in &routable {
-                        let mut r = class.rule(l);
-                        let need = (r.trace_width as f64 * k).round() as Coord;
-                        if r.clearance < need {
-                            r.clearance = need;
-                            class.set_layer_rule(l, r);
-                        }
-                    }
-                }
+                sizing.current_and_spacing(board.rules.class_mut(cid), cid, &stackup, &lims, warn);
             }
             if !unsolved.is_empty() {
                 warn(format!(
@@ -1157,36 +978,21 @@ impl Constraints {
                     unsolved.join(", ")
                 ));
             }
-
-            // Sanity: rules below the fabrication minimums.
-            let class = board.rules.class(id);
-            let mut rules = vec![("default".to_owned(), class.default_rule)];
-            rules.extend(
-                board
-                    .stackup()
-                    .ids()
-                    .filter_map(|l| class.layer_override(l).map(|r| (board.stackup().layer(l).name.clone(), r))),
-            );
-            for (where_, r) in rules {
-                if r.trace_width < limits.min_trace_width {
-                    warn(format!(
-                        "net class `{name}` ({where_}): trace width {} µm is below the fabrication minimum {} µm",
-                        to_um(r.trace_width),
-                        to_um(limits.min_trace_width)
-                    ));
-                }
-                if r.clearance < limits.min_clearance {
-                    warn(format!(
-                        "net class `{name}` ({where_}): clearance {} µm is below the fabrication minimum {} µm",
-                        to_um(r.clearance),
-                        to_um(limits.min_clearance)
-                    ));
-                }
-            }
+            warn_below_fab(board, name, id, limits, warn);
             class_ids.insert(name, id);
         }
+        self.assign_members(board, &class_ids, out, warn);
+        class_ids
+    }
 
-        // Class membership: patterns, then exact names, then diff pairs.
+    /// Class membership: patterns, then exact names, then diff pairs (later wins).
+    fn assign_members(
+        &self,
+        board: &mut Board,
+        class_ids: &BTreeMap<&str, NetClassId>,
+        out: &mut AppliedConstraints,
+        warn: &mut dyn FnMut(String),
+    ) {
         let all_nets: Vec<(NetId, String)> = board.nets().map(|(id, n)| (id, n.name.clone())).collect();
         let mut assigned: BTreeMap<NetId, &str> = BTreeMap::new();
         for (name, spec) in &self.net_classes {
@@ -1236,7 +1042,6 @@ impl Constraints {
             board.set_net_class(*net, id);
             *out.class_members.entry((*class).to_owned()).or_default() += 1;
         }
-        class_ids
     }
 
     /// Applies `[[diff_pairs]]`.
@@ -1620,6 +1425,282 @@ impl Constraints {
             let known = |n: &&String| router_core::drc::CHECKS.iter().any(|c| c.name == n.as_str());
             board.drc.skip.extend(d.skip.iter().filter(known).cloned());
             board.drc.as_errors.extend(d.as_errors.iter().filter(known).cloned());
+        }
+    }
+}
+
+/// Impedance solutions by (layer, rule before, kept width / gap): classes with the same
+/// targets on the same layers solve once.
+type SolveCache = Vec<((LayerId, LayerRule, (bool, bool)), Option<impedance::SolvedRule>)>;
+
+/// The design's class called `name` (`default` is the default class), else a new one
+/// from the section's class-wide values over the default class's.
+fn class_for(board: &mut Board, name: &str, spec: &NetClassSection, warn: &mut dyn FnMut(String)) -> NetClassId {
+    let existing = board
+        .rules
+        .class_by_name(name)
+        .or_else(|| name.eq_ignore_ascii_case("default").then(|| board.rules.default_class()));
+    if let Some(id) = existing {
+        return id;
+    }
+    let base = board.rules.class(board.rules.default_class()).default_rule;
+    let gap = spec.diff_pair_gap_nm.or_else(|| spec.layers.values().filter_map(|r| r.diff_pair_gap_nm).max());
+    let rule = LayerRule {
+        trace_width: spec.trace_width_nm.unwrap_or(base.trace_width),
+        clearance: spec.clearance_nm.unwrap_or(base.clearance),
+        diff_pair_gap: gap,
+    };
+    if spec.trace_width_nm.is_none() || spec.clearance_nm.is_none() {
+        let uncovered: Vec<String> = board
+            .stackup()
+            .routable()
+            .iter()
+            .filter(|&l| !spec.layers.contains_key(&board.stackup().layer(l).name))
+            .map(|l| board.stackup().layer(l).name.clone())
+            .collect();
+        if !uncovered.is_empty() {
+            warn(format!(
+                "net class `{name}` has no rule for {} and no class-wide width/clearance; \
+                 using the default class values there",
+                uncovered.join(", ")
+            ));
+        }
+    }
+    board.rules.add_class(NetClass::new(name.to_owned(), rule))
+}
+
+/// Classes a `.kicad_dru` derived from `name` (`NAME+rules`, `NAME+rules2`, …).
+fn derived_classes(board: &Board, name: &str) -> Vec<NetClassId> {
+    let stem = format!("{name}+rules");
+    board
+        .rules
+        .classes()
+        .filter(|(_, c)| c.name.strip_prefix(&stem).is_some_and(|k| k.chars().all(|ch| ch.is_ascii_digit())))
+        .map(|(cid, _)| cid)
+        .collect()
+}
+
+/// Warns about the class's rules below the fabrication minimums.
+fn warn_below_fab(
+    board: &Board,
+    name: &str,
+    id: NetClassId,
+    limits: ManufacturingLimits,
+    warn: &mut dyn FnMut(String),
+) {
+    let class = board.rules.class(id);
+    let mut rules = vec![("default".to_owned(), class.default_rule)];
+    rules.extend(
+        board
+            .stackup()
+            .ids()
+            .filter_map(|l| class.layer_override(l).map(|r| (board.stackup().layer(l).name.clone(), r))),
+    );
+    for (where_, r) in rules {
+        if r.trace_width < limits.min_trace_width {
+            warn(format!(
+                "net class `{name}` ({where_}): trace width {} µm is below the fabrication minimum {} µm",
+                to_um(r.trace_width),
+                to_um(limits.min_trace_width)
+            ));
+        }
+        if r.clearance < limits.min_clearance {
+            warn(format!(
+                "net class `{name}` ({where_}): clearance {} µm is below the fabrication minimum {} µm",
+                to_um(r.clearance),
+                to_um(limits.min_clearance)
+            ));
+        }
+    }
+}
+
+impl NetClassSection {
+    /// Writes the section's values into `class` (a value it does not give keeps the
+    /// class's).
+    fn set_on(&self, class: &mut NetClass, layer_rules: &[(LayerId, LayerRuleSection)], via: Option<PadstackId>) {
+        if let Some(w) = self.trace_width_nm {
+            class.default_rule.trace_width = w;
+        }
+        if let Some(c) = self.clearance_nm {
+            class.default_rule.clearance = c;
+        }
+        if let Some(g) = self.diff_pair_gap_nm {
+            class.default_rule.diff_pair_gap = Some(g);
+        }
+        for &(l, r) in layer_rules {
+            let cur = class.rule(l);
+            let rule = LayerRule {
+                trace_width: r.trace_width_nm.unwrap_or(cur.trace_width),
+                clearance: r.clearance_nm.unwrap_or(cur.clearance),
+                diff_pair_gap: r.diff_pair_gap_nm.or(cur.diff_pair_gap),
+            };
+            class.set_layer_rule(l, rule);
+        }
+        class.max_vias = self.max_vias.or(class.max_vias);
+        class.max_uncoupled_length = self.max_uncoupled_length_nm.or(class.max_uncoupled_length);
+        class.max_via_stub = self.max_via_stub_nm.or(class.max_via_stub);
+        class.teardrops = self.teardrops.or(class.teardrops);
+        class.max_parallel_length = self.max_parallel_length_nm.or(class.max_parallel_length);
+        class.max_weave_run = self.max_weave_run_nm.or(class.max_weave_run);
+        class.parallel_gap = self.parallel_gap_nm.or(class.parallel_gap);
+        class.edge_margin = self.edge_margin_nm.or(class.edge_margin);
+        class.reference_margin = self.reference_margin_nm.or(class.reference_margin);
+        class.loss_budget_db = self.loss_budget_db.or(class.loss_budget_db);
+        class.loss_frequency_ghz = self.loss_frequency_ghz.or(class.loss_frequency_ghz);
+        class.loss_fixed_db = self.loss_fixed_db.or(class.loss_fixed_db);
+        class.loss_per_via_db = self.loss_per_via_db.or(class.loss_per_via_db);
+        class.rise_time_ps = self.rise_time_ps.or(class.rise_time_ps);
+        if class.max_parallel_length.is_some() && class.parallel_gap.is_none() {
+            class.parallel_gap = Some(2 * class.max_clearance());
+        }
+        class.intra_pair_skew_tolerance_ps = self.intra_pair_skew_tolerance_ps.or(class.intra_pair_skew_tolerance_ps);
+        class.require_stitching_via_radius =
+            self.require_stitching_via_radius_nm.or(class.require_stitching_via_radius);
+        class.via_padstack = via.or(class.via_padstack);
+        if self.impedance_ohm.is_some() || self.diff_impedance_ohm.is_some() {
+            class.impedance = self.impedance_ohm;
+            class.diff_impedance = self.diff_impedance_ohm;
+        }
+    }
+}
+
+/// Sizing one sidecar class (and the classes derived from it) to its electrical targets.
+struct Sizing<'s> {
+    name: &'s str,
+    spec: &'s NetClassSection,
+    /// The class itself (reports and warnings are about it, not its derived copies).
+    id: NetClassId,
+    limits: ManufacturingLimits,
+    layer_names: &'s [String],
+    /// Per-layer values the section gives (kept over solved ones).
+    layer_rules: &'s [(LayerId, LayerRuleSection)],
+    targets: Targets,
+}
+
+impl Sizing<'_> {
+    /// Geometry of every routable layer for impedance targets (none without targets). A
+    /// class with a rise time is sized where its edges live: the dielectrics' εr at its
+    /// knee frequency rather than where they were quoted.
+    fn geometries(&self, board: &Board) -> Vec<(LayerId, Option<LayerGeometry>)> {
+        if self.targets.z0.is_none() && self.targets.z_diff.is_none() {
+            return Vec::new();
+        }
+        let rise = self.spec.rise_time_ps.or(board.rules.class(self.id).rise_time_ps);
+        let st = match rise {
+            Some(t) => std::borrow::Cow::Owned(board.stackup().at_frequency(router_core::loss::knee_ghz(t))),
+            None => std::borrow::Cow::Borrowed(board.stackup()),
+        };
+        let st = st.as_ref();
+        st.routable().iter().map(|l| (l, LayerGeometry::of(st, l))).collect()
+    }
+
+    /// Impedance targets: width / gap per routable layer from the stackup (values given
+    /// for that layer in the sidecar are kept). Layers without dielectric data go to
+    /// `unsolved`; the class's own solutions are reported.
+    #[allow(clippy::too_many_arguments)]
+    fn impedance(
+        &self,
+        class: &mut NetClass,
+        cid: NetClassId,
+        geoms: &[(LayerId, Option<LayerGeometry>)],
+        cache: &mut SolveCache,
+        unsolved: &mut Vec<String>,
+        out: &mut AppliedConstraints,
+        warn: &mut dyn FnMut(String),
+    ) {
+        let (name, limits, targets) = (self.name, self.limits, self.targets);
+        for (l, g) in geoms {
+            let Some(g) = g else {
+                let lname = &self.layer_names[l.idx()];
+                if !unsolved.contains(lname) {
+                    unsolved.push(lname.clone());
+                }
+                continue;
+            };
+            let given = self.layer_rules.iter().find(|(k, _)| k == l).map(|(_, r)| *r).unwrap_or_default();
+            let cur = class.rule(*l);
+            let keep = (given.trace_width_nm.is_some(), given.diff_pair_gap_nm.is_some());
+            let key = (*l, cur, keep);
+            let solved = match cache.iter().find(|(k, _)| *k == key) {
+                Some((_, v)) => v.clone(),
+                None => {
+                    let v = impedance::solve_rule(
+                        g,
+                        cur,
+                        targets,
+                        (limits.min_trace_width, limits.min_clearance),
+                        keep,
+                        1_000,
+                    );
+                    cache.push((key, v.clone()));
+                    v
+                }
+            };
+            let Some(solved) = solved else { continue };
+            class.set_layer_rule(*l, solved.rule);
+            if cid == self.id {
+                let lname = &self.layer_names[l.idx()];
+                out.impedance.push(ImpedanceRow {
+                    class: name.to_owned(),
+                    layer: lname.clone(),
+                    trace_width: solved.rule.trace_width,
+                    diff_pair_gap: solved.rule.diff_pair_gap.filter(|_| targets.z_diff.is_some()),
+                    z0: solved.z0,
+                    z_diff: solved.z_diff,
+                });
+                for note in &solved.notes {
+                    warn(format!("net class `{name}` on {lname}: {note}"));
+                }
+            }
+        }
+    }
+
+    /// Current and crosstalk, on the widths impedance left: no layer narrower than
+    /// IPC-2221 asks for the class's current (it wins over impedance), then k widths of
+    /// clearance edge to edge (`clearance_widths`).
+    fn current_and_spacing(
+        &self,
+        class: &mut NetClass,
+        cid: NetClassId,
+        stackup: &router_core::Stackup,
+        lims: &ManufacturingLimits,
+        warn: &mut dyn FnMut(String),
+    ) {
+        let (spec, name) = (self.spec, self.name);
+        let routable: Vec<LayerId> = stackup.routable().iter().collect();
+        class.min_trace_width = spec.min_trace_width_nm.or(class.min_trace_width);
+        class.current_a = spec.current_a.or(class.current_a);
+        class.temperature_rise_c = spec.temperature_rise_c.or(class.temperature_rise_c);
+        class.current_derating = spec.current_derating.or(class.current_derating);
+        class.voltage = spec.voltage_v.or(class.voltage);
+        let current = class.current_a.is_some();
+        for &l in routable.iter().filter(|_| current) {
+            let need = class.current_width(stackup, l, lims);
+            let mut r = class.rule(l);
+            if r.trace_width < need {
+                if cid == self.id {
+                    let um = |v: Coord| v as f64 / 1000.0;
+                    warn(format!(
+                        "net class `{name}` on {}: widened from {} µm to {} µm for {} A",
+                        self.layer_names[l.idx()],
+                        um(r.trace_width),
+                        um(need),
+                        class.current_a.unwrap_or(0.0)
+                    ));
+                }
+                r.trace_width = need;
+                class.set_layer_rule(l, r);
+            }
+        }
+        if let Some(k) = spec.clearance_widths {
+            for &l in &routable {
+                let mut r = class.rule(l);
+                let need = (r.trace_width as f64 * k).round() as Coord;
+                if r.clearance < need {
+                    r.clearance = need;
+                    class.set_layer_rule(l, r);
+                }
+            }
         }
     }
 }
