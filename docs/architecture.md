@@ -25,7 +25,10 @@ constraints.toml┘     pads, tracks, vias, zones, keepouts    delay detours (op
   predicate, shared by routing probes and DRC.
 * **Stages are optional.** BGA fanout, delay detours, the tuner and the optimiser are
   separate passes over the board. A board without BGAs or match groups skips them; nothing
-  in routing assumes they ran.
+  in routing assumes they ran. `router_pipeline::Pipeline` runs them in order: the CLI,
+  `bench` and embedders build one (built-in stages take the engine's own options, a
+  custom `Stage` can go anywhere, an `Observer` sees the board after each stage), so the
+  order and the routing lattice the fanout and the router share are decided in one place.
 * **Rules are looked up, never cached.** Width, clearance and diff-pair gap come from
   `(NetClass, LayerId)` on every probe, so mixed microstrip/stripline stackups work and
   front ends only fill the rule tables.

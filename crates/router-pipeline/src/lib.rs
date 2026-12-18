@@ -1,0 +1,381 @@
+//! The routing pipeline: the stages that turn a loaded [`Board`] into a routed one, in
+//! order, as one library call.
+//!
+//! Front ends (DSN, KiCad, fixtures) build a `Board`; a [`Pipeline`] runs stages over it;
+//! back ends write it out. The CLI, the benchmark and embedders all run the same code, so
+//! a stage's order and inputs are decided in one place.
+//!
+//! ```no_run
+//! # use router_pipeline::{Pipeline, Lattice};
+//! # fn demo(board: &mut router_core::Board) -> Result<(), router_pipeline::PipelineError> {
+//! let report = Pipeline::new(100) // snap: the design's resolution step, nm
+//!     .fanout(Default::default())
+//!     .route(Default::default())
+//!     .optimize()
+//!     .tune(Default::default())
+//!     .run(board)?;
+//! println!("converged: {:?}", report.route().map(|r| r.converged));
+//! # Ok(()) }
+//! ```
+//!
+//! Customisation: every built-in stage takes the engine's own options; [`Lattice`] picks
+//! the routing grid; [`Pipeline::stage`] inserts any [`Stage`] of your own (a placement
+//! tweak, a custom check, an export between stages); and an [`Observer`] sees every stage
+//! start and finish with the board as it stands (progress logs, snapshots, rendering).
+//! [`Pipeline::hold`] keeps copper the run must not touch locked for the later stages.
+
+#![forbid(unsafe_code)]
+
+use std::any::Any;
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+use router_bga::{ArrayFanout, DetectOptions, Detection, FanoutOptions};
+use router_core::ids::NetId;
+use router_core::units::Coord;
+use router_core::{Board, Point};
+use router_engine::{OptimizeReport, RouteOptions, RouteReport, TuneOptions, TuneReport, WindowTune};
+
+/// The lattice the board is routed on. The fanout asks for it before the router does, so
+/// escapes end where the router can pick them up.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Lattice {
+    /// Aligned to the finest BGA ([`router_bga::board_lattice`], at most the router's default
+    /// pitch, on the snap grid), else the router's default pitch and origin.
+    #[default]
+    Auto,
+    /// This pitch and origin.
+    Fixed { pitch: Coord, origin: Point },
+}
+
+impl Lattice {
+    /// The (pitch, origin) this lattice gives on `board`.
+    pub fn resolve(&self, board: &Board, snap: Coord) -> (Coord, Point) {
+        match *self {
+            Lattice::Fixed { pitch, origin } => (pitch, origin),
+            Lattice::Auto => {
+                let d = RouteOptions::default();
+                router_bga::board_lattice(board, d.pitch, snap).unwrap_or((d.pitch, d.grid_origin))
+            }
+        }
+    }
+}
+
+/// What the run shares with every stage.
+#[derive(Clone, Debug)]
+pub struct Context {
+    /// Output grid (nm): computed geometry is snapped to it, so a writer reproduces it
+    /// exactly (the design's resolution step).
+    pub snap: Coord,
+    /// The routing lattice.
+    pub lattice: Lattice,
+}
+
+/// One step of the pipeline. Built-in stages are [`Fanout`], [`Route`], [`Optimize`],
+/// [`Tune`] and [`RemoveUnusedPads`]; anything else implementing this runs the same way.
+pub trait Stage: Send {
+    /// Short name for reports and logs.
+    fn name(&self) -> &str;
+    /// Runs the stage over the board.
+    fn run(&mut self, board: &mut Board, ctx: &Context) -> Result<StageReport, StageError>;
+}
+
+/// An error a stage reports; the pipeline stops there.
+pub type StageError = Box<dyn std::error::Error + Send + Sync>;
+
+/// A stage failed.
+#[derive(Debug, thiserror::Error)]
+#[error("stage {stage}: {source}")]
+pub struct PipelineError {
+    pub stage: String,
+    #[source]
+    pub source: StageError,
+}
+
+/// What a stage produced.
+pub enum StageReport {
+    Fanout(FanoutRun),
+    Route(RouteReport),
+    Optimize(OptimizeReport),
+    Tune(TuneRun),
+    /// Non-functional via pads removed.
+    UnusedPads(usize),
+    /// A custom stage's own report.
+    Custom(Box<dyn Any + Send>),
+}
+
+/// The BGA fanout: what was detected and what each array got.
+#[derive(Debug)]
+pub struct FanoutRun {
+    pub detection: Detection,
+    /// One per `detection.arrays`, in the same order.
+    pub arrays: Vec<ArrayFanout>,
+}
+
+/// Delay matching: match groups, then length windows.
+#[derive(Debug, Default)]
+pub struct TuneRun {
+    pub groups: TuneReport,
+    pub windows: Vec<WindowTune>,
+}
+
+/// One finished stage.
+pub struct StageRun {
+    pub name: String,
+    pub report: StageReport,
+    pub elapsed: Duration,
+}
+
+/// Everything a run produced, stage by stage.
+#[derive(Default)]
+pub struct PipelineReport {
+    pub stages: Vec<StageRun>,
+}
+
+impl PipelineReport {
+    fn find<T>(&self, f: impl Fn(&StageReport) -> Option<&T>) -> Option<&T> {
+        self.stages.iter().rev().find_map(|s| f(&s.report))
+    }
+    /// The (last) fanout's report.
+    pub fn fanout(&self) -> Option<&FanoutRun> {
+        self.find(|r| if let StageReport::Fanout(x) = r { Some(x) } else { None })
+    }
+    /// The (last) routing's report.
+    pub fn route(&self) -> Option<&RouteReport> {
+        self.find(|r| if let StageReport::Route(x) = r { Some(x) } else { None })
+    }
+    /// The (last) optimisation's report.
+    pub fn optimize(&self) -> Option<&OptimizeReport> {
+        self.find(|r| if let StageReport::Optimize(x) = r { Some(x) } else { None })
+    }
+    /// The (last) tuning's report.
+    pub fn tune(&self) -> Option<&TuneRun> {
+        self.find(|r| if let StageReport::Tune(x) = r { Some(x) } else { None })
+    }
+    /// How long the named stage took (the last one of that name).
+    pub fn elapsed(&self, name: &str) -> Option<Duration> {
+        self.stages.iter().rev().find(|s| s.name == name).map(|s| s.elapsed)
+    }
+}
+
+/// Sees the pipeline as it runs. Both methods default to doing nothing.
+pub trait Observer {
+    /// A stage is about to run.
+    fn stage_started(&mut self, _name: &str, _board: &Board) {}
+    /// A stage finished; `board` is the board after it.
+    fn stage_finished(&mut self, _run: &StageRun, _board: &Board) {}
+    /// [`Pipeline::hold`] locked `items` tracks and vias for the stages that follow.
+    fn copper_held(&mut self, _items: usize) {}
+}
+
+impl Observer for () {}
+
+/// An ordered list of stages over one board.
+pub struct Pipeline {
+    ctx: Context,
+    stages: Vec<Box<dyn Stage>>,
+    /// Hold copper from this stage index on: every unlocked track and via whose net is
+    /// not in the list (an empty list: all of it).
+    hold: Option<(usize, Vec<NetId>)>,
+}
+
+impl Pipeline {
+    /// An empty pipeline on output grid `snap` (nm) and the automatic lattice.
+    pub fn new(snap: Coord) -> Self {
+        Pipeline { ctx: Context { snap, lattice: Lattice::Auto }, stages: Vec::new(), hold: None }
+    }
+
+    /// Holds copper the run must keep for every stage appended after this call: each
+    /// unlocked track and via whose net is not in `nets` (empty: every one) is locked
+    /// ([`router_engine::hold_other_nets`]) before the next stage runs, so no stage moves,
+    /// reshapes or deletes it, and unlocked again when the run ends (also when a stage
+    /// fails). Routing only some nets, or only what is still open, keeps the rest as it
+    /// is this way.
+    pub fn hold(mut self, nets: Vec<NetId>) -> Self {
+        self.hold = Some((self.stages.len(), nets));
+        self
+    }
+
+    /// Routes on `lattice` (default [`Lattice::Auto`]).
+    pub fn lattice(mut self, lattice: Lattice) -> Self {
+        self.ctx.lattice = lattice;
+        self
+    }
+
+    /// Appends any stage.
+    pub fn stage(mut self, stage: impl Stage + 'static) -> Self {
+        self.stages.push(Box::new(stage));
+        self
+    }
+
+    /// Appends the BGA fanout.
+    pub fn fanout(self, f: Fanout) -> Self {
+        self.stage(f)
+    }
+
+    /// Appends routing.
+    pub fn route(self, r: Route) -> Self {
+        self.stage(r)
+    }
+
+    /// Appends post-route optimisation (mitres, redundant vias, acute junctions) over every
+    /// net.
+    pub fn optimize(self) -> Self {
+        self.stage(Optimize::default())
+    }
+
+    /// Appends delay matching (match groups, then length windows).
+    pub fn tune(self, t: Tune) -> Self {
+        self.stage(t)
+    }
+
+    /// Appends removal of vias' non-functional inner pads.
+    pub fn remove_unused_pads(self) -> Self {
+        self.stage(RemoveUnusedPads)
+    }
+
+    /// The names of the stages, in order.
+    pub fn stage_names(&self) -> Vec<&str> {
+        self.stages.iter().map(|s| s.name()).collect()
+    }
+
+    /// Runs every stage in order.
+    pub fn run(self, board: &mut Board) -> Result<PipelineReport, PipelineError> {
+        self.run_observed(board, &mut ())
+    }
+
+    /// Runs every stage in order, telling `observer` as each starts and finishes.
+    pub fn run_observed(
+        mut self,
+        board: &mut Board,
+        observer: &mut dyn Observer,
+    ) -> Result<PipelineReport, PipelineError> {
+        let mut report = PipelineReport::default();
+        let mut held = None;
+        for (i, stage) in self.stages.iter_mut().enumerate() {
+            if let Some((_, nets)) = self.hold.as_ref().filter(|(at, _)| *at == i) {
+                let h = router_engine::hold_other_nets(board, nets);
+                observer.copper_held(h.len());
+                held = Some(h);
+            }
+            let name = stage.name().to_owned();
+            observer.stage_started(&name, board);
+            let t = Instant::now();
+            let r = match stage.run(board, &self.ctx) {
+                Ok(r) => r,
+                Err(source) => {
+                    if let Some(h) = held {
+                        h.release(board);
+                    }
+                    return Err(PipelineError { stage: name, source });
+                }
+            };
+            let run = StageRun { name, report: r, elapsed: t.elapsed() };
+            observer.stage_finished(&run, board);
+            report.stages.push(run);
+        }
+        if let Some(h) = held {
+            h.release(board);
+        }
+        Ok(report)
+    }
+}
+
+/// BGA detection and fanout. Each detected array is fanned out with its component's
+/// options (else `options`), ending its escapes on the pipeline's lattice.
+#[derive(Clone, Debug, Default)]
+pub struct Fanout {
+    pub detect: DetectOptions,
+    /// Options for every array without its own entry in `per_component`.
+    pub options: FanoutOptions,
+    /// Options by reference designator.
+    pub per_component: BTreeMap<String, FanoutOptions>,
+}
+
+impl Stage for Fanout {
+    fn name(&self) -> &str {
+        "fanout"
+    }
+
+    fn run(&mut self, board: &mut Board, ctx: &Context) -> Result<StageReport, StageError> {
+        let lattice = ctx.lattice.resolve(board, ctx.snap);
+        let detection = router_bga::detect_bgas(board, &self.detect);
+        let mut arrays = Vec::with_capacity(detection.arrays.len());
+        for a in &detection.arrays {
+            let mut opts = self.per_component.get(&a.refdes).unwrap_or(&self.options).clone();
+            opts.routing_lattice = Some(lattice);
+            arrays.extend(router_bga::fanout(board, std::slice::from_ref(a), &opts));
+        }
+        Ok(StageReport::Fanout(FanoutRun { detection, arrays }))
+    }
+}
+
+/// PathFinder routing. `options.pitch`, `grid_origin` and `snap` are taken from the
+/// pipeline (lattice and snap); everything else is the engine's [`RouteOptions`].
+#[derive(Clone, Debug, Default)]
+pub struct Route {
+    pub options: RouteOptions,
+}
+
+impl Stage for Route {
+    fn name(&self) -> &str {
+        "route"
+    }
+
+    fn run(&mut self, board: &mut Board, ctx: &Context) -> Result<StageReport, StageError> {
+        let (pitch, grid_origin) = ctx.lattice.resolve(board, ctx.snap);
+        let opts = RouteOptions { pitch, grid_origin, snap: ctx.snap, ..self.options.clone() };
+        Ok(StageReport::Route(router_engine::route_board(board, &opts)))
+    }
+}
+
+/// Post-route optimisation of `nets` (empty: every net).
+#[derive(Clone, Debug, Default)]
+pub struct Optimize {
+    pub nets: Vec<NetId>,
+}
+
+impl Stage for Optimize {
+    fn name(&self) -> &str {
+        "optimize"
+    }
+
+    fn run(&mut self, board: &mut Board, ctx: &Context) -> Result<StageReport, StageError> {
+        let nets = (!self.nets.is_empty()).then_some(self.nets.as_slice());
+        Ok(StageReport::Optimize(router_engine::optimize(board, nets, ctx.snap)))
+    }
+}
+
+/// Delay matching with serpentines: match groups (`options.groups` picks some), then
+/// length windows (every window). `options.snap` is the pipeline's.
+#[derive(Clone, Debug, Default)]
+pub struct Tune {
+    pub options: TuneOptions,
+}
+
+impl Stage for Tune {
+    fn name(&self) -> &str {
+        "tune"
+    }
+
+    fn run(&mut self, board: &mut Board, ctx: &Context) -> Result<StageReport, StageError> {
+        let opts = TuneOptions { snap: ctx.snap, ..self.options.clone() };
+        let groups = router_engine::tune_match_groups(board, &opts);
+        let windows = router_engine::tune_length_windows(board, &opts);
+        Ok(StageReport::Tune(TuneRun { groups, windows }))
+    }
+}
+
+/// Removes vias' non-functional inner-layer pads (`router_core::nfp`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RemoveUnusedPads;
+
+impl Stage for RemoveUnusedPads {
+    fn name(&self) -> &str {
+        "remove_unused_pads"
+    }
+
+    fn run(&mut self, board: &mut Board, _ctx: &Context) -> Result<StageReport, StageError> {
+        Ok(StageReport::UnusedPads(router_core::nfp::remove_unused_pads(board)))
+    }
+}

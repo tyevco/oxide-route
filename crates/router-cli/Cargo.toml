@@ -15,6 +15,7 @@ router-core.workspace = true
 router-dsn.workspace = true
 router-bga.workspace = true
 router-engine.workspace = true
+router-pipeline.workspace = true
 anyhow.workspace = true
 rayon.workspace = true
 clap.workspace = true

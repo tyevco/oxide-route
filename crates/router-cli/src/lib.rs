@@ -6,5 +6,6 @@
 #![forbid(unsafe_code)]
 
 pub mod bench;
+pub mod plan;
 pub mod report;
 pub mod svg;
