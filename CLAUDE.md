@@ -516,6 +516,13 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   (`NetClass::pair_gap_limits`) with nothing between; reported per pair
   on the finished board, `uncoupled_total_mm`, and DRC warning `PairUncoupled` above twice
   the per-end limit).
+  Each pair end's breakouts (pad, or the end of the locked escape, to the nearest point
+  coupled at the declared gap limits or, undeclared, within a width of
+  `NetClass::pair_gap`; tagged phase bumps' added length left out) are judged by
+  `drc::pair_breakout_lengths` (`PairBreakoutLength`: over the 45° convergence + pad exit
+  + via drops + `BREAKOUT_SLACK`, capped by `max_uncoupled_length`, or legs splayed wider
+  than the pads) and `drc::pair_breakout_asymmetry` (`PairBreakoutAsymmetry`: via count,
+  layer order, or length beyond what the pads force); inferred definitions, report only.
 - A custom pad's shape is its anchor plus filled primitives; stroked primitives (rings,
   lines, arcs, unfilled shapes) become keepouts only the pad's net may cross.
 - Board-edge tests use `Board::edge_ok` (exact, indexed outline). Caches that live across

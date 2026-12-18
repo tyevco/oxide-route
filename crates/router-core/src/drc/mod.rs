@@ -146,6 +146,12 @@ pub enum ViolationKind {
     PairViaCount,
     /// A differential pair's uncoupled length (KiCad's measure) is over its limit.
     PairUncoupled,
+    /// A pair's breakout at one end runs longer, or its legs further apart, than its pads
+    /// need before the legs couple (`signal::pair_breakout_lengths`).
+    PairBreakoutLength,
+    /// A pair's two breakouts at one end differ in vias, layers or length beyond what the
+    /// pads force (`signal::pair_breakout_asymmetry`).
+    PairBreakoutAsymmetry,
     /// A decoupling capacitor's plane via sits off the end of its pad instead of beside it.
     DecouplingViaAtEnd,
     /// A mixed-signal design splits its ground into separate nets.
@@ -287,6 +293,8 @@ pub const CHECKS: &[Check] = &[
     Check { name: "decoupling_via_ends", run: decoupling_via_ends },
     Check { name: "pair_via_counts", run: pair_via_counts },
     Check { name: "pair_uncoupled", run: pair_uncoupled },
+    Check { name: "pair_breakout_lengths", run: pair_breakout_lengths },
+    Check { name: "pair_breakout_asymmetry", run: pair_breakout_asymmetry },
     Check { name: "layer_skews", run: layer_skews },
     Check { name: "layout_rules", run: layout::layout_rules },
     Check { name: "pour_edge_angles", run: layout::pour_edge_angles },

@@ -381,6 +381,12 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
 
 ## Closed
 
+* No check on where a pair's uncoupled copper sits or whether its two ends are alike
+  (review rule 14: breakouts at the pad pitch, symmetric) → per-end DRC warnings
+  `PairBreakoutLength` and `PairBreakoutAsymmetry` (`drc::signal`), on inferred
+  definitions the user may tune (`BREAKOUT_SLACK`, `SYMMETRY_SLACK_MIN`). Report only:
+  the router does not yet aim at them, and no KiCad check exists to calibrate against.
+
 * No voltage-dependent spacing (a 48 V rail could run 0.1 mm from logic on an outer
   layer) → classes carry a working voltage and the IPC-2221B table (B1 inside, B2/B3/B4/A5
   outside by coating and altitude) sets a floor on the clearance between nets, for the
