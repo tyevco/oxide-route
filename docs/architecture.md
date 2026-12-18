@@ -378,8 +378,14 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        pair and delay nets (kvm boards 7–18, mostly pair legs) and the delay detours' bumps
        (about half of the synthetic BGA's 38), which add delay by reshaping a route rather
        than with tagged meanders; the cleanup reroute leaves those nets alone (their delays).
-    *  `PourEdgeWrap` measures other nets' vias to the zone outline and cut-outs as drawn,
-       not the outline's own angles (straight / 45° edges are not checked). `PourSliver`
+       Pair legs curling into a breakout via are cut short into it (`clean_joins`'s
+       `shortcut_curls`) and a leg doubled back along its own escape is tidied before
+       phase matching (`optimize::tidy_pair_escapes`): the fixtures' three pair-leg
+       hairpins are gone. Curls through a pair via (the kvm ones) would need both legs
+       folded together (a turning pair via), not built.
+    *  `PourEdgeWrap` measures other nets' vias to the zone outline and cut-outs as drawn;
+       `PourEdgeAngle` checks the outline's own edges are at 0/45/90° (flattened arcs,
+       runs of chords turning under 20° within a 60 µm sagitta, exempt; report-only). `PourSliver`
        works on the 0.1 mm fill raster, judged as KiCad's refill leaves it (pieces under
        the zone's `min_thickness` and, unless the zone keeps them, islands are dropped);
        `StarvedThermal` checks thermal spokes as KiCad's `starved_thermal` does (0 on
@@ -387,6 +393,12 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        router does not yet price blocking another pad's spokes.
 
 ## Closed
+
+* No check on where a pair's uncoupled copper sits or whether its two ends are alike
+  (review rule 14: breakouts at the pad pitch, symmetric) → per-end DRC warnings
+  `PairBreakoutLength` and `PairBreakoutAsymmetry` (`drc::signal`), on inferred
+  definitions the user may tune (`BREAKOUT_SLACK`, `SYMMETRY_SLACK_MIN`). Report only:
+  the router does not yet aim at them, and no KiCad check exists to calibrate against.
 
 * No voltage-dependent spacing (a 48 V rail could run 0.1 mm from logic on an outer
   layer) → classes carry a working voltage and the IPC-2221B table (B1 inside, B2/B3/B4/A5

@@ -848,8 +848,9 @@ enum Step {
 /// either segment, halved until clear, as `chamfer`). Leaves acute corners it cannot cut.
 /// Phase matching finds the ribbon's tracks by the leg's polyline (`ribbon`): a ribbon
 /// vertex is never removed, and a cut that shortens a ribbon segment along its own line
-/// moves that vertex in `ribbon` too.
-pub(crate) fn clean_joins(env: &Env<'_>, net: NetId, path: Path, ribbon: &mut [Point]) -> Path {
+/// moves that vertex in `ribbon` too. With `curls`, a leg curling into a via (a hairpin
+/// by DRC's measure at a run's via end) is cut short straight into it ([`shortcut_curls`]).
+pub(crate) fn clean_joins(env: &Env<'_>, net: NetId, path: Path, ribbon: &mut [Point], curls: bool) -> Path {
     let board = env.board;
     let snap = env.tune.snap.max(1);
     let step = |v: Point| dir_of(v).map(|d| Point::new(DIRS[d].0, DIRS[d].1));
@@ -885,8 +886,7 @@ pub(crate) fn clean_joins(env: &Env<'_>, net: NetId, path: Path, ribbon: &mut [P
             !board.has_conflict(&shape, layer, Some(net), ProbeKind::Track)
                 && env.avoid_ok(&shape, layer)
                 && env.overlaps(&shape, layer, net) == 0
-                && crate::grid::edge_ok(board, pa, board.edge_clearance(layer) + width / 2)
-                && crate::grid::edge_ok(board, pb, board.edge_clearance(layer) + width / 2)
+                && board.segment_edge_ok(pa, pb, board.edge_clearance(layer) + width / 2)
         }
     };
     // Loops: two segments of the path on one layer, with no via between them, crossing
@@ -1075,6 +1075,9 @@ pub(crate) fn clean_joins(env: &Env<'_>, net: NetId, path: Path, ribbon: &mut [P
         i += 1;
     }
     cut_loops(&mut segs, &vias, ribbon, snap, &free);
+    if curls {
+        shortcut_curls(&mut segs, &vias, ribbon, snap, &free);
+    }
     // Acute corners: a chord from b + ua·c to b + ub·c.
     let mut i = 0;
     while i + 1 < segs.len() {
@@ -1095,8 +1098,7 @@ pub(crate) fn clean_joins(env: &Env<'_>, net: NetId, path: Path, ribbon: &mut [P
                 !board.has_conflict(&shape, a.layer, Some(net), ProbeKind::Track)
                     && env.avoid_ok(&shape, a.layer)
                     && env.overlaps(&shape, a.layer, net) == 0
-                    && crate::grid::edge_ok(board, pa, board.edge_clearance(a.layer) + a.width / 2)
-                    && crate::grid::edge_ok(board, pb, board.edge_clearance(a.layer) + a.width / 2)
+                    && board.segment_edge_ok(pa, pb, board.edge_clearance(a.layer) + a.width / 2)
             };
             let mut c = (3 * a.width).min(la * 9 / 20).min(lb * 9 / 20) / snap * snap;
             let mut cut = false;
@@ -1138,6 +1140,145 @@ pub(crate) fn clean_joins(env: &Env<'_>, net: NetId, path: Path, ribbon: &mut [P
         i += 1;
     }
     Path { segs, vias: path_vias }
+}
+
+/// The curl shortcut of [`clean_joins`]: a run of the path on one layer that ends at a
+/// via (`vias`) and has a hairpin (`drc::layout::hairpins`, DRC's measure) is cut short
+/// into that via: one of its segments is followed on its own line to a point X from which
+/// one straight octilinear piece reaches the via, turning by exactly 45° at X (never 90°
+/// or acute). The via stays where it is (so hole, stub and via-count limits hold), X is
+/// on the snap grid, both pieces must be clear (`free`) and cross nothing of the run
+/// before them, the tail must get shorter and the run's hairpins fewer. The segment
+/// nearest the via that allows such a cut is used (the least copper changes), with its
+/// shortest tail. Runs that start at a via are judged from that end. Ribbon vertices
+/// on the copper that goes slide to X (never removed: the leg keeps its vertex count).
+fn shortcut_curls(
+    segs: &mut Vec<Seg>,
+    vias: &[Point],
+    ribbon: &mut [Point],
+    snap: Coord,
+    free: &dyn Fn(Point, Point, LayerId, Coord) -> bool,
+) {
+    let snap = snap.max(1);
+    let mut lo = 0;
+    // Each cut removes copper and shortens the run, so this ends; the cap is a guard.
+    let mut cuts = 0;
+    while lo < segs.len() && cuts < 16 {
+        let mut hi = lo + 1;
+        while hi < segs.len()
+            && segs[hi].a == segs[hi - 1].b
+            && segs[hi].layer == segs[lo].layer
+            && !vias.contains(&segs[hi].a)
+        {
+            hi += 1;
+        }
+        let mut changed = false;
+        for reversed in [false, true] {
+            let mut run: Vec<Seg> = segs[lo..hi].to_vec();
+            if reversed {
+                run.reverse();
+                for s in &mut run {
+                    std::mem::swap(&mut s.a, &mut s.b);
+                }
+            }
+            if let Some((new_run, x, gone)) = curl_cut(&run, vias, snap, free) {
+                for v in ribbon.iter_mut().filter(|v| gone.contains(v)) {
+                    *v = x;
+                }
+                let mut new_run = new_run;
+                if reversed {
+                    new_run.reverse();
+                    for s in &mut new_run {
+                        std::mem::swap(&mut s.a, &mut s.b);
+                    }
+                }
+                let n = new_run.len();
+                segs.splice(lo..hi, new_run);
+                hi = lo + n;
+                changed = true;
+                cuts += 1;
+                break;
+            }
+        }
+        if !changed {
+            lo = hi;
+        }
+    }
+}
+
+/// One cut of [`shortcut_curls`] on `run` (contiguous, one layer) at its last point: the
+/// new run, X, and the vertices that went (inner vertices of the old tail).
+fn curl_cut(
+    run: &[Seg],
+    vias: &[Point],
+    snap: Coord,
+    free: &dyn Fn(Point, Point, LayerId, Coord) -> bool,
+) -> Option<(Vec<Seg>, Point, Vec<Point>)> {
+    let last = *run.last()?;
+    let stop = last.b;
+    if run.len() < 2 || !vias.contains(&stop) {
+        return None;
+    }
+    let pts = |r: &[Seg]| -> Vec<Point> { std::iter::once(r[0].a).chain(r.iter().map(|s| s.b)).collect() };
+    let before = router_core::drc::layout::hairpins(&pts(run), |_| false).len();
+    if before == 0 {
+        return None;
+    }
+    let len = |a: Point, b: Point| a.dist(b);
+    let crosses = |pa: Point, pb: Point, r: &[Seg]| {
+        let s = router_core::Segment::new(pa, pb);
+        r.iter().any(|o| o.a != o.b && s.intersects(&router_core::Segment::new(o.a, o.b)))
+    };
+    let mut best: Option<(f64, Vec<Seg>, Point, Vec<Point>)> = None;
+    for t in (0..run.len() - 1).rev() {
+        if best.is_some() {
+            break;
+        }
+        let seg = run[t];
+        let Some(du) = dir_of(seg.b - seg.a).map(|d| Point::new(DIRS[d].0, DIRS[d].1)) else { continue };
+        let old_tail: f64 = run[t..].iter().map(|s| len(s.a, s.b)).sum();
+        let w = stop - seg.a;
+        for &(ex, ey) in &DIRS {
+            let e = Point::new(ex, ey);
+            let det = du.cross(e);
+            // Exactly 45° at X: neither parallel nor square nor acute.
+            if det == 0 || du.dot(e) <= 0 {
+                continue;
+            }
+            let (tn, sn) = (w.cross(e), du.cross(w));
+            if tn % det != 0 || sn % det != 0 {
+                continue;
+            }
+            let (tau, sigma) = ((tn / det) as Coord, (sn / det) as Coord);
+            if tau <= 0 || sigma <= 0 {
+                continue;
+            }
+            let x = seg.a + du * tau;
+            if x.x.rem_euclid(snap) != 0 || x.y.rem_euclid(snap) != 0 {
+                continue;
+            }
+            let new_tail = len(seg.a, x) + len(x, stop);
+            if new_tail >= old_tail || best.as_ref().is_some_and(|b| new_tail >= b.0) {
+                continue;
+            }
+            // The run before seg t keeps its copper: the new pieces must not cross it.
+            if (t > 0 && crosses(seg.a, x, &run[..t - 1])) || crosses(x, stop, &run[..t]) {
+                continue;
+            }
+            let mut new_run: Vec<Seg> = run[..t].to_vec();
+            new_run.push(Seg { b: x, ..seg });
+            new_run.push(Seg { layer: last.layer, a: x, b: stop, width: last.width });
+            if router_core::drc::layout::hairpins(&pts(&new_run), |_| false).len() >= before {
+                continue;
+            }
+            if !free(seg.a, x, seg.layer, seg.width) || !free(x, stop, last.layer, last.width) {
+                continue;
+            }
+            let gone: Vec<Point> = run[t..run.len() - 1].iter().map(|s| s.b).collect();
+            best = Some((new_tail, new_run, x, gone));
+        }
+    }
+    best.map(|(_, r, x, g)| (r, x, g))
 }
 
 /// The loop cut of [`clean_joins`]: cuts two crossing segments of one layer (no via
@@ -1689,7 +1830,7 @@ mod tests {
             segs: vec![seg(p(2.0, 5.0), p(8.0, 5.0)), seg(p(8.0, 5.0), p(6.0, 5.0)), seg(p(6.0, 5.0), p(9.0, 8.0))],
             vias: vec![],
         };
-        let out = clean_joins(&env, net, path, &mut []);
+        let out = clean_joins(&env, net, path, &mut [], true);
         assert!(out.break_point().is_none(), "{:?}", out.segs);
         for w in out.segs.windows(2) {
             let (u, v) = (w[0].a - w[0].b, w[1].b - w[1].a);
@@ -1708,7 +1849,7 @@ mod tests {
             ],
             vias: vec![],
         };
-        let out = clean_joins(&env, net, path, &mut []);
+        let out = clean_joins(&env, net, path, &mut [], true);
         assert_eq!(out.segs.len(), 2, "{:?}", out.segs);
         assert_eq!((out.segs[0].b, out.segs[0].width), (p(4.0, 4.0), 100 * UM));
         // A leg coming in at 45°, running down past its via, turning back up beside
@@ -1722,7 +1863,7 @@ mod tests {
             ],
             vias: vec![],
         };
-        let out = clean_joins(&env, net, path, &mut []);
+        let out = clean_joins(&env, net, path, &mut [], true);
         assert_eq!(out.segs.len(), 3, "{:?}", out.segs);
         assert_eq!(out.segs[1].a, p(5.0, 5.0));
         assert_eq!(out.segs[1].b, p(5.2, 4.8));
@@ -1730,6 +1871,96 @@ mod tests {
         for w in out.segs.windows(2) {
             assert!((w[0].a - w[0].b).dot(w[1].b - w[1].a) <= 0, "acute join in {:?}", out.segs);
         }
+    }
+
+    /// A leg curling into its via (a hairpin by DRC's measure) is cut short into it with a
+    /// 45° turn; the ribbon keeps its vertex count (vertices on the curl slide to the cut);
+    /// the same from a run that starts at the via; and nothing changes where the cut is
+    /// not clear.
+    #[test]
+    fn clean_joins_cuts_a_curl_into_its_via() {
+        use router_core::{
+            Polygon, Rect, Stackup,
+            board::{FixedState, Padstack},
+            rules::{LayerRule, NetClass, Rules},
+            units::{MM, UM},
+        };
+        let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
+        let mut b = Board::new("curl", Stackup::kicad_signal(2), rules, outline);
+        let net = b.add_net("D_P", None).unwrap();
+        let other = b.add_net("X", None).unwrap();
+        let all = b.stackup().all();
+        let ps = b.add_padstack(Padstack::through("v", all, Shape::circle(Point::ORIGIN, 150 * UM), 100 * UM));
+        let p = |x: f64, y: f64| Point::new((x * 1e6).round() as Coord, (y * 1e6).round() as Coord);
+        // A leg: the ribbon `rib`, then `tail` on the same layer into the via at its last
+        // point, then a hop on the other layer. `reversed`: the same leg the other way.
+        let leg = |rib: &[Point], tail: &[Point], reversed: bool| {
+            let seg = |l: u8, a: Point, c: Point| Seg { layer: LayerId(l), a, b: c, width: 110 * UM };
+            let pts: Vec<Point> = rib.iter().chain(tail).copied().collect();
+            let via = *pts.last().unwrap();
+            let mut segs: Vec<Seg> = pts.windows(2).map(|w| seg(0, w[0], w[1])).collect();
+            segs.push(seg(1, via, via - Point::new(200 * UM, 200 * UM)));
+            let mut ribbon = rib.to_vec();
+            if reversed {
+                segs = segs.iter().rev().map(|s| Seg { a: s.b, b: s.a, ..*s }).collect();
+                ribbon.reverse();
+            }
+            (Path { segs, vias: vec![ViaAt { at: via, padstack: ps }] }, ribbon)
+        };
+        let top = |p: &Path| -> Vec<Point> {
+            let on: Vec<&Seg> = p.segs.iter().filter(|s| s.layer == LayerId(0)).collect();
+            std::iter::once(on[0].a).chain(on.iter().map(|s| s.b)).collect()
+        };
+        let clean = |b: &Board, path: &Path, ribbon: &[Point]| {
+            let grid = Grid::aligned(b.outline().bbox(), 200 * UM, Point::ORIGIN);
+            let soft = SoftIndex::new(b.stackup().len(), b.rules.max_clearance());
+            let cong = Congestion::default();
+            let env =
+                Env::new(b, &grid, &soft, &cong, crate::pathfinder::tune(&crate::pathfinder::RouteOptions::default()));
+            let mut ribbon = ribbon.to_vec();
+            let out = clean_joins(&env, net, path.clone(), &mut ribbon, true);
+            assert!(out.break_point().is_none(), "{:?}", out.segs);
+            assert_eq!(out.vias, path.vias);
+            (out, ribbon)
+        };
+        let joins_obtuse = |pts: &[Point]| pts.windows(3).all(|w| (w[0] - w[1]).dot(w[2] - w[1]) < 0);
+        // West along the ribbon, SW, W, NW to its end, then a short east piece and north
+        // into the via: 225° of turn within 0.4 mm. The NW segment runs on to X below the
+        // via; the ribbon's last vertex slides there.
+        let rib_a = [p(16.4, 10.5126), p(8.7534, 10.5126), p(8.3534, 10.1126), p(8.2466, 10.1126), p(8.1592, 10.2)];
+        let tail_a = [p(8.2, 10.2), p(8.2, 10.4)];
+        let (path, ribbon) = leg(&rib_a, &tail_a, false);
+        assert!(!router_core::drc::layout::hairpins(&top(&path), |_| false).is_empty());
+        let (out, ribbon) = clean(&b, &path, &ribbon);
+        let x = p(8.2, 10.1592);
+        assert_eq!(ribbon, [&rib_a[..4], &[x]].concat());
+        assert_eq!(top(&out)[3..], [rib_a[3], x, tail_a[1]], "{:?}", out.segs);
+        assert!(joins_obtuse(&top(&out)), "{:?}", out.segs);
+        assert!(router_core::drc::layout::hairpins(&top(&out), |_| false).is_empty());
+        // West, SW, then a breakout curling S, SE, E, NE into the via; judged from either
+        // end: the SW ribbon segment runs on to above the via, and its two later vertices
+        // slide there.
+        let rib_b = [p(17.4, 9.2874), p(10.0466, 9.2874), p(8.3126, 7.5534), p(8.3126, 7.4466)];
+        let tail_b = [p(8.4255, 7.3337), p(8.5337, 7.3337), p(8.6, 7.4)];
+        let x = p(8.6, 7.8408);
+        for reversed in [false, true] {
+            let (path, ribbon) = leg(&rib_b, &tail_b, reversed);
+            let (out, mut ribbon) = clean(&b, &path, &ribbon);
+            let mut pts = top(&out);
+            if reversed {
+                pts.reverse();
+                ribbon.reverse();
+            }
+            assert_eq!(ribbon, [rib_b[0], rib_b[1], x, x], "reversed {reversed}");
+            assert_eq!(pts, [rib_b[0], rib_b[1], x, tail_b[2]], "reversed {reversed}: {:?}", out.segs);
+        }
+        // Another net's track just below the via: every cut ends there, none is clear.
+        b.add_track(other, LayerId(0), p(7.6, 10.3), p(8.9, 10.3), 100 * UM, FixedState::UserFixed).unwrap();
+        let (path, ribbon) = leg(&rib_a, &tail_a, false);
+        let (out, after) = clean(&b, &path, &ribbon);
+        assert_eq!(out.segs, path.segs);
+        assert_eq!(after, ribbon);
     }
 
     /// The antipad price follows `[board] antipad_price` when it is set, and the board's

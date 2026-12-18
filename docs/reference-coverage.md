@@ -156,6 +156,20 @@ centre-to-centre).** — **Done.**
 **Coupled routing at a constant gap; short, symmetric breakouts.** — **Done.**
 - Sources: TI p 10; SC 10 pp 34, 90.
 - Implementation: ribbon router, `max_uncoupled_length`.
+- DRC (rule 14), per pair end, on definitions inferred for the review rule and open to
+  tuning (`drc::pair_breakout_lengths`, `drc::pair_breakout_asymmetry`). A breakout runs
+  from the pad (or the end of the fanout's locked escape) to the nearest point coupled to
+  the partner: a parallel partner track at the declared `diff_pair_gap` min / max, or,
+  where none is declared, within one trace width of `NetClass::pair_gap`. Lengths
+  leave out what tagged phase bumps add over their chord. `PairBreakoutLength`: longer
+  than the 45° convergence from the start spacing to the pair spacing, plus the pad's
+  exit, a via drop per breakout via and 1 mm (`BREAKOUT_SLACK`), capped by the per-end
+  `max_uncoupled_length`; or legs further apart before coupling than the pad pitch (or
+  two breakout vias side by side) plus a width. `PairBreakoutAsymmetry`: the two legs
+  differ in via count or layer order, or in length by more than the pads force plus
+  max(width, skew tolerance length, 0.1 mm). The routed synthetic board has 4 and 2:
+  ends over the 1.2 mm per-end limit, CLK0's breakout vias splayed 1.02 mm apart, DQS0's
+  crossed end (two vias against none) and DQS1's legs 0.16 mm apart in length.
 
 **Intra-pair skew budget (5 mil to 20 % of t_r or UI; books differ).** — **Done.**
 - Sources: TI pp 16–18; SC 10 p 42; Bogatin SI/PI p 623; EMA PCIe p 13.

@@ -134,7 +134,12 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   escape's stub left dangling past the point where the route joined it (or bypassed by
   a router via in its own pad), remove a supply net's drop via that reaches no other
   layer, plane or zone of its net (with its dog-bone), and shorten an escape's free end
-  for a mitre; never user-locked or system copper (the tidy never splits or merges it). A
+  for a mitre; never user-locked or system copper (the tidy never splits or merges it).
+  The router's own pair escape tidy (`optimize::tidy_pair_escapes`, in `finish_pair`
+  before phase matching, coupled pairs only) may do the same where a leg runs back
+  along its own escape to a breakout via on it: split the escape at joins, drop the
+  router's copy of the doubled piece and trim the stub past the via (never merging, so
+  ribbon tracks stay; kept only with no island added). A
   run that routes only some nets (`--route-nets`, `--route-nets-file` for names with
   commas, `--route-prefix`) holds every other net's unlocked copper locked for the run
   (`router_engine::hold_other_nets`, released before output), and a loaded board not
@@ -445,7 +450,9 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   stay `AcuteAngle`), each with net, layer and a source-axis position. Pours are judged
   as the EDA tool refills them: `PourSliver` skips pieces under `Zone::min_thickness`
   and, when `Zone::remove_islands` (KiCad `island_removal_mode` 0 / absent: yes; 1: no),
-  islands; `PourEdgeWrap` measures to the zone outline and cut-outs, not the fill.
+  islands; `PourEdgeWrap` measures to the zone outline and cut-outs, not the fill;
+  `PourEdgeAngle` (own check `pour_edge_angles`) flags outline / cut-out edges off
+  0/45/90° by over 0.5°, runs of gently turning chords within an arc sagitta (flattened arcs) exempt.
   `drc::starved_thermals` (`StarvedThermal`, KiCad `starved_thermal`) casts a thermal
   pad's four spokes (its own axes; diagonals when round) across the relief gap and 0.1 mm
   into the fill, clear of other nets; copper of the net joined to the pad that the pour
@@ -503,7 +510,9 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   joined straight to a ribbon turning at once) replaced by the corner of their
   neighbours' lines, doubled-back segments folded (across width steps, the longer
   piece's width kept), U-turns (an axis run back beside itself within four widths, no
-  via in it) replaced by one 45° step across, ribbon vertices sliding to it, acute corners cut by a chord or an octilinear shortcut, square corners off the ribbon chamfered by a chord, the
+  via in it) replaced by one 45° step across, ribbon vertices sliding to it, acute corners cut by a chord or an octilinear shortcut, square corners off the ribbon chamfered by a chord, a run curling into a via
+  (`drc::layout::hairpins`, DRC's measure) cut short into it along one of its own
+  segments with a 45° turn (`shortcut_curls`; not on `pair_delay_detours` pairs), the
   partner kept at the pair clearance; directions are judged within DRC's 0.5° since
   offset ribbon diagonals are a snap step off exact). It only runs on settled routes:
   changing leg copper during the search (e.g. in `join_fan`) moves negotiation and can
@@ -524,6 +533,13 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   (`NetClass::pair_gap_limits`) with nothing between; reported per pair
   on the finished board, `uncoupled_total_mm`, and DRC warning `PairUncoupled` above twice
   the per-end limit).
+  Each pair end's breakouts (pad, or the end of the locked escape, to the nearest point
+  coupled at the declared gap limits or, undeclared, within a width of
+  `NetClass::pair_gap`; tagged phase bumps' added length left out) are judged by
+  `drc::pair_breakout_lengths` (`PairBreakoutLength`: over the 45° convergence + pad exit
+  + via drops + `BREAKOUT_SLACK`, capped by `max_uncoupled_length`, or legs splayed wider
+  than the pads) and `drc::pair_breakout_asymmetry` (`PairBreakoutAsymmetry`: via count,
+  layer order, or length beyond what the pads force); inferred definitions, report only.
 - A custom pad's shape is its anchor plus filled primitives; stroked primitives (rings,
   lines, arcs, unfilled shapes) become keepouts only the pad's net may cross.
 - Board-edge tests use `Board::edge_ok` (exact, indexed outline). Caches that live across

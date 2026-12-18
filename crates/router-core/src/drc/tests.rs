@@ -1796,3 +1796,230 @@ fn net_topology_rules_judge_one_nets_copper_as_the_layout_rules_do() {
         assert_eq!(got, want);
     }
 }
+
+/// One leg's breakout for [`breakout_board`]: P or N, its layer, its points in mm.
+type Leg<'a> = (bool, LayerId, &'a [(f64, f64)]);
+
+/// A pair (0.1 mm tracks, 0.1 mm gap: 0.2 mm apart) from U1 (pads 0.8 mm apart at
+/// y = 5 mm, x = 5 / 5.8 mm; N's `n_dy` mm off that line) to U2 (pads at the pair spacing,
+/// y = 15 mm), with the coupled run (x = 5.3 / 5.5 mm, from y = `y0` mm up, on `run`) and the U1
+/// breakouts `legs` laid. Through-hole pads when `through`. Returns the board and the
+/// breakout tracks, in order.
+fn breakout_board(
+    through: bool,
+    n_dy: f64,
+    run: LayerId,
+    y0: f64,
+    legs: &[Leg<'_>],
+) -> (Board, Vec<crate::ids::TrackId>) {
+    let mut b = board();
+    let (p, n) = (b.add_net("D_P", None).unwrap(), b.add_net("D_N", None).unwrap());
+    b.add_diff_pair("D", p, n, None).unwrap();
+    let mm = |v: f64| (v * MM as f64).round() as Coord;
+    let pt = |x: f64, y: f64| Point::new(mm(x), mm(y));
+    let all = b.stackup().all();
+    for (refdes, at, pitch, dy, r) in
+        [("U1", pt(5.4, 5.0), 800 * UM, mm(n_dy), 150 * UM), ("U2", pt(5.4, 15.0), 200 * UM, 0, 80 * UM)]
+    {
+        let ps = if through {
+            b.add_padstack(Padstack::through("TH", all, Shape::circle(Point::ORIGIN, r), r))
+        } else {
+            b.add_padstack(Padstack::smd("SMD", LayerId(0), Shape::circle(Point::ORIGIN, r)))
+        };
+        let pin = |name: &str, dx, dy| FootprintPin {
+            name: name.into(),
+            padstack: ps,
+            offset: Point::new(dx, dy),
+            rotation_mdeg: 0,
+        };
+        let fp = b.add_footprint(Footprint {
+            name: refdes.into(),
+            pins: vec![pin("1", -pitch / 2, 0), pin("2", pitch / 2, dy)],
+            courtyard: None,
+        });
+        b.place_component(refdes, fp, Placement::front(at, 0)).unwrap();
+        b.connect_pad(b.pad_by_pin(refdes, "1").unwrap(), p).unwrap();
+        b.connect_pad(b.pad_by_pin(refdes, "2").unwrap(), n).unwrap();
+    }
+    let (w, f) = (100 * UM, FixedState::Unfixed);
+    b.add_track(p, run, pt(5.3, y0), pt(5.3, 15.0), w, f).unwrap();
+    b.add_track(n, run, pt(5.5, y0), pt(5.5, 15.0), w, f).unwrap();
+    let mut ids = Vec::new();
+    for &(is_p, layer, pts) in legs {
+        for s in pts.windows(2) {
+            let net = if is_p { p } else { n };
+            ids.push(b.add_track(net, layer, pt(s[0].0, s[0].1), pt(s[1].0, s[1].1), w, f).unwrap());
+        }
+    }
+    (b, ids)
+}
+
+const TOP: LayerId = LayerId(0);
+
+#[test]
+fn symmetric_breakouts_converging_at_45_degrees_are_clean() {
+    let legs: [Leg<'_>; 2] = [(true, TOP, &[(5.0, 5.0), (5.3, 5.3)]), (false, TOP, &[(5.8, 5.0), (5.5, 5.3)])];
+    let (b, _) = breakout_board(false, 0.0, TOP, 5.3, &legs);
+    assert!(pair_breakout_lengths(&b).is_empty(), "{:#?}", pair_breakout_lengths(&b));
+    assert!(pair_breakout_asymmetry(&b).is_empty(), "{:#?}", pair_breakout_asymmetry(&b));
+    // N's pad 0.4 mm further back: its leg is 0.4 mm longer, which the pads force.
+    let legs: [Leg<'_>; 2] =
+        [(true, TOP, &[(5.0, 5.0), (5.0, 6.0), (5.3, 6.3)]), (false, TOP, &[(5.8, 4.6), (5.8, 6.0), (5.5, 6.3)])];
+    let (b, _) = breakout_board(false, -0.4, TOP, 6.3, &legs);
+    assert!(pair_breakout_asymmetry(&b).is_empty(), "{:#?}", pair_breakout_asymmetry(&b));
+    assert!(pair_breakout_lengths(&b).is_empty(), "{:#?}", pair_breakout_lengths(&b));
+    // A board without pairs has nothing to say.
+    assert!(pair_breakout_lengths(&board()).is_empty() && pair_breakout_asymmetry(&board()).is_empty());
+}
+
+#[test]
+fn a_breakout_detour_is_long_and_asymmetric() {
+    // N wanders 1.5 mm sideways before joining; P goes straight in.
+    let legs: [Leg<'_>; 2] = [
+        (true, TOP, &[(5.0, 5.0), (5.3, 5.3), (5.3, 8.3)]),
+        (false, TOP, &[(5.8, 5.0), (6.8, 6.0), (6.8, 7.0), (5.5, 8.3)]),
+    ];
+    let (b, _) = breakout_board(false, 0.0, TOP, 8.3, &legs);
+    let long = pair_breakout_lengths(&b);
+    assert_eq!(long.len(), 1, "{long:#?}");
+    assert!(long[0].message.starts_with("pair breakout length: D at U1-1 / U1-2"), "{}", long[0].message);
+    assert!(long[0].message.contains("D_N 4.25 mm long"), "{}", long[0].message);
+    let asym = pair_breakout_asymmetry(&b);
+    assert_eq!(asym.len(), 1, "{asym:#?}");
+    assert!(asym[0].message.contains("D_P 3.42 mm vs D_N 4.25 mm"), "{}", asym[0].message);
+    // Skipping the checks by name leaves them out of the report.
+    let opts = DrcOptions {
+        skip: ["pair_breakout_lengths".to_owned(), "pair_breakout_asymmetry".to_owned()].into(),
+        ..Default::default()
+    };
+    let kinds = |r: &DrcReport| {
+        r.warnings
+            .iter()
+            .filter(|w| matches!(w.kind, ViolationKind::PairBreakoutLength | ViolationKind::PairBreakoutAsymmetry))
+            .count()
+    };
+    assert_eq!(kinds(&check(&b)), 2);
+    assert_eq!(kinds(&check_with(&b, &opts)), 0);
+}
+
+/// Puts a through via of each leg's net at each U1 pad centre (a via-in-pad escape).
+fn vias_in_u1_pads(b: &mut Board, fixed: FixedState) {
+    let all = b.stackup().all();
+    let vs = b.add_padstack(Padstack::through("VIP", all, Shape::circle(Point::ORIGIN, 125 * UM), 100 * UM));
+    for (name, pin) in [("D_P", "1"), ("D_N", "2")] {
+        let net = b.net_by_name(name).unwrap();
+        let at = b.pad(b.pad_by_pin("U1", pin).unwrap()).position;
+        b.add_via(net, at, vs, None, fixed).unwrap();
+    }
+}
+
+#[test]
+fn breakouts_through_a_via_in_the_pad_are_judged() {
+    // The detour above, on B.Cu: the SMD pads reach it only through their vias.
+    let bot = LayerId(1);
+    let legs: [Leg<'_>; 2] = [
+        (true, bot, &[(5.0, 5.0), (5.3, 5.3), (5.3, 8.3)]),
+        (false, bot, &[(5.8, 5.0), (6.8, 6.0), (6.8, 7.0), (5.5, 8.3)]),
+    ];
+    let (mut b, _) = breakout_board(false, 0.0, bot, 8.3, &legs);
+    vias_in_u1_pads(&mut b, FixedState::Unfixed);
+    let long = pair_breakout_lengths(&b);
+    assert_eq!(long.len(), 1, "{long:#?}");
+    assert!(long[0].message.contains("D_N 4.25 mm long"), "{}", long[0].message);
+    assert!(matches!(long[0].a, ItemRef::Via(_)), "{:?}", long[0].a);
+    let asym = pair_breakout_asymmetry(&b);
+    assert_eq!(asym.len(), 1, "{asym:#?}");
+    assert!(asym[0].message.contains("D_P 3.42 mm vs D_N 4.25 mm"), "{}", asym[0].message);
+}
+
+#[test]
+fn a_locked_via_in_pad_escape_is_not_judged() {
+    // Both legs drop through their pads' vias and run 3 mm straight on B.Cu before
+    // converging: too long as routed copper, nothing to judge as the fanout's escape.
+    let bot = LayerId(1);
+    let legs: [Leg<'_>; 2] =
+        [(true, bot, &[(5.0, 5.0), (5.0, 8.0), (5.3, 8.3)]), (false, bot, &[(5.8, 5.0), (5.8, 8.0), (5.5, 8.3)])];
+    let (b, ids) = breakout_board(false, 0.0, bot, 8.3, &legs);
+    let mut open = b.clone();
+    vias_in_u1_pads(&mut open, FixedState::Unfixed);
+    assert_eq!(pair_breakout_lengths(&open).len(), 1, "{:#?}", pair_breakout_lengths(&open));
+    let mut locked = b;
+    vias_in_u1_pads(&mut locked, FixedState::EscapeLocked);
+    for i in [0, 2] {
+        let t = locked.remove_track(ids[i]).unwrap();
+        locked.add_track(t.net, t.layer, t.seg.a, t.seg.b, t.width, FixedState::EscapeLocked).unwrap();
+    }
+    assert!(pair_breakout_lengths(&locked).is_empty(), "{:#?}", pair_breakout_lengths(&locked));
+    assert!(pair_breakout_asymmetry(&locked).is_empty(), "{:#?}", pair_breakout_asymmetry(&locked));
+}
+
+#[test]
+fn legs_splaying_wider_than_the_pads_before_coupling_warn() {
+    let legs: [Leg<'_>; 2] =
+        [(true, TOP, &[(5.0, 5.0), (4.7, 5.3), (5.3, 5.9)]), (false, TOP, &[(5.8, 5.0), (6.1, 5.3), (5.5, 5.9)])];
+    let (b, _) = breakout_board(false, 0.0, TOP, 5.9, &legs);
+    let w = pair_breakout_lengths(&b);
+    assert_eq!(w.len(), 1, "{w:#?}");
+    assert!(w[0].message.contains("legs 1.00 mm apart before coupling, at most 0.90 mm"), "{}", w[0].message);
+    assert!(!w[0].message.contains("long"), "{}", w[0].message);
+    assert!(pair_breakout_asymmetry(&b).is_empty());
+}
+
+#[test]
+fn a_via_in_one_breakout_only_is_asymmetric() {
+    // Through-hole pads: N leaves on the bottom, P on top and drops through a via.
+    let bot = LayerId(1);
+    let legs: [Leg<'_>; 3] = [
+        (true, TOP, &[(5.0, 5.0), (5.0, 5.6)]),
+        (true, bot, &[(5.0, 5.6), (5.3, 5.9)]),
+        (false, bot, &[(5.8, 5.0), (5.8, 5.6), (5.5, 5.9)]),
+    ];
+    let (mut b, _) = breakout_board(true, 0.0, bot, 5.9, &legs);
+    let p = b.net_by_name("D_P").unwrap();
+    let mm = |v: f64| (v * MM as f64).round() as Coord;
+    let all = b.stackup().all();
+    let vs = b.add_padstack(Padstack::through("V", all, Shape::circle(Point::ORIGIN, 150 * UM), 150 * UM));
+    b.add_via(p, Point::new(mm(5.0), mm(5.6)), vs, None, FixedState::Unfixed).unwrap();
+    let w = pair_breakout_asymmetry(&b);
+    assert_eq!(w.len(), 1, "{w:#?}");
+    assert!(w[0].message.contains("D_P crosses 1 via(s), D_N 0"), "{}", w[0].message);
+    assert!(w[0].message.contains("layers D_P F.Cu>B.Cu vs D_N B.Cu"), "{}", w[0].message);
+    assert!(matches!(w[0].a, ItemRef::Track(_)));
+}
+
+#[test]
+fn tagged_phase_bumps_in_a_breakout_are_not_asymmetry() {
+    // Both legs leave straight for 1 mm, then converge; N's straight carries a bump.
+    let legs: [Leg<'_>; 2] = [
+        (true, TOP, &[(5.0, 5.0), (5.0, 6.0), (5.3, 6.3)]),
+        (false, TOP, &[(5.8, 5.0), (5.8, 5.2), (6.1, 5.5), (6.1, 5.6), (5.8, 5.9), (5.8, 6.0), (5.5, 6.3)]),
+    ];
+    let (mut b, ids) = breakout_board(false, 0.0, TOP, 6.3, &legs);
+    let w = pair_breakout_asymmetry(&b);
+    assert_eq!(w.len(), 1, "{w:#?}");
+    // The bump (and its flat leads, as phase matching tags them) is a meander: only what
+    // it adds over its chord is left out.
+    for &id in &ids[2..7] {
+        b.meander_tracks.insert(id);
+    }
+    assert!(pair_breakout_asymmetry(&b).is_empty(), "{:#?}", pair_breakout_asymmetry(&b));
+}
+
+#[test]
+fn breakouts_start_where_the_locked_escape_ends() {
+    // Both legs run 3 mm straight out of their pads before converging: too long as
+    // routed copper, but nothing to judge once those runs are the fanout's locked escapes.
+    let legs: [Leg<'_>; 2] =
+        [(true, TOP, &[(5.0, 5.0), (5.0, 8.0), (5.3, 8.3)]), (false, TOP, &[(5.8, 5.0), (5.8, 8.0), (5.5, 8.3)])];
+    let (b, ids) = breakout_board(false, 0.0, TOP, 8.3, &legs);
+    let long = pair_breakout_lengths(&b);
+    assert_eq!(long.len(), 1, "{long:#?}");
+    assert!(long[0].message.contains("D_P 3.42 mm / D_N 3.42 mm long"), "{}", long[0].message);
+    let mut locked = b.clone();
+    for i in [0, 2] {
+        let t = locked.remove_track(ids[i]).unwrap();
+        locked.add_track(t.net, t.layer, t.seg.a, t.seg.b, t.width, FixedState::EscapeLocked).unwrap();
+    }
+    assert!(pair_breakout_lengths(&locked).is_empty(), "{:#?}", pair_breakout_lengths(&locked));
+    assert!(pair_breakout_asymmetry(&locked).is_empty(), "{:#?}", pair_breakout_asymmetry(&locked));
+}
