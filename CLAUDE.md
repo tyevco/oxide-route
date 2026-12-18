@@ -533,6 +533,8 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   KiCad 9 board covering rotations, every pad kind, holes, zones, rule areas, arcs, vias,
   jumper pad groups and net classes.
 - `docs/architecture.md` — layering, generality concepts, real-board scorecard, known gaps.
+- `docs/handover.md` — working setup (gate, detached bench, baseline policy), standing
+  decisions, layout-review rule status, open field-test issues and ranked next steps.
 - `docs/reference-coverage.md` — layout rules from the PCB references (cited) and how far each is
   covered; update a row when a rule lands.
 - `docs/algorithms.md` — solver blueprints (MCMF escape, coupled diff-pair A*, delay model,
