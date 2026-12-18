@@ -107,10 +107,6 @@ pub fn guard_traces(board: &Board) -> Vec<Violation> {
     out
 }
 
-/// Differential pairs whose legs pass through different numbers of vias: each via is a
-/// discontinuity and a delay, so the legs should take the same number (TI, *High-Speed
-/// Interface Layout Guidelines* p 12; Sierra Circuits, *High-Speed PCB Design Guide*
-/// p 92). Every via of each leg's net counts, escapes included. One warning per pair.
 /// `true` if both legs of a pair are point to point (at most two pads each): the pair
 /// rules that compare legs (via counts, per-layer skew) assume it, and the router couples
 /// only such pairs. A multi-drop net named `_P` / `_N` is routed single-ended.
@@ -272,6 +268,10 @@ pub fn pair_uncoupled(board: &Board) -> Vec<Violation> {
     out
 }
 
+/// Differential pairs whose legs pass through different numbers of vias: each via is a
+/// discontinuity and a delay, so the legs should take the same number (TI, *High-Speed
+/// Interface Layout Guidelines* p 12; Sierra Circuits, *High-Speed PCB Design Guide*
+/// p 92). Every via of each leg's net counts, escapes included. One warning per pair.
 pub fn pair_via_counts(board: &Board) -> Vec<Violation> {
     let mut count: std::collections::HashMap<crate::ids::NetId, (usize, Option<crate::ids::ViaId>)> =
         Default::default();
@@ -302,6 +302,546 @@ pub fn pair_via_counts(board: &Board) -> Vec<Violation> {
                 board.net(pair.p).name,
                 n.0,
                 board.net(pair.n).name
+            ),
+        });
+    }
+    out
+}
+
+/// Slack a pair's breakout may take beyond what its pad geometry needs
+/// ([`pair_breakout_lengths`]). An inferred definition, open to tuning: the router's own
+/// breakout search reaches `extent + via drop + 3 lattice pitches` (0.6 mm on the 0.2 mm
+/// lattice) past the pads, so 1 mm leaves it room.
+pub const BREAKOUT_SLACK: Coord = crate::units::MM;
+
+/// Least length difference two breakouts at one end of a pair may show beyond the one
+/// their pad geometry forces ([`pair_breakout_asymmetry`]). Inferred, open to tuning.
+pub const SYMMETRY_SLACK_MIN: Coord = 100_000;
+
+/// Largest sine of the angle between two tracks that still counts as parallel for the
+/// breakout checks: DRC's 0.5° angle tolerance (offset ribbon diagonals sit a snap step
+/// off exact 45°).
+const PARALLEL_SIN: f64 = 0.008_726_535;
+
+/// Class a pair's rules come from: its own, else its P net's.
+fn pair_class<'b>(board: &'b Board, pair: &crate::board::DiffPair) -> &'b crate::rules::NetClass {
+    board.rules.class(pair.class.unwrap_or(board.net(pair.p).class))
+}
+
+/// The parts of `own`'s tracks that run coupled with `partner`, as parameter intervals
+/// along each track (0 at `seg.a`, 1 at `seg.b`). Coupled here is the breakout checks'
+/// own test, not KiCad's ([`uncoupled_length`]): a partner track on the same layer,
+/// parallel within 0.5°, not crossing, overlapping in projection, at an edge-to-edge gap
+/// inside the pair's declared `diff_pair_gap` min / max (`NetClass::pair_gap_range`) at
+/// both ends of the overlap. Where a bound is not declared (every repository fixture),
+/// the gap must be within one trace width (the wider leg's) of `NetClass::pair_gap` on
+/// that layer: with no limits at all KiCad's test would take any unblocked parallel
+/// partner, such as the neighbouring ball's escape, and put every coupling point at the pad.
+fn coupled_intervals(
+    board: &Board,
+    own: crate::ids::NetId,
+    partner: crate::ids::NetId,
+    class: &crate::rules::NetClass,
+) -> std::collections::HashMap<crate::ids::TrackId, Vec<(f64, f64)>> {
+    let f = |q: Point| (q.x as f64, q.y as f64);
+    let theirs: Vec<&crate::board::Track> = board.tracks().filter(|(_, t)| t.net == partner).map(|(_, t)| t).collect();
+    let eps = DRC_EPSILON as f64;
+    let mut out: std::collections::HashMap<crate::ids::TrackId, Vec<(f64, f64)>> = Default::default();
+    for (id, t) in board.tracks().filter(|(_, t)| t.net == own) {
+        let (a, b) = (f(t.seg.a), f(t.seg.b));
+        let d = (b.0 - a.0, b.1 - a.1);
+        let len = d.0.hypot(d.1);
+        if len < 2.0 {
+            continue;
+        }
+        let target = class.pair_gap(t.layer) as f64;
+        let (gmin, gmax) = class.pair_gap_range(t.layer);
+        let along = |q: (f64, f64)| ((q.0 - a.0) * d.0 + (q.1 - a.1) * d.1) / (len * len);
+        let off = |q: (f64, f64)| ((q.0 - a.0) * d.1 - (q.1 - a.1) * d.0) / len;
+        for u in theirs.iter().filter(|u| u.layer == t.layer) {
+            let (c, e) = (f(u.seg.a), f(u.seg.b));
+            let ud = (e.0 - c.0, e.1 - c.1);
+            let ulen = ud.0.hypot(ud.1);
+            if ulen < 2.0 || (d.0 * ud.1 - d.1 * ud.0).abs() > PARALLEL_SIN * len * ulen || crosses(a, b, c, e) {
+                continue;
+            }
+            let (tc, te) = (along(c), along(e));
+            if (te - tc).abs() < 1e-12 {
+                continue;
+            }
+            let (lo, hi) = (tc.min(te).max(0.0), tc.max(te).min(1.0));
+            if (hi - lo) * len < 1.0 {
+                continue;
+            }
+            let wtol = t.width.max(u.width) as f64;
+            let (glo, ghi) =
+                (gmin.map_or(target - wtol, |m| m as f64 - eps), gmax.map_or(target + wtol, |m| m as f64 + eps));
+            let half = (t.width + u.width) as f64 / 2.0;
+            let gap_at = |s: f64| (off(c) + (off(e) - off(c)) * (s - tc) / (te - tc)).abs() - half;
+            if [lo, hi].iter().all(|&s| (glo..=ghi).contains(&gap_at(s))) {
+                out.entry(id).or_default().push((lo, hi));
+            }
+        }
+    }
+    out
+}
+
+/// One leg's breakout at one end of a pair: its copper from the terminal (the pad, or
+/// where the fanout's locked escape ends: the fanout makes pair escapes symmetric, so they
+/// are not judged again) to the first point where it runs coupled with its partner, the
+/// nearest along the copper.
+#[derive(Debug)]
+struct Breakout {
+    /// The leg's pad at this end.
+    pad: crate::ids::PadId,
+    /// Where the breakout starts: the pad's centre, or the end of the locked escape.
+    start: Point,
+    /// Half the extent of the copper it starts from (the pad, or the escape's via).
+    exit: f64,
+    /// Where its copper starts: `start`, or where its first track ends inside the pad.
+    entry: (f64, f64),
+    /// Copper length from `start` to the coupling point, less what tagged phase-matching
+    /// meanders add over their chord.
+    len: f64,
+    /// Vias crossed after the escape, in order.
+    vias: Vec<crate::ids::ViaId>,
+    /// Layers of the breakout's tracks, in order (repeats merged).
+    layers: Vec<LayerId>,
+    /// The breakout's centre-lines (the last one cut at the coupling point).
+    segs: Vec<LegSeg>,
+    /// Where it couples, on which track.
+    coupling: (f64, f64),
+    coupled: crate::ids::TrackId,
+    /// The first breakout item (track or via), or the pad when there is none.
+    first: ItemRef,
+}
+
+/// A breakout centre-line: layer and ends.
+type LegSeg = (LayerId, (f64, f64), (f64, f64));
+
+/// A run of tagged meander tracks along a breakout: its first point, last point, length.
+type MeanderRun = ((f64, f64), (f64, f64), f64);
+
+/// A step along a leg's copper: a track walked from one end (to the other, or to a point
+/// on it), or a via passed.
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    Track(crate::ids::TrackId, (f64, f64), (f64, f64)),
+    Via(crate::ids::ViaId),
+}
+
+/// The breakout of `net` from `pad`, coupled per `intervals` (see [`Breakout`]); `None`
+/// when no coupled copper is reachable from the pad.
+fn breakout(
+    board: &Board,
+    net: crate::ids::NetId,
+    pad: crate::ids::PadId,
+    intervals: &std::collections::HashMap<crate::ids::TrackId, Vec<(f64, f64)>>,
+) -> Option<Breakout> {
+    use std::cmp::Reverse;
+    use std::collections::{BinaryHeap, HashMap};
+    #[derive(Clone, Copy)]
+    enum Edge {
+        Track(crate::ids::TrackId),
+        Via(crate::ids::ViaId),
+    }
+    // Nodes: track ends per (layer, point), then one per via.
+    let mut nodes: Vec<(LayerId, Point)> = Vec::new();
+    let mut index: HashMap<(LayerId, Point), usize> = HashMap::new();
+    let mut adj: Vec<Vec<(usize, Edge, f64)>> = Vec::new();
+    let mut node = |l: LayerId, p: Point, adj: &mut Vec<Vec<(usize, Edge, f64)>>| -> usize {
+        *index.entry((l, p)).or_insert_with(|| {
+            nodes.push((l, p));
+            adj.push(Vec::new());
+            nodes.len() - 1
+        })
+    };
+    let tracks: Vec<(crate::ids::TrackId, &crate::board::Track)> =
+        board.tracks().filter(|(_, t)| t.net == net).collect();
+    for &(id, t) in &tracks {
+        let (u, v) = (node(t.layer, t.seg.a, &mut adj), node(t.layer, t.seg.b, &mut adj));
+        let len = t.seg.a.dist(t.seg.b);
+        adj[u].push((v, Edge::Track(id), len));
+        adj[v].push((u, Edge::Track(id), len));
+    }
+    let ends = nodes.clone();
+    let covers = |s: &Shape, q: Point| s.intersects(&Shape::circle(q, 0));
+    let mut via_node: HashMap<usize, crate::ids::ViaId> = HashMap::new();
+    for (vid, v) in board.vias().filter(|(_, v)| v.net == net) {
+        let k = adj.len();
+        adj.push(Vec::new());
+        nodes.push((LayerId(0), v.position));
+        via_node.insert(k, vid);
+        for (i, &(l, q)) in ends.iter().enumerate() {
+            if v.shape_on(l).is_some_and(|s| covers(s, q)) {
+                adj[i].push((k, Edge::Via(vid), 0.0));
+                adj[k].push((i, Edge::Via(vid), 0.0));
+            }
+        }
+    }
+    let pd = board.pad(pad);
+    let starts: Vec<usize> = ends
+        .iter()
+        .enumerate()
+        .filter(|(_, (l, q))| pd.shape_on(*l).is_some_and(|s| covers(s, *q)))
+        .map(|(i, _)| i)
+        .collect();
+    // Dijkstra from the pad until no coupling point can be nearer.
+    let mut dist = vec![f64::INFINITY; adj.len()];
+    let mut prev: Vec<Option<(usize, Edge)>> = vec![None; adj.len()];
+    let mut heap = BinaryHeap::new();
+    for &s in &starts {
+        dist[s] = 0.0;
+        heap.push(Reverse((0f64.to_bits(), s)));
+    }
+    // (distance, node it leaves from, track, parameter of the coupling point)
+    let mut best: Option<(f64, usize, crate::ids::TrackId, f64)> = None;
+    while let Some(Reverse((bits, u))) = heap.pop() {
+        let d = f64::from_bits(bits);
+        if d > dist[u] {
+            continue;
+        }
+        if best.is_some_and(|b| d >= b.0) {
+            break;
+        }
+        for &(v, e, w) in &adj[u] {
+            if let Edge::Track(t) = e
+                && let Some(iv) = intervals.get(&t)
+            {
+                let tr = board.track(t);
+                let len = tr.seg.a.dist(tr.seg.b);
+                let from_a = nodes[u].1 == tr.seg.a;
+                let s = if from_a {
+                    iv.iter().map(|x| x.0).fold(f64::INFINITY, f64::min)
+                } else {
+                    iv.iter().map(|x| x.1).fold(f64::NEG_INFINITY, f64::max)
+                };
+                let cand = d + if from_a { s } else { 1.0 - s } * len;
+                if best.is_none_or(|b| cand < b.0) {
+                    best = Some((cand, u, t, s));
+                }
+            }
+            if d + w < dist[v] {
+                dist[v] = d + w;
+                prev[v] = Some((u, e));
+                heap.push(Reverse(((d + w).to_bits(), v)));
+            }
+        }
+    }
+    let (_, last, coupled, s) = best?;
+    // The path, pad first.
+    let f = |q: Point| (q.x as f64, q.y as f64);
+    let mut steps: Vec<Step> = Vec::new();
+    let mut at = last;
+    while let Some((from, e)) = prev[at] {
+        match e {
+            Edge::Track(t) => steps.push(Step::Track(t, f(nodes[from].1), f(nodes[at].1))),
+            Edge::Via(v) if via_node.contains_key(&at) => steps.push(Step::Via(v)),
+            Edge::Via(_) => {}
+        }
+        at = from;
+    }
+    steps.reverse();
+    let ct = board.track(coupled);
+    let (ca, cb) = (f(ct.seg.a), f(ct.seg.b));
+    let coupling = (ca.0 + (cb.0 - ca.0) * s, ca.1 + (cb.1 - ca.1) * s);
+    steps.push(Step::Track(coupled, f(nodes[last].1), coupling));
+    // The breakout starts where the locked escape ends.
+    let locked = |st: &Step| match *st {
+        Step::Track(t, ..) => board.track(t).fixed == crate::board::FixedState::EscapeLocked,
+        Step::Via(v) => board.via(v).fixed == crate::board::FixedState::EscapeLocked,
+    };
+    let half = |s: &Shape| s.bbox().width().max(s.bbox().height()) as f64 / 2.0;
+    let cut = steps.iter().rposition(locked);
+    let (start, exit) = match cut.map(|i| steps[i]) {
+        Some(Step::Track(_, _, to)) => (Point::new(to.0.round() as Coord, to.1.round() as Coord), 0.0),
+        Some(Step::Via(v)) => {
+            let v = board.via(v);
+            (v.position, v.shapes.iter().map(|(_, s)| half(s)).fold(0.0, f64::max))
+        }
+        None => {
+            let l = match steps.first() {
+                Some(Step::Track(t, ..)) => Some(board.track(*t).layer),
+                _ => None,
+            };
+            let sh = l.and_then(|l| pd.shape_on(l)).or(pd.shapes.first().map(|(_, s)| s));
+            (pd.position, sh.map_or(0.0, half))
+        }
+    };
+    let steps = &steps[cut.map_or(0, |i| i + 1)..];
+    let entry = match steps.first() {
+        Some(Step::Track(_, a, _)) => *a,
+        _ => (start.x as f64, start.y as f64),
+    };
+    let mut len = 0.0;
+    let mut vias = Vec::new();
+    let mut layers: Vec<LayerId> = Vec::new();
+    let mut segs = Vec::new();
+    // A run of tagged meander tracks adds its length over its chord.
+    let mut run: Option<MeanderRun> = None;
+    let close = |run: &mut Option<MeanderRun>| run.take().map_or(0.0, |(a, b, l)| l - (b.0 - a.0).hypot(b.1 - a.1));
+    for st in steps {
+        match *st {
+            Step::Track(t, a, b) => {
+                let tr = board.track(t);
+                let l = (b.0 - a.0).hypot(b.1 - a.1);
+                len += l;
+                if layers.last() != Some(&tr.layer) {
+                    layers.push(tr.layer);
+                }
+                segs.push((tr.layer, a, b));
+                if board.meander_tracks.contains(&t) {
+                    let r = run.get_or_insert((a, b, 0.0));
+                    r.1 = b;
+                    r.2 += l;
+                } else {
+                    len -= close(&mut run);
+                }
+            }
+            Step::Via(v) => {
+                len -= close(&mut run);
+                vias.push(v);
+            }
+        }
+    }
+    len -= close(&mut run);
+    let first = match steps.first() {
+        Some(Step::Track(t, ..)) => ItemRef::Track(*t),
+        Some(Step::Via(v)) => ItemRef::Via(*v),
+        None => ItemRef::Pad(pad),
+    };
+    Some(Breakout { pad, start, exit, entry, len: len.max(0.0), vias, layers, segs, coupling, coupled, first })
+}
+
+/// Both legs' breakouts at each end of every point-to-point pair with copper: P's pad
+/// with the nearest N pad of the same part. Ends where either leg reaches no coupled
+/// copper are left out (the pair is not coupled there; `PairUncoupled` judges it).
+fn pair_breakouts(board: &Board) -> Vec<(&crate::board::DiffPair, Breakout, Breakout)> {
+    let mut out = Vec::new();
+    for (_, pair) in board.diff_pairs().filter(|(_, d)| point_to_point(board, d)) {
+        let class = pair_class(board, pair);
+        let (ip, inn) =
+            (coupled_intervals(board, pair.p, pair.n, class), coupled_intervals(board, pair.n, pair.p, class));
+        if ip.is_empty() || inn.is_empty() {
+            continue;
+        }
+        for &pp in &board.net(pair.p).pads {
+            let a = board.pad(pp);
+            let Some(np) =
+                board.net(pair.n).pads.iter().copied().filter(|&q| board.pad(q).component == a.component).min_by(
+                    |&x, &y| a.position.dist(board.pad(x).position).total_cmp(&a.position.dist(board.pad(y).position)),
+                )
+            else {
+                continue;
+            };
+            if let (Some(bp), Some(bn)) = (breakout(board, pair.p, pp, &ip), breakout(board, pair.n, np, &inn)) {
+                out.push((pair, bp, bn));
+            }
+        }
+    }
+    out
+}
+
+/// Pair breakouts longer than their pads need (TI, *High-Speed Interface Layout
+/// Guidelines* p 10; Sierra Circuits, *High-Speed PCB Design Guide* pp 34, 90): the legs
+/// should leave their pads and converge to the pair spacing at once. An inferred
+/// definition (the review rule says only "breakouts short, at the pad pitch"), so its
+/// numbers are open to tuning:
+///
+/// - **Length.** From starts (pads, or escape ends) `pitch` apart side by side, two legs
+///   converging at 45° to the pair's centre spacing `c2c` (`NetClass::pair_gap` plus the
+///   trace width, on the coupling layer) need `√2/2 · |pitch − c2c|`; starts offset along
+///   the coupled run's direction by `lon` need that much more (`lon + √2/2 · |lat − c2c|`
+///   in general, `lat` across it). Each
+///   leg may take that, plus its pad's exit (half the pad's extent), a via drop per
+///   breakout via (`via radius + clearance + width/2`, as the router's breakout search
+///   allows) and [`BREAKOUT_SLACK`]; never more than the class's per-end
+///   `max_uncoupled_length` when that is tighter.
+/// - **Spread.** The legs may not run further apart before coupling than the pads (or
+///   their starts, the pair spacing, or two breakout vias side by side at their
+///   clearances, whichever is most) plus one trace width.
+///
+/// Breakouts start where the fanout's locked escape ends, and stop at the nearest point
+/// coupled by [`coupled_intervals`]'s test; length tagged phase-matching meanders add
+/// over their chord does not count. One warning per pair end.
+pub fn pair_breakout_lengths(board: &Board) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for (pair, bp, bn) in pair_breakouts(board) {
+        let class = pair_class(board, pair);
+        let layer = board.track(bp.coupled).layer;
+        let rule = class.rule(layer);
+        let w = rule.trace_width as f64;
+        let c2c = class.pair_gap(layer) as f64 + w;
+        let ct = board.track(bp.coupled);
+        let dir = (ct.seg.b - ct.seg.a, ct.seg.a.dist(ct.seg.b));
+        let u = (dir.0.x as f64 / dir.1, dir.0.y as f64 / dir.1);
+        let d = ((bn.start.x - bp.start.x) as f64, (bn.start.y - bp.start.y) as f64);
+        let (lon, lat) = ((d.0 * u.0 + d.1 * u.1).abs(), (d.0 * u.1 - d.1 * u.0).abs());
+        let pads = board.pad(bp.pad).position.dist(board.pad(bn.pad).position);
+        let pitch = d.0.hypot(d.1).max(pads);
+        let conv = lon + std::f64::consts::FRAC_1_SQRT_2 * (lat - c2c).abs();
+        let via_r =
+            |v: crate::ids::ViaId| board.via(v).shapes.iter().map(|(_, s)| s.bbox().width() / 2).max().unwrap_or(0);
+        let allow = |b: &Breakout| {
+            let drops: f64 = b.vias.iter().map(|&v| (via_r(v) + rule.clearance) as f64 + w / 2.0).sum();
+            let a = conv + b.exit + drops + BREAKOUT_SLACK as f64;
+            class.max_uncoupled_length.map_or(a, |m| a.min(m as f64))
+        };
+        let (ap, an) = (allow(&bp), allow(&bn));
+        let over = (bp.len - ap).max(bn.len - an);
+        // Spread: the widest the legs get before coupling, each breakout vertex against
+        // the partner's breakout and coupled track on its layer.
+        let pair_cl = board.required_clearance(layer, Some(pair.p), Some(pair.n));
+        let limits = &board.rules.limits;
+        let via_cc = bp
+            .vias
+            .iter()
+            .chain(&bn.vias)
+            .map(|&v| {
+                let (r, drill) = (via_r(v), board.via(v).drill.unwrap_or(0));
+                (2 * r + pair_cl).max(r + drill / 2 + limits.min_hole_clearance).max(drill + limits.min_hole_to_hole)
+            })
+            .max()
+            .unwrap_or(0) as f64;
+        let spread_limit = pitch.max(c2c).max(via_cc) + w;
+        let spread = |x: &Breakout, y: &Breakout| -> f64 {
+            let yt = board.track(y.coupled);
+            let theirs: Vec<LegSeg> = y
+                .segs
+                .iter()
+                .copied()
+                .chain([(yt.layer, (yt.seg.a.x as f64, yt.seg.a.y as f64), (yt.seg.b.x as f64, yt.seg.b.y as f64))])
+                .collect();
+            x.segs
+                .iter()
+                .flat_map(|&(l, a, b)| [(l, a), (l, b)])
+                .filter_map(|(l, q)| {
+                    theirs.iter().filter(|s| s.0 == l).map(|s| nearest(q, q, s.1, s.2).2).min_by(f64::total_cmp)
+                })
+                .fold(0.0, f64::max)
+        };
+        let widest = spread(&bp, &bn).max(spread(&bn, &bp));
+        let eps = DRC_EPSILON as f64;
+        let long = over > eps;
+        let wide = widest > spread_limit + eps;
+        if !long && !wide {
+            continue;
+        }
+        let (worse, allowed) = if bp.len - ap >= bn.len - an { (&bp, ap) } else { (&bn, an) };
+        let mut why = Vec::new();
+        if long {
+            why.push(format!(
+                "{} {:.2} mm / {} {:.2} mm long, at most {:.2} mm",
+                board.net(pair.p).name,
+                bp.len / 1e6,
+                board.net(pair.n).name,
+                bn.len / 1e6,
+                allowed / 1e6
+            ));
+        }
+        if wide {
+            why.push(format!(
+                "legs {:.2} mm apart before coupling, at most {:.2} mm",
+                widest / 1e6,
+                spread_limit / 1e6
+            ));
+        }
+        out.push(Violation {
+            kind: ViolationKind::PairBreakoutLength,
+            layer: Some(layer),
+            a: worse.first,
+            b: None,
+            location: worse.start,
+            required: if long { allowed.round() as Coord } else { spread_limit.round() as Coord },
+            actual: if long { worse.len / 1e6 } else { widest / 1e6 },
+            message: format!(
+                "pair breakout length: {} at {} / {} (pad pitch {:.2} mm): {} at {}",
+                pair.name,
+                board.pad_label(bp.pad),
+                board.pad_label(bn.pad),
+                pitch / 1e6,
+                why.join("; "),
+                board.at_mm(worse.start)
+            ),
+        });
+    }
+    out
+}
+
+/// Pair ends whose two breakouts differ (TI, *High-Speed Interface Layout Guidelines*
+/// pp 10, 12; Sierra Circuits, *High-Speed PCB Design Guide* pp 90, 92): the legs should
+/// leave their pads alike, so the pair stays balanced from the start. An inferred
+/// definition, open to tuning. Per end (breakouts as in [`pair_breakout_lengths`]), it
+/// warns when the legs cross different numbers of vias (`PairViaCount` is the
+/// whole-pair count; this says which end), change layer in a different order, or differ in
+/// length by more than the pads force (the difference of the octilinear distances from
+/// where each leg's copper starts to its coupling point) plus a slack: the larger of the trace width, the length of the
+/// class's `intra_pair_skew_tolerance_ps` on the coupling layer and
+/// [`SYMMETRY_SLACK_MIN`]. Length tagged phase-matching meanders add over their chord does
+/// not count (the bumps that make up a skew are meant to differ). One warning per pair end.
+pub fn pair_breakout_asymmetry(board: &Board) -> Vec<Violation> {
+    let st = board.stackup();
+    let octile = |a: (f64, f64), b: (f64, f64)| {
+        let (dx, dy) = ((b.0 - a.0).abs(), (b.1 - a.1).abs());
+        dx.max(dy) + (std::f64::consts::SQRT_2 - 1.0) * dx.min(dy)
+    };
+    let mut out = Vec::new();
+    for (pair, bp, bn) in pair_breakouts(board) {
+        let class = pair_class(board, pair);
+        let layer = board.track(bp.coupled).layer;
+        let w = class.rule(layer).trace_width as f64;
+        let skew_len =
+            class.intra_pair_skew_tolerance_ps.unwrap_or(0.0) / st.layer(layer).ps_per_mm() * crate::units::MM as f64;
+        let slack = w.max(skew_len).max(SYMMETRY_SLACK_MIN as f64);
+        let forced = (octile(bp.entry, bp.coupling) - octile(bn.entry, bn.coupling)).abs();
+        let diff = (bp.len - bn.len).abs();
+        let (pn, nn) = (&board.net(pair.p).name, &board.net(pair.n).name);
+        let mut why = Vec::new();
+        if bp.vias.len() != bn.vias.len() {
+            why.push(format!("{pn} crosses {} via(s), {nn} {}", bp.vias.len(), bn.vias.len()));
+        }
+        if bp.layers != bn.layers {
+            let names =
+                |b: &Breakout| b.layers.iter().map(|&l| st.layer(l).name.as_str()).collect::<Vec<_>>().join(">");
+            why.push(format!("layers {pn} {} vs {nn} {}", names(&bp), names(&bn)));
+        }
+        let long = diff > forced + slack + DRC_EPSILON as f64;
+        if long {
+            why.push(format!(
+                "{pn} {:.2} mm vs {nn} {:.2} mm, {:.2} mm apart where the pads force {:.2} mm (+{:.2} mm)",
+                bp.len / 1e6,
+                bn.len / 1e6,
+                diff / 1e6,
+                forced / 1e6,
+                slack / 1e6
+            ));
+        }
+        if why.is_empty() {
+            continue;
+        }
+        // Anchored at the leg with more vias, else the longer one.
+        let worse = if bp.vias.len() != bn.vias.len() {
+            if bp.vias.len() > bn.vias.len() { &bp } else { &bn }
+        } else if bp.len >= bn.len {
+            &bp
+        } else {
+            &bn
+        };
+        out.push(Violation {
+            kind: ViolationKind::PairBreakoutAsymmetry,
+            layer: Some(layer),
+            a: worse.first,
+            b: None,
+            location: worse.start,
+            required: (forced + slack).round() as Coord,
+            actual: diff / 1e6,
+            message: format!(
+                "pair breakout asymmetry: {} at {} / {}: {} at {}",
+                pair.name,
+                board.pad_label(bp.pad),
+                board.pad_label(bn.pad),
+                why.join("; "),
+                board.at_mm(worse.start)
             ),
         });
     }
