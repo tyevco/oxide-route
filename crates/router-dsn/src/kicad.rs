@@ -1901,56 +1901,98 @@ pub fn write_kicad(board: &Board, ctx: &KicadContext, src: &str) -> Result<Kicad
     let root = sexpr::parse_kicad(src)?;
     let lines = LineIndex::new(src);
     let r = Reader { lines: &lines, warnings: Vec::new() };
-    let code_to_name: HashMap<String, &str> = ctx.net_codes.iter().map(|(n, c)| (c.to_string(), n.as_str())).collect();
-    let src_net = |l: &sexpr::List<'_>| -> Option<String> {
+    let mut m = SourceMatch::new(board, ctx);
+    let cut = cut_spans(src, &root, |l| m.keep(&r, l));
+    let replaced = cut.len();
+    let mut out = splice(src, &root, cut);
+    let mut o = Out { board, ctx, serial: 0 };
+    let segments = write_tracks(&mut out, &mut o, &m.kept_tracks);
+    let vias = write_vias(&mut out, &mut o, &m.kept_vias);
+    out.push_str("\n)\n");
+    Ok(KicadWrite { text: out, segments, vias, replaced })
+}
+
+/// What a source track piece must match on the board: (net, layer, ends in order, width,
+/// locked).
+type TrackKey = (String, usize, (Coord, Coord), (Coord, Coord), Coord, bool);
+/// What a source via must match: (net, position, size, drill, span, locked).
+type ViaKey = (String, (Coord, Coord), Coord, Coord, usize, usize, bool);
+
+fn track_key(net: &str, layer: usize, a: Point, b: Point, w: Coord, locked: bool) -> TrackKey {
+    let (p, q) = if (a.x, a.y) <= (b.x, b.y) { (a, b) } else { (b, a) };
+    (net.to_owned(), layer, (p.x, p.y), (q.x, q.y), w, locked)
+}
+
+/// The board's copper, by what a source routing item would have to match, and what the
+/// source items kept so far have claimed.
+struct SourceMatch<'a> {
+    ctx: &'a KicadContext,
+    code_to_name: HashMap<String, &'a str>,
+    free_tracks: HashMap<TrackKey, Vec<router_core::ids::TrackId>>,
+    free_vias: HashMap<ViaKey, Vec<router_core::ids::ViaId>>,
+    kept_tracks: std::collections::HashSet<router_core::ids::TrackId>,
+    kept_vias: std::collections::HashSet<router_core::ids::ViaId>,
+}
+
+impl<'a> SourceMatch<'a> {
+    fn new(board: &Board, ctx: &'a KicadContext) -> Self {
+        let code_to_name = ctx.net_codes.iter().map(|(n, c)| (c.to_string(), n.as_str())).collect();
+        let via_size = |v: &router_core::board::Via| v.shapes.iter().map(|(_, s)| s.bbox().width()).max().unwrap_or(0);
+        let via_drill =
+            |v: &router_core::board::Via| v.drill.or(board.padstack(v.padstack).drill).unwrap_or(via_size(v) / 2);
+        let mut free_tracks: HashMap<TrackKey, Vec<router_core::ids::TrackId>> = HashMap::new();
+        for (id, t) in board.tracks() {
+            let locked = t.fixed != FixedState::Unfixed;
+            let k = track_key(&board.net(t.net).name, t.layer.idx(), t.seg.a, t.seg.b, t.width, locked);
+            free_tracks.entry(k).or_default().push(id);
+        }
+        let mut free_vias: HashMap<ViaKey, Vec<router_core::ids::ViaId>> = HashMap::new();
+        for (id, v) in board.vias() {
+            let span: Vec<LayerId> = v.layers.iter().collect();
+            let (Some(lo), Some(hi)) = (span.first(), span.last()) else { continue };
+            let k = (
+                board.net(v.net).name.clone(),
+                (v.position.x, v.position.y),
+                via_size(v),
+                via_drill(v),
+                lo.idx(),
+                hi.idx(),
+                v.fixed != FixedState::Unfixed,
+            );
+            free_vias.entry(k).or_default().push(id);
+        }
+        SourceMatch {
+            ctx,
+            code_to_name,
+            free_tracks,
+            free_vias,
+            kept_tracks: Default::default(),
+            kept_vias: Default::default(),
+        }
+    }
+
+    /// A source item's net name, in any version's spelling.
+    fn src_net(&self, l: &sexpr::List<'_>) -> Option<String> {
         let n = l.child("net")?;
         match (n.atom(0), n.atom(1)) {
             (_, Some(name)) => Some(name.text.to_owned()),
             (Some(a), None) if a.quoted => Some(a.text.to_owned()),
-            (Some(code), None) => code_to_name.get(code.text).map(|s| (*s).to_owned()),
+            (Some(code), None) => self.code_to_name.get(code.text).map(|s| (*s).to_owned()),
             _ => None,
         }
-    };
-    let layer_idx = |name: &str| ctx.layer_names.iter().position(|n| n == name);
-    let src_locked = |l: &sexpr::List<'_>| {
-        l.child("locked").and_then(|x| x.atom(0)).is_some_and(|a| a.text == "yes")
-            || l.atoms().any(|a| a.text == "locked")
-    };
-    // The board's copper, by what a source item would have to match.
-    type TrackKey = (String, usize, (Coord, Coord), (Coord, Coord), Coord, bool);
-    let tkey = |net: &str, layer: usize, a: Point, b: Point, w: Coord, locked: bool| -> TrackKey {
-        let (p, q) = if (a.x, a.y) <= (b.x, b.y) { (a, b) } else { (b, a) };
-        (net.to_owned(), layer, (p.x, p.y), (q.x, q.y), w, locked)
-    };
-    let via_size = |v: &router_core::board::Via| v.shapes.iter().map(|(_, s)| s.bbox().width()).max().unwrap_or(0);
-    let via_drill =
-        |v: &router_core::board::Via| v.drill.or(board.padstack(v.padstack).drill).unwrap_or(via_size(v) / 2);
-    type ViaKey = (String, (Coord, Coord), Coord, Coord, usize, usize, bool);
-    let mut free_tracks: HashMap<TrackKey, Vec<router_core::ids::TrackId>> = HashMap::new();
-    for (id, t) in board.tracks() {
-        let k = tkey(&board.net(t.net).name, t.layer.idx(), t.seg.a, t.seg.b, t.width, t.fixed != FixedState::Unfixed);
-        free_tracks.entry(k).or_default().push(id);
     }
-    let mut free_vias: HashMap<ViaKey, Vec<router_core::ids::ViaId>> = HashMap::new();
-    for (id, v) in board.vias() {
-        let span: Vec<LayerId> = v.layers.iter().collect();
-        let (Some(lo), Some(hi)) = (span.first(), span.last()) else { continue };
-        let k = (
-            board.net(v.net).name.clone(),
-            (v.position.x, v.position.y),
-            via_size(v),
-            via_drill(v),
-            lo.idx(),
-            hi.idx(),
-            v.fixed != FixedState::Unfixed,
-        );
-        free_vias.entry(k).or_default().push(id);
-    }
-    let mut kept_tracks: std::collections::HashSet<router_core::ids::TrackId> = Default::default();
-    let mut kept_vias: std::collections::HashSet<router_core::ids::ViaId> = Default::default();
-    // Whether a source routing item is still on the board as it is (claiming its copper).
-    let mut keep = |l: &sexpr::List<'_>| -> bool {
-        let Some(net) = src_net(l) else { return false };
+
+    /// Whether a source routing item is still on the board as it is (claiming its copper).
+    fn keep(&mut self, r: &Reader<'_>, l: &sexpr::List<'_>) -> bool {
+        let ctx = self.ctx;
+        let layer_idx = |name: &str| ctx.layer_names.iter().position(|n| n == name);
+        let src_locked = |l: &sexpr::List<'_>| {
+            l.child("locked").and_then(|x| x.atom(0)).is_some_and(|a| a.text == "yes")
+                || l.atoms().any(|a| a.text == "locked")
+        };
+        let Some(net) = self.src_net(l) else { return false };
+        let (free_tracks, free_vias) = (&mut self.free_tracks, &mut self.free_vias);
+        let (kept_tracks, kept_vias) = (&mut self.kept_tracks, &mut self.kept_vias);
         let locked = src_locked(l);
         match l.head() {
             "segment" | "arc" => {
@@ -1974,7 +2016,7 @@ pub fn write_kicad(board: &Board, ctx: &KicadContext, src: &str) -> Result<Kicad
                 let keys: Vec<TrackKey> = pts
                     .windows(2)
                     .filter(|s| s[0] != s[1])
-                    .map(|s| tkey(&net, layer, s[0], s[1], w.max(1), locked))
+                    .map(|s| track_key(&net, layer, s[0], s[1], w.max(1), locked))
                     .collect();
                 if keys.is_empty() {
                     return false;
@@ -2019,9 +2061,13 @@ pub fn write_kicad(board: &Board, ctx: &KicadContext, src: &str) -> Result<Kicad
             }
             _ => false,
         }
-    };
-    // Spans of the routing to drop (with the indentation before them).
-    // Teardrop zones go with the old tracks; KiCad rebuilds them on refill.
+    }
+}
+
+/// The spans of `src` to drop (with the indentation before them): routing items `keep`
+/// refuses, and teardrop zones (they go with the old tracks; KiCad rebuilds them on
+/// refill). Sorted.
+fn cut_spans(src: &str, root: &sexpr::List<'_>, mut keep: impl FnMut(&sexpr::List<'_>) -> bool) -> Vec<(usize, usize)> {
     let teardrop_zone =
         |l: &sexpr::List<'_>| l.head() == "zone" && l.child("attr").and_then(|a| a.child("teardrop")).is_some();
     let mut cut: Vec<(usize, usize)> = root
@@ -2033,7 +2079,12 @@ pub fn write_kicad(board: &Board, ctx: &KicadContext, src: &str) -> Result<Kicad
         })
         .collect();
     cut.sort_unstable();
-    let replaced = cut.len();
+    cut
+}
+
+/// `src` without the `cut` spans, up to (not including) the root's closing parenthesis,
+/// trailing whitespace trimmed.
+fn splice(src: &str, root: &sexpr::List<'_>, cut: Vec<(usize, usize)>) -> String {
     let end = root.span.end - 1; // the root's closing parenthesis
     let mut out = String::with_capacity(src.len());
     let mut at = 0;
@@ -2045,47 +2096,85 @@ pub fn write_kicad(board: &Board, ctx: &KicadContext, src: &str) -> Result<Kicad
     while out.ends_with(char::is_whitespace) {
         out.pop();
     }
-    let mm = |v: Coord| {
+    out
+}
+
+/// How new routing items are written: numbers in mm, KiCad's y down, the file's own net
+/// syntax and layer names, deterministic UUIDs.
+struct Out<'a> {
+    board: &'a Board,
+    ctx: &'a KicadContext,
+    serial: u64,
+}
+
+impl Out<'_> {
+    fn mm(&self, v: Coord) -> String {
         let s = format!("{:.6}", v as f64 / MM as f64);
         let s = s.trim_end_matches('0').trim_end_matches('.');
         if s == "-0" { "0".to_owned() } else { s.to_owned() }
-    };
-    let pt = |p: Point| format!("{} {}", mm(p.x), mm(-p.y));
-    let net = |id: NetId| {
-        let name = &board.net(id).name;
-        match ctx.net_codes.get(name) {
+    }
+
+    fn pt(&self, p: Point) -> String {
+        format!("{} {}", self.mm(p.x), self.mm(-p.y))
+    }
+
+    fn net(&self, id: NetId) -> String {
+        let name = &self.board.net(id).name;
+        match self.ctx.net_codes.get(name) {
             Some(code) => format!("(net {code})"),
             None => format!("(net \"{}\")", name.replace('"', "\\\"")),
         }
-    };
-    let layer_name = |l: LayerId| ctx.layer_names.get(l.idx()).cloned().unwrap_or_else(|| "F.Cu".into());
-    let mut serial = 0u64;
-    let mut uuid = || {
-        serial += 1;
-        // Deterministic, unique per file: "0e000000-…" namespace plus a counter.
-        format!("0e000000-0000-4000-8000-{serial:012x}")
-    };
-    let locked = |f: FixedState| if f == FixedState::Unfixed { "" } else { "\n\t\t(locked yes)" };
+    }
+
+    fn layer_name(&self, l: LayerId) -> String {
+        self.ctx.layer_names.get(l.idx()).cloned().unwrap_or_else(|| "F.Cu".into())
+    }
+
+    /// Deterministic, unique per file: "0e000000-…" namespace plus a counter.
+    fn uuid(&mut self) -> String {
+        self.serial += 1;
+        format!("0e000000-0000-4000-8000-{:012x}", self.serial)
+    }
+
+    fn locked(f: FixedState) -> &'static str {
+        if f == FixedState::Unfixed { "" } else { "\n\t\t(locked yes)" }
+    }
+}
+
+/// Writes the board's tracks no kept source item accounts for, in a stable order;
+/// returns how many.
+fn write_tracks(
+    out: &mut String,
+    o: &mut Out<'_>,
+    kept: &std::collections::HashSet<router_core::ids::TrackId>,
+) -> usize {
+    let board = o.board;
     let mut segments = 0;
-    let mut tracks: Vec<_> =
-        board.tracks().filter(|(id, _)| !kept_tracks.contains(id)).map(|(_, t)| t.clone()).collect();
+    let mut tracks: Vec<_> = board.tracks().filter(|(id, _)| !kept.contains(id)).map(|(_, t)| t.clone()).collect();
     tracks.sort_by_key(|t| (board.net(t.net).name.clone(), t.layer.0, t.seg.a.x, t.seg.a.y, t.seg.b.x, t.seg.b.y));
     for t in &tracks {
         segments += 1;
         out.push_str(&format!(
             "\n\t(segment\n\t\t(start {})\n\t\t(end {})\n\t\t(width {})\n\t\t(layer \"{}\"){}\n\t\t{}\n\t\t(uuid \"{}\")\n\t)",
-            pt(t.seg.a),
-            pt(t.seg.b),
-            mm(t.width),
-            layer_name(t.layer),
-            locked(t.fixed),
-            net(t.net),
-            uuid()
+            o.pt(t.seg.a),
+            o.pt(t.seg.b),
+            o.mm(t.width),
+            o.layer_name(t.layer),
+            Out::locked(t.fixed),
+            o.net(t.net),
+            o.uuid()
         ));
     }
+    segments
+}
+
+/// Writes the board's vias no kept source item accounts for, in a stable order (through,
+/// micro, blind or buried as the file's version spells them); returns how many.
+fn write_vias(out: &mut String, o: &mut Out<'_>, kept: &std::collections::HashSet<router_core::ids::ViaId>) -> usize {
+    let board = o.board;
     let n_layers = board.stackup().len();
     let mut vias = 0;
-    let mut list: Vec<_> = board.vias().filter(|(id, _)| !kept_vias.contains(id)).map(|(_, v)| v.clone()).collect();
+    let mut list: Vec<_> = board.vias().filter(|(id, _)| !kept.contains(id)).map(|(_, v)| v.clone()).collect();
     list.sort_by_key(|v| (board.net(v.net).name.clone(), v.position.x, v.position.y));
     for v in &list {
         vias += 1;
@@ -2095,7 +2184,7 @@ pub fn write_kicad(board: &Board, ctx: &KicadContext, src: &str) -> Result<Kicad
             ""
         } else if board.is_microvia(v) {
             " micro"
-        } else if ctx.version >= KICAD10 && lo.idx() != 0 && hi.idx() + 1 != n_layers {
+        } else if o.ctx.version >= KICAD10 && lo.idx() != 0 && hi.idx() + 1 != n_layers {
             // KiCad 10 names a via reaching neither outer layer `buried`; older files call
             // every such mechanical via `blind`.
             " buried"
@@ -2105,34 +2194,33 @@ pub fn write_kicad(board: &Board, ctx: &KicadContext, src: &str) -> Result<Kicad
         let size = v.shapes.iter().map(|(_, s)| s.bbox().width()).max().unwrap_or(0);
         let drill = v.drill.or(board.padstack(v.padstack).drill).unwrap_or(size / 2);
         let teardrops =
-            if ctx.version >= KICAD_TEARDROPS && board.rules.class(board.net(v.net).class).teardrops == Some(true) {
+            if o.ctx.version >= KICAD_TEARDROPS && board.rules.class(board.net(v.net).class).teardrops == Some(true) {
                 TEARDROPS
             } else {
                 ""
             };
         out.push_str(&format!(
             "\n\t(via{kind}\n\t\t(at {})\n\t\t(size {})\n\t\t(drill {})\n\t\t(layers \"{}\" \"{}\"){}{}{}\n\t\t{}\n\t\t(uuid \"{}\")\n\t)",
-            pt(v.position),
-            mm(size),
-            mm(drill),
-            layer_name(lo),
-            layer_name(hi),
-            locked(v.fixed),
+            o.pt(v.position),
+            o.mm(size),
+            o.mm(drill),
+            o.layer_name(lo),
+            o.layer_name(hi),
+            Out::locked(v.fixed),
             teardrops,
             // KiCad 9 (file version 20241229) spells these as `(key yes)`; older files
             // keep the pads, which the routes were made around anyway.
-            if ctx.version < KICAD9 { String::new() } else { format!(
+            if o.ctx.version < KICAD9 { String::new() } else { format!(
                 "{}{}{}",
                 if v.pads_removed.is_empty() { "" } else { "\n\t\t(remove_unused_layers yes)\n\t\t(keep_end_layers yes)" },
                 v.finish.capped.map_or(String::new(), |c| format!("\n\t\t(capping {})", if c { "yes" } else { "no" })),
                 v.finish.filled.map_or(String::new(), |f| format!("\n\t\t(filling {})", if f { "yes" } else { "no" })),
             ) },
-            net(v.net),
-            uuid()
+            o.net(v.net),
+            o.uuid()
         ));
     }
-    out.push_str("\n)\n");
-    Ok(KicadWrite { text: out, segments, vias, replaced })
+    vias
 }
 
 /// A pad's clearance override and its per-layer padstack ones (layer name, clearance).
