@@ -198,7 +198,7 @@ pub(crate) fn shove(board: &mut Board, tid: TrackId, side: Point, need: Coord, d
     // Below the class's narrow width (its width, unless it declares a minimum) a track is
     // only legal with both ends inside a neck-down courtyard.
     let full = board.rules.class(board.net(t.net).class).narrow_width(board.stackup(), t.layer, &board.rules.limits);
-    if add.iter().any(|&(p, q, w)| w < full && !(board.in_neckdown_region(p) && board.in_neckdown_region(q))) {
+    if add.iter().any(|&(p, q, w)| w < full && board.neck_width_for(t.net, t.layer, p, q).is_none_or(|n| w < n)) {
         return false;
     }
     for &id in &remove {
@@ -276,6 +276,29 @@ pub(crate) fn try_shove(board: &mut Board, tid: TrackId, side: Point, need: Coor
 /// `skip`) by shoving the unfixed tracks it would violate towards `side`. Transactional:
 /// returns `true` (board updated) only if the polyline ends up clear and `accept` approves
 /// the shoved board.
+/// Crossings of `net`'s own tracks on one layer away from a shared end (what DRC calls a
+/// `SelfCrossing`).
+fn self_crossings(board: &Board, net: router_core::ids::NetId) -> usize {
+    let tracks: Vec<_> = board.tracks().filter(|(_, t)| t.net == net).map(|(_, t)| (t.layer, t.seg)).collect();
+    let mut n = 0;
+    for i in 0..tracks.len() {
+        for j in i + 1..tracks.len() {
+            let ((la, a), (lb, b)) = (tracks[i], tracks[j]);
+            if la != lb || !a.intersects(&b) {
+                continue;
+            }
+            let shared = a.a == b.a || a.a == b.b || a.b == b.a || a.b == b.b;
+            let touch = |s: &router_core::Segment, p: Point| s.dist_to_point(p) == 0.0;
+            // A join (an end on the other) is not a crossing.
+            if shared || touch(&a, b.a) || touch(&a, b.b) || touch(&b, a.a) || touch(&b, a.b) {
+                continue;
+            }
+            n += 1;
+        }
+    }
+    n
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn make_room(
     board: &mut Board,
@@ -290,6 +313,7 @@ pub(crate) fn make_room(
     accept: &dyn Fn(&Board) -> bool,
 ) -> bool {
     let mut scratch = board.clone();
+    let mut shoved: Vec<router_core::ids::NetId> = Vec::new();
     for _ in 0..3 {
         let mut clean = true;
         for s in pts.windows(2).filter(|s| s[0] != s[1]) {
@@ -322,9 +346,27 @@ pub(crate) fn make_room(
                 if !shove(&mut scratch, other, dir, need, depth, snap) {
                     return false;
                 }
+                if !shoved.contains(&o.net) {
+                    shoved.push(o.net);
+                }
             }
         }
         if clean {
+            // A shoved net must not end up crossing its own copper (a meander or a branch
+            // of it the pushed track now runs over) or with a new acute junction.
+            if shoved.iter().any(|&n| self_crossings(&scratch, n) > self_crossings(board, n)) {
+                return false;
+            }
+            // Nor gain an acute junction (acid trap).
+            let acute = |b: &Board| {
+                router_core::drc::acute_angles(b)
+                    .iter()
+                    .filter(|v| b.item_net(v.a).is_some_and(|n| shoved.contains(&n)))
+                    .count()
+            };
+            if acute(&scratch) > acute(board) {
+                return false;
+            }
             if !accept(&scratch) {
                 return false;
             }

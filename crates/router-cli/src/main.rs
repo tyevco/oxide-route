@@ -95,6 +95,8 @@ struct LoadArgs {
     /// net classes and rules come from the `.kicad_pro` next to it).
     dsn: PathBuf,
     /// Remove existing unlocked tracks and vias before anything else (route from scratch).
+    /// Without it, existing copper is kept exactly as it is and only what is still open
+    /// is routed.
     #[arg(long)]
     strip_routing: bool,
     /// With `--strip-routing`, remove locked tracks and vias too (route the whole board).
@@ -105,6 +107,11 @@ struct LoadArgs {
     /// every `signal` layer is routable.
     #[arg(long)]
     infer_planes: bool,
+    /// KiCad boards: a net whose custom width rules cover only the outer layers carries
+    /// the current its outer width implies (IPC-2221), so inner layers get a width for
+    /// it too.
+    #[arg(long)]
+    infer_current: bool,
     /// Write the routed board as a KiCad `.kicad_pcb` (a copy of the input with its tracks
     /// and vias replaced by the board's; refill zones in KiCad after opening).
     #[arg(long)]
@@ -188,6 +195,10 @@ struct RouteArgs {
     /// Route only these nets (default: every net not carried by a plane).
     #[arg(long, value_delimiter = ',')]
     route_nets: Vec<String>,
+    /// Route only the nets listed in this file, one name per line (names may contain
+    /// commas; blank lines and lines starting with `#` are skipped). Adds to `--route-nets`.
+    #[arg(long)]
+    route_nets_file: Option<PathBuf>,
     /// Route only nets whose name starts with this prefix.
     #[arg(long)]
     route_prefix: Option<String>,
@@ -202,6 +213,14 @@ struct RouteArgs {
     /// before.
     #[arg(long)]
     no_pair_vias: bool,
+    /// GND stitching via within this radius (mm) of every router via of a differential
+    /// pair or impedance-controlled class that declares no `require_stitching_via_radius`.
+    #[arg(long)]
+    stitch_radius_mm: Option<f64>,
+    /// Stitch every layer change, also those between layers that share a return plane
+    /// (with no `--stitch-radius-mm`, within 1 mm).
+    #[arg(long)]
+    stitch_all: bool,
     /// Do not detour match-group members that are short of their group's target delay
     /// (by default they are re-routed through bumps that land just under it).
     #[arg(long)]
@@ -261,6 +280,14 @@ struct RenderArgs {
     /// Output directory.
     #[arg(long, default_value = "out")]
     out_dir: PathBuf,
+    /// Write every DRC violation and warning to this file, one per line (`error` or
+    /// `warning`, kind, message; positions in the source tool's coordinates).
+    #[arg(long)]
+    drc_out: Option<PathBuf>,
+    /// Fail the run (non-zero exit, after the outputs are written) if any DRC violation or
+    /// warning of these kinds is left unwaived, e.g. `AngleGrid,SelfCrossing,Dangling,MidTrackTee`.
+    #[arg(long, value_delimiter = ',')]
+    fail_on: Vec<String>,
     /// Base file name (defaults to the board name).
     #[arg(long)]
     name: Option<String>,
@@ -425,6 +452,19 @@ fn analyze_and_render(
     for v in report.violations.iter().take(20) {
         warn!(phase = "drc", kind = ?v.kind, "{}", v.message);
     }
+    if let Some(path) = &args.drc_out {
+        let mut text = String::new();
+        for (sev, list) in [("error", &report.violations), ("warning", &report.warnings)] {
+            for v in list {
+                text.push_str(&format!("{sev}\t{:?}\t{}\n", v.kind, v.message));
+            }
+        }
+        for (v, why) in &report.waived {
+            text.push_str(&format!("waived\t{:?}\t{} (waived: {why})\n", v.kind, v.message));
+        }
+        std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
+        info!(phase = "drc", file = %path.display(), "wrote DRC report");
+    }
     let rn = ratsnest(board);
     info!(
         phase = "ratsnest",
@@ -433,6 +473,17 @@ fn analyze_and_render(
         incomplete_nets = rn.incomplete_nets,
         "connectivity analysed"
     );
+    for a in rn.airwires.iter().take(20) {
+        warn!(
+            phase = "ratsnest",
+            net = %board.net(a.net).name,
+            "open: {:?} at {} to {:?} at {}",
+            a.from_item,
+            board.at_mm(a.from),
+            a.to_item,
+            board.at_mm(a.to)
+        );
+    }
 
     std::fs::create_dir_all(&args.out_dir).with_context(|| format!("creating {}", args.out_dir.display()))?;
     let base = args.name.clone().unwrap_or_else(|| board.name.clone());
@@ -449,6 +500,21 @@ fn analyze_and_render(
         summary.outputs.push(write_svg(&args.out_dir.join(format!("{base}_{suffix}.svg")), board, &zoom)?);
     }
     summary.elapsed_ms = t.elapsed().as_secs_f64() * 1e3;
+    if !args.fail_on.is_empty() {
+        let names: Vec<String> = args.fail_on.iter().map(|s| s.trim().to_owned()).collect();
+        let failing: Vec<&drc::Violation> = report
+            .violations
+            .iter()
+            .chain(&report.warnings)
+            .filter(|v| names.contains(&format!("{:?}", v.kind)))
+            .collect();
+        if !failing.is_empty() {
+            for v in failing.iter().take(50) {
+                tracing::error!(phase = "drc", kind = ?v.kind, "{}", v.message);
+            }
+            bail!("{} unwaived DRC item(s) of a --fail-on kind ({})", failing.len(), names.join(", "));
+        }
+    }
     Ok(summary)
 }
 
@@ -596,16 +662,72 @@ fn routing_lattice(
     })
 }
 
-/// Routes the board and logs the negotiation.
-fn run_route(board: &mut Board, args: &RouteArgs, snap: router_core::units::Coord) -> Result<RouteSummary> {
-    let t = Instant::now();
+/// The nets `--route-nets` / `--route-prefix` name (empty: every net).
+fn routed_nets(board: &Board, args: &RouteArgs) -> Result<Vec<router_core::ids::NetId>> {
     let mut nets = Vec::new();
     for name in &args.route_nets {
         nets.push(board.net_by_name(name).with_context(|| format!("--route-nets: no net {name:?}"))?);
     }
+    if let Some(path) = &args.route_nets_file {
+        let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        for name in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            nets.push(
+                board
+                    .net_by_name(name)
+                    .with_context(|| format!("--route-nets-file {}: no net {name:?}", path.display()))?,
+            );
+        }
+    }
     if let Some(prefix) = &args.route_prefix {
         nets.extend(board.nets().filter(|(_, n)| n.name.starts_with(prefix.as_str())).map(|(id, _)| id));
     }
+    nets.sort();
+    nets.dedup();
+    Ok(nets)
+}
+
+/// Route and phase 4. Copper the run must keep is held locked for the whole run (no stage
+/// may move, reshape or delete it) and released before anything is written: with
+/// `keep_existing` (a loaded board not stripped), all existing unlocked copper, and only
+/// what is still open is routed; otherwise, when only some nets are routed, the other
+/// nets' copper.
+#[allow(clippy::type_complexity)]
+fn run_route_and_post(
+    board: &mut Board,
+    args: &RouteArgs,
+    snap: router_core::units::Coord,
+    keep_existing: bool,
+) -> Result<(Option<RouteSummary>, Option<OptimizeSummary>, Option<TuneSummary>)> {
+    let nets = routed_nets(board, args)?;
+    let active = args.route || args.optimize || args.tune;
+    let held = if keep_existing && active {
+        Some(router_engine::hold_other_nets(board, &[]))
+    } else {
+        (!nets.is_empty() && active).then(|| router_engine::hold_other_nets(board, &nets))
+    };
+    if let Some(h) = held.as_ref().filter(|h| !h.is_empty()) {
+        info!(phase = "route", items = h.len(), "existing copper held as it is");
+    }
+    let result = (|| {
+        let route = if args.route { Some(run_route(board, args, snap, !keep_existing)?) } else { None };
+        let (optimize, tune) = run_post(board, args, snap, &nets)?;
+        Ok((route, optimize, tune))
+    })();
+    if let Some(h) = held {
+        h.release(board);
+    }
+    result
+}
+
+/// Routes the board and logs the negotiation.
+fn run_route(
+    board: &mut Board,
+    args: &RouteArgs,
+    snap: router_core::units::Coord,
+    remove_existing: bool,
+) -> Result<RouteSummary> {
+    let t = Instant::now();
+    let nets = routed_nets(board, args)?;
     let (pitch, grid_origin) = routing_lattice(board, args, snap, true)?;
     let opts = router_engine::RouteOptions {
         nets: (!nets.is_empty()).then_some(nets),
@@ -615,11 +737,19 @@ fn run_route(board: &mut Board, args: &RouteArgs, snap: router_core::units::Coor
         snap,
         delay_detours: !args.no_detours,
         pair_vias: !args.no_pair_vias,
+        // `--stitch-all` alone stitches pairs and impedance classes within 1 mm.
+        stitch_radius: args
+            .stitch_radius_mm
+            .or(args.stitch_all.then_some(DEFAULT_STITCH_RADIUS_MM))
+            .map(|mm| (mm * 1e6).round() as i64),
+        stitch_all: args.stitch_all,
+        remove_existing,
         ..router_engine::RouteOptions::default()
     };
     let report = router_engine::route_board(board, &opts);
+    // Passes were logged as they ran; the summary is for debugging only.
     for it in &report.iterations {
-        info!(
+        tracing::debug!(
             phase = "route",
             iteration = it.iteration,
             rerouted = it.rerouted,
@@ -639,6 +769,10 @@ fn run_route(board: &mut Board, args: &RouteArgs, snap: router_core::units::Coor
         );
         if let Some(n) = &p.note {
             warn!(phase = "route", pair = %p.name, "{n}");
+        }
+        // Unequal via counts convert modes (TI p 12): a fault, not only a figure.
+        if p.leg_vias[0] != p.leg_vias[1] {
+            warn!(phase = "route", pair = %p.name, "unequal via counts on the legs: P {}, N {}", p.leg_vias[0], p.leg_vias[1]);
         }
     }
     for d in &report.detours {
@@ -675,10 +809,11 @@ fn run_post(
     board: &mut Board,
     args: &RouteArgs,
     snap: router_core::units::Coord,
+    nets: &[router_core::ids::NetId],
 ) -> Result<(Option<OptimizeSummary>, Option<TuneSummary>)> {
     let optimize = if args.optimize {
         let t = Instant::now();
-        let r = router_engine::optimize(board, None, snap);
+        let r = router_engine::optimize(board, (!nets.is_empty()).then_some(nets), snap);
         let s = OptimizeSummary::new(&r, t.elapsed().as_secs_f64() * 1e3);
         info!(
             phase = "optimize",
@@ -721,14 +856,30 @@ fn run_post(
                 "match group"
             );
             for n in g.nets.iter().filter(|n| (g.target_ps - n.after_ps).abs() > g.tolerance_ps) {
-                warn!(
-                    phase = "tune",
-                    group = %g.name,
-                    net = %n.net,
-                    "{:.1} ps short of the target after {} meander cycles",
-                    g.target_ps - n.after_ps,
-                    n.meanders
-                );
+                let off = g.target_ps - n.after_ps;
+                // The tuner only lengthens movable copper: say why a member was not tried.
+                let id = board.net_by_name(&n.net);
+                let tracks = |movable: bool| {
+                    id.is_some_and(|id| {
+                        board
+                            .tracks()
+                            .any(|(_, t)| t.net == id && (!movable || t.fixed == router_core::FixedState::Unfixed))
+                    })
+                };
+                let why = if off < 0.0 {
+                    format!("{:.1} ps over the target (the tuner only adds delay)", -off)
+                } else if !tracks(false) {
+                    format!("{off:.1} ps short of the target: it is not routed")
+                } else if !tracks(true) {
+                    format!("{off:.1} ps short of the target: its copper is locked, so it was not tuned")
+                } else if n.meanders == 0 && n.pair {
+                    format!("{off:.1} ps short of the target: no coupled section with room beside it for a meander")
+                } else if n.meanders == 0 {
+                    format!("{off:.1} ps short of the target: no room beside its movable tracks for a meander")
+                } else {
+                    format!("{off:.1} ps short of the target after {} meander cycles (no room for more)", n.meanders)
+                };
+                warn!(phase = "tune", group = %g.name, net = %n.net, "{why}");
             }
         }
         // Length windows (KiCad `length` rules): nets under their minimum are lengthened.
@@ -765,10 +916,11 @@ fn read_kicad_as_loaded(
     strip: bool,
     strip_locked: bool,
     infer_planes: bool,
+    infer_current: bool,
 ) -> Result<(router_dsn::LoadedBoard, router_dsn::KicadContext)> {
     let kb = router_dsn::read_kicad_file(
         path,
-        &router_dsn::KicadOptions { strip_routing: strip, strip_locked, infer_planes },
+        &router_dsn::KicadOptions { strip_routing: strip, strip_locked, infer_planes, infer_current },
     )
     .with_context(|| format!("loading {}", path.display()))?;
     info!(
@@ -798,7 +950,7 @@ fn load(a: &LoadArgs) -> Result<RunSummary> {
     let kicad = a.dsn.extension().is_some_and(|e| e == "kicad_pcb");
     let mut kicad_ctx = None;
     let mut lb = if kicad {
-        let (lb, ctx) = read_kicad_as_loaded(&a.dsn, a.strip_routing, a.strip_locked, a.infer_planes)?;
+        let (lb, ctx) = read_kicad_as_loaded(&a.dsn, a.strip_routing, a.strip_locked, a.infer_planes, a.infer_current)?;
         kicad_ctx = Some(ctx);
         lb
     } else {
@@ -917,8 +1069,10 @@ fn load(a: &LoadArgs) -> Result<RunSummary> {
     } else {
         (None, Vec::new())
     };
-    let route = if a.route.route { Some(run_route(&mut lb.board, &a.route, snap)?) } else { None };
-    let (optimize, tune) = run_post(&mut lb.board, &a.route, snap)?;
+    let (mut route, optimize, tune) = run_route_and_post(&mut lb.board, &a.route, snap, !a.strip_routing)?;
+    if let Some(r) = &mut route {
+        r.remeasure_pairs(&lb.board);
+    }
     let mut summary = analyze_and_render("load", &lb.board, &a.render, &windows, overlays)?;
     summary.fanout = fanout;
     summary.route = route;
@@ -1014,8 +1168,10 @@ fn run(cli: &Cli) -> Result<RunSummary> {
                 } else {
                     (None, Vec::new())
                 };
-                let route = if a.route.route { Some(run_route(&mut fx.board, &a.route, 100)?) } else { None };
-                let (optimize, tune) = run_post(&mut fx.board, &a.route, 100)?;
+                let (mut route, optimize, tune) = run_route_and_post(&mut fx.board, &a.route, 100, false)?;
+                if let Some(r) = &mut route {
+                    r.remeasure_pairs(&fx.board);
+                }
                 let mut summary = analyze_and_render("fixture bga", &fx.board, &a.render, &windows, overlays)?;
                 summary.bga = Some(BgaSummary::from(&fx));
                 summary.fanout = fanout;
@@ -1111,6 +1267,9 @@ fn bench(cli: &Cli, a: &BenchArgs) -> Result<bool> {
     });
     Ok(regressed)
 }
+
+/// Stitching radius `--stitch-all` uses when no `--stitch-radius-mm` is given (mm).
+const DEFAULT_STITCH_RADIUS_MM: f64 = 1.0;
 
 fn main() -> std::process::ExitCode {
     let cli = Cli::parse();

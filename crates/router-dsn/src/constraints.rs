@@ -62,6 +62,56 @@ pub struct Constraints {
     /// `[[partitions]]`: sections of a mixed-signal board.
     #[serde(default)]
     pub partitions: Vec<PartitionSection>,
+    /// `[[bridges]]`: where a split ground is joined, for crossings between partitions.
+    #[serde(default)]
+    pub bridges: Vec<BridgeSection>,
+    /// `[[waivers]]`: reviewed exceptions to DRC items.
+    #[serde(default)]
+    pub waivers: Vec<WaiverSection>,
+    /// `[padstacks.<name>]`: per-padstack settings.
+    #[serde(default)]
+    pub padstacks: BTreeMap<String, PadstackSection>,
+}
+
+/// `[padstacks.<name>]`: `plane_clearance_nm`, the antipad planes and pours keep from the
+/// padstack's copper, for designs whose source carries none (DSN). The void is the larger
+/// of it and the pour clearance; one below the class clearance changes nothing and warns.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PadstackSection {
+    /// Antipad clearance (nm) around the padstack's copper on plane and pour layers.
+    pub plane_clearance_nm: Option<Coord>,
+}
+
+/// `[[waivers]]`: a reviewed exception. DRC items of `rule` (a warning or violation kind,
+/// e.g. `"Corner90"`) on `net` within `radius_mm` (default 0.5) of `at_mm` are listed as
+/// waived with `reason` instead of reported. `at_mm` is in the source tool's coordinates,
+/// as DRC messages print them (KiCad: y down).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WaiverSection {
+    /// Rule waived.
+    pub rule: router_core::drc::ViolationKind,
+    /// Net name.
+    pub net: String,
+    /// Position (mm, source coordinates).
+    pub at_mm: [f64; 2],
+    /// Radius around it (mm).
+    pub radius_mm: Option<f64>,
+    /// Why the item is accepted (required).
+    pub reason: String,
+}
+
+/// `[[bridges]]`: `name` and `points_mm = [[x, y], …]` (board coordinates): where the
+/// sections of a split ground are joined. Signals crossing between partitions are routed
+/// over a bridge where they can; DRC warns of crossings elsewhere.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BridgeSection {
+    /// Name, for reports.
+    pub name: String,
+    /// Outline vertices (mm).
+    pub points_mm: Vec<[f64; 2]>,
 }
 
 /// `[[partitions]]`: `name`, `points_mm = [[x, y], …]` (board coordinates, as for bend
@@ -181,6 +231,19 @@ pub struct BoardSection {
     pub weave_rotated: Option<bool>,
     /// Copper plated on via barrels (nm, default 25 µm), for via current capacity.
     pub via_plating_nm: Option<Coord>,
+    /// How via barrels are rated for current: `"ipc2152"` (default, IPC-2152's chart) or
+    /// `"ipc2221_inner"` (IPC-2221's inner constant, about 0.55× as much).
+    pub via_current_model: Option<router_core::current::ViaCurrentModel>,
+    /// How trace widths are sized for a current: `"ipc2221"` (default) or `"ipc2152"`
+    /// (IPC-2152's chart with plane, board, copper and substrate modifiers; boards smaller
+    /// than 76 × 76 mm use IPC-2221's inner relation on every layer).
+    pub current_model: Option<router_core::current::CurrentModel>,
+    /// Price vias whose plane voids would merge with other nets' (`true`) or never
+    /// (`false`). Unset: priced only on boards without match groups or length windows,
+    /// where it does not cost delay matching or coupled pairs.
+    pub antipad_price: Option<bool>,
+    /// Substrate thermal conductivity (W/m·K, default 0.20), for IPC-2152 sizing.
+    pub substrate_k_w_mk: Option<f64>,
     /// How much narrower than drawn a trace may etch (fraction, e.g. 0.2): current widths
     /// are sized for the least-material width. Default 0.
     pub etch_tolerance: Option<f64>,
@@ -315,6 +378,8 @@ pub struct NetClassSection {
     pub max_uncoupled_length_nm: Option<Coord>,
     /// Longest via stub allowed (nm).
     pub max_via_stub_nm: Option<Coord>,
+    /// Teardrops on the class's vias (written for the EDA tool to generate).
+    pub teardrops: Option<bool>,
     /// Longest total run beside any one other net within `parallel_gap_nm` (nm): crosstalk,
     /// warned by DRC.
     pub max_parallel_length_nm: Option<Coord>,
@@ -357,6 +422,8 @@ pub struct NetClassSection {
     pub current_a: Option<f64>,
     /// Allowed temperature rise for `current_a` (°C, default 10).
     pub temperature_rise_c: Option<f64>,
+    /// Cross-section multiplier (≥ 1) on current widths, under every model.
+    pub current_derating: Option<f64>,
     /// Working voltage (V, DC or AC peak): IPC-2221B spacing to nets at other voltages.
     pub voltage_v: Option<f64>,
     /// Crosstalk spacing as a multiple of the trace width (edge to edge): the class
@@ -468,29 +535,7 @@ pub struct ImpedanceRow {
 /// Default largest BGA pitch (1.27 mm).
 pub const DEFAULT_MAX_BGA_PITCH: Coord = 1_270_000;
 
-/// Glob match with `*` (any run) and `?` (one character).
-pub fn glob_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0, 0);
-    let mut star: Option<(usize, usize)> = None;
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star = Some((pi, ti));
-            pi += 1;
-        } else if let Some((sp, st)) = star {
-            pi = sp + 1;
-            ti = st + 1;
-            star = Some((sp, st + 1));
-        } else {
-            return false;
-        }
-    }
-    p[pi..].iter().all(|&c| c == '*')
-}
+pub use router_core::item_rule::glob_match;
 
 impl Constraints {
     /// Parses and validates TOML text.
@@ -531,6 +576,9 @@ impl Constraints {
             if v.is_some_and(|v| !(v > 0.0 && v <= 100.0)) {
                 return bad(format!("board.{name} must be in (0, 100]"));
             }
+        }
+        if b.substrate_k_w_mk.is_some_and(|k| !(0.05..=5.0).contains(&k)) {
+            return bad("board.substrate_k_w_mk must be between 0.05 and 5 W/m·K".into());
         }
         if b.etch_tolerance.is_some_and(|t| t.is_nan() || !(0.0..=0.5).contains(&t)) {
             return bad("board.etch_tolerance must be between 0 and 0.5".into());
@@ -619,6 +667,9 @@ impl Constraints {
             if c.voltage_v.is_some_and(|v| v.is_nan() || v.abs() > 100_000.0) {
                 return bad(format!("net_classes.{name}.voltage_v must be within ±100 kV"));
             }
+            if c.current_derating.is_some_and(|d| !(1.0..=10.0).contains(&d)) {
+                return bad(format!("net_classes.{name}.current_derating must be between 1 and 10"));
+            }
             if c.temperature_rise_c.is_some_and(|t| !(t > 0.0 && t <= 200.0)) {
                 return bad(format!("net_classes.{name}.temperature_rise_c must be above 0 and at most 200 °C"));
             }
@@ -692,6 +743,11 @@ impl Constraints {
         board.rules.emc_frequency_ghz = b.emc_frequency_ghz.or(board.rules.emc_frequency_ghz);
         board.rules.allow_via_in_pad = b.allow_via_in_pad.unwrap_or(board.rules.allow_via_in_pad);
         board.rules.limits.min_hole_to_hole = b.min_hole_to_hole_nm.unwrap_or(board.rules.limits.min_hole_to_hole);
+        // IPC-2152's charts come from boards of 3 × 3 in and more.
+        let small_board = {
+            let bb = board.outline().bbox();
+            bb.width().min(bb.height()) < 76_200_000
+        };
         let lim = &mut board.rules.limits;
         lim.min_annular_ring = b.min_annular_ring_nm.unwrap_or(lim.min_annular_ring);
         lim.min_pad_annular_ring = b.min_pad_annular_ring_nm.unwrap_or(lim.min_pad_annular_ring);
@@ -710,6 +766,21 @@ impl Constraints {
             lim.vias_open_bottom = !t;
         }
         lim.via_plating = b.via_plating_nm.unwrap_or(lim.via_plating);
+        lim.via_current_model = b.via_current_model.unwrap_or(lim.via_current_model);
+        lim.substrate_k = b.substrate_k_w_mk.unwrap_or(lim.substrate_k);
+        if b.antipad_price.is_some() {
+            lim.antipad_price = b.antipad_price;
+        }
+        if let Some(m) = b.current_model {
+            // A smaller board takes IPC-2152's conservative chart (IPC-2221's inner
+            // relation on every layer).
+            lim.current_model = if m == router_core::current::CurrentModel::Ipc2152 && small_board {
+                warn("board.current_model = \"ipc2152\": the board is smaller than 76 × 76 mm, so current widths use IPC-2221's inner relation on every layer (IPC-2152's conservative chart)".into());
+                router_core::current::CurrentModel::Ipc2221Internal
+            } else {
+                m
+            };
+        }
         lim.mask_expansion = b.mask_expansion_nm.unwrap_or(lim.mask_expansion);
         lim.min_mask_web = b.min_mask_web_nm.unwrap_or(lim.min_mask_web);
         lim.min_drill_to_copper = b.min_drill_to_copper_nm.unwrap_or(lim.min_drill_to_copper);
@@ -924,6 +995,7 @@ impl Constraints {
                 class.max_vias = spec.max_vias.or(class.max_vias);
                 class.max_uncoupled_length = spec.max_uncoupled_length_nm.or(class.max_uncoupled_length);
                 class.max_via_stub = spec.max_via_stub_nm.or(class.max_via_stub);
+                class.teardrops = spec.teardrops.or(class.teardrops);
                 class.max_parallel_length = spec.max_parallel_length_nm.or(class.max_parallel_length);
                 class.max_weave_run = spec.max_weave_run_nm.or(class.max_weave_run);
                 class.parallel_gap = spec.parallel_gap_nm.or(class.parallel_gap);
@@ -1008,6 +1080,7 @@ impl Constraints {
                 class.min_trace_width = spec.min_trace_width_nm.or(class.min_trace_width);
                 class.current_a = spec.current_a.or(class.current_a);
                 class.temperature_rise_c = spec.temperature_rise_c.or(class.temperature_rise_c);
+                class.current_derating = spec.current_derating.or(class.current_derating);
                 class.voltage = spec.voltage_v.or(class.voltage);
                 // Current: no layer narrower than IPC-2221 asks for (it wins over impedance).
                 let current = class.current_a.is_some();
@@ -1167,12 +1240,16 @@ impl Constraints {
                 warn(format!("match group `{}` has no member nets in the design; skipped", g.name));
                 continue;
             }
+            // A sidecar group (in ps: matched in delay) replaces a `.kicad_dru` group of the
+            // same name (in mm: matched in length).
+            board.match_groups.retain(|m| m.name != g.name);
             board.match_groups.push(MatchGroup {
                 name: g.name.clone(),
                 reference,
                 nets,
                 tolerance_ps: g.tolerance_ps,
                 meander_gap_multiplier: g.meander_gap_multiplier.unwrap_or(3.0),
+                by_length: false,
             });
         }
 
@@ -1357,6 +1434,61 @@ impl Constraints {
             }
             board.partitions.push(router_core::board::Partition { name: pt.name.clone(), outline, classes });
         }
+        // [[bridges]]
+        for (k, br) in self.bridges.iter().enumerate() {
+            let pts: Vec<Point> = br
+                .points_mm
+                .iter()
+                .map(|&[x, y]| Point::new((x * 1e6).round() as Coord, (y * 1e6).round() as Coord))
+                .collect();
+            let Some(outline) = Polygon::try_new(pts) else {
+                warn(format!("bridges[{k}]: needs three or more points enclosing an area; ignored"));
+                continue;
+            };
+            board.bridges.push(router_core::board::Bridge { name: br.name.clone(), outline });
+        }
+        // [[waivers]]
+        for (k, w) in self.waivers.iter().enumerate() {
+            if w.reason.trim().is_empty() {
+                warn(format!("waivers[{k}]: a waiver needs a reason; ignored"));
+                continue;
+            }
+            if board.net_by_name(&w.net).is_none() {
+                warn(format!("waivers[{k}]: no net named {}; it waives nothing", w.net));
+            }
+            let [x, y] = w.at_mm;
+            let y = if board.source_y_down { -y } else { y };
+            board.waivers.push(router_core::board::Waiver {
+                kind: w.rule,
+                net: w.net.clone(),
+                at: Point::new((x * 1e6).round() as Coord, (y * 1e6).round() as Coord),
+                radius: (w.radius_mm.unwrap_or(0.5).max(0.0) * 1e6).round() as Coord,
+                reason: w.reason.clone(),
+            });
+        }
+        for (name, spec) in &self.padstacks {
+            // Every padstack of that name (a source may give several the same one).
+            let ids: Vec<_> = board.padstacks().filter(|(_, p)| &p.name == name).map(|(id, _)| id).collect();
+            if ids.is_empty() {
+                warn(format!("padstacks.{name}: no such padstack; ignored"));
+                continue;
+            }
+            if let Some(c) = spec.plane_clearance_nm {
+                let dc = board.rules.class(board.rules.default_class());
+                let class = board.stackup().ids().map(|l| dc.rule(l).clearance).min().unwrap_or(0);
+                if c <= class {
+                    warn(format!(
+                        "padstacks.{name}: plane_clearance_nm {c} is not above the default class clearance ({class} nm); the void stays the pour clearance"
+                    ));
+                }
+                for &ps in &ids {
+                    board.set_plane_clearance(ps, Some(c));
+                }
+            }
+        }
+        if !self.bridges.is_empty() && self.partitions.is_empty() {
+            warn("bridges given without [[partitions]]: nothing crosses between sections".into());
+        }
         // [neckdown]: after [bga.*], which may set the neck-down rule.
         if let Some(nd) = &self.neckdown {
             let base = board.rules.neckdown;
@@ -1433,5 +1565,57 @@ mod tests {
         let e = Constraints::from_toml("[[stackup.layers]]\nname = \"F.Cu\"\ntype = \"wobble\"\n").unwrap_err();
         assert!(e.to_string().contains("wobble"), "{e}");
         assert_eq!(Constraints::from_toml("").unwrap(), Constraints::default());
+    }
+
+    /// A waiver moves the DRC item it names (rule, net, place in the source's axes) into
+    /// the waived list with its reason; others stay reported.
+    #[test]
+    fn waivers_accept_named_items() {
+        use router_core::board::FixedState;
+        use router_core::drc::ViolationKind;
+        use router_core::rules::{LayerRule, NetClass, Rules};
+        use router_core::{LayerId, Point, Polygon, Rect, Stackup};
+        let rules = Rules::new(NetClass::new("default", LayerRule::new(100_000, 100_000)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20_000_000, 20_000_000)));
+        let mut b = Board::new("b", Stackup::kicad_signal(2), rules, outline);
+        b.source_y_down = true;
+        let n = b.add_net("SIG", None).unwrap();
+        let mm = |x: i64, y: i64| Point::new(x * 1_000_000, y * 1_000_000);
+        // Two square corners: (5, 5) and (5, 9) in board axes; (5, -5) and (5, -9) in the source's.
+        for (a, c) in [(mm(1, 5), mm(5, 5)), (mm(5, 5), mm(5, 9)), (mm(5, 9), mm(9, 9))] {
+            b.add_track(n, LayerId(0), a, c, 100_000, FixedState::Unfixed).unwrap();
+        }
+        let corners = |b: &Board| {
+            router_core::drc::check(b).warnings.iter().filter(|w| w.kind == ViolationKind::Corner90).count()
+        };
+        assert_eq!(corners(&b), 2);
+        let toml =
+            "[[waivers]]\nrule = \"Corner90\"\nnet = \"SIG\"\nat_mm = [5.1, -5.0]\nreason = \"connector entry\"\n";
+        let applied = Constraints::from_toml(toml).unwrap().apply(&mut b);
+        assert!(applied.warnings.is_empty(), "{:?}", applied.warnings);
+        let r = router_core::drc::check(&b);
+        assert_eq!(r.warnings.iter().filter(|w| w.kind == ViolationKind::Corner90).count(), 1);
+        assert_eq!(r.waived.len(), 1);
+        assert_eq!(r.waived[0].1, "connector entry");
+        assert!(
+            Constraints::from_toml(
+                "[[waivers]]\nrule = \"NoSuchRule\"\nnet = \"SIG\"\nat_mm = [0, 0]\nreason = \"x\"\n"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn antipad_price_is_opt_in() {
+        use router_core::rules::{LayerRule, NetClass, Rules};
+        use router_core::{Point, Polygon, Rect, Stackup};
+        let rules = Rules::new(NetClass::new("default", LayerRule::new(100_000, 100_000)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(10_000_000, 10_000_000)));
+        let mut b = Board::new("b", Stackup::kicad_signal(2), rules, outline);
+        assert_eq!(b.rules.limits.antipad_price, None);
+        Constraints::from_toml("[board]\nantipad_price = true\n").unwrap().apply(&mut b);
+        assert_eq!(b.rules.limits.antipad_price, Some(true));
+        Constraints::from_toml("[board]\nantipad_price = false\n").unwrap().apply(&mut b);
+        assert_eq!(b.rules.limits.antipad_price, Some(false));
     }
 }

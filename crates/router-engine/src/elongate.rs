@@ -36,7 +36,7 @@ use rayon::prelude::*;
 use router_core::board::ProbeKind;
 use router_core::ids::NetId;
 use router_core::units::{Coord, MM};
-use router_core::{Board, FixedState, LayerId, LayerSet, Point, Rect, Shape};
+use router_core::{Board, LayerId, LayerSet, Point, Rect, Shape};
 
 use crate::access::Access;
 use crate::astar::{Env, Path, merge, route_with_cost};
@@ -46,6 +46,9 @@ use crate::pathfinder::{Job, JobRoute, Negotiation, register, split_by_zone};
 /// Lowest present-overlap scale a short member's searches get (the member furthest from
 /// its target, relative to the group tolerance).
 const MIN_DELAY_PRIORITY: f64 = 0.1;
+
+/// Candidates a pair delay detour tries, best first, until one survives renegotiation.
+const PAIR_DETOUR_TRIES: usize = 3;
 
 /// A detour that was taken.
 #[derive(Clone, Debug, PartialEq)]
@@ -74,20 +77,17 @@ struct Shortfall {
 /// tolerance (and at least 0.5 ps), from the routes as they stand (whole nets: escapes
 /// included).
 fn shortfalls(board: &Board, routes: &[Option<JobRoute>], frac: f64) -> Vec<Shortfall> {
+    unit_shortfalls(board, routes, frac, false)
+}
+
+/// [`shortfalls`] of single-ended members, or with `pairs` of differential pairs (a pair
+/// unit's delay is its slower leg's; `net` is its P net).
+fn unit_shortfalls(board: &Board, routes: &[Option<JobRoute>], frac: f64, pairs: bool) -> Vec<Shortfall> {
     if board.match_groups.is_empty() {
         return Vec::new();
     }
     let mut b = board.clone();
-    for r in routes.iter().flatten() {
-        for (net, p) in r.paths() {
-            for s in &p.segs {
-                let _ = b.add_track(net, s.layer, s.a, s.b, s.width, FixedState::Unfixed);
-            }
-            for v in &p.vias {
-                let _ = b.add_via(net, v.at, v.padstack, None, FixedState::Unfixed);
-            }
-        }
-    }
+    crate::pathfinder::commit(&mut b, routes);
     let mut out = Vec::new();
     for (gi, g) in board.match_groups.iter().enumerate() {
         let mut units: Vec<Vec<NetId>> = Vec::new();
@@ -107,7 +107,7 @@ fn shortfalls(board: &Board, routes: &[Option<JobRoute>], frac: f64) -> Vec<Shor
         let target = unit_ps.iter().copied().fold(f64::MIN, f64::max);
         for (u, &ps) in units.iter().zip(&unit_ps) {
             let short = target - ps;
-            if u.len() == 1 && short > (frac * g.tolerance_ps).max(0.5) {
+            if (u.len() == 2) == pairs && short > (frac * g.tolerance_ps).max(0.5) {
                 out.push(Shortfall {
                     group: gi,
                     net: u[0],
@@ -155,7 +155,27 @@ impl NetCopper {
         let st = board.stackup();
         let tracks: Vec<(LayerId, Point, Point)> =
             self.tracks.iter().copied().chain(path.segs.iter().map(|s| (s.layer, s.a, s.b))).collect();
-        let trace: f64 = tracks.iter().map(|&(l, a, b)| st.trace_delay_ps(l, (b - a).length())).sum();
+        let mut trace: f64 = tracks.iter().map(|&(l, a, b)| st.trace_delay_ps(l, (b - a).length())).sum();
+        // Where the path runs back over the net's own copper (a breakout along its escape),
+        // commit's tidy removes the doubled stretch and the escape's stub past the join.
+        for s in &path.segs {
+            let u = s.b - s.a;
+            let len = u.length();
+            if len == 0.0 {
+                continue;
+            }
+            for &(l, a, b) in &self.tracks {
+                if l != s.layer || u.cross(b - a) != 0 || u.cross(a - s.a) != 0 {
+                    continue;
+                }
+                let along = |p: Point| (p - s.a).dot(u) as f64 / len;
+                let (oa, ob) = (along(a), along(b));
+                let overlap = len.min(oa.max(ob)) - 0f64.max(oa.min(ob));
+                if overlap > 0.0 {
+                    trace -= 2.0 * st.trace_delay_ps(l, overlap);
+                }
+            }
+        }
         let vias: f64 = self
             .vias
             .iter()
@@ -183,7 +203,7 @@ fn free_ends(path: &Path, zone: &[Rect]) -> Option<(Point, Point)> {
 
 /// Same-net copper of earlier legs, clipped back by `r0` around the waypoint `w` the next
 /// leg starts from (so it can leave the waypoint).
-fn avoid_list(legs: &[Path], w: Point, r0: f64) -> Vec<(LayerId, Shape)> {
+fn avoid_list(legs: &[Path], w: Point, r0: f64) -> Vec<crate::astar::Avoid> {
     let mut out = Vec::new();
     for s in legs.iter().flat_map(|p| p.segs.iter()) {
         let (mut a, mut b) = (s.a, s.b);
@@ -200,7 +220,7 @@ fn avoid_list(legs: &[Path], w: Point, r0: f64) -> Vec<(LayerId, Shape)> {
             }
         }
         if a != b {
-            out.push((s.layer, Shape::track(a, b, s.width)));
+            out.push((s.layer, Shape::track(a, b, s.width), None));
         }
     }
     out
@@ -674,4 +694,148 @@ fn node_free(neg: &Negotiation<'_>, net: NetId, p: Point, w: Coord) -> bool {
     board.stackup().routable().iter().any(|l| {
         !board.has_conflict(&probe, l, Some(net), ProbeKind::Track) && neg.soft.count(board, &probe, l, net) == 0
     })
+}
+
+/// How far the pair whose P net is `net` falls short of its group's target (ps), if it is
+/// short by more than 0.5 ps.
+pub(crate) fn pair_shortfall(board: &Board, routes: &[Option<JobRoute>], net: NetId) -> f64 {
+    unit_shortfalls(board, routes, 0.0, true).into_iter().find(|s| s.net == net).map_or(0.0, |s| s.short_ps)
+}
+
+/// Jobs of coupled pairs short of their group's target by more than half the tolerance,
+/// the pair furthest short first.
+pub(crate) fn short_pairs(neg: &Negotiation<'_>) -> Vec<usize> {
+    let mut sf = unit_shortfalls(neg.board, &neg.routes, 0.5, true);
+    sf.sort_by(|a, b| b.short_ps.total_cmp(&a.short_ps));
+    sf.iter()
+        .filter_map(|s| (0..neg.jobs.len()).find(|&k| matches!(&neg.jobs[k], Job::Pair(pj) if pj.p.net == s.net)))
+        .collect()
+}
+
+/// A delay detour for the pair of job `k` (#7): the pair is searched again with its
+/// ribbon sent through waypoints (`pair::ribbon_via`) that make one to three bumps beside
+/// its old centre line, heights from the shortfall, on either side. A candidate counts
+/// only if it stays coupled, its breakouts are no longer than before, and its whole-net
+/// delay (the slower leg's) lands in the group's window (above `target − tolerance`, under
+/// `target − tolerance/10`): a partial detour would leave the tuner less room than it had.
+/// Conflict-free candidates win, then the fewest overlaps with other copper (the caller
+/// renegotiates round them), then the one closest to `target −
+/// tolerance/2`. Returns up to `PAIR_DETOUR_TRIES` candidates in that order, with their
+/// overlaps and reports. The pair's own copper must be out of the soft index
+/// (`SoftIndex::remove_conn`).
+pub(crate) fn pair_detours(
+    neg: &Negotiation<'_>,
+    k: usize,
+    present_factor: f64,
+) -> Vec<(crate::pair::PairRoute, usize, DetourReport)> {
+    let board = neg.board;
+    let (Job::Pair(pj), Some(JobRoute::Pair(pr))) = (&neg.jobs[k], &neg.routes[k]) else { return Vec::new() };
+    let Some(sf) = unit_shortfalls(board, &neg.routes, 0.5, true).into_iter().find(|s| s.net == pj.p.net) else {
+        return Vec::new();
+    };
+    let (Some(layer), Some((leg_p, leg_n)), true) = (pr.layer, pr.legs.as_ref(), pr.coupled) else {
+        return Vec::new();
+    };
+    let (cp, cn) = (NetCopper::of(board, pj.p.net), NetCopper::of(board, pj.n.net));
+    let unit = |r: &crate::pair::PairRoute| cp.delay_with(board, &r.p).max(cn.delay_with(board, &r.n));
+    let full0 = sf.target_ps - sf.short_ps;
+    let offset = full0 - unit(pr);
+    let tol = sf.tolerance_ps.max(0.5);
+    let (aim, lo, hi) = (sf.target_ps - 0.5 * tol, sf.target_ps - tol, sf.target_ps - 0.1 * tol);
+    // The ribbon's centre line, and the extra length the shortfall is worth on it.
+    let centre: Vec<Point> = if leg_p.len() == leg_n.len() {
+        leg_p.iter().zip(leg_n).map(|(a, b)| Point::new((a.x + b.x) / 2, (a.y + b.y) / 2)).collect()
+    } else {
+        leg_p.clone()
+    };
+    let ps_per_nm = board.stackup().trace_delay_ps(layer, 1_000_000.0) / 1e6;
+    let need = sf.short_ps / ps_per_nm.max(1e-9);
+    let pitch = neg.grid.pitch;
+    // `k` bumps on one side of the ribbon's middle stretch (from a fifth to four fifths of
+    // the way along), each four waypoints: up a height `hb` off the centre line, along and
+    // back down, adding about `2·hb` a bump.
+    let mut tries: Vec<Vec<Point>> = Vec::new();
+    for nb in 1..=3usize {
+        let slot = 0.6 / nb as f64;
+        for side in [1.0, -1.0] {
+            for m in 0..8 {
+                // The ribbon passes a waypoint within `WAYPOINT_REACH` pitches: corners sit
+                // that much further out.
+                let reach = crate::pair::WAYPOINT_REACH * pitch as f64;
+                let hb = (need / (2.0 * nb as f64) * (0.7 + 0.1 * m as f64)).max(2.0 * pitch as f64) + reach;
+                let off = |f: f64, t: f64| {
+                    point_along(&centre, f)
+                        .map(|(c, d)| Point::new(c.x + (-d.1 * side * t) as Coord, c.y + (d.0 * side * t) as Coord))
+                };
+                // Feet on the centre line and corners at the height: a square bump (corners
+                // alone would be cut diagonally, adding a fraction of the height).
+                let wps: Option<Vec<Point>> = (0..nb)
+                    .flat_map(|i| {
+                        let (f0, f1) = (0.2 + slot * (i as f64 + 0.1), 0.2 + slot * (i as f64 + 0.7));
+                        [off(f0, 0.0), off(f0, hb), off(f1, hb), off(f1, 0.0)]
+                    })
+                    .collect();
+                tries.extend(wps);
+            }
+        }
+    }
+    // Like single-ended members: the further short, the cheaper other nets' copper is to
+    // cross (the board renegotiates round the detour afterwards).
+    let mut tn = neg.tune;
+    tn.pf_scale = (tol / sf.short_ps).clamp(MIN_DELAY_PRIORITY, 1.0);
+    // As in the negotiated delay stage, overlaps are priced from the first pass's present
+    // factor: the settled one has grown to keep everything where it is.
+    let mut cong = neg.cong.clone();
+    cong.pf = present_factor;
+    let env = Env::new(board, &neg.grid, &neg.soft, &cong, tn);
+    // Breakouts no longer than before (a pitch of slack), or than the class's uncoupled
+    // limit where it declares one.
+    let max_unc = board.rules.class(pj.class).max_uncoupled_length.map_or(0.0, |m| m as f64);
+    let max_bo = (pr.breakout[0].max(pr.breakout[1]) + pitch as f64).max(max_unc);
+    let found: Vec<(usize, f64, crate::pair::PairRoute)> = tries
+        .into_par_iter()
+        .filter_map(|wps| {
+            let r = crate::pair::ribbon_via(&env, pj, layer, &wps)?;
+            let full = offset + unit(&r);
+            let ok = r.coupled && full >= lo && full <= hi && r.breakout[0].max(r.breakout[1]) <= max_bo;
+            ok.then(|| (crate::pair::route_overlaps(&env, &r), full, r))
+        })
+        .collect();
+    let mut found = found;
+    found.sort_by(|a, b| a.0.cmp(&b.0).then((a.1 - aim).abs().total_cmp(&(b.1 - aim).abs())));
+    found.dedup_by(|a, b| (a.1 - b.1).abs() < 0.05);
+    found
+        .into_iter()
+        .take(PAIR_DETOUR_TRIES)
+        .map(|(ov, full, r)| {
+            let report = DetourReport {
+                net: board.diff_pair(pj.pair).name.clone(),
+                group: board.match_groups[sf.group].name.clone(),
+                short_ps: sf.short_ps,
+                added_ps: full - full0,
+            };
+            (r, ov, report)
+        })
+        .collect()
+}
+
+/// The point a fraction `f` of the way along polyline `pts`, and the unit direction of the
+/// segment it lies on.
+fn point_along(pts: &[Point], f: f64) -> Option<(Point, (f64, f64))> {
+    let total: f64 = pts.windows(2).map(|w| (w[1] - w[0]).length()).sum();
+    if total <= 0.0 {
+        return None;
+    }
+    let mut left = f * total;
+    for w in pts.windows(2) {
+        let len = (w[1] - w[0]).length();
+        if len > 0.0 && left <= len {
+            let t = left / len;
+            let d = w[1] - w[0];
+            let p = Point::new(w[0].x + (d.x as f64 * t) as Coord, w[0].y + (d.y as f64 * t) as Coord);
+            return Some((p, (d.x as f64 / len, d.y as f64 / len)));
+        }
+        left -= len;
+    }
+    None
 }

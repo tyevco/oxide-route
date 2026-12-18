@@ -107,6 +107,9 @@ mod tests {
             holes: Vec::new(),
             thermal: None,
             hatched: false,
+            clearance: None,
+            min_thickness: None,
+            remove_islands: None,
         })
         .unwrap();
         let unused = |b: &Board, id| unused_via_layers(b, id).iter().map(|l| l.0).collect::<Vec<_>>();

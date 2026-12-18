@@ -56,6 +56,11 @@ pub struct NetClass {
     /// in FR-4. `None`: unchecked (longer stubs need backdrilling).
     #[serde(default)]
     pub max_via_stub: Option<Coord>,
+    /// Teardrops on the class's vias: `Some(true)` asks the EDA tool to generate them
+    /// (KiCad: a `(teardrops …)` block on each written via; KiCad builds the copper on
+    /// refill). Teardrops never relax annular-ring checks. `None`: no opinion.
+    #[serde(default)]
+    pub teardrops: Option<bool>,
     /// Crosstalk: longest total run (nm) a net of the class may share side by side with any
     /// one other net, counting segments within `parallel_gap` edge to edge. Coupled noise
     /// grows with that length until it saturates near half a rise time of travel; DRC warns
@@ -120,6 +125,15 @@ pub struct NetClass {
     /// are minimums, else only the fabrication minimum.
     #[serde(default)]
     pub min_trace_width: Option<Coord>,
+    /// Layers `min_trace_width` is declared for (`None`: every layer); DRC enforces it only
+    /// there (a `(layer outer)` rule says nothing about inner layers).
+    #[serde(default)]
+    pub min_trace_width_layers: Option<LayerSet>,
+    /// Declared limits of the pair gap (KiCad `diff_pair_gap` min / max), unscoped
+    /// (`None`) or per layer: what a coupled section's gap must lie within when measuring
+    /// uncoupled length. The layer's own entry wins.
+    #[serde(default)]
+    pub pair_gap_limits: Vec<(Option<LayerId>, Option<Coord>, Option<Coord>)>,
     /// Current the class's nets carry (A): no width the router uses is below what it
     /// needs (IPC-2221, `crate::current`).
     #[serde(default)]
@@ -127,6 +141,10 @@ pub struct NetClass {
     /// Allowed temperature rise for `current_a` (°C; default `current::DEFAULT_RISE_C`).
     #[serde(default)]
     pub temperature_rise_c: Option<f64>,
+    /// Cross-section multiplier (≥ 1) on the class's current widths, under every model
+    /// (`current::Sizing::derate`); `None`: 1.
+    #[serde(default)]
+    pub current_derating: Option<f64>,
     /// Working voltage of the class's nets (V, DC or AC peak, to ground). Nets of classes
     /// that differ by ΔV keep at least the IPC-2221B spacing for ΔV ([`crate::voltage`]);
     /// classes without one count as 0 V when the other has one.
@@ -145,6 +163,7 @@ impl NetClass {
             max_vias: None,
             max_uncoupled_length: None,
             max_via_stub: None,
+            teardrops: None,
             max_parallel_length: None,
             max_weave_run: None,
             edge_margin: None,
@@ -161,8 +180,11 @@ impl NetClass {
             impedance: None,
             diff_impedance: None,
             min_trace_width: None,
+            min_trace_width_layers: None,
+            pair_gap_limits: Vec::new(),
             current_a: None,
             temperature_rise_c: None,
+            current_derating: None,
             voltage: None,
         }
     }
@@ -186,6 +208,12 @@ impl NetClass {
     #[inline]
     pub fn rule(&self, layer: LayerId) -> LayerRule {
         self.layer_rules.get(layer.idx()).copied().flatten().unwrap_or(self.default_rule)
+    }
+
+    /// The declared (min, max) of the pair gap on `layer` (see `pair_gap_limits`).
+    pub fn pair_gap_range(&self, layer: LayerId) -> (Option<Coord>, Option<Coord>) {
+        let find = |l: Option<LayerId>| self.pair_gap_limits.iter().find(|e| e.0 == l).map(|e| (e.1, e.2));
+        find(Some(layer)).or_else(|| find(None)).unwrap_or((None, None))
     }
 
     /// Gap a differential pair of this class keeps on `layer`: its `diff_pair_gap`, else
@@ -213,7 +241,12 @@ impl NetClass {
     ) -> Coord {
         self.current_a.map_or(0, |a| {
             let rise = self.temperature_rise_c.unwrap_or(crate::current::DEFAULT_RISE_C);
-            let w = crate::current::layer_width_for_current(stackup, layer, a, rise);
+            let sizing = crate::current::Sizing {
+                model: limits.current_model,
+                substrate_k: limits.substrate_k,
+                derate: self.current_derating.unwrap_or(1.0),
+            };
+            let w = crate::current::layer_width_by(stackup, layer, a, rise, &sizing);
             let tol = limits.etch_tolerance.clamp(0.0, 0.5);
             ((w as f64 / (1.0 - tol) / 1000.0).ceil() as Coord) * 1000
         })
@@ -223,7 +256,8 @@ impl NetClass {
     /// most the layer's width), or the class width when class widths are minimums; never
     /// below `limits`.
     pub fn required_width(&self, layer: LayerId, width_is_minimum: bool, limits: &ManufacturingLimits) -> Coord {
-        let own = match self.min_trace_width {
+        let declared = self.min_trace_width.filter(|_| self.min_trace_width_layers.is_none_or(|ls| ls.contains(layer)));
+        let own = match declared {
             // A track at the layer's own width is always legal.
             Some(m) => m.min(self.rule(layer).trace_width),
             None if width_is_minimum => self.rule(layer).trace_width,
@@ -306,6 +340,20 @@ pub struct ManufacturingLimits {
     /// asks for 25 µm on average, class 2 for 20 µm).
     #[serde(default = "default_plating")]
     pub via_plating: Coord,
+    /// How via barrels are rated for current (default IPC-2152's chart).
+    #[serde(default)]
+    pub via_current_model: crate::current::ViaCurrentModel,
+    /// How trace widths are sized for a current (default IPC-2221).
+    #[serde(default)]
+    pub current_model: crate::current::CurrentModel,
+    /// Whether the router prices vias whose plane voids would merge with other nets'
+    /// (sidecar `[board] antipad_price`). `None`: only on boards without match groups or
+    /// length windows (there it reshuffles routes the delay stages balance).
+    #[serde(default)]
+    pub antipad_price: Option<bool>,
+    /// Substrate thermal conductivity (W/m·K) for IPC-2152 sizing.
+    #[serde(default = "default_substrate_k")]
+    pub substrate_k: f64,
     /// How much narrower than drawn an etched trace may come out (fraction, e.g. 0.2 for
     /// ±20 %): current-carrying widths are sized for the least-material width. Default 0.
     #[serde(default)]
@@ -369,6 +417,10 @@ fn default_mask_web() -> Coord {
     101_600
 }
 
+fn default_substrate_k() -> f64 {
+    crate::current::DEFAULT_SUBSTRATE_K
+}
+
 fn default_plating() -> Coord {
     25_000
 }
@@ -399,6 +451,10 @@ impl Default for ManufacturingLimits {
             max_microvia_aspect_ratio: default_micro_aspect(),
             max_stacked_microvias: 0,
             via_plating: default_plating(),
+            via_current_model: Default::default(),
+            current_model: Default::default(),
+            antipad_price: None,
+            substrate_k: default_substrate_k(),
             etch_tolerance: 0.0,
             mask_expansion: 0,
             min_mask_web: default_mask_web(),
@@ -439,6 +495,25 @@ impl ClassClearance {
     }
 }
 
+/// The clearance pours of some nets keep from other copper (or from some parts' pads).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PourClearance {
+    /// Nets whose pours it covers (`None`: every pour).
+    pub zone_nets: Option<Vec<crate::ids::NetId>>,
+    /// Parts whose pads it covers (`None`: all copper).
+    pub components: Option<Vec<crate::ids::ComponentId>>,
+    /// Layers (`None`: every layer).
+    pub layers: Option<crate::layer::LayerSet>,
+    /// Classes of the other item's net (`None`: any).
+    #[serde(default)]
+    pub item_classes: Option<Vec<NetClassId>>,
+    /// Conditions on the other item, any of (all of) (`None`: any item).
+    #[serde(default)]
+    pub item_conds: Option<Vec<Vec<crate::item_rule::ItemCond>>>,
+    /// The clearance (nm).
+    pub clearance: Coord,
+}
+
 /// Reduced width/clearance allowed inside neck-down regions (BGA courtyards).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NeckDown {
@@ -472,6 +547,19 @@ pub struct Rules {
     /// Clearances between classes over their own (`Rules::clearance` takes the largest).
     #[serde(default)]
     pub class_clearances: Vec<ClassClearance>,
+    /// Clearances pours keep (KiCad rules on `A.Type == 'Zone'`): they shape the pour
+    /// raster that judges connectivity, never routing. Later entries win.
+    #[serde(default)]
+    pub pour_clearances: Vec<PourClearance>,
+    /// Clearances between items meeting two-item conditions (`.kicad_dru` rules on `A` and
+    /// `B`); the last that matches wins. DRC applies them; the router keeps the class
+    /// clearances (relaxing its probes with them made negotiation worse).
+    #[serde(default)]
+    pub pair_rules: Vec<crate::item_rule::PairRule>,
+    /// Clearance between pads of one part (KiCad `A.Parent == B.Parent`): the land
+    /// pattern's own spacing. Pads are never routed, so only DRC uses it.
+    #[serde(default)]
+    pub same_part_pad_clearance: Option<Coord>,
     /// Highest frequency of EMC concern (GHz): the perimeter via fence is spaced for it
     /// (`drc::via_fence`). Without it, the knee of the fastest class rise time.
     #[serde(default)]
@@ -495,6 +583,9 @@ impl Rules {
             class_width_is_minimum: true,
             voltage_env: Default::default(),
             class_clearances: Vec::new(),
+            pour_clearances: Vec::new(),
+            pair_rules: Vec::new(),
+            same_part_pad_clearance: None,
             emc_frequency_ghz: None,
         }
     }

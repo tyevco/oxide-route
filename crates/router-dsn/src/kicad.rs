@@ -49,6 +49,10 @@ pub struct KicadOptions {
     /// of the zone's net, not to be cut up by routing. Off by default: every `signal`
     /// layer stays routable.
     pub infer_planes: bool,
+    /// A net whose `.kicad_dru` width rules cover only the outer layers is given the
+    /// current its outer width carries (IPC-2221), so inner layers are drawn wide enough
+    /// for it too. Off by default.
+    pub infer_current: bool,
 }
 
 /// What a writer needs to put routes back into the source file.
@@ -176,6 +180,8 @@ pub fn read_kicad_with_rules(
         rules,
         outline,
     );
+    // KiCad's y axis points down; geometry was negated on the way in.
+    board.source_y_down = true;
     // Solder mask: the board's expansion and minimum web (a web of 0 means none set).
     if let Some(setup) = root.child("setup") {
         // IPC-4761 via protection defaults (KiCad 9): fill and capping.
@@ -312,6 +318,11 @@ pub fn read_kicad_with_rules(
         let mut pad_thermals: Vec<PadThermal> = Vec::new();
         let mut pad_masks: Vec<PadMask> = Vec::new();
         let fp_margin = r.len_child(fp, "solder_mask_margin");
+        // Local clearance overrides (footprint, then pad): rings other copper keeps out of.
+        let fp_clearance = r.local_clearance(fp);
+        // Per pad: its clearance override, and per-layer ones from a KiCad 9 padstack.
+        let mut pad_clearances: Vec<PadClearance> = Vec::new();
+        let mut pad_strokes: Vec<(usize, Vec<Point>, Coord, LayerSet)> = Vec::new();
         // Pad numbers with paste per side, paste-only aperture pads included.
         let mut pasted: std::collections::HashSet<(String, char)> = Default::default();
         for pad in fp.children("pad") {
@@ -333,6 +344,11 @@ pub fn read_kicad_with_rules(
                 // A plain hole: keep copper away by the hole clearance.
                 if let Some((dx, dy, _)) = drill {
                     let c = to_board(offset);
+                    board.plain_holes.push(router_core::board::PlainHole {
+                        refdes: refdes.clone(),
+                        at: c,
+                        drill: dx.max(dy),
+                    });
                     let shape = Shape::circle(c, dx.max(dy) / 2 + hole_clearance);
                     let _ = board.add_keepout(Keepout {
                         name: Some(format!("{refdes} hole")),
@@ -354,6 +370,14 @@ pub fn read_kicad_with_rules(
                 r.warn(Some(pad), format!("{refdes} pad {}: unsupported shape `{}`", pname.text, pshape.text));
                 continue;
             };
+            // Stroked primitives of a custom pad (rings, lines, arcs): copper of the pad
+            // kept as obstacles only its own net may cross (not part of its shape).
+            if pshape.text == "custom" {
+                let t = router_core::geom::Transform::new(to_board(offset), prot, false);
+                for (pts, w) in r.pad_strokes(pad) {
+                    pad_strokes.push((pins.len(), pts.into_iter().map(|q| t.apply(q)).collect(), w, layers));
+                }
+            }
             // Copper offset from the hole (`(drill … (offset x y))`).
             let shape = match drill.map(|d| d.2) {
                 Some(o) if o != Point::ORIGIN => shape.translated(o),
@@ -368,6 +392,7 @@ pub fn read_kicad_with_rules(
                     drill: drill.map(|d| d.0.min(d.1)),
                     allow_via_in_pad: false,
                     laser: None,
+                    plane_clearance: None,
                 };
                 if p.shapes.is_empty() {
                     p.shapes.push((LayerId(0), shape.clone()));
@@ -376,6 +401,13 @@ pub fn read_kicad_with_rules(
             });
             pins.push(FootprintPin { name: pname.text.to_owned(), padstack: ps, offset, rotation_mdeg: prot - frot });
             pad_nets.push(net_name(pad));
+            let per_layer: Vec<(String, Coord)> = pad
+                .child("padstack")
+                .into_iter()
+                .flat_map(|ps| ps.children("layer"))
+                .filter_map(|l| Some((l.atom(0)?.text.to_string(), r.len_child(l, "clearance").filter(|&c| c > 0)?)))
+                .collect();
+            pad_clearances.push((r.local_clearance(pad).or(fp_clearance).filter(|&c| c > 0), per_layer));
             pad_thermals.push(r.pad_thermal(pad, fp));
             let mask_layers: Vec<&str> =
                 pad.child("layers").map(|l| l.atoms().map(|a| a.text).collect()).unwrap_or_default();
@@ -388,15 +420,23 @@ pub fn read_kicad_with_rules(
                 paste_bottom: pasted.contains(&(pname.text.to_owned(), 'B')),
             });
         }
-        // Courtyard (local bounding box of the courtyard graphics).
+        // Courtyard: the outline its graphics close (lines and arcs chained end to end),
+        // concave shapes kept; the bounding box only when they close nothing.
         let mut cy: Option<Rect> = None;
+        let mut cy_open: Vec<Vec<Point>> = Vec::new();
+        let mut cy_closed: Vec<Vec<Point>> = Vec::new();
         for g in fp.lists().filter(|g| g.head().starts_with("fp_")) {
             let on = g.child("layer").and_then(|l| l.atom(0)).map(|a| a.text);
             match on {
                 Some("F.CrtYd") | Some("B.CrtYd") => {
-                    for p in r.graphic_points(g) {
-                        let p = Point::new(p.x, p.y);
+                    let pts = r.graphic_points(g);
+                    for &p in &pts {
                         cy = Some(cy.map_or(Rect::new(p, p), |c| c.union(&Rect::new(p, p))));
+                    }
+                    if matches!(g.head(), "fp_line" | "fp_arc") {
+                        cy_open.push(pts);
+                    } else {
+                        cy_closed.push(pts);
                     }
                 }
                 Some(l) if l.ends_with(".Cu") => {
@@ -411,7 +451,9 @@ pub fn read_kicad_with_rules(
                 _ => {}
             }
         }
-        let courtyard = cy.map(|c| Polygon::from_rect(&c));
+        cy_closed.extend(close_loops(cy_open));
+        let outline = cy_closed.into_iter().filter_map(Polygon::try_new).max_by_key(|p| p.signed_area2().abs());
+        let courtyard = outline.or_else(|| cy.map(|c| Polygon::from_rect(&c)));
         let fid = board.add_footprint(Footprint {
             name: format!("{refdes}:{}", fp.atom(0).map_or("", |a| a.text)),
             pins,
@@ -455,10 +497,53 @@ pub fn read_kicad_with_rules(
                 board.set_pad_thermal(pad, t);
             }
         }
-        for (pad, name) in pads.into_iter().zip(pad_nets) {
+        for (&pad, name) in pads.iter().zip(pad_nets) {
             if let Some(n) = name.and_then(|n| net_id(&mut board, &n)) {
                 if let Err(e) = board.connect_pad(pad, n) {
                     r.warn(Some(fp), e.to_string());
+                }
+            }
+        }
+        for (k, pts, w, layers) in &pad_strokes {
+            let p = board.pad(pads[*k]).clone();
+            for l in layers.iter() {
+                let cl = board.rules.class(board.class_of(p.net)).rule(l).clearance;
+                for seg in pts.windows(2) {
+                    let _ = board.add_keepout(Keepout {
+                        name: Some(format!("{refdes}-{} copper", p.pin)),
+                        shape: Shape { inflate: (*w / 2).max(1) + cl, ..Shape::track(seg[0], seg[1], 0) },
+                        layers: LayerSet::single(l),
+                        kind: KeepoutKind::All,
+                        holes: Vec::new(),
+                        net: p.net,
+                    });
+                }
+            }
+        }
+        // A pad clearance above its class's becomes a ring only its own net may enter.
+        for (&pad, (cl, per_layer)) in pads.iter().zip(&pad_clearances) {
+            let p = board.pad(pad).clone();
+            let st = board.stackup();
+            let (top, bottom) = (st.top(), st.bottom());
+            let names: Vec<String> = p.shapes.iter().map(|(l, _)| st.layer(*l).name.clone()).collect();
+            for ((layer, shape), name) in p.shapes.iter().zip(&names) {
+                // A padstack layer entry wins on its layer (`Inner`: every inner layer).
+                let inner = *layer != top && *layer != bottom;
+                let own = per_layer.iter().find(|(n, _)| n == name || (inner && n == "Inner")).map(|&(_, c)| c);
+                let Some(cl) = own.or(*cl) else { continue };
+                if cl <= board.rules.class(board.class_of(p.net)).rule(*layer).clearance {
+                    continue;
+                }
+                let k = Keepout {
+                    name: Some(format!("pad clearance: {refdes}-{}", p.pin)),
+                    shape: Shape { core: shape.core.clone(), inflate: shape.inflate + cl },
+                    layers: LayerSet::single(*layer),
+                    kind: KeepoutKind::All,
+                    holes: Vec::new(),
+                    net: p.net,
+                };
+                if let Err(e) = board.add_keepout(k) {
+                    r.warn(Some(fp), format!("{refdes}-{}: pad clearance: {e}", p.pin));
                 }
             }
         }
@@ -538,15 +623,28 @@ pub fn read_kicad_with_rules(
                 _ => continue,
             }
         };
+        let arc = t.head() == "arc";
         for s in pts.windows(2).filter(|s| s[0] != s[1]) {
-            if let Err(e) = board.add_track(net, layer, s[0], s[1], w.max(1), f) {
-                r.warn(Some(t), e.to_string());
+            match board.add_track(net, layer, s[0], s[1], w.max(1), f) {
+                Ok(id) if arc => {
+                    board.arc_tracks.insert(id);
+                }
+                Ok(_) => {}
+                Err(e) => r.warn(Some(t), e.to_string()),
             }
         }
     }
     let mut strip_vias = Vec::new();
+    // Classes whose source vias ask for teardrops keep asking after a re-route.
+    let mut teardrop_nets: Vec<NetId> = Vec::new();
     for v in root.children("via") {
         original_vias += 1;
+        let enabled = v.child("teardrops").and_then(|t| t.child("enabled")).and_then(|e| e.atom(0));
+        if enabled.is_some_and(|a| a.text == "yes")
+            && let Some(n) = net_name(v).and_then(|n| net_id(&mut board, &n))
+        {
+            teardrop_nets.push(n);
+        }
         if opts.strip_routing && (fixed(v) == FixedState::Unfixed || opts.strip_locked) {
             continue;
         }
@@ -559,10 +657,10 @@ pub fn read_kicad_with_rules(
         let span: Vec<LayerId> = layer_set(&names).iter().collect();
         let (Some(&lo), Some(&hi)) = (span.first(), span.last()) else { continue };
         // KiCad says how the hole is made: `(via micro …)` is laser drilled, `(via blind …)`
-        // mechanical; a plain via is a through via.
+        // and KiCad 10's `(via buried …)` mechanical; a plain via is a through via.
         let laser = v.atoms().find_map(|a| match a.text {
             "micro" => Some(true),
-            "blind" => Some(false),
+            "blind" | "buried" => Some(false),
             _ => None,
         });
         let key = format!("via|{d}|{drill}|{}|{}|{laser:?}", lo.0, hi.0);
@@ -594,6 +692,18 @@ pub fn read_kicad_with_rules(
             }
             Err(e) => r.warn(Some(v), e.to_string()),
         }
+    }
+    for n in teardrop_nets {
+        let c = board.net(n).class;
+        let class = board.rules.class_mut(c);
+        class.teardrops = class.teardrops.or(Some(true));
+    }
+    let legacy = root.child("general").and_then(|g| g.child("legacy_teardrops")).and_then(|l| l.atom(0));
+    if legacy.is_some_and(|a| a.text == "yes") {
+        r.warn(
+            None,
+            "legacy_teardrops yes: KiCad keeps the old teardrops on refill instead of rebuilding them for new routes",
+        );
     }
 
     // Zones and rule areas.
@@ -665,12 +775,53 @@ pub fn read_kicad_with_rules(
     if let Some(text) = dru {
         let custom = crate::kicad_dru::parse_custom_rules(text);
         r.warnings.extend(custom.warnings.iter().cloned());
-        r.warnings.extend(crate::kicad_dru::apply_custom_rules(&mut board, &custom));
+        r.warnings.extend(crate::kicad_dru::apply_custom_rules_with(&mut board, &custom, opts.infer_current));
+    }
+    // A class via below the board's via minimums (project or custom rules) would be
+    // rejected by KiCad's DRC: the router uses one that meets them.
+    let lim = board.rules.limits;
+    let n_layers = layer_names.len();
+    let ids: Vec<_> = board.rules.classes().map(|(id, _)| id).collect();
+    for id in ids {
+        let Some(ps) = board.rules.class(id).via_padstack else { continue };
+        let p = board.padstack(ps);
+        let d = p.shapes.iter().map(|(_, s)| s.bbox().width()).max().unwrap_or(0);
+        let drill = p.drill.unwrap_or(d / 2);
+        let drill2 = drill.max(lim.min_via_drill);
+        let d2 = d.max(lim.min_via_pad).max(drill2 + 2 * lim.min_annular_ring);
+        if (d2, drill2) == (d, drill) {
+            continue;
+        }
+        let name = board.rules.class(id).name.clone();
+        r.warnings.push(Diagnostic {
+            loc: None,
+            message: format!(
+                "class {name}: via {:.3}/{:.3} mm is below the board's via minimums; routing with {:.3}/{:.3} mm",
+                d as f64 / MM as f64,
+                drill as f64 / MM as f64,
+                d2 as f64 / MM as f64,
+                drill2 as f64 / MM as f64
+            ),
+        });
+        let all: LayerSet = board.stackup().ids().collect();
+        let np = board.add_padstack(Padstack::through(
+            via_name(d2, drill2, 0, n_layers - 1),
+            all,
+            Shape::circle(Point::ORIGIN, d2 / 2),
+            drill2,
+        ));
+        board.rules.class_mut(id).via_padstack = Some(np);
     }
 
     Ok(KicadBoard { board, context: ctx, warnings: r.warnings, original_tracks, original_vias })
 }
 
+/// File version of KiCad 8, the first with per-item `(teardrops …)` settings.
+const KICAD_TEARDROPS: u32 = 20240108;
+/// KiCad's default teardrop settings, enabled (`teardrop_parameters.h`).
+const TEARDROPS: &str = "\n\t\t(teardrops\n\t\t\t(best_length_ratio 0.5)\n\t\t\t(max_length 1)\n\t\t\t(best_width_ratio 1)\n\t\t\t(max_width 2)\n\t\t\t(curved_edges no)\n\t\t\t(filter_ratio 0.9)\n\t\t\t(enabled yes)\n\t\t\t(allow_two_segments yes)\n\t\t\t(prefer_zone_connections yes)\n\t\t)";
+/// File version of KiCad 10, the first with the `buried` via keyword.
+const KICAD10: u32 = 20250926;
 /// File version of KiCad 9, the first with per-via fill, capping and `(key yes)` flags.
 const KICAD9: u32 = 20241229;
 
@@ -718,6 +869,41 @@ fn add_copper_obstacle(board: &mut Board, layer: LayerId, pts: &[Point], width: 
         holes: Vec::new(),
         net: None,
     });
+}
+
+/// Chains open polylines whose ends meet (within 1 µm) into closed loops; pieces that
+/// close nothing are dropped.
+fn close_loops(mut open: Vec<Vec<Point>>) -> Vec<Vec<Point>> {
+    const TOL: i128 = 1_000;
+    let near = |a: Point, b: Point| (a - b).norm2() <= TOL * TOL;
+    open.retain(|p| p.len() >= 2);
+    let mut loops = Vec::new();
+    while let Some(mut cur) = open.pop() {
+        loop {
+            let (first, last) = (cur[0], *cur.last().expect("non-empty"));
+            if cur.len() > 2 && near(first, last) {
+                loops.push(cur);
+                break;
+            }
+            let Some(k) = open.iter().position(|p| near(p[0], last) || near(*p.last().expect("non-empty"), last))
+            else {
+                break;
+            };
+            let mut next = open.swap_remove(k);
+            if !near(next[0], last) {
+                next.reverse();
+            }
+            cur.extend(next.into_iter().skip(1));
+        }
+    }
+    loops
+}
+
+/// `true` for a stroked custom-pad primitive: a line or arc, or a circle / polygon /
+/// rectangle drawn without fill.
+fn is_stroke(g: &List<'_>) -> bool {
+    let unfilled = g.child("fill").and_then(|f| f.atom(0)).is_some_and(|a| matches!(a.text, "no" | "none"));
+    matches!(g.head(), "gr_line" | "gr_arc") || (unfilled && matches!(g.head(), "gr_circle" | "gr_poly" | "gr_rect"))
 }
 
 /// Rules and per-class via sizes from the project JSON.
@@ -860,6 +1046,30 @@ impl Reader<'_> {
         l.child(name).and_then(|c| c.atom(0)).and_then(|a| self.mm(a).ok())
     }
 
+    /// The stroked primitives of a custom pad (lines, arcs, unfilled circles and
+    /// polygons), as polylines in the pad's frame with their stroke width; closed shapes
+    /// repeat their first point.
+    fn pad_strokes(&self, pad: &List<'_>) -> Vec<(Vec<Point>, Coord)> {
+        let Some(prims) = pad.child("primitives") else { return Vec::new() };
+        prims
+            .lists()
+            .filter(|g| is_stroke(g))
+            .filter_map(|g| {
+                let w = g.child("width").and_then(|w| w.atom(0)).and_then(|a| self.mm(a).ok()).unwrap_or(0);
+                let mut pts = self.graphic_points(g);
+                if matches!(g.head(), "gr_circle" | "gr_poly" | "gr_rect") && pts.len() > 2 {
+                    pts.push(pts[0]);
+                }
+                (pts.len() >= 2 && w > 0).then_some((pts, w))
+            })
+            .collect()
+    }
+
+    /// A footprint's or pad's local clearance override (`clearance`, older `local_clearance`).
+    fn local_clearance(&self, l: &List<'_>) -> Option<Coord> {
+        self.len_child(l, "clearance").or_else(|| self.len_child(l, "local_clearance"))
+    }
+
     /// A zone's thermal-relief settings: `(connect_pads [yes|no|thru_hole_only] …)` and
     /// the fill's `thermal_gap` / `thermal_bridge_width` (KiCad's 0.5 mm defaults).
     fn zone_thermal(&self, z: &List<'_>) -> ThermalRelief {
@@ -992,12 +1202,19 @@ impl Reader<'_> {
                         return Some(Shape { inflate: w / 2, ..Shape::polygon(poly) });
                     }
                 }
+                let mut filled = 0;
                 if let Some(prims) = pad.child("primitives") {
-                    for g in prims.lists() {
+                    // Stroked primitives are not part of the shape (see `pad_strokes`).
+                    for g in prims.lists().filter(|g| !is_stroke(g)) {
                         pts.extend(self.graphic_points(g));
                         let w = g.child("width").and_then(|w| w.atom(0)).and_then(|a| self.mm(a).ok()).unwrap_or(0);
                         grow = grow.max(w / 2);
+                        filled += 1;
                     }
+                }
+                if filled == 0 {
+                    // The anchor alone: exact.
+                    return Some(Polygon::try_new(pts).map_or(Shape::rect(rect), Shape::polygon));
                 }
                 self.warn(Some(pad), "custom pad approximated by the convex hull of its primitives");
                 let hull = convex_hull(&pts);
@@ -1408,6 +1625,14 @@ impl Reader<'_> {
         // `(fill yes (mode hatch) …)`: a cross-hatched pour.
         let hatched =
             z.child("fill").and_then(|f| f.child("mode")).and_then(|m| m.atom(0)).is_some_and(|a| a.text == "hatch");
+        // `(connect_pads … (clearance X))`: the zone's own clearance.
+        let clearance = z.child("connect_pads").and_then(|c| self.len_child(c, "clearance")).filter(|&c| c > 0);
+        // What KiCad's own fill drops when it refills: copper under `min_thickness`, and
+        // islands unless `island_removal_mode` is 1 (0, the default, removes them all; 2
+        // those under `island_area_min`, taken as removing).
+        let min_thickness = self.len_child(z, "min_thickness").filter(|&c| c > 0);
+        let mode = z.child("island_removal_mode").and_then(|m| m.atom(0)).map(|a| a.text.to_string());
+        let remove_islands = Some(mode.as_deref() != Some("1"));
         for layer in layers.iter() {
             let zone = Zone {
                 name: name.clone(),
@@ -1418,6 +1643,9 @@ impl Reader<'_> {
                 holes: holes.clone(),
                 thermal,
                 hatched,
+                clearance,
+                min_thickness,
+                remove_islands,
             };
             if let Err(e) = board.add_zone(zone) {
                 self.warn(Some(z), e.to_string());
@@ -1510,17 +1738,143 @@ pub struct KicadWrite {
     pub replaced: usize,
 }
 
-/// Writes `board`'s routing into a copy of the KiCad source it was read from: every
-/// top-level `segment`, `arc` and `via` of `src` is replaced by the board's tracks and vias
-/// (in the file's own net syntax); everything else is kept byte for byte. Imported arcs come
-/// back as the segments they were approximated by. Zones keep their old fill: refill them in
-/// KiCad (`B`) after opening.
+/// Writes `board`'s routing into a copy of the KiCad source it was read from. A top-level
+/// `segment`, `arc` or `via` of `src` whose copper the board still has exactly (same net,
+/// layer(s), geometry, size and lock state; an arc when every chord it was read as is
+/// there) is kept byte for byte, UUID included; the others are dropped, and the board's
+/// tracks and vias they do not account for are written after (in the file's own net
+/// syntax). Everything else is kept byte for byte. Zones keep their old fill: refill them
+/// in KiCad (`B`) after opening; teardrop zones go (KiCad rebuilds them).
 pub fn write_kicad(board: &Board, ctx: &KicadContext, src: &str) -> Result<KicadWrite, DsnError> {
     let root = sexpr::parse_kicad(src)?;
+    let lines = LineIndex::new(src);
+    let r = Reader { lines: &lines, warnings: Vec::new() };
+    let code_to_name: HashMap<String, &str> = ctx.net_codes.iter().map(|(n, c)| (c.to_string(), n.as_str())).collect();
+    let src_net = |l: &sexpr::List<'_>| -> Option<String> {
+        let n = l.child("net")?;
+        match (n.atom(0), n.atom(1)) {
+            (_, Some(name)) => Some(name.text.to_owned()),
+            (Some(a), None) if a.quoted => Some(a.text.to_owned()),
+            (Some(code), None) => code_to_name.get(code.text).map(|s| (*s).to_owned()),
+            _ => None,
+        }
+    };
+    let layer_idx = |name: &str| ctx.layer_names.iter().position(|n| n == name);
+    let src_locked = |l: &sexpr::List<'_>| {
+        l.child("locked").and_then(|x| x.atom(0)).is_some_and(|a| a.text == "yes")
+            || l.atoms().any(|a| a.text == "locked")
+    };
+    // The board's copper, by what a source item would have to match.
+    type TrackKey = (String, usize, (Coord, Coord), (Coord, Coord), Coord, bool);
+    let tkey = |net: &str, layer: usize, a: Point, b: Point, w: Coord, locked: bool| -> TrackKey {
+        let (p, q) = if (a.x, a.y) <= (b.x, b.y) { (a, b) } else { (b, a) };
+        (net.to_owned(), layer, (p.x, p.y), (q.x, q.y), w, locked)
+    };
+    let via_size = |v: &router_core::board::Via| v.shapes.iter().map(|(_, s)| s.bbox().width()).max().unwrap_or(0);
+    let via_drill =
+        |v: &router_core::board::Via| v.drill.or(board.padstack(v.padstack).drill).unwrap_or(via_size(v) / 2);
+    type ViaKey = (String, (Coord, Coord), Coord, Coord, usize, usize, bool);
+    let mut free_tracks: HashMap<TrackKey, Vec<router_core::ids::TrackId>> = HashMap::new();
+    for (id, t) in board.tracks() {
+        let k = tkey(&board.net(t.net).name, t.layer.idx(), t.seg.a, t.seg.b, t.width, t.fixed != FixedState::Unfixed);
+        free_tracks.entry(k).or_default().push(id);
+    }
+    let mut free_vias: HashMap<ViaKey, Vec<router_core::ids::ViaId>> = HashMap::new();
+    for (id, v) in board.vias() {
+        let span: Vec<LayerId> = v.layers.iter().collect();
+        let (Some(lo), Some(hi)) = (span.first(), span.last()) else { continue };
+        let k = (
+            board.net(v.net).name.clone(),
+            (v.position.x, v.position.y),
+            via_size(v),
+            via_drill(v),
+            lo.idx(),
+            hi.idx(),
+            v.fixed != FixedState::Unfixed,
+        );
+        free_vias.entry(k).or_default().push(id);
+    }
+    let mut kept_tracks: std::collections::HashSet<router_core::ids::TrackId> = Default::default();
+    let mut kept_vias: std::collections::HashSet<router_core::ids::ViaId> = Default::default();
+    // Whether a source routing item is still on the board as it is (claiming its copper).
+    let mut keep = |l: &sexpr::List<'_>| -> bool {
+        let Some(net) = src_net(l) else { return false };
+        let locked = src_locked(l);
+        match l.head() {
+            "segment" | "arc" => {
+                let Some(layer) = l.child("layer").and_then(|x| x.atom(0)).and_then(|a| layer_idx(a.text)) else {
+                    return false;
+                };
+                let Some(w) = l.child("width").and_then(|x| x.atom(0)).and_then(|a| r.mm(a).ok()) else {
+                    return false;
+                };
+                let pts = if l.head() == "arc" {
+                    match (r.point(l.child("start")), r.point(l.child("mid")), r.point(l.child("end"))) {
+                        (Some(a), Some(m), Some(b)) => arc_points(a, m, b),
+                        _ => return false,
+                    }
+                } else {
+                    match (r.point(l.child("start")), r.point(l.child("end"))) {
+                        (Some(a), Some(b)) => vec![a, b],
+                        _ => return false,
+                    }
+                };
+                let keys: Vec<TrackKey> = pts
+                    .windows(2)
+                    .filter(|s| s[0] != s[1])
+                    .map(|s| tkey(&net, layer, s[0], s[1], w.max(1), locked))
+                    .collect();
+                if keys.is_empty() {
+                    return false;
+                }
+                // Every piece must be there (counting repeats).
+                let mut need: HashMap<&TrackKey, usize> = HashMap::new();
+                for k in &keys {
+                    *need.entry(k).or_default() += 1;
+                }
+                if need.iter().any(|(k, &n)| free_tracks.get(*k).map_or(0, |v| v.len()) < n) {
+                    return false;
+                }
+                for k in &keys {
+                    if let Some(id) = free_tracks.get_mut(k).and_then(|v| v.pop()) {
+                        kept_tracks.insert(id);
+                    }
+                }
+                true
+            }
+            "via" => {
+                let (Some(at), Some(size)) =
+                    (r.point(l.child("at")), l.child("size").and_then(|x| x.atom(0)).and_then(|a| r.mm(a).ok()))
+                else {
+                    return false;
+                };
+                let drill = l.child("drill").and_then(|x| x.atom(0)).and_then(|a| r.mm(a).ok()).unwrap_or(size / 2);
+                let names: Vec<&str> =
+                    l.child("layers").map(|x| x.atoms().map(|a| a.text).collect()).unwrap_or_default();
+                let (Some(lo), Some(hi)) =
+                    (names.first().and_then(|n| layer_idx(n)), names.last().and_then(|n| layer_idx(n)))
+                else {
+                    return false;
+                };
+                let k = (net, (at.x, at.y), size, drill, lo.min(hi), lo.max(hi), locked);
+                match free_vias.get_mut(&k).and_then(|v| v.pop()) {
+                    Some(id) => {
+                        kept_vias.insert(id);
+                        true
+                    }
+                    None => false,
+                }
+            }
+            _ => false,
+        }
+    };
     // Spans of the routing to drop (with the indentation before them).
+    // Teardrop zones go with the old tracks; KiCad rebuilds them on refill.
+    let teardrop_zone =
+        |l: &sexpr::List<'_>| l.head() == "zone" && l.child("attr").and_then(|a| a.child("teardrop")).is_some();
     let mut cut: Vec<(usize, usize)> = root
         .lists()
-        .filter(|l| matches!(l.head(), "segment" | "arc" | "via"))
+        .filter(|l| (matches!(l.head(), "segment" | "arc" | "via") && !keep(l)) || teardrop_zone(l))
         .map(|l| {
             let start = src[..l.span.start].rfind(|c: char| !c.is_whitespace()).map_or(0, |i| i + 1);
             (start, l.span.end)
@@ -1561,7 +1915,8 @@ pub fn write_kicad(board: &Board, ctx: &KicadContext, src: &str) -> Result<Kicad
     };
     let locked = |f: FixedState| if f == FixedState::Unfixed { "" } else { "\n\t\t(locked yes)" };
     let mut segments = 0;
-    let mut tracks: Vec<_> = board.tracks().map(|(_, t)| t.clone()).collect();
+    let mut tracks: Vec<_> =
+        board.tracks().filter(|(id, _)| !kept_tracks.contains(id)).map(|(_, t)| t.clone()).collect();
     tracks.sort_by_key(|t| (board.net(t.net).name.clone(), t.layer.0, t.seg.a.x, t.seg.a.y, t.seg.b.x, t.seg.b.y));
     for t in &tracks {
         segments += 1;
@@ -1578,7 +1933,7 @@ pub fn write_kicad(board: &Board, ctx: &KicadContext, src: &str) -> Result<Kicad
     }
     let n_layers = board.stackup().len();
     let mut vias = 0;
-    let mut list: Vec<_> = board.vias().map(|(_, v)| v.clone()).collect();
+    let mut list: Vec<_> = board.vias().filter(|(id, _)| !kept_vias.contains(id)).map(|(_, v)| v.clone()).collect();
     list.sort_by_key(|v| (board.net(v.net).name.clone(), v.position.x, v.position.y));
     for v in &list {
         vias += 1;
@@ -1588,19 +1943,30 @@ pub fn write_kicad(board: &Board, ctx: &KicadContext, src: &str) -> Result<Kicad
             ""
         } else if board.is_microvia(v) {
             " micro"
+        } else if ctx.version >= KICAD10 && lo.idx() != 0 && hi.idx() + 1 != n_layers {
+            // KiCad 10 names a via reaching neither outer layer `buried`; older files call
+            // every such mechanical via `blind`.
+            " buried"
         } else {
             " blind"
         };
         let size = v.shapes.iter().map(|(_, s)| s.bbox().width()).max().unwrap_or(0);
         let drill = v.drill.or(board.padstack(v.padstack).drill).unwrap_or(size / 2);
+        let teardrops =
+            if ctx.version >= KICAD_TEARDROPS && board.rules.class(board.net(v.net).class).teardrops == Some(true) {
+                TEARDROPS
+            } else {
+                ""
+            };
         out.push_str(&format!(
-            "\n\t(via{kind}\n\t\t(at {})\n\t\t(size {})\n\t\t(drill {})\n\t\t(layers \"{}\" \"{}\"){}{}\n\t\t{}\n\t\t(uuid \"{}\")\n\t)",
+            "\n\t(via{kind}\n\t\t(at {})\n\t\t(size {})\n\t\t(drill {})\n\t\t(layers \"{}\" \"{}\"){}{}{}\n\t\t{}\n\t\t(uuid \"{}\")\n\t)",
             pt(v.position),
             mm(size),
             mm(drill),
             layer_name(lo),
             layer_name(hi),
             locked(v.fixed),
+            teardrops,
             // KiCad 9 (file version 20241229) spells these as `(key yes)`; older files
             // keep the pads, which the routes were made around anyway.
             if ctx.version < KICAD9 { String::new() } else { format!(
@@ -1616,3 +1982,6 @@ pub fn write_kicad(board: &Board, ctx: &KicadContext, src: &str) -> Result<Kicad
     out.push_str("\n)\n");
     Ok(KicadWrite { text: out, segments, vias, replaced })
 }
+
+/// A pad's clearance override and its per-layer padstack ones (layer name, clearance).
+type PadClearance = (Option<Coord>, Vec<(String, Coord)>);

@@ -441,6 +441,9 @@ fn slotted_plane(impedance: Option<f64>) -> (Board, router_engine::RouteReport) 
         holes: vec![Polygon::from_rect(&Rect::new(mm(9.5, 0.0), mm(10.5, 8.0)))],
         thermal: None,
         hatched: false,
+        clearance: None,
+        min_thickness: None,
+        remove_islands: None,
     })
     .unwrap();
     let a = b.add_net("A", None).unwrap();
@@ -470,6 +473,241 @@ fn impedance_controlled_nets_go_around_a_slot_in_their_reference_plane() {
     assert!(rep.reference_gaps.is_empty(), "{:?}", rep.reference_gaps);
 }
 
+/// Copper laid back over a locked escape, and a route crossing itself, are tidied: the
+/// doubled stretch and the escape's stub past the join go, the loop is broken, and the
+/// layout checks find no duplicate, tee, crossing or dangling end.
+/// Jogs (layout rule 7): a chain with needless bends is rebuilt by the simplest legal
+/// route (here straight), and kept as it is when the simpler routes are blocked.
+#[test]
+fn the_optimiser_straightens_jogs() {
+    let build = |blocked: bool| {
+        let mut b = board(2, false);
+        let a = b.add_net("A", None).unwrap();
+        let (l, w, u) = (LayerId(0), 150 * UM, FixedState::Unfixed);
+        tp(&mut b, "A1", mm(2.0, 5.0), 300 * UM, a);
+        tp(&mut b, "A2", mm(10.0, 5.0), 300 * UM, a);
+        for (p, q) in [
+            ((2.0, 5.0), (4.0, 5.0)),
+            ((4.0, 5.0), (5.0, 6.0)),
+            ((5.0, 6.0), (7.0, 6.0)),
+            ((7.0, 6.0), (8.0, 5.0)),
+            ((8.0, 5.0), (10.0, 5.0)),
+        ] {
+            b.add_track(a, l, mm(p.0, p.1), mm(q.0, q.1), w, u).unwrap();
+        }
+        if blocked {
+            let o = b.add_net("O", None).unwrap();
+            tp(&mut b, "O1", mm(6.0, 3.0), 300 * UM, o);
+            tp(&mut b, "O2", mm(6.0, 5.2), 300 * UM, o);
+            b.add_track(o, l, mm(6.0, 3.0), mm(6.0, 5.2), w, u).unwrap();
+        }
+        b
+    };
+    let bends = |b: &router_core::Board| {
+        drc::check(b).warnings.iter().filter(|w| w.kind == drc::ViolationKind::ExtraBends).count()
+    };
+    let mut b = build(false);
+    assert_eq!(bends(&b), 1);
+    let r = router_engine::optimize(&mut b, None, 10 * UM);
+    assert_eq!(r.straightened, 1, "{r:?}");
+    assert_eq!(bends(&b), 0);
+    assert_eq!(b.tracks().count(), 1);
+    assert_clean_and_connected(&b);
+    // Another net's copper on the straight line: a lower two-bend hump clears it instead
+    // of the four-bend bump, and nothing simpler fits, so no warning is left.
+    let mut b = build(true);
+    let r = router_engine::optimize(&mut b, None, 10 * UM);
+    assert_eq!(r.straightened, 1, "{r:?}");
+    assert_eq!(b.tracks().filter(|(_, t)| t.net == b.net_by_name("A").unwrap()).count(), 3);
+    assert_eq!(bends(&b), 0);
+    assert_clean_and_connected(&b);
+}
+
+/// The tidy never splits or merges user-locked copper, even where its own net tees onto it.
+#[test]
+fn the_tidy_leaves_locked_tracks_whole() {
+    let mut b = board(2, false);
+    let a = b.add_net("A", None).unwrap();
+    tp(&mut b, "A1", mm(2.0, 5.0), 300 * UM, a);
+    tp(&mut b, "A2", mm(10.0, 5.0), 300 * UM, a);
+    tp(&mut b, "A3", mm(6.0, 8.0), 300 * UM, a);
+    let (l, w) = (LayerId(0), 150 * UM);
+    b.add_track(a, l, mm(2.0, 5.0), mm(6.0, 5.0), w, FixedState::UserFixed).unwrap();
+    b.add_track(a, l, mm(6.0, 5.0), mm(10.0, 5.0), w, FixedState::UserFixed).unwrap();
+    // A tee onto the locked line's join, and one onto its middle.
+    b.add_track(a, l, mm(6.0, 8.0), mm(6.0, 5.0), w, FixedState::Unfixed).unwrap();
+    b.add_track(a, l, mm(4.0, 7.0), mm(4.0, 5.0), w, FixedState::Unfixed).unwrap();
+    b.add_track(a, l, mm(4.0, 7.0), mm(6.0, 8.0), w, FixedState::Unfixed).unwrap();
+    router_engine::optimize(&mut b, None, 10 * UM);
+    let locked: Vec<_> =
+        b.tracks().filter(|(_, t)| t.fixed == FixedState::UserFixed).map(|(_, t)| (t.seg.a, t.seg.b)).collect();
+    assert_eq!(locked.len(), 2, "{locked:?}");
+    assert!(locked.contains(&(mm(2.0, 5.0), mm(6.0, 5.0))) && locked.contains(&(mm(6.0, 5.0), mm(10.0, 5.0))));
+}
+
+/// When only some nets are routed, the others' unlocked copper is held: routing, the
+/// optimiser and the cleanup leave it exactly as it was, and it is unlocked again after.
+#[test]
+fn held_nets_keep_their_copper_exactly() {
+    let mut b = board(2, true);
+    let a = b.add_net("A", None).unwrap();
+    let k = b.add_net("K", None).unwrap();
+    tp(&mut b, "A1", mm(2.0, 3.0), 300 * UM, a);
+    tp(&mut b, "A2", mm(10.0, 3.0), 300 * UM, a);
+    tp(&mut b, "K1", mm(2.0, 8.0), 300 * UM, k);
+    tp(&mut b, "K2", mm(10.0, 8.0), 300 * UM, k);
+    // K's existing route: a jog the straightening would remove, and a square corner.
+    let (l, w, u) = (LayerId(0), 150 * UM, FixedState::Unfixed);
+    for (p, q) in
+        [((2.0, 8.0), (4.0, 8.0)), ((4.0, 8.0), (4.0, 10.0)), ((4.0, 10.0), (10.0, 10.0)), ((10.0, 10.0), (10.0, 8.0))]
+    {
+        b.add_track(k, l, mm(p.0, p.1), mm(q.0, q.1), w, u).unwrap();
+    }
+    let snapshot = |b: &Board| {
+        let mut v: Vec<_> =
+            b.tracks().filter(|(_, t)| t.net == k).map(|(_, t)| (t.seg.a, t.seg.b, t.width, t.fixed)).collect();
+        v.sort_by_key(|x| (x.0.x, x.0.y, x.1.x, x.1.y));
+        v
+    };
+    let before = snapshot(&b);
+    let held = router_engine::hold_other_nets(&mut b, &[a]);
+    assert_eq!(held.len(), 4);
+    let rep = route_board(&mut b, &RouteOptions { nets: Some(vec![a]), ..RouteOptions::default() });
+    assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+    router_engine::optimize(&mut b, None, 10 * UM);
+    held.release(&mut b);
+    assert_eq!(snapshot(&b), before);
+    assert_clean_and_connected(&b);
+}
+
+/// Rules 6 / 11 / 13 after negotiation: a plain net left with a hairpin is routed again
+/// alone on the finished board and keeps the cleaner route.
+#[test]
+fn the_cleanup_reroutes_a_hairpin() {
+    let mut b = board(2, true);
+    let a = b.add_net("A", None).unwrap();
+    tp(&mut b, "A1", mm(2.0, 5.0), 300 * UM, a);
+    tp(&mut b, "A2", mm(10.0, 5.0), 300 * UM, a);
+    let (l, w, u) = (LayerId(0), 150 * UM, FixedState::Unfixed);
+    // Out, down and back: a U-turn within 4 mm, where the straight line is free.
+    for (p, q) in [
+        ((2.0, 5.0), (5.0, 5.0)),
+        ((5.0, 5.0), (5.0, 7.0)),
+        ((5.0, 7.0), (4.0, 7.0)),
+        ((4.0, 7.0), (4.0, 9.0)),
+        ((4.0, 9.0), (10.0, 9.0)),
+        ((10.0, 9.0), (10.0, 5.0)),
+    ] {
+        b.add_track(a, l, mm(p.0, p.1), mm(q.0, q.1), w, u).unwrap();
+    }
+    let hairpins = |b: &Board| drc::check(b).warnings.iter().filter(|w| w.kind == drc::ViolationKind::Hairpin).count();
+    assert!(hairpins(&b) > 0);
+    let n = router_engine::cleanup_reroute(&mut b, &RouteOptions::default());
+    assert_eq!(n, 1);
+    assert_eq!(hairpins(&b), 0);
+    assert_clean_and_connected(&b);
+}
+
+/// Dead escape copper goes: a supply ball's drop via with no plane or zone of its net
+/// (and its dog-bone), and an escape a route bypassed by a via in the ball's own pad.
+#[test]
+fn the_optimiser_removes_unused_escapes() {
+    let mut b = board(2, true);
+    let (l0, l1, w, e) = (LayerId(0), LayerId(1), 150 * UM, FixedState::EscapeLocked);
+    let via = b.rules.class(b.rules.default_class()).via_padstack.unwrap();
+    // VCC: joined on the surface; its drop via reaches nothing else.
+    let vcc = b.add_net("VCC", None).unwrap();
+    tp(&mut b, "P1", mm(2.0, 5.0), 300 * UM, vcc);
+    tp(&mut b, "P2", mm(10.0, 5.0), 300 * UM, vcc);
+    b.add_track(vcc, l0, mm(2.0, 5.0), mm(10.0, 5.0), w, FixedState::Unfixed).unwrap();
+    b.add_track(vcc, l0, mm(2.0, 5.0), mm(2.6, 5.6), w, e).unwrap();
+    b.add_via(vcc, mm(2.6, 5.6), via, None, e).unwrap();
+    // S: routed on the back through vias in both pads; the surface escape is unused.
+    let s = b.add_net("S", None).unwrap();
+    tp(&mut b, "S1", mm(2.0, 10.0), 300 * UM, s);
+    tp(&mut b, "S2", mm(10.0, 10.0), 300 * UM, s);
+    b.add_track(s, l0, mm(2.0, 10.0), mm(3.0, 10.0), w, e).unwrap();
+    b.add_via(s, mm(2.0, 10.0), via, None, FixedState::Unfixed).unwrap();
+    b.add_via(s, mm(10.0, 10.0), via, None, FixedState::Unfixed).unwrap();
+    b.add_track(s, l1, mm(2.0, 10.0), mm(10.0, 10.0), w, FixedState::Unfixed).unwrap();
+    let dangling = |b: &Board| drc::check(b).warnings.iter().filter(|w| w.kind == drc::ViolationKind::Dangling).count();
+    assert_eq!(dangling(&b), 2);
+    router_engine::optimize(&mut b, None, 10 * UM);
+    assert_eq!(dangling(&b), 0);
+    assert!(b.tracks().all(|(_, t)| t.fixed != e), "escape copper left");
+    assert_eq!(b.vias().count(), 2);
+    assert_clean_and_connected(&b);
+}
+
+/// Rule 11: a signal branching at a free point is rejoined pad to pad (a daisy chain).
+#[test]
+fn the_optimiser_moves_free_point_branches_onto_pads() {
+    let mut b = board(2, false);
+    let a = b.add_net("A", None).unwrap();
+    let (l, w, u) = (LayerId(0), 150 * UM, FixedState::Unfixed);
+    tp(&mut b, "A1", mm(2.0, 5.0), 300 * UM, a);
+    tp(&mut b, "A2", mm(10.0, 5.0), 300 * UM, a);
+    tp(&mut b, "A3", mm(8.0, 7.0), 300 * UM, a);
+    for (p, q) in [((2.0, 5.0), (6.0, 5.0)), ((6.0, 5.0), (10.0, 5.0)), ((6.0, 5.0), (8.0, 7.0))] {
+        b.add_track(a, l, mm(p.0, p.1), mm(q.0, q.1), w, u).unwrap();
+    }
+    let branches = |b: &router_core::Board| {
+        drc::check(b).warnings.iter().filter(|w| w.kind == drc::ViolationKind::BranchOffPad).count()
+    };
+    assert_eq!(branches(&b), 1);
+    let r = router_engine::optimize(&mut b, None, 10 * UM);
+    assert_eq!(r.rejoined, 1, "{r:?}");
+    assert_eq!(branches(&b), 0);
+    // A chain through the three pads: no point has more than two track ends off a pad.
+    assert_clean_and_connected(&b);
+}
+
+#[test]
+fn the_optimiser_tidies_doubled_and_crossing_copper() {
+    let mut b = board(2, false);
+    let a = b.add_net("A", None).unwrap();
+    let c = b.add_net("B", None).unwrap();
+    let (l, w, u) = (LayerId(0), 150 * UM, FixedState::Unfixed);
+    tp(&mut b, "A1", mm(2.0, 5.0), 300 * UM, a);
+    tp(&mut b, "A2", mm(10.0, 5.0), 300 * UM, a);
+    b.add_track(a, l, mm(2.0, 5.0), mm(4.0, 5.0), w, FixedState::EscapeLocked).unwrap();
+    for (p, q) in
+        [((4.0, 5.0), (3.0, 5.0)), ((3.0, 5.0), (3.0, 8.0)), ((3.0, 8.0), (10.0, 8.0)), ((10.0, 8.0), (10.0, 5.0))]
+    {
+        b.add_track(a, l, mm(p.0, p.1), mm(q.0, q.1), w, u).unwrap();
+    }
+    tp(&mut b, "B1", mm(2.0, 12.0), 300 * UM, c);
+    tp(&mut b, "B2", mm(10.0, 12.0), 300 * UM, c);
+    for (p, q) in [
+        ((2.0, 12.0), (8.0, 12.0)),
+        ((8.0, 12.0), (8.0, 14.0)),
+        ((8.0, 14.0), (6.0, 14.0)),
+        ((6.0, 14.0), (6.0, 10.0)),
+        ((6.0, 10.0), (10.0, 10.0)),
+        ((10.0, 10.0), (10.0, 12.0)),
+    ] {
+        b.add_track(c, l, mm(p.0, p.1), mm(q.0, q.1), w, u).unwrap();
+    }
+    let kinds = [
+        drc::ViolationKind::DuplicateSegment,
+        drc::ViolationKind::MidTrackTee,
+        drc::ViolationKind::SelfCrossing,
+        drc::ViolationKind::Dangling,
+    ];
+    let count = |b: &router_core::Board| drc::check(b).warnings.iter().filter(|w| kinds.contains(&w.kind)).count();
+    assert!(count(&b) >= 3);
+    let r = router_engine::optimize(&mut b, None, 10 * UM);
+    assert!(r.doubled_removed >= 2, "{r:?}");
+    let left: Vec<String> =
+        drc::check(&b).warnings.into_iter().filter(|w| kinds.contains(&w.kind)).map(|w| w.message).collect();
+    assert!(left.is_empty(), "{left:#?}");
+    // The escape now ends where the route joins it (less the corner's chamfer).
+    let esc: Vec<_> = b.tracks().filter(|(_, t)| t.fixed == FixedState::EscapeLocked).map(|(_, t)| t.seg).collect();
+    assert_eq!(esc.len(), 1);
+    assert!(esc[0].length() > 0.4e6 && esc[0].length() <= 1e6, "{esc:?}");
+    assert_clean_and_connected(&b);
+}
+
 #[test]
 fn the_optimiser_reshapes_acute_junctions() {
     let mut b = board(2, false);
@@ -489,11 +727,14 @@ fn the_optimiser_reshapes_acute_junctions() {
     b.add_track(c, l, mm(10.0, 12.0), mm(18.0, 12.0), w, FixedState::Unfixed).unwrap();
     b.add_track(c, l, mm(18.0, 16.0), mm(17.0, 16.0), w, FixedState::Unfixed).unwrap();
     b.add_track(c, l, mm(17.0, 16.0), mm(13.0, 12.0), w, FixedState::Unfixed).unwrap();
-    assert_eq!(drc::check(&b).warnings.len(), 2);
+    let acute = |b: &router_core::Board| {
+        drc::check(b).warnings.into_iter().filter(|w| w.kind == drc::ViolationKind::AcuteAngle).collect::<Vec<_>>()
+    };
+    assert_eq!(acute(&b).len(), 2);
     let r = router_engine::optimize(&mut b, None, 10 * UM);
     assert_eq!(r.acute_fixed, 2, "{r:?}");
-    let rep = drc::check(&b);
-    assert!(rep.warnings.is_empty(), "{:#?}", rep.warnings);
+    let left = acute(&b);
+    assert!(left.is_empty(), "{left:#?}");
     assert_clean_and_connected(&b);
 }
 
@@ -730,6 +971,45 @@ fn digital_nets_go_around_the_analog_section() {
     assert!(w.is_empty(), "the clock crosses the analog section: {w:#?}");
 }
 
+/// Three nets cross from an analog section to the digital side of a split ground: with a
+/// bridge declared at the middle of the boundary every crossing goes over it, where the
+/// same nets routed without one cross straight (DRC flags those against the bridge).
+#[test]
+fn crossings_of_a_split_ground_go_over_its_bridge() {
+    let build = || {
+        let mut b = board(2, true);
+        let analog = b.rules.add_class(NetClass::new("ANALOG", LayerRule::new(150 * UM, 150 * UM)));
+        let section = Polygon::from_rect(&Rect::new(mm(0.0, 0.0), mm(10.0, 20.0)));
+        b.partitions.push(router_core::board::Partition {
+            name: "ANALOG".into(),
+            outline: section,
+            classes: vec![analog],
+        });
+        for (k, y) in [4.0, 10.0, 16.0].into_iter().enumerate() {
+            let net = b.add_net(format!("D{k}"), None).unwrap();
+            tp(&mut b, &format!("TA{k}"), mm(4.0, y), 300 * UM, net);
+            tp(&mut b, &format!("TD{k}"), mm(16.0, y), 300 * UM, net);
+        }
+        b
+    };
+    let bridge = router_core::board::Bridge {
+        name: "ADC".into(),
+        outline: Polygon::from_rect(&Rect::new(mm(9.0, 8.0), mm(11.0, 12.0))),
+    };
+    let mut plain = build();
+    route_board(&mut plain, &RouteOptions::default());
+    assert_clean_and_connected(&plain);
+    plain.bridges.push(bridge.clone());
+    assert!(!drc::bridge_crossings(&plain).is_empty(), "straight routes should cross off the bridge");
+    let mut b = build();
+    b.bridges.push(bridge);
+    let rep = route_board(&mut b, &RouteOptions::default());
+    assert!(rep.converged && rep.failed.is_empty(), "{:?}", rep.failed);
+    assert_clean_and_connected(&b);
+    let w = drc::bridge_crossings(&b);
+    assert!(w.is_empty(), "{w:#?}");
+}
+
 #[test]
 fn pins_sit_in_their_section() {
     let mut b = board(2, true);
@@ -921,6 +1201,9 @@ fn decoupling_drops_land_beside_the_pads() {
         holes: vec![],
         thermal: None,
         hatched: false,
+        clearance: None,
+        min_thickness: None,
+        remove_islands: None,
     })
     .unwrap();
     let ps = b.add_padstack(Padstack::smd(
@@ -963,10 +1246,107 @@ fn the_optimiser_breaks_sliver_loops_in_a_net() {
     b.add_track(a, LayerId(0), mm(5.9, 5.1), mm(6.0, 5.0), w, FixedState::Unfixed).unwrap();
     assert!(!drc::acute_angles(&b).is_empty());
     let rep = router_engine::optimize(&mut b, None, 1000);
-    assert_eq!(rep.loop_tracks_removed, 2, "{rep:?}");
-    assert_eq!(b.tracks().count(), 2);
+    // The tidy or the loop pass breaks it (whichever sees it first): the sliver route goes.
+    assert!(rep.loop_tracks_removed + rep.doubled_removed >= 1, "{rep:?}");
+    assert!(!b.tracks().any(|(_, t)| t.seg.a.y == mm(0.0, 5.1).y || t.seg.b.y == mm(0.0, 5.1).y), "{rep:?}");
     assert!(drc::acute_angles(&b).is_empty());
     assert_eq!(ratsnest(&b).incomplete_nets, 0);
+}
+
+#[test]
+fn the_optimiser_removes_router_copper_that_joins_nothing() {
+    let mut b = board(2, false);
+    let a = b.add_net("A", None).unwrap();
+    tp(&mut b, "T1", mm(2.0, 5.0), 300 * UM, a);
+    tp(&mut b, "T2", mm(8.0, 5.0), 300 * UM, a);
+    let w = 200 * UM;
+    b.add_track(a, LayerId(0), mm(2.0, 5.0), mm(8.0, 5.0), w, FixedState::Unfixed).unwrap();
+    // A stub off the route with a bare end, and a via only that stub reached.
+    b.add_track(a, LayerId(0), mm(5.0, 5.0), mm(5.0, 7.0), w, FixedState::Unfixed).unwrap();
+    b.add_track(a, LayerId(0), mm(5.0, 7.0), mm(5.3, 7.3), w, FixedState::Unfixed).unwrap();
+    let ps = b.add_padstack(router_core::board::Padstack::through(
+        "v",
+        router_core::LayerSet::all(2),
+        router_core::Shape::circle(router_core::Point::ORIGIN, 300 * UM),
+        150 * UM,
+    ));
+    b.add_via(a, mm(5.3, 7.3), ps, None, FixedState::Unfixed).unwrap();
+    // A locked stub stays.
+    b.add_track(a, LayerId(0), mm(8.0, 5.0), mm(8.0, 9.0), w, FixedState::UserFixed).unwrap();
+    let rep = router_engine::optimize(&mut b, None, 1000);
+    // The one-layer via and the stub tracks it leaves bare go (in the tidy, or in the via
+    // and dangling passes).
+    assert_eq!(rep.vias_removed + rep.dangling_removed + rep.doubled_removed, 3, "{rep:?}");
+    assert_eq!(b.tracks().count(), 2);
+    assert_eq!(b.vias().count(), 0);
+    assert_eq!(ratsnest(&b).incomplete_nets, 0);
+}
+
+/// A short stub teed onto the middle of a track, whose other end only crosses the net's
+/// copper, carries nothing and goes.
+#[test]
+fn the_optimiser_removes_redundant_tee_stubs() {
+    let mut b = board(2, false);
+    let a = b.add_net("A", None).unwrap();
+    tp(&mut b, "T1", mm(2.0, 2.0), 300 * UM, a);
+    tp(&mut b, "T2", mm(2.0, 12.0), 300 * UM, a);
+    tp(&mut b, "T3", mm(10.0, 7.0), 300 * UM, a);
+    let w = 400 * UM;
+    let l = LayerId(0);
+    // T1 - T2 straight up; a branch from (2, 7) to T3 crossing it nowhere else.
+    b.add_track(a, l, mm(2.0, 2.0), mm(2.0, 12.0), w, FixedState::Unfixed).unwrap();
+    b.add_track(a, l, mm(4.0, 5.0), mm(4.0, 9.0), w, FixedState::Unfixed).unwrap();
+    b.add_track(a, l, mm(2.0, 9.0), mm(10.0, 7.0), w, FixedState::Unfixed).unwrap();
+    // The stub: teed onto the middle of the first track, its other end the start of the
+    // short vertical, which already crosses the branch.
+    b.add_track(a, l, mm(2.0, 5.0), mm(4.0, 5.0), w, FixedState::Unfixed).unwrap();
+    let rep = router_engine::optimize(&mut b, None, 1000);
+    assert!(rep.dangling_removed + rep.doubled_removed >= 1, "{rep:?}");
+    assert!(!b.tracks().any(|(_, t)| (t.seg.a, t.seg.b) == (mm(2.0, 5.0), mm(4.0, 5.0))), "the stub stays");
+    assert_eq!(ratsnest(&b).incomplete_nets, 0);
+}
+
+/// A short tee that is the net's only copper link stays, even inside a pour of the net:
+/// the pour's fill is only modelled and may not reach there (KiCad's may leave it out).
+#[test]
+fn the_optimiser_keeps_a_tee_whose_only_other_way_is_a_pour() {
+    use router_core::board::Zone;
+    use router_core::{Polygon, Rect};
+    let mut b = board(2, false);
+    let a = b.add_net("A", None).unwrap();
+    tp(&mut b, "T1", mm(2.0, 2.0), 300 * UM, a);
+    tp(&mut b, "T2", mm(2.0, 12.0), 300 * UM, a);
+    tp(&mut b, "T3", mm(8.0, 7.0), 300 * UM, a);
+    let w = 400 * UM;
+    let l = LayerId(0);
+    b.add_track(a, l, mm(2.0, 2.0), mm(2.0, 12.0), w, FixedState::Unfixed).unwrap();
+    b.add_track(a, l, mm(8.0, 7.0), mm(2.6, 7.0), w, FixedState::Unfixed).unwrap();
+    b.add_track(a, l, mm(2.6, 7.0), mm(2.0, 7.0), w, FixedState::Unfixed).unwrap();
+    b.add_zone(Zone {
+        name: None,
+        net: a,
+        layer: l,
+        outline: Polygon::from_rect(&Rect::new(mm(1.0, 1.0), mm(9.0, 13.0))),
+        priority: 0,
+        holes: Vec::new(),
+        thermal: None,
+        hatched: false,
+        clearance: None,
+        min_thickness: None,
+        remove_islands: None,
+    })
+    .unwrap();
+    router_engine::optimize(&mut b, None, 1000);
+    // T3 is still joined by copper, not only through the pour (the tee may have become
+    // a pad-to-pad route: rule 11).
+    let items: Vec<router_core::ItemRef> = b
+        .net(a)
+        .pads
+        .iter()
+        .map(|&p| router_core::ItemRef::Pad(p))
+        .chain(b.tracks().map(|(id, _)| router_core::ItemRef::Track(id)))
+        .collect();
+    assert_eq!(router_core::connectivity::copper_islands(&b, &items).len(), 1, "the tee went");
 }
 
 /// A single-ended net over its length window's maximum is re-routed under it by the

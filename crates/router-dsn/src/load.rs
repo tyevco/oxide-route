@@ -342,6 +342,7 @@ pub(crate) fn padstack_from_spec(stackup: &Stackup, spec: &PadstackSpec, warning
         drill: kicad_via_drill(&spec.name),
         allow_via_in_pad: spec.attach,
         laser: None,
+        plane_clearance: None,
     }
 }
 
@@ -620,8 +621,19 @@ pub fn load_board(d: &Design, opts: &LoadOptions) -> Result<LoadedBoard, DsnErro
         match (board.stackup().layer(l).kind, net, outline) {
             (LayerKind::Signal | LayerKind::Mixed, Some(net), Some(outline)) => {
                 let holes = ld.windows(&stackup, &p.windows, &what);
-                let zone =
-                    Zone { name: None, net, layer: l, outline, priority: 0, holes, thermal: None, hatched: false };
+                let zone = Zone {
+                    name: None,
+                    net,
+                    layer: l,
+                    outline,
+                    priority: 0,
+                    holes,
+                    thermal: None,
+                    hatched: false,
+                    clearance: None,
+                    min_thickness: None,
+                    remove_islands: None,
+                };
                 board.add_zone(zone).map_err(|e| board_error(p.shape.loc, e))?;
             }
             _ => {

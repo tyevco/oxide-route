@@ -271,24 +271,107 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
    `&&` / `||` / parentheses) and `(layer outer|inner|"X.Cu")` scopes, with
    `diff_pair_gap`, `diff_pair_uncoupled`, `skew` (within pairs, or across nets as a match
    group), `length`, `track_width` and `clearance` (on pads: a clearance ring only other
-   nets must keep out of). Still not read: conditions about `B` (class-to-class
-   clearance), area conditions (`intersectsArea`; courtyard conditions are read as
-   neck-down courtyards), `A.Parent == B.Parent`,
-   `hole_clearance` / `hole_to_hole` / `courtyard_clearance` constraints. A clearance rule
+   nets must keep out of; so does a pad's own local clearance). Courtyard and area
+   conditions (`intersectsCourtyard`, `intersectsArea`) become per-rule neck-down regions
+   (`NeckRegion`: only that rule's width / clearance, on its layers); `A.Type == 'Zone'`
+   (with `A.NetName != 'X'`, `B.memberOfFootprint`, `B.Type == 'Pad'` or
+   `B.hasNetclass`) becomes a pour clearance; `A.Parent == B.Parent` a same-part pad
+   clearance; `hole_clearance` on footprints / pads (`A.NetName == ''` for pads without
+   a net, `B.NetName != 'X'` exempting one net) rings their drills. Still not read: other
+   conditions about `B` (class-to-class clearance), `hole_to_hole` /
+   `courtyard_clearance` constraints (the `.kicad_pro` values are used). A clearance rule
    that is not understood and asks for more than any class gives is reported as
    `UNENFORCED CLEARANCE`. Hole-to-hole is checked (`Board::hole_conflicts`, DRC
    `HoleToHole`, the router's via probe) with `.kicad_pro`'s `min_hole_to_hole`; plain
-   holes keep `min_hole_clearance`. Tentative same-net vias of different connections
+   holes keep `min_hole_clearance`, and so do via and pad drills (DRC `HoleClearance`,
+   router probes). Tentative same-net vias of different connections
    are negotiated apart (`SoftIndex::hole_clashes`), and a connection's own vias are
    checked against each other. `AB.isCoupledDiffPair()` clearance
    is the leg-to-leg clearance of the pair (`NetClass::diff_pair_clearance`). A
    `track_width` `opt` is the width and its `min` the narrow fallback; a min-only rule is
    not a fallback. Diff-pair *width* (separate from track width in
-   KiCad) is not used, and intra-pair skew is matched as delay, not KiCad's length.
+   KiCad) is not used. Intra-pair skew is matched as delay; a cross-net mm `skew` group
+   is matched in KiCad's length model (copper plus barrels).
 8. **Return paths on imported boards.** KiCad has no stitching-via requirement per net
-   class, so none are added, and stitching fences or via shields are not generated.
+   class, so none are added by default; `--stitch-radius-mm` gives pairs and impedance
+   classes one. Stitching fences or via shields are not generated.
 9. **Writer scope.** The KiCad writer replaces all routing (imported arcs come back as
    segments) and leaves zone fills stale. Refill in KiCad after opening.
+10. **Pours cut by routing.** Router tracks still cut pours: the pour repair reconnects
+    islands of zoned nets afterwards, but routes are not priced for splitting a pour or
+    starving a thermal below `min_resolved_spokes` while they are searched.
+11. **Branched pairs.** A pair whose nets branch differently (unequal connection counts,
+    or branches that do not run side by side) is routed single-ended and reported so.
+12. **Hole clearance in relaxed regions.** Where a neck-down clearance is far below
+    `min_hole_clearance` minus a via's annular ring, vias need more room than the copper
+    rule shows. Pair vias are spaced for it (each drill keeps the hole clearance from the
+    partner's pad) and vias there are priced up (`HOLE_NECK_COST`), but via sites are not
+    planned around it, so very dense regions can still plateau.
+13. **Uncoupled length is measured, not budgeted.** `drc::uncoupled_length` follows
+    KiCad's coupling model and warns (`PairUncoupled`), but the pair search prices
+    breakouts per end on its own geometry and does not budget the KiCad figure.
+14. **Current on inner layers.** `--infer-current` draws every layer at the IPC width of
+    an outer-only width rule's current (at most 3× the outer width) and falls back to the
+    declared minimum where that does not fit; where the design carries such a current in
+    pours, wide tracks crowd the board, so it stays opt-in.
+15. **Neck regions in the router.** DRC relaxes a pair when either whole item touches an
+    area or courtyard (KiCad); the router still needs both anchors inside, which is safe
+    but gives away room beside large pads and tracks that only clip a region. Item
+    semantics in the probes doubled the run time on a board with many courtyard rules and
+    changed negotiation for the worse, so they wait for a cached region index. Two-item
+    rules (`Rules::pair_rules`, pin-field rules over pads, vias and tracks) are DRC only
+    for the same reason: relaxing probes against fixed copper alone lost connections and a
+    coupled pair, since tentative copper still kept the class clearance.
+16. **A pair's legs clashing with each other.** A breakout via's own drill now keeps the
+    hole clearance from the partner's copper, and a job dropped at commit is searched
+    again alone on the committed board with the whole-pair check. During negotiation
+    candidates are not checked whole (refusing them cost connections on other boards),
+    so clashes are still settled by negotiation, or dropped and rescued.
+17. **Layout-review rules are checked, partly enforced.** `drc::layout` reports the review
+    rules (self crossings, hairpins, extra bends, 90° corners, mid-track tees, branches off
+    pads, power branches, duplicates, via budgets, dangling copper, pour edges and slivers)
+    and the optimiser's tidy pass fixes what it can after routing: doubled copper, self
+    crossings, tees and escape stubs, with mitres on corners at escape ends. What is left:
+    *  Extra bends (`ExtraBends`): the optimiser's `straighten` rebuilds plain chains
+       by `drc::layout::simpler_route` (straight, one 45° bend both ways, two bends as
+       splits or a trapezoid hump round an obstacle), and DRC reports only the chains
+       where such a legal route exists, as the rule asks. What is left are chains the
+       pass may not touch (fixed, necked, mixed widths, or a move that would split the
+       net). Chains that turn at a branch or change layer are judged piece by piece. The
+       router itself still does not try simple routes first.
+    *  Pair legs are tidied on the settled routes (`clean_joins`), but a breakout can keep
+       an acute or square corner at a width step (two corner fixes were tried and cost
+       phase-matching room on the synthetic DDR board).
+    *  Topology (`BranchOffPad`): multi-pad signal nets are routed as a spanning tree of
+       connections, which can branch at a free point or a via. Planning every plain signal
+       net as a daisy chain (pull-ups and test points last) was tried and made it worse:
+       on the caliper slider 8 connections lost, +70 vias, +10 % copper, 4× the routing
+       time, and branches off pads 12 → 24. Connections already end only at pads, vias
+       and free track ends; the branches come from two connections of one net sharing a
+       corridor (the search prices only other nets' copper), merged by the tidy into a
+       junction off any pad. Pricing a step over another connection's copper of the same
+       net (off its pads, ×2 length, plain multi-pad signal nets) was tried too: branches
+       off pads 12 → 10 and 3 → 2, but the caliper slider lost the same 8 connections
+       and routed 4× slower. The optimiser now fixes them after routing
+       (`optimize::rejoin_branches`: the shortest branch to a pad is taken off and that
+       pad joined to the nearest pad of the net by a simple 0–2-bend route), but on dense
+       boards hardly any such pad has a clear simple route (one branch on each of two
+       boards, none on the caliper slider). After negotiation, `cleanup_reroute` routes
+       nets with a hairpin, a branch off a pad or too many vias again alone on the
+       finished board and keeps the better result (caliper slider: branches 12 → 8,
+       hairpins 12 → 10, via budget 31 → 26). What is left needs another net to move.
+    *  Hairpins are judged on every net; only the tuner's and phase matching's own
+       meanders (`Board::meander_tracks`) are exempt. That shows the router's hairpins on
+       pair and delay nets (kvm boards 7–18, mostly pair legs) and the delay detours' bumps
+       (about half of the synthetic BGA's 38), which add delay by reshaping a route rather
+       than with tagged meanders; the cleanup reroute leaves those nets alone (their delays).
+    *  `PourEdgeWrap` measures other nets' vias to the zone outline and cut-outs as drawn,
+       not the outline's own angles (straight / 45° edges are not checked). `PourSliver`
+       works on the 0.1 mm fill raster, judged as KiCad's refill leaves it (pieces under
+       the zone's `min_thickness` and, unless the zone keeps them, islands are dropped);
+       `StarvedThermal` checks thermal spokes as KiCad's `starved_thermal` does (0 on
+       every bench board as designed, matching KiCad's reports, and after routing); the
+       router does not yet price blocking another pad's spokes.
 
 ## Closed
 

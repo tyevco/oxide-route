@@ -16,6 +16,8 @@ use crate::ids::{ItemRef, ViaId};
 use crate::layer::{LayerId, LayerSet};
 use crate::units::{Coord, to_mm};
 
+pub mod layout;
+
 /// Category of a rule violation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ViolationKind {
@@ -34,6 +36,9 @@ pub enum ViolationKind {
     /// A via's hole is closer to another hole (any net) than `min_hole_to_hole`, or
     /// overlaps it (co-located vias).
     HoleToHole,
+    /// Other copper is closer to a plated hole (a via's or a pad's drill) than
+    /// `min_hole_clearance` (KiCad `hole_clearance`), whatever its pad clearance allows.
+    HoleClearance,
     /// A plated hole's pad leaves less copper around the drill than `min_annular_ring`
     /// on some layer.
     AnnularRing,
@@ -64,6 +69,9 @@ pub enum ViolationKind {
     /// A return-sensitive track crosses a split in its reference plane (two nets' copper)
     /// with no capacitor bridging the split near the crossing.
     SplitCrossing,
+    /// A signal track crosses between partitions of a split ground off every declared
+    /// bridge (sidecar `[[bridges]]`). A warning.
+    BridgeCrossing,
     /// A net loses more than its class's `loss_budget_db` at the budget frequency. A
     /// warning.
     LossBudget,
@@ -83,6 +91,9 @@ pub enum ViolationKind {
     /// A pad joins its pour through thermal spokes narrower in all than the width its
     /// class's current needs. A warning.
     ThermalRelief,
+    /// A pad that joins its pour through thermal spokes has fewer than two spokes that
+    /// reach the pour (KiCad `starved_thermal`): other copper blocks the rest. A warning.
+    StarvedThermal,
     /// Solder-mask openings of pads of different nets leave a web narrower than the fab's
     /// minimum (or merge), or another net's track lies bare inside an opening. A warning.
     SolderMask,
@@ -116,6 +127,8 @@ pub enum ViolationKind {
     Partition,
     /// The two legs of a differential pair pass through different numbers of vias.
     PairViaCount,
+    /// A differential pair's uncoupled length (KiCad's measure) is over its limit.
+    PairUncoupled,
     /// A decoupling capacitor's plane via sits off the end of its pad instead of beside it.
     DecouplingViaAtEnd,
     /// A mixed-signal design splits its ground into separate nets.
@@ -126,6 +139,34 @@ pub enum ViolationKind {
     /// A pair's legs differ in delay on one layer by more than its skew allowance (the
     /// difference is made up, if at all, somewhere else).
     LayerSkew,
+    /// A track not at 0 / 45 / 90 / 135° (`drc::layout`).
+    AngleGrid,
+    /// A track within 10° of an axis or diagonal but not on it (left tilted).
+    AngleDrift,
+    /// Two tracks of one net cross on a layer without sharing an end (`drc::layout`).
+    SelfCrossing,
+    /// A chain of tracks turns by 150° or more within 4 mm.
+    Hairpin,
+    /// A low-speed chain bends more than needed or runs long.
+    ExtraBends,
+    /// Two tracks meet at a right angle away from pads and vias.
+    Corner90,
+    /// A track ends on the inside of another track of its net.
+    MidTrackTee,
+    /// A signal net branches at a free point or a via.
+    BranchOffPad,
+    /// A supply net branches at a free point, or leaves a pad or via at under 45°.
+    PowerBranch,
+    /// A zero-length track, or overlapping collinear tracks of one net.
+    DuplicateSegment,
+    /// A low-speed connection uses more than two vias per pad-to-pad connection.
+    ViaBudget,
+    /// A track end or via connects to nothing more.
+    Dangling,
+    /// A supply pour's outer edge wraps around another net's via.
+    PourEdgeWrap,
+    /// A pour piece narrower than 0.4 mm, a neck under it, or an island.
+    PourSliver,
 }
 
 /// One rule violation.
@@ -161,6 +202,9 @@ pub struct DrcReport {
     /// Manufacturability warnings that do not make the board unclean (acute angles).
     #[serde(default)]
     pub warnings: Vec<Violation>,
+    /// Violations and warnings a `Board::waivers` entry accepts, with its reason.
+    #[serde(default)]
+    pub waived: Vec<(Violation, String)>,
 }
 
 impl DrcReport {
@@ -208,6 +252,7 @@ pub fn check(board: &Board) -> DrcReport {
     warnings.extend(edge_margins(board));
     warnings.extend(stitching_capacitors(board));
     warnings.extend(split_crossings(board));
+    warnings.extend(bridge_crossings(board));
     warnings.extend(loss_budgets(board));
     warnings.extend(topology_stubs(board));
     warnings.extend(between_pair_legs(board));
@@ -215,6 +260,7 @@ pub fn check(board: &Board) -> DrcReport {
     warnings.extend(guard_traces(board));
     warnings.extend(thermal_vias(board));
     warnings.extend(thermal_reliefs(board));
+    warnings.extend(starved_thermals(board));
     warnings.extend(solder_mask(board));
     warnings.extend(via_fence(board));
     warnings.extend(drill_to_copper_checks(board));
@@ -231,8 +277,13 @@ pub fn check(board: &Board) -> DrcReport {
     warnings.extend(split_grounds(board));
     warnings.extend(decoupling_via_ends(board));
     warnings.extend(pair_via_counts(board));
+    warnings.extend(pair_uncoupled(board));
     warnings.extend(layer_skews(board));
-    DrcReport { violations, items_checked: occurrences.len(), pairs_checked, warnings }
+    warnings.extend(layout::layout_rules(board));
+    let mut report =
+        DrcReport { violations, items_checked: occurrences.len(), pairs_checked, warnings, waived: Vec::new() };
+    apply_waivers(board, &mut report);
+    report
 }
 
 /// Heat one thermal via carries at a 10–20 °C rise: 150 mW for a 10 mil drill plated with
@@ -340,6 +391,136 @@ pub fn thermal_vias(board: &Board) -> Vec<Violation> {
             actual: watts,
             message,
         });
+    }
+    out
+}
+
+/// Spokes a thermal relief needs to reach its pour (KiCad's `min_resolved_spokes` default).
+pub const MIN_RESOLVED_SPOKES: usize = 2;
+
+/// Pads joined to a pour of their net through thermal spokes (the zone's connection, or the
+/// pad's own) of which fewer than [`MIN_RESOLVED_SPOKES`] reach the pour (KiCad
+/// `starved_thermal`). Four spokes are cast from the pad's centre, along its own axes
+/// (diagonals for a round pad, as KiCad draws them), across the relief gap and 0.1 mm
+/// into the pour; a spoke counts
+/// when its copper keeps clear of other nets (`Board::clearance_conflicts`) and its end
+/// lands in the pour's fill (`router_core::fill`, which voids around other copper). As in
+/// KiCad, copper of the net joined to the pad on that layer (tracks, and vias on the pad or
+/// its tracks) that the pour reaches counts as a spoke each, and a pad no spoke reaches is
+/// left to the connectivity check. One warning per pad and layer.
+pub fn starved_thermals(board: &Board) -> Vec<Violation> {
+    use crate::board::{ProbeKind, ZoneConnection};
+    use crate::geom::Core;
+    let st = board.stackup();
+    let mut out = Vec::new();
+    for area in board.copper_areas() {
+        let Some(t) = area.zone.and_then(|z| board.zone(z).thermal) else { continue };
+        let pads: Vec<_> = board
+            .net(area.net)
+            .pads
+            .iter()
+            .copied()
+            .filter(|&p| {
+                let pad = board.pad(p);
+                pad.layers.contains(area.layer)
+                    && area.contains(pad.position)
+                    && match pad.thermal.connection.unwrap_or(t.connection) {
+                        ZoneConnection::Thermal => true,
+                        ZoneConnection::ThroughHoleThermal => pad.drill.is_some(),
+                        ZoneConnection::Solid | ZoneConnection::None => false,
+                    }
+            })
+            .collect();
+        if pads.is_empty() {
+            continue;
+        }
+        let fill = crate::fill::Fill::of(board, &area);
+        for pid in pads {
+            let pad = board.pad(pid);
+            let Some(shape) = pad.shape_on(area.layer) else { continue };
+            let c = pad.position;
+            // The pad's axes: a polygon's first edge, an oval's length; a circle: diagonals.
+            let axis: (f64, f64) = match &shape.core {
+                Core::Polygon(p) => {
+                    let v = p.points();
+                    let d = v[1] - v[0];
+                    (d.x as f64, d.y as f64)
+                }
+                Core::Segment(s) if s.a != s.b => ((s.b.x - s.a.x) as f64, (s.b.y - s.a.y) as f64),
+                _ => (1.0, 1.0),
+            };
+            let n = axis.0.hypot(axis.1).max(1.0);
+            let u = (axis.0 / n, axis.1 / n);
+            let dirs = [u, (-u.1, u.0), (-u.0, -u.1), (u.1, -u.0)];
+            // How far the pad reaches along a direction from its centre.
+            let reach = |d: (f64, f64)| -> f64 {
+                let pts: Vec<Point> = match &shape.core {
+                    Core::Point(p) => vec![*p],
+                    Core::Segment(s) => vec![s.a, s.b],
+                    Core::Polygon(p) => p.points().to_vec(),
+                };
+                pts.iter().map(|q| (q.x - c.x) as f64 * d.0 + (q.y - c.y) as f64 * d.1).fold(f64::MIN, f64::max)
+                    + shape.inflate as f64
+            };
+            let spoke = pad.thermal.spoke_width.unwrap_or(t.spoke_width).max(1);
+            let gap = t.gap.max(0);
+            let at =
+                |d: (f64, f64), r: f64| Point::new(c.x + (d.0 * r).round() as Coord, c.y + (d.1 * r).round() as Coord);
+            let reached = dirs
+                .iter()
+                .filter(|&&d| {
+                    let r = reach(d);
+                    // Across the relief gap and one fill cell into the pour.
+                    let end = at(d, r + (gap + 100 * crate::units::UM) as f64);
+                    let track = Shape::track(at(d, r), end, spoke);
+                    fill.piece_at(end).is_some()
+                        && !board
+                            .clearance_conflicts(&track, area.layer, Some(area.net), ProbeKind::Track)
+                            .into_iter()
+                            .any(|it| board.item_net(it) != Some(area.net))
+                })
+                .count();
+            // KiCad leaves a pad no spoke reaches to the connectivity check (unconnected).
+            if reached == 0 {
+                continue;
+            }
+            // Copper of the net joined to the pad on this layer (tracks touching it, and vias
+            // on it or on those tracks) that the pour reaches counts as a spoke each.
+            let tracks: Vec<Shape> = board
+                .tracks()
+                .filter(|(_, tr)| tr.net == area.net && tr.layer == area.layer && shape.intersects(&tr.shape()))
+                .map(|(_, tr)| tr.shape())
+                .collect();
+            let vias: Vec<Shape> = board
+                .vias()
+                .filter(|(_, v)| v.net == area.net)
+                .filter_map(|(_, v)| v.shape_on(area.layer).cloned())
+                .filter(|vs| vs.intersects(shape) || tracks.iter().any(|t| t.intersects(vs)))
+                .collect();
+            let joined = tracks.iter().chain(&vias).filter(|s| !fill.pieces_touching(s).is_empty()).count();
+            let reached = reached + joined;
+            if reached >= MIN_RESOLVED_SPOKES {
+                continue;
+            }
+            let comp = board.component(pad.component);
+            out.push(Violation {
+                kind: ViolationKind::StarvedThermal,
+                layer: Some(area.layer),
+                a: ItemRef::Pad(pid),
+                b: None,
+                location: c,
+                required: MIN_RESOLVED_SPOKES as Coord,
+                actual: reached as f64,
+                message: format!(
+                    "starved thermal: {}-{} ({}) reaches its pour on {} through {reached} spoke(s) or track(s) ({} needed)",
+                    comp.refdes,
+                    pad.pin,
+                    board.net(area.net).name,
+                    st.layer(area.layer).name,
+                    MIN_RESOLVED_SPOKES
+                ),
+            });
+        }
     }
     out
 }
@@ -547,7 +728,7 @@ pub fn solder_mask(board: &Board) -> Vec<Violation> {
                         "solder mask: the bare {} via at ({:.3}, {:.3}) mm {what} the opening of {}-{} on {side}",
                         board.net(v.net).name,
                         to_mm(v.position.x),
-                        to_mm(v.position.y),
+                        board.report_y(v.position.y),
                         cb.refdes,
                         pb.pin
                     ),
@@ -656,7 +837,7 @@ pub fn via_fence(board: &Board) -> Vec<Violation> {
                  at {f:.2} GHz its fence vias should be at most {:.1} mm (λ/20) apart",
                 len / 1e6,
                 to_mm(mid.x),
-                to_mm(mid.y),
+                board.report_y(mid.y),
                 spacing / 1e6
             ),
         });
@@ -772,7 +953,7 @@ pub fn guard_traces(board: &Board) -> Vec<Violation> {
                 board.net(v).name,
                 st.layer(l).name,
                 to_mm(q.x),
-                to_mm(q.y),
+                board.report_y(q.y),
             ),
         });
     }
@@ -788,6 +969,160 @@ pub fn guard_traces(board: &Board) -> Vec<Violation> {
 /// only such pairs. A multi-drop net named `_P` / `_N` is routed single-ended.
 fn point_to_point(board: &Board, pair: &crate::board::DiffPair) -> bool {
     board.net(pair.p).pads.len() <= 2 && board.net(pair.n).pads.len() <= 2
+}
+
+/// Uncoupled length of a pair as KiCad measures it (`diff_pair_uncoupled`), in nm:
+/// `max(P length, N length)` minus the coupled length. From P's side, every N track on
+/// the same layer that is parallel to a P track (N's ends within 1 nm of one offset from
+/// P's line), does not cross it and whose projection overlaps it adds the length of its
+/// clipped part, when the edge-to-edge gap there is within the pair's declared
+/// `diff_pair_gap` min / max (`NetClass::pair_gap_range`) and no other copper lies between
+/// them (the two tracks, tracks and vias touching the clipped ends, and pads either track
+/// leaves are exempt). Returns (uncoupled, total).
+pub fn uncoupled_length(board: &Board, p: crate::ids::NetId, n: crate::ids::NetId) -> (f64, f64) {
+    type Seg = (LayerId, (f64, f64), (f64, f64), f64, crate::ids::TrackId);
+    let segs = |net| -> Vec<Seg> {
+        board
+            .tracks()
+            .filter(|(_, t)| t.net == net)
+            .map(|(id, t)| {
+                let f = |q: crate::Point| (q.x as f64, q.y as f64);
+                (t.layer, f(t.seg.a), f(t.seg.b), t.width as f64, id)
+            })
+            .collect()
+    };
+    let (ps, ns) = (segs(p), segs(n));
+    let len = |s: &Seg| ((s.2.0 - s.1.0).powi(2) + (s.2.1 - s.1.1).powi(2)).sqrt();
+    let total = ps.iter().map(len).sum::<f64>().max(ns.iter().map(len).sum::<f64>());
+    // The pair's declared gap limits per layer (KiCad's diff_pair_gap min / max).
+    let class = board
+        .diff_pair_of(p)
+        .and_then(|id| board.diff_pair(id).class)
+        .map_or_else(|| board.rules.class(board.net(p).class), |c| board.rules.class(c));
+    let eps = DRC_EPSILON as f64;
+    // KiCad's measure: from P's side, every N segment on the layer whose projection
+    // overlaps a P segment (and does not cross it) adds the length of its clipped part,
+    // if the gap between the clipped parts is within the declared limits and nothing
+    // else lies between them.
+    let mut coupled = 0.0;
+    for sp in &ps {
+        let (a, b) = (sp.1, sp.2);
+        let d = (b.0 - a.0, b.1 - a.1);
+        let l2 = d.0 * d.0 + d.1 * d.1;
+        if l2 <= 2.0 {
+            continue;
+        }
+        let (gmin, gmax) = class.pair_gap_range(sp.0);
+        let t = |q: (f64, f64)| ((q.0 - a.0) * d.0 + (q.1 - a.1) * d.1) / l2;
+        let off = |q: (f64, f64)| ((q.0 - a.0) * d.1 - (q.1 - a.1) * d.0) / l2.sqrt();
+        for sn in ns.iter().filter(|sn| sn.0 == sp.0) {
+            let (c, e) = (sn.1, sn.2);
+            if len(sn).powi(2) <= 2.0 || crosses(a, b, c, e) {
+                continue;
+            }
+            // Parallel partners only (counting every angle matches KiCad's figures far worse).
+            if (off(c) - off(e)).abs() > 1.0 {
+                continue;
+            }
+            let (tc, te) = (t(c), t(e));
+            if (te - tc).abs() < 1e-12 {
+                continue;
+            }
+            let (lo, hi) = (tc.min(te).max(0.0), tc.max(te).min(1.0));
+            if hi <= lo {
+                continue;
+            }
+            let at = |u: f64, q0: (f64, f64), q1: (f64, f64)| (q0.0 + (q1.0 - q0.0) * u, q0.1 + (q1.1 - q0.1) * u);
+            let (p0, p1) = (at(lo, a, b), at(hi, a, b));
+            let s_of = |tt: f64| (tt - tc) / (te - tc);
+            let (n0, n1) = (at(s_of(lo), c, e), at(s_of(hi), c, e));
+            let (np, nn, dist) = nearest(p0, p1, n0, n1);
+            let gap = dist - (sp.3 + sn.3) / 2.0;
+            if gmin.is_some_and(|m| gap < m as f64 - eps) || gmax.is_some_and(|m| gap > m as f64 + eps) {
+                continue;
+            }
+            // Nothing else between the legs (only the two tracks themselves, tracks and vias
+            // touching the clipped ends, and pads either track leaves are exempt).
+            let pt = |q: (f64, f64)| crate::Point::new(q.0.round() as Coord, q.1.round() as Coord);
+            let probe = crate::Shape::track(pt(np), pt(nn), 0);
+            let ends = [pt(p0), pt(p1), pt(n0), pt(n1)];
+            let parents = [ItemRef::Track(sp.4), ItemRef::Track(sn.4)];
+            let blocked = board.query_rect(sp.0, probe.bbox()).any(|it| {
+                if !it.is_copper() || parents.contains(&it) {
+                    return false;
+                }
+                let Some(shape) = board.item_shape(it, sp.0) else { return false };
+                let touches = |q: crate::Point| shape.intersects(&crate::Shape::circle(q, 0));
+                let exempt = match it {
+                    ItemRef::Track(_) | ItemRef::Via(_) => ends.iter().any(|&q| touches(q)),
+                    ItemRef::Pad(_) => {
+                        let exits = |q0: (f64, f64), q1: (f64, f64)| touches(pt(q0)) != touches(pt(q1));
+                        exits(sp.1, sp.2) || exits(c, e)
+                    }
+                    ItemRef::Keepout(_) => true,
+                };
+                !exempt && shape.intersects(&probe)
+            });
+            if !blocked {
+                coupled += ((n1.0 - n0.0).powi(2) + (n1.1 - n0.1).powi(2)).sqrt();
+            }
+        }
+    }
+    ((total - coupled).max(0.0), total)
+}
+
+/// `true` if segments a→b and c→e cross or touch.
+fn crosses(a: (f64, f64), b: (f64, f64), c: (f64, f64), e: (f64, f64)) -> bool {
+    let cross = |o: (f64, f64), p: (f64, f64), q: (f64, f64)| (p.0 - o.0) * (q.1 - o.1) - (p.1 - o.1) * (q.0 - o.0);
+    let (d1, d2, d3, d4) = (cross(c, e, a), cross(c, e, b), cross(a, b, c), cross(a, b, e));
+    if ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0)) && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0)) {
+        return true;
+    }
+    let on = |p: (f64, f64), q: (f64, f64), r: (f64, f64)| {
+        r.0 >= p.0.min(q.0) && r.0 <= p.0.max(q.0) && r.1 >= p.1.min(q.1) && r.1 <= p.1.max(q.1)
+    };
+    (d1 == 0.0 && on(c, e, a)) || (d2 == 0.0 && on(c, e, b)) || (d3 == 0.0 && on(a, b, c)) || (d4 == 0.0 && on(a, b, e))
+}
+
+/// Nearest points of segments p0→p1 and n0→n1, and their distance.
+fn nearest(p0: (f64, f64), p1: (f64, f64), n0: (f64, f64), n1: (f64, f64)) -> ((f64, f64), (f64, f64), f64) {
+    let onto = |q: (f64, f64), a: (f64, f64), b: (f64, f64)| {
+        let d = (b.0 - a.0, b.1 - a.1);
+        let l2 = d.0 * d.0 + d.1 * d.1;
+        let u = if l2 > 0.0 { (((q.0 - a.0) * d.0 + (q.1 - a.1) * d.1) / l2).clamp(0.0, 1.0) } else { 0.0 };
+        (a.0 + d.0 * u, a.1 + d.1 * u)
+    };
+    let dist = |x: (f64, f64), y: (f64, f64)| ((x.0 - y.0).powi(2) + (x.1 - y.1).powi(2)).sqrt();
+    let cands = [(p0, onto(p0, n0, n1)), (p1, onto(p1, n0, n1)), (onto(n0, p0, p1), n0), (onto(n1, p0, p1), n1)];
+    let (x, y) = cands.into_iter().min_by(|u, v| dist(u.0, u.1).total_cmp(&dist(v.0, v.1))).expect("four");
+    (x, y, dist(x, y))
+}
+
+/// Pairs whose uncoupled length (KiCad's measure, [`uncoupled_length`]) exceeds their
+/// whole-pair limit (twice the class's per-end `max_uncoupled_length`).
+pub fn pair_uncoupled(board: &Board) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for (_, pair) in board.diff_pairs() {
+        let class = board.rules.class(pair.class.unwrap_or(board.net(pair.p).class));
+        let Some(per_end) = class.max_uncoupled_length else { continue };
+        let Some((tid, t)) = board.tracks().find(|(_, t)| t.net == pair.p) else { continue };
+        let (unc, _) = uncoupled_length(board, pair.p, pair.n);
+        let limit = 2 * per_end;
+        if unc <= limit as f64 + DRC_EPSILON as f64 {
+            continue;
+        }
+        out.push(Violation {
+            kind: ViolationKind::PairUncoupled,
+            layer: Some(t.layer),
+            a: ItemRef::Track(tid),
+            b: None,
+            location: t.seg.a,
+            required: limit,
+            actual: unc / 1e6,
+            message: format!("uncoupled length: {} {:.2} mm > {:.2} mm", pair.name, unc / 1e6, limit as f64 / 1e6),
+        });
+    }
+    out
 }
 
 pub fn pair_via_counts(board: &Board) -> Vec<Violation> {
@@ -930,7 +1265,7 @@ pub fn partitions(board: &Board) -> Vec<Violation> {
                 board.rules.class(board.net(net).class).name,
                 len / 1e6,
                 to_mm(at.x),
-                to_mm(at.y)
+                board.report_y(at.y)
             ),
         });
     }
@@ -1025,7 +1360,7 @@ pub fn partition_placements(board: &Board) -> Vec<Violation> {
                 board.component(c).refdes,
                 classes.join(", "),
                 to_mm(at.x),
-                to_mm(at.y)
+                board.report_y(at.y)
             ),
         });
     }
@@ -1102,7 +1437,7 @@ pub fn flex_bends(board: &Board) -> Vec<Violation> {
                     bend.name,
                     items.len(),
                     to_mm(at.x),
-                    to_mm(at.y)
+                    board.report_y(at.y)
                 ),
             });
         };
@@ -1203,7 +1538,7 @@ pub fn weave_runs(board: &Board) -> Vec<Violation> {
                 to_mm(len),
                 board.stackup().layer(layer).name,
                 to_mm(at.x),
-                to_mm(at.y),
+                board.report_y(at.y),
                 to_mm(max),
             ),
         });
@@ -1252,7 +1587,7 @@ pub fn antipad_sizes(board: &Board) -> Vec<Violation> {
                 continue;
             }
             let reach = shape.map_or(drill as f64 / 2.0, |s| s.depth_of(at).max(drill as f64 / 2.0));
-            let ring = reach + board.required_clearance(area.layer, Some(area.net), net) as f64 - drill as f64 / 2.0;
+            let ring = reach + board.plane_void(&area, it) as f64 - drill as f64 / 2.0;
             if ring >= ANTIPAD_RING as f64 {
                 continue;
             }
@@ -1276,7 +1611,7 @@ pub fn antipad_sizes(board: &Board) -> Vec<Violation> {
                 st.layer(area.layer).name,
                 describe(board, it),
                 to_mm(at.x),
-                to_mm(at.y),
+                board.report_y(at.y),
                 to_mm(drill) + 2.0 * ring / 1e6,
                 to_mm(drill),
             ),
@@ -1322,12 +1657,14 @@ pub fn antipad_webs(board: &Board) -> Vec<Violation> {
                 return None;
             }
             let shape = shape.unwrap_or_else(|| Shape::circle(at, drill / 2));
-            Some((shape, board.required_clearance(area.layer, Some(area.net), net)))
+            Some((shape, board.plane_void(&area, item)))
         };
         let mut seen: std::collections::BTreeSet<(ItemRef, ItemRef)> = Default::default();
         for a in board.query_rect(area.layer, area.outline.bbox()) {
             let Some((sa, ca)) = void(a) else { continue };
-            let reach = sa.bbox().inflate(ca + web + max_reach + sa.bbox().width().max(sa.bbox().height()));
+            let reach = sa.bbox().inflate(
+                ca + web + max_reach.max(board.area_clearance(&area)) + sa.bbox().width().max(sa.bbox().height()),
+            );
             for b in board.query_rect(area.layer, reach) {
                 if b <= a || seen.contains(&(a, b)) {
                     continue;
@@ -1360,7 +1697,7 @@ pub fn antipad_webs(board: &Board) -> Vec<Violation> {
                         board.net(area.net).name,
                         st.layer(area.layer).name,
                         to_mm(at.x),
-                        to_mm(at.y),
+                        board.report_y(at.y),
                     ),
                 });
             }
@@ -1452,7 +1789,7 @@ pub fn drill_to_copper_checks(board: &Board) -> Vec<Violation> {
                         "drill to copper: copper of another net {:.3} mm from the hole wall at ({:.3}, {:.3}) mm on {} (the fab holds {:.3} mm)",
                         wall.max(0.0) / 1e6,
                         to_mm(at.x),
-                        to_mm(at.y),
+                        board.report_y(at.y),
                         st.layer(l).name,
                         to_mm(limit),
                     ),
@@ -1545,7 +1882,7 @@ pub fn open_vias_in_pads(board: &Board) -> Vec<Violation> {
                 "open via in pad: {} via at ({:.3}, {:.3}) mm is drilled into pad {} on {} and is not filled and capped",
                 board.net(v.net).name,
                 to_mm(v.position.x),
-                to_mm(v.position.y),
+                board.report_y(v.position.y),
                 describe(board, ItemRef::Pad(pad)),
                 st.layer(layer).name,
             ),
@@ -1686,7 +2023,7 @@ pub fn decoupling_via_ends(board: &Board) -> Vec<Violation> {
                     comp.refdes,
                     ends.len(),
                     to_mm(at.x),
-                    to_mm(at.y)
+                    board.report_y(at.y)
                 ),
             });
         }
@@ -1740,7 +2077,7 @@ pub fn shared_decoupling_vias(board: &Board) -> Vec<Violation> {
                 "shared decoupling via: the {} via at ({:.3}, {:.3}) mm serves {}; give each capacitor its own",
                 board.net(via.net).name,
                 to_mm(via.position.x),
-                to_mm(via.position.y),
+                board.report_y(via.position.y),
                 names.join(", ")
             ),
         });
@@ -1811,7 +2148,7 @@ pub fn copper_weights(board: &Board) -> Vec<Violation> {
                     to_mm(t.width),
                     layer.name,
                     to_mm(mid.x),
-                    to_mm(mid.y),
+                    board.report_y(mid.y),
                     to_mm(min_w),
                 ),
             });
@@ -1845,7 +2182,7 @@ pub fn copper_weights(board: &Board) -> Vec<Violation> {
                     gap.max(0.0) / 1e6,
                     layer.name,
                     to_mm(mid.x),
-                    to_mm(mid.y),
+                    board.report_y(mid.y),
                     to_mm(min_s),
                 ),
             });
@@ -1914,7 +2251,7 @@ pub fn sequential_laminations(board: &Board) -> Vec<Violation> {
         message: format!(
             "sequential laminations: the holes need {sequential} presses after the first (at most {max}); the deepest is {depth} layers in, at ({:.3}, {:.3}) mm",
             to_mm(at.x),
-            to_mm(at.y),
+            board.report_y(at.y),
         ),
     }]
 }
@@ -1946,6 +2283,47 @@ fn bridging_parts(board: &Board) -> Vec<(Point, crate::ids::NetId, crate::ids::N
 
 /// Step along a track when looking for the plane nets under it.
 const SPLIT_STEP: Coord = 100_000;
+
+/// Signal tracks crossing between partitions (sidecar `[[partitions]]`) off every declared
+/// bridge (`[[bridges]]`): the return current of such a crossing has no way over the split
+/// (Ott, *EMC Engineering* pp 684–688). Only when bridges are declared; one warning per
+/// track.
+pub fn bridge_crossings(board: &Board) -> Vec<Violation> {
+    let mut out = Vec::new();
+    if board.bridges.is_empty() || board.partitions.is_empty() {
+        return out;
+    }
+    for (id, t) in board.tracks() {
+        if board.net(t.net).kind != crate::board::NetKind::Signal {
+            continue;
+        }
+        let len = (t.seg.b - t.seg.a).length();
+        let n = ((len / SPLIT_STEP as f64).ceil() as i64).max(1);
+        let d = t.seg.b - t.seg.a;
+        let at = |k: i64| t.seg.a + Point::new(d.x * k / n, d.y * k / n);
+        let hit = (1..=n).map(|k| (at(k - 1), at(k))).find(|&(p, q)| {
+            board.partition_set(p) != board.partition_set(q) && !board.on_bridge(p) && !board.on_bridge(q)
+        });
+        let Some((p, q)) = hit else { continue };
+        let mid = Point::new((p.x + q.x) / 2, (p.y + q.y) / 2);
+        out.push(Violation {
+            kind: ViolationKind::BridgeCrossing,
+            layer: Some(t.layer),
+            a: ItemRef::Track(id),
+            b: None,
+            location: mid,
+            required: 0,
+            actual: 0.0,
+            message: format!(
+                "bridge crossing: {} crosses between partitions off every bridge at ({:.3}, {:.3}) mm",
+                board.net(t.net).name,
+                to_mm(mid.x),
+                board.report_y(mid.y)
+            ),
+        });
+    }
+    out
+}
 
 /// Tracks of return-sensitive nets that cross a split in their reference plane: along the
 /// track, the copper of the nearest return plane changes from one net to another (a split
@@ -2010,7 +2388,7 @@ pub fn split_crossings(board: &Board) -> Vec<Violation> {
                                 names(was),
                                 names(&here),
                                 to_mm(mid.x),
-                                to_mm(mid.y),
+                                board.report_y(mid.y),
                                 to_mm(STITCH_CAP_REACH)
                             ),
                         });
@@ -2100,7 +2478,7 @@ pub fn stitching_capacitors(board: &Board) -> Vec<Violation> {
                  between them within {:.1} mm",
                 board.net(v.net).name,
                 to_mm(v.position.x),
-                to_mm(v.position.y),
+                board.report_y(v.position.y),
                 names.join(" and "),
                 to_mm(STITCH_CAP_REACH)
             ),
@@ -2194,6 +2572,38 @@ pub fn between_pair_legs(board: &Board) -> Vec<Violation> {
         }
     }
     out
+}
+
+/// Moves the items a waiver accepts (its kind, an item of its net, within its radius of
+/// its point) from the violations and warnings into `waived`.
+fn apply_waivers(board: &Board, report: &mut DrcReport) {
+    if board.waivers.is_empty() {
+        return;
+    }
+    let reason = |v: &Violation| {
+        board
+            .waivers
+            .iter()
+            .find(|w| {
+                w.kind == v.kind
+                    && v.location.dist(w.at) <= w.radius as f64
+                    && [Some(v.a), v.b]
+                        .into_iter()
+                        .flatten()
+                        .any(|it| board.item_net(it).is_some_and(|n| board.net(n).name == w.net))
+            })
+            .map(|w| w.reason.clone())
+    };
+    for list in [&mut report.violations, &mut report.warnings] {
+        let mut kept = Vec::with_capacity(list.len());
+        for v in list.drain(..) {
+            match reason(&v) {
+                Some(r) => report.waived.push((v, r)),
+                None => kept.push(v),
+            }
+        }
+        *list = kept;
+    }
 }
 
 /// Fraction of the rise time a stub's delay may reach (Bogatin, *SI/PI Simplified* p 352:
@@ -2473,7 +2883,11 @@ pub fn via_currents(board: &Board) -> Vec<Violation> {
             .filter(|(_, v)| v.net == net_id)
             .map(|(id, v)| {
                 let drill = v.drill.or(board.padstack(v.padstack).drill).unwrap_or(0);
-                (id, v.position, crate::current::via_current(drill, plating, rise))
+                (
+                    id,
+                    v.position,
+                    crate::current::via_current_by(board.rules.limits.via_current_model, drill, plating, rise),
+                )
             })
             .collect();
         // Groups: vias within VIA_GROUP of one another, transitively.
@@ -2518,7 +2932,7 @@ pub fn via_currents(board: &Board) -> Vec<Violation> {
                      ({need} needed, {} µm plating)",
                     net.name,
                     to_mm(vias[r].1.x),
-                    to_mm(vias[r].1.y),
+                    board.report_y(vias[r].1.y),
                     plating / 1000
                 ),
             });
@@ -2731,7 +3145,7 @@ pub fn acute_angles(board: &Board) -> Vec<Violation> {
                             if tee { "T-join" } else { "corner" },
                             board.stackup().layer(t.layer).name,
                             to_mm(p.x),
-                            to_mm(p.y)
+                            board.report_y(p.y)
                         ),
                     });
                 }
@@ -2821,13 +3235,29 @@ fn check_occurrence(board: &Board, item: ItemRef, layer: LayerId, reach: Coord) 
             }
         }
         pairs += 1;
-        let required = board.effective_clearance(layer, net, onet, board.item_anchor(item), board.item_anchor(other));
-        match shape.dist_cmp(&oshape, required) {
+        let mut required = board.drc_clearance(layer, net, onet, &shape, &oshape);
+        // A two-item custom rule replaces it (the last that matches, as in KiCad).
+        if !board.rules.pair_rules.is_empty() {
+            if let (Some(x), Some(y)) = (board.item_view(item, &shape), board.item_view(other, &oshape)) {
+                if let Some(c) = board.pair_rule_clearance(layer, &x, &y) {
+                    required = c.max(board.rules.limits.min_clearance).max(board.voltage_clearance(layer, net, onet));
+                }
+            }
+        }
+        // Pads of one part keep the land pattern's spacing when a rule gives one.
+        if let (ItemRef::Pad(a), ItemRef::Pad(b), Some(c)) = (item, other, board.rules.same_part_pad_clearance) {
+            if board.pad(a).component == board.pad(b).component {
+                required = c;
+            }
+        }
+        // Copper within `DRC_EPSILON` of the limit passes, as in KiCad's DRC (exported
+        // designs carry nm rounding); router probes stay exact.
+        match shape.dist_cmp(&oshape, (required - DRC_EPSILON).max(0)) {
             Ordering::Less => {
                 let short = shape.intersects(&oshape);
                 let gap = shape.gap(&oshape).max(0.0);
                 let location = marker(&bbox, &oshape.bbox(), required / 2);
-                let at = format!("({:.3}, {:.3}) mm", to_mm(location.x), to_mm(location.y));
+                let at = format!("({:.3}, {:.3}) mm", to_mm(location.x), board.report_y(location.y));
                 out.push(Violation {
                     kind: if short { ViolationKind::Short } else { ViolationKind::Clearance },
                     layer: Some(layer),
@@ -2843,8 +3273,13 @@ fn check_occurrence(board: &Board, item: ItemRef, layer: LayerId, reach: Coord) 
                             describe(board, other)
                         )
                     } else {
+                        // Enough digits that the two figures differ (a gap just under the
+                        // limit must not read "0.1500 < 0.1500").
+                        let digits = (4..=6)
+                            .find(|&d| format!("{:.d$}", gap / 1e6) != format!("{:.d$}", to_mm(required)))
+                            .unwrap_or(6);
                         format!(
-                            "clearance {:.4} mm < {:.4} mm between {} and {} on {lname} near {at}",
+                            "clearance {:.digits$} mm < {:.digits$} mm between {} and {} on {lname} near {at}",
                             gap / 1e6,
                             to_mm(required),
                             describe(board, item),
@@ -2887,9 +3322,68 @@ fn check_occurrence(board: &Board, item: ItemRef, layer: LayerId, reach: Coord) 
     (out, pairs)
 }
 
+/// Clearance shortfalls up to this much are not reported (KiCad's `DRCEpsilon`, 0.5 µm):
+/// designs drawn in another tool carry nm rounding at the limit.
+pub const DRC_EPSILON: Coord = 500;
+
+/// Plated holes (vias, drilled pads) closer than `min_hole_clearance` to other nets'
+/// copper, on every copper layer the hole passes. One violation per hole and item.
+fn hole_clearances(board: &Board) -> Vec<Violation> {
+    let hc = board.rules.limits.min_hole_clearance;
+    let mut out = Vec::new();
+    if hc <= 0 {
+        return out;
+    }
+    let holes = board
+        .vias()
+        .filter_map(|(id, v)| v.drill.map(|d| (ItemRef::Via(id), v.position, d, v.layers, Some(v.net))))
+        .chain(board.pads().filter_map(|(id, p)| {
+            // Plated: a drilled pad with copper.
+            p.drill
+                .filter(|&d| d > 0 && !p.shapes.is_empty())
+                .map(|d| (ItemRef::Pad(id), p.position, d, p.layers, p.net))
+        }))
+        .collect::<Vec<_>>();
+    for (hole, at, drill, layers, net) in holes {
+        let mut seen = std::collections::BTreeSet::new();
+        for l in layers.iter() {
+            for other in board.hole_copper_conflicts(at, drill, l, net) {
+                // Pads of one part sit as the land pattern places them.
+                if let (ItemRef::Pad(a), ItemRef::Pad(b)) = (hole, other) {
+                    if board.pad(a).component == board.pad(b).component {
+                        continue;
+                    }
+                }
+                if !seen.insert(other) {
+                    continue;
+                }
+                let gap = board.item_shape(other, l).map_or(0.0, |s| Shape::circle(at, drill / 2).gap(&s));
+                out.push(Violation {
+                    kind: ViolationKind::HoleClearance,
+                    layer: Some(l),
+                    a: hole,
+                    b: Some(other),
+                    location: at,
+                    required: hc,
+                    actual: gap,
+                    message: format!(
+                        "hole clearance {:.4} mm < {:.4} mm between the hole of {} and {} on {}",
+                        gap / 1e6,
+                        to_mm(hc),
+                        describe(board, hole),
+                        describe(board, other),
+                        board.stackup().layer(l).name
+                    ),
+                });
+            }
+        }
+    }
+    out
+}
+
 /// Per-item (non-pairwise) checks: track widths and via sizes.
 fn check_items(board: &Board) -> Vec<Violation> {
-    let mut out = Vec::new();
+    let mut out = hole_clearances(board);
     let limits = board.rules.limits;
     for (id, v) in board.vias() {
         let Some(drill) = v.drill else { continue };
@@ -2924,12 +3418,11 @@ fn check_items(board: &Board) -> Vec<Violation> {
     }
     for (id, t) in board.tracks() {
         let class = board.rules.class(board.net(t.net).class);
-        let in_neck = board.in_neckdown_region(t.seg.a) && board.in_neckdown_region(t.seg.b);
-        // Neck-down relaxes the class's width inside its courtyards; it never asks more.
+        // Neck-down relaxes the class's width inside its regions; it never asks more.
         let class_req = class.required_width(t.layer, board.rules.class_width_is_minimum, &limits);
-        let required = match (in_neck, board.rules.neckdown) {
-            (true, Some(nd)) => nd.trace_width.max(limits.min_trace_width).min(class_req),
-            _ => class_req,
+        let required = match board.drc_neck_width_for(t.layer, t.seg, t.width) {
+            Some(w) => w.min(class_req),
+            None => class_req,
         };
         if t.width < required {
             out.push(Violation {
@@ -2960,7 +3453,9 @@ fn check_items(board: &Board) -> Vec<Violation> {
         } else {
             (limits.min_via_drill, limits.min_via_pad)
         };
-        let drill_bad = v.drill.is_some_and(|d| d < min_drill);
+        // The via's own drill, else its padstack's (router vias carry it there).
+        let drill = v.drill.or(board.padstack(v.padstack).drill);
+        let drill_bad = drill.is_some_and(|d| d < min_drill);
         if drill_bad || pad < min_pad {
             out.push(Violation {
                 kind: ViolationKind::ViaSize,
@@ -2969,12 +3464,12 @@ fn check_items(board: &Board) -> Vec<Violation> {
                 b: None,
                 location: v.position,
                 required: if drill_bad { min_drill } else { min_pad },
-                actual: if drill_bad { v.drill.unwrap_or(0) as f64 } else { pad as f64 },
+                actual: if drill_bad { drill.unwrap_or(0) as f64 } else { pad as f64 },
                 message: format!(
                     "{} {} below fab minimum (drill {:.3} mm / pad {:.3} mm)",
                     if micro { "microvia" } else { "via" },
                     board.padstack(v.padstack).name,
-                    to_mm(v.drill.unwrap_or(0)),
+                    to_mm(drill.unwrap_or(0)),
                     to_mm(pad)
                 ),
             });
@@ -3147,7 +3642,7 @@ fn check_holes(board: &Board) -> Vec<Violation> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::board::{FixedState, Footprint, FootprintPin, Keepout, Padstack, Placement};
+    use crate::board::{FixedState, Footprint, FootprintPin, Keepout, Padstack, Placement, ProbeKind};
     use crate::geom::Polygon;
     use crate::layer::{LayerSet, Stackup};
     use crate::rules::{LayerRule, NeckDown, NetClass, Rules};
@@ -3158,6 +3653,43 @@ mod tests {
         rules.edge_clearance = 200 * UM;
         let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
         Board::new("drc", Stackup::kicad_signal(2), rules, outline)
+    }
+
+    #[test]
+    fn uncoupled_length_counts_parallel_partners_with_nothing_between() {
+        let mut b = board();
+        let (p, n) = (b.add_net("D_P", None).unwrap(), b.add_net("D_N", None).unwrap());
+        let (l, w, f) = (LayerId(0), 100 * UM, FixedState::Unfixed);
+        let pt = |x: f64, y: f64| Point::new((x * MM as f64) as Coord, (y * MM as f64) as Coord);
+        // P: 10 mm along y = 5. N: parallel 0.3 mm below over x 2..8 (coupled 6 mm), a
+        // second parallel run further away over the same span (the first lies between, so
+        // it does not count), and a perpendicular stub (not parallel: no count).
+        b.add_track(p, l, pt(1.0, 5.0), pt(11.0, 5.0), w, f).unwrap();
+        b.add_track(n, l, pt(2.0, 4.7), pt(8.0, 4.7), w, f).unwrap();
+        b.add_track(n, l, pt(2.0, 3.0), pt(8.0, 3.0), w, f).unwrap();
+        b.add_track(n, l, pt(9.0, 4.7), pt(9.0, 2.0), w, f).unwrap();
+        let (unc, total) = uncoupled_length(&b, p, n);
+        assert!((total - 14.7 * MM as f64).abs() < 1.0, "{total}");
+        assert!((unc - 8.7 * MM as f64).abs() < 10.0, "{unc}");
+        // A long N opposite a P split in two (a bump): both pieces couple, seen from N.
+        let mut b = board();
+        let (p, n) = (b.add_net("E_P", None).unwrap(), b.add_net("E_N", None).unwrap());
+        b.add_track(n, l, pt(1.0, 5.0), pt(11.0, 5.0), w, f).unwrap();
+        b.add_track(p, l, pt(1.0, 5.3), pt(5.0, 5.3), w, f).unwrap();
+        b.add_track(p, l, pt(6.0, 5.3), pt(11.0, 5.3), w, f).unwrap();
+        let (unc, total) = uncoupled_length(&b, p, n);
+        assert!((total - 10.0 * MM as f64).abs() < 1.0, "{total}");
+        assert!((unc - MM as f64).abs() < 10.0, "{unc}");
+        // A distant parallel partner with nothing between couples unless the declared gap
+        // limits exclude it.
+        let mut b = board();
+        let (p, n) = (b.add_net("F_P", None).unwrap(), b.add_net("F_N", None).unwrap());
+        b.add_track(p, l, pt(1.0, 5.0), pt(11.0, 5.0), w, f).unwrap();
+        b.add_track(n, l, pt(1.0, 7.0), pt(11.0, 7.0), w, f).unwrap();
+        assert!(uncoupled_length(&b, p, n).0 < 10.0);
+        let d = b.rules.default_class();
+        b.rules.class_mut(d).pair_gap_limits.push((None, Some(90 * UM), Some(500 * UM)));
+        assert!((uncoupled_length(&b, p, n).0 - 10.0 * MM as f64).abs() < 10.0);
     }
 
     #[test]
@@ -3183,12 +3715,12 @@ mod tests {
         )
         .unwrap();
         assert!(check(&b).is_clean());
-        // One nanometer closer: violation.
+        // A micrometre closer: violation (shortfalls under `DRC_EPSILON` are rounding).
         b.add_track(
             c,
             l,
-            Point::new(2 * MM, 5 * MM - 200 * UM + 1),
-            Point::new(8 * MM, 5 * MM - 200 * UM + 1),
+            Point::new(2 * MM, 5 * MM - 200 * UM + UM),
+            Point::new(8 * MM, 5 * MM - 200 * UM + UM),
             100 * UM,
             FixedState::Unfixed,
         )
@@ -3382,6 +3914,114 @@ mod tests {
     }
 
     #[test]
+    fn via_drills_keep_the_hole_clearance_from_other_copper() {
+        use crate::board::NeckRegion;
+        let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 150 * UM)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
+        let mut b = Board::new("hc", Stackup::kicad_signal(4), rules, outline);
+        b.rules.limits.min_hole_clearance = 250 * UM;
+        // A region where the pad clearance drops to 0.09 mm.
+        b.neck_regions.push(NeckRegion {
+            name: "fanout".into(),
+            outline: Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM))),
+            width: None,
+            clearance: Some(90 * UM),
+            layers: None,
+        });
+        let (gnd, sig) = (b.add_net("GND", None).unwrap(), b.add_net("S", None).unwrap());
+        // 0.45 mm pad, 0.2 mm drill: annular 0.125 mm.
+        let ps = b.add_padstack(Padstack::through(
+            "via",
+            LayerSet::all(4),
+            Shape::circle(Point::ORIGIN, 225 * UM),
+            200 * UM,
+        ));
+        let at = Point::new(5 * MM, 5 * MM);
+        b.add_via(gnd, at, ps, None, FixedState::Unfixed).unwrap();
+        // A 0.2 mm track whose edge is 0.09 mm from the pad: pad clearance met, but the
+        // drill is 0.215 mm from the track.
+        let y = 5 * MM + 225 * UM + 90 * UM + 100 * UM;
+        let probe = Shape::track(Point::new(4 * MM, y), Point::new(6 * MM, y), 200 * UM);
+        assert!(b.has_conflict(&probe, LayerId(0), Some(sig), ProbeKind::Track), "the router may not place it");
+        b.add_track(sig, LayerId(0), Point::new(4 * MM, y), Point::new(6 * MM, y), 200 * UM, FixedState::Unfixed)
+            .unwrap();
+        let r = check(&b);
+        assert_eq!(r.count(ViolationKind::Clearance), 0, "{:#?}", r.violations);
+        assert_eq!(r.count(ViolationKind::HoleClearance), 1, "{:#?}", r.violations);
+        assert!(!b.hole_clear(at, 200 * UM, LayerSet::all(4), Some(gnd)));
+        // Without a hole clearance rule there is nothing to keep.
+        b.rules.limits.min_hole_clearance = 0;
+        assert!(check(&b).is_clean());
+    }
+
+    #[test]
+    fn a_neck_region_relaxes_pairs_where_either_item_touches_it() {
+        use crate::board::NeckRegion;
+        let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(200 * UM, 250 * UM)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(30 * MM, 30 * MM)));
+        let mut b = Board::new("neck", Stackup::kicad_signal(4), rules, outline);
+        b.neck_regions.push(NeckRegion {
+            name: "fanout".into(),
+            outline: Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(10 * MM, 10 * MM))),
+            width: None,
+            clearance: Some(90 * UM),
+            layers: None,
+        });
+        let (a, c) = (b.add_net("A", None).unwrap(), b.add_net("C", None).unwrap());
+        let (l, f) = (LayerId(1), FixedState::Unfixed);
+        // A wide track reaching into the region, and a track beside it entirely outside:
+        // KiCad relaxes the pair (one item intersects the area), whole items.
+        b.add_track(a, l, Point::new(8 * MM, 15 * MM), Point::new(8 * MM, 9 * MM), MM, f).unwrap();
+        let x = 8 * MM + MM / 2 + 150 * UM + 100 * UM;
+        b.add_track(c, l, Point::new(x, 25 * MM), Point::new(x, 14 * MM), 200 * UM, f).unwrap();
+        assert_eq!(check(&b).count(ViolationKind::Clearance), 0);
+        // Router probes stay stricter (both anchors in the region), so routed copper passes.
+        let probe = Shape::track(Point::new(x, 13 * MM), Point::new(x, 12 * MM), 200 * UM);
+        assert!(b.has_conflict(&probe, l, Some(c), ProbeKind::Track));
+        // Neither item touching it: the class clearance.
+        let far = Shape::track(Point::new(20 * MM, 20 * MM), Point::new(20 * MM, 25 * MM), MM);
+        let near = Shape::track(Point::new(21 * MM, 20 * MM), Point::new(21 * MM, 25 * MM), 200 * UM);
+        assert_eq!(b.drc_clearance(l, Some(a), Some(c), &far, &near), 250 * UM);
+    }
+
+    #[test]
+    fn neck_regions_relax_only_their_own_rule() {
+        use crate::board::NeckRegion;
+        let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(400 * UM, 150 * UM)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(30 * MM, 30 * MM)));
+        let mut b = Board::new("neck", Stackup::kicad_signal(4), rules, outline);
+        let square = |x: Coord| Polygon::from_rect(&Rect::new(Point::new(x, 0), Point::new(x + 10 * MM, 10 * MM)));
+        let outer = LayerSet::single(LayerId(0)).union(LayerSet::single(LayerId(3)));
+        // Width only, outer layers (a sense-track rule); clearance only (a fanout rule).
+        b.neck_regions.push(NeckRegion {
+            name: "w".into(),
+            outline: square(0),
+            width: Some(200 * UM),
+            clearance: None,
+            layers: Some(outer),
+        });
+        b.neck_regions.push(NeckRegion {
+            name: "c".into(),
+            outline: square(15 * MM),
+            width: None,
+            clearance: Some(90 * UM),
+            layers: None,
+        });
+        let (w, c) = (Point::new(5 * MM, 5 * MM), Point::new(20 * MM, 5 * MM));
+        assert_eq!(b.neck_width(LayerId(0), w, w), Some(200 * UM));
+        assert_eq!(b.neck_width(LayerId(1), w, w), None, "layer-scoped");
+        assert_eq!(b.neck_clearance(LayerId(0), w, w), None, "a width rule relaxes no clearance");
+        assert_eq!(b.neck_width(LayerId(0), c, c), None, "a clearance rule narrows nothing");
+        assert_eq!(b.neck_clearance(LayerId(1), c, c), Some(90 * UM));
+        // A declared minimum width wins over the neck-down.
+        let net = b.add_net("P", None).unwrap();
+        assert_eq!(b.neck_width_for(net, LayerId(0), w, w), Some(200 * UM));
+        let class = b.net(net).class;
+        b.rules.class_mut(class).min_trace_width = Some(400 * UM);
+        assert_eq!(b.neck_width_for(net, LayerId(0), w, w), Some(400 * UM));
+    }
+
+    #[test]
     fn hole_to_hole_counts_own_net_vias_but_not_stacked_microvias() {
         let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
         let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
@@ -3552,6 +4192,9 @@ mod tests {
             holes: Vec::new(),
             thermal: None,
             hatched: false,
+            clearance: None,
+            min_thickness: None,
+            remove_islands: None,
         })
         .unwrap();
         let smd = b.add_padstack(Padstack::smd(
@@ -3687,6 +4330,9 @@ mod tests {
             holes: Vec::new(),
             thermal: None,
             hatched: false,
+            clearance: None,
+            min_thickness: None,
+            remove_islands: None,
         })
         .unwrap();
         let w = flex_bends(&b);
@@ -4069,6 +4715,9 @@ mod tests {
             holes: Vec::new(),
             thermal: Some(relief),
             hatched: false,
+            clearance: None,
+            min_thickness: None,
+            remove_islands: None,
         })
         .unwrap();
         let reliefs = |b: &Board| thermal_reliefs(b);
@@ -4086,6 +4735,63 @@ mod tests {
         assert!(reliefs(&b).is_empty());
         b.set_pad_thermal(pad, PadThermal { connection: Some(ZoneConnection::Solid), spoke_width: None });
         assert!(reliefs(&b).is_empty());
+    }
+
+    /// A thermal pad whose spokes other copper blocks on three sides reaches its pour
+    /// through one spoke: starved. With the way clear (or a joined track) it is fine.
+    #[test]
+    fn thermal_spokes_blocked_by_other_copper_starve_a_pad() {
+        use crate::board::{ThermalRelief, Zone, ZoneConnection};
+        let build = |sides: &[(i64, i64)], joined: bool| {
+            let mut b = board();
+            let smd = b.add_padstack(Padstack::smd(
+                "P",
+                LayerId(0),
+                Shape::rect(Rect::from_center(Point::ORIGIN, 700 * UM, 700 * UM)),
+            ));
+            let fp = b.add_footprint(Footprint {
+                name: "C".into(),
+                pins: vec![FootprintPin { name: "1".into(), padstack: smd, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+                courtyard: None,
+            });
+            let c = Point::new(10 * MM, 10 * MM);
+            b.place_component("C1", fp, Placement::front(c, 0)).unwrap();
+            let gnd = b.add_net("GND", None).unwrap();
+            let sig = b.add_net("S", None).unwrap();
+            let pad = b.pad_by_pin("C1", "1").unwrap();
+            b.connect_pad(pad, gnd).unwrap();
+            let relief = ThermalRelief { connection: ZoneConnection::Thermal, spoke_width: 300 * UM, gap: 300 * UM };
+            b.add_zone(Zone {
+                name: None,
+                net: gnd,
+                layer: LayerId(0),
+                outline: Polygon::from_rect(&Rect::new(Point::new(5 * MM, 5 * MM), Point::new(15 * MM, 15 * MM))),
+                priority: 0,
+                holes: Vec::new(),
+                thermal: Some(relief),
+                hatched: false,
+                clearance: None,
+                min_thickness: None,
+                remove_islands: None,
+            })
+            .unwrap();
+            // Another net's tracks 0.8 mm off the pad's centre, across the given sides.
+            for &(dx, dy) in sides {
+                let mid = c + Point::new(dx * 800 * UM, dy * 800 * UM);
+                let along = Point::new(dy * 2 * MM, dx * 2 * MM);
+                b.add_track(sig, LayerId(0), mid - along, mid + along, 150 * UM, FixedState::Unfixed).unwrap();
+            }
+            if joined {
+                b.add_track(gnd, LayerId(0), c, c + Point::new(0, 3 * MM), 200 * UM, FixedState::Unfixed).unwrap();
+            }
+            starved_thermals(&b)
+        };
+        let w = build(&[(1, 0), (-1, 0), (0, 1)], false);
+        assert_eq!(w.len(), 1, "{w:#?}");
+        assert!(w[0].message.contains("C1-1 (GND)") && w[0].message.contains("through 1 "), "{}", w[0].message);
+        assert!(build(&[], false).is_empty(), "four spokes reach the pour");
+        assert!(build(&[(1, 0), (-1, 0)], false).is_empty(), "two spokes are enough");
+        assert!(build(&[(1, 0), (-1, 0), (0, 1)], true).is_empty(), "a joined track counts as a spoke");
     }
 
     #[test]
@@ -4257,10 +4963,8 @@ mod tests {
         let nets: Vec<String> = r
             .warnings
             .iter()
-            .map(|w| {
-                assert_eq!(w.kind, ViolationKind::AcuteAngle);
-                b.net(b.item_net(w.a).unwrap()).name.clone()
-            })
+            .filter(|w| w.kind == ViolationKind::AcuteAngle)
+            .map(|w| b.net(b.item_net(w.a).unwrap()).name.clone())
             .collect();
         assert_eq!(nets, ["A", "D"], "{:#?}", r.warnings);
         assert!((r.warnings[0].actual - 21.8).abs() < 0.1 && (r.warnings[1].actual - 45.0).abs() < 1e-6);
@@ -4301,7 +5005,8 @@ mod tests {
         let mut b = board();
         let d = b.rules.default_class();
         b.rules.class_mut(d).current_a = Some(3.0);
-        // 0.3 mm drill, 25 µm plating: about 0.95 A each.
+        // 0.3 mm drill, 25 µm plating: about 0.95 A each under IPC-2221's inner model.
+        b.rules.limits.via_current_model = crate::current::ViaCurrentModel::Ipc2221Inner;
         let ps = b.add_padstack(crate::board::Padstack::through(
             "V",
             b.stackup().all(),
@@ -4321,7 +5026,14 @@ mod tests {
         assert_eq!(w.len(), 1, "{w:#?}");
         assert_eq!(w[0].location, Point::new(3 * MM, 3 * MM));
         assert!(w[0].message.contains("(4 needed"), "{}", w[0].message);
-        // Thinner plating: the array of four falls short too.
+        // IPC-2152's chart (the default) rates each at about 1.68 A: two are needed.
+        b.rules.limits.via_current_model = crate::current::ViaCurrentModel::Ipc2152;
+        let r = check(&b);
+        let w: Vec<&Violation> = r.warnings.iter().filter(|w| w.kind == ViolationKind::ViaCurrent).collect();
+        assert_eq!(w.len(), 1, "{w:#?}");
+        assert!(w[0].message.contains("(2 needed"), "{}", w[0].message);
+        // Thinner plating under IPC-2221: the array of four falls short too.
+        b.rules.limits.via_current_model = crate::current::ViaCurrentModel::Ipc2221Inner;
         b.rules.limits.via_plating = 15_000;
         assert_eq!(check(&b).warnings.iter().filter(|w| w.kind == ViolationKind::ViaCurrent).count(), 2);
     }
@@ -4420,6 +5132,9 @@ mod tests {
                 holes: vec![],
                 thermal: None,
                 hatched: false,
+                clearance: None,
+                min_thickness: None,
+                remove_islands: None,
             })
             .unwrap();
         }

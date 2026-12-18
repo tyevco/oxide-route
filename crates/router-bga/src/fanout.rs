@@ -269,9 +269,12 @@ fn plane_layer(board: &Board, net: NetId) -> Option<LayerId> {
 
 /// `true` if a via of padstack `ps` (layers `span`) at `p` clears everything.
 fn via_clear(board: &Board, ps: PadstackId, span: Option<(LayerId, LayerId)>, p: Point, net: NetId) -> bool {
+    let drill = board.padstack(ps).drill;
     board.padstack(ps).shapes.iter().all(|(l, s)| {
         let inside = span.is_none_or(|(a, b)| (a.0.min(b.0)..=a.0.max(b.0)).contains(&l.0));
-        !inside || board.clearance_conflicts(&s.translated(p), *l, Some(net), ProbeKind::Via).is_empty()
+        !inside
+            || (board.clearance_conflicts(&s.translated(p), *l, Some(net), ProbeKind::Via).is_empty()
+                && drill.is_none_or(|d| board.hole_copper_conflicts(p, d, *l, Some(net)).is_empty()))
     })
 }
 

@@ -165,6 +165,13 @@ impl Shape {
                 .all(|e| core_dist_cmp(&self.core, &Core::Segment(e), self.inflate + margin) != Ordering::Less)
     }
 
+    /// `true` when the shape overlaps or touches the area `poly` encloses (exact).
+    pub fn touches_polygon(&self, poly: &Polygon) -> bool {
+        poly.contains(self.core.anchor())
+            || poly.points().first().is_some_and(|&p| self.contains_point(p))
+            || poly.edges().any(|e| core_dist_cmp(&self.core, &Core::Segment(e), self.inflate) != Ordering::Greater)
+    }
+
     /// Exact test whether `p` is inside (or on the boundary of) the shape.
     pub fn contains_point(&self, p: Point) -> bool {
         core_dist_cmp(&Core::Point(p), &self.core, self.inflate) != Ordering::Greater

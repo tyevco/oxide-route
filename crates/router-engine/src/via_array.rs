@@ -30,7 +30,7 @@ pub(crate) fn reinforce(board: &mut Board, snap: Coord) -> (usize, usize) {
         let amps = class.current_a.unwrap_or(0.0);
         let rise = class.temperature_rise_c.unwrap_or(router_core::current::DEFAULT_RISE_C);
         let drill = v.drill.or(board.padstack(v.padstack).drill).unwrap_or(0);
-        let each = router_core::current::via_current(drill, plating, rise);
+        let each = router_core::current::via_current_by(board.rules.limits.via_current_model, drill, plating, rise);
         if each <= 0.0 {
             continue;
         }
@@ -104,6 +104,7 @@ pub(crate) fn reinforce(board: &mut Board, snap: Coord) -> (usize, usize) {
                     .iter()
                     .filter(|(l, _)| v.layers.contains(*l))
                     .all(|(l, s)| !board.has_conflict(&s.translated(q), *l, Some(v.net), ProbeKind::Via))
+                && board.hole_clear(q, drill, v.layers, Some(v.net))
                 && used.iter().all(|&(l, w)| {
                     let t = router_core::Shape::track(v.position, q, w);
                     !board.has_conflict(&t, l, Some(v.net), ProbeKind::Track)

@@ -25,7 +25,7 @@ use std::collections::BinaryHeap;
 use router_core::board::ProbeKind;
 use router_core::ids::{NetId, PadstackId};
 use router_core::units::Coord;
-use router_core::{Board, LayerId, LayerSet, NetKind, Point, Polygon, Rect, Shape};
+use router_core::{Board, LayerId, LayerSet, NetKind, Point, Rect, Shape};
 
 use crate::access::Access;
 use crate::fx::FxMap;
@@ -90,6 +90,39 @@ pub(crate) struct Path {
 }
 
 impl Path {
+    /// A point where the path's copper falls apart (its segments, joined end to end on a
+    /// layer and through its vias, form more than one piece), if any: an end of the first
+    /// segment outside the piece of segment 0.
+    pub fn break_point(&self) -> Option<Point> {
+        let n = self.segs.len();
+        if n < 2 {
+            return None;
+        }
+        let mut parent: Vec<usize> = (0..n).collect();
+        fn find(p: &mut [usize], mut i: usize) -> usize {
+            while p[i] != i {
+                p[i] = p[p[i]];
+                i = p[i];
+            }
+            i
+        }
+        let via_at = |q: Point| self.vias.iter().any(|v| v.at == q);
+        for i in 0..n {
+            for j in i + 1..n {
+                let (a, b) = (self.segs[i], self.segs[j]);
+                let shared = [a.a, a.b].into_iter().any(|q| q == b.a || q == b.b);
+                let joined = shared
+                    && (a.layer == b.layer || [a.a, a.b].into_iter().any(|q| (q == b.a || q == b.b) && via_at(q)));
+                if joined {
+                    let (x, y) = (find(&mut parent, i), find(&mut parent, j));
+                    parent[x] = y;
+                }
+            }
+        }
+        let root = find(&mut parent, 0);
+        (1..n).find(|&i| find(&mut parent, i) != root).map(|i| self.segs[i].a)
+    }
+
     /// Longest via stub along the path (nm): each via's barrel beyond the layers the path's
     /// own segments use at it (`Stackup::via_stub`).
     pub fn max_stub(&self, board: &Board) -> Coord {
@@ -209,14 +242,25 @@ pub(crate) struct Tune {
     pub snap: Coord,
     /// Scale of the present-overlap term for this job (< 1 gives it priority).
     pub pf_scale: f64,
+    /// Vias pay for plane voids they merge with (`Env::antipad_crowding`, where the board
+    /// allows it); off for the second chance of connections given up.
+    pub antipad_price: bool,
 }
 
 /// Price of each other-net hole a via's plane void would merge with, in vias.
+/// Extra via cost (× `via_cost`) where a neck-down clearance is tighter than the hole
+/// clearance allows next to a via (`Env::hole_binds`).
+const HOLE_NECK_COST: f64 = 2.0;
+
 const ANTIPAD_COST: f64 = 1.0;
 /// Largest pad half-width looked for around a via (nm) by the antipad price.
 const MAX_ANTIPAD_PAD: Coord = 1_500_000;
 
 /// Everything a search needs, shared across searches.
+/// Copper a search keeps clear of: (layer, shape, drill of a via pad centred on the
+/// shape), so the search also keeps `min_hole_clearance` from the hole.
+pub(crate) type Avoid = (LayerId, Shape, Option<Coord>);
+
 pub(crate) struct Env<'a> {
     pub board: &'a Board,
     pub grid: &'a Grid,
@@ -228,17 +272,27 @@ pub(crate) struct Env<'a> {
     /// Relative delay per routable layer (≥ 1).
     pub delay: Vec<f64>,
     pub bias: Vec<Bias>,
-    neck: Vec<Polygon>,
     /// Extra tentative copper not (yet) in the soft index (e.g. the other leg of a pair).
     pub extra: Vec<SoftItem>,
     /// Restricts the search to lattice nodes inside this rectangle (pair breakouts).
     pub bounds: Option<Rect>,
     /// Same-net copper this search must keep `avoid_gap` from (earlier legs of a detour).
-    pub avoid: Vec<(LayerId, Shape)>,
+    pub avoid: Vec<Avoid>,
     pub avoid_gap: Coord,
     /// Per-layer overrides of `avoid_gap` (e.g. a pair's clearance, which follows the
     /// layer's diff-pair gap).
     pub avoid_gaps: Vec<(LayerId, Coord)>,
+    /// Leave and enter long pads through their exits (`Access::exits`) even where a node
+    /// reaches the pad directly: pair breakouts from side-by-side long pads, where a
+    /// landing along a pad's edge leaves the partner no room.
+    pub prefer_exits: bool,
+    /// `avoid` is another net's copper (a pair partner's), so a new via's drill keeps the
+    /// hole clearance from it too; detours avoid their own net's earlier legs, which a
+    /// drill may come close to.
+    pub avoid_other_net: bool,
+    /// A finished coupled candidate is refused if its legs clash with each other
+    /// (`pair::legs_clash`); set where nothing negotiates afterwards.
+    pub strict_legs: bool,
     /// Heading the route arrives with at a start point lying on a lattice node, so the first
     /// move turns by at most 90° from it (a detour leg continuing the previous one).
     pub start_dir: Option<usize>,
@@ -312,7 +366,7 @@ pub(crate) struct Env<'a> {
     pub decap: Option<(Point, Point)>,
     /// Plane layers (`Plane` / `Mixed`) and their nets, for the antipad price of vias;
     /// empty on boards with match groups or length windows.
-    planes: Vec<(LayerId, Option<NetId>)>,
+    planes: Vec<(LayerId, Option<NetId>, Coord)>,
 }
 
 /// A job's nets and, per routable layer, the layers a move there couples to with their
@@ -324,6 +378,9 @@ pub(crate) type Coupling = ([NetId; 2], Vec<Vec<(LayerId, Coord)>>);
 pub(crate) struct Sections<'a> {
     pub home: Vec<&'a router_core::Polygon>,
     pub away: Vec<&'a router_core::Polygon>,
+    /// The job's ends lie in different partitions and the board declares bridges: a move
+    /// between partitions off every bridge costs `BRIDGE_COST`.
+    pub crosser: bool,
 }
 
 impl Sections<'_> {
@@ -353,16 +410,6 @@ impl<'a> Env<'a> {
                 }
             })
             .collect();
-        let neck = if board.rules.neckdown.is_some() {
-            board
-                .components()
-                .filter(|(_, c)| c.neckdown)
-                .filter_map(|(_, c)| c.courtyard.clone())
-                .chain(board.neckdown_areas.iter().cloned())
-                .collect()
-        } else {
-            Vec::new()
-        };
         // Off on boards with match groups or length windows: moving vias off crowded
         // antipads reshuffles the routes the delay stage, tuner and length repair balance
         // (a DDR address group lost its window, a USB board two connections).
@@ -384,9 +431,14 @@ impl<'a> Env<'a> {
             .collect();
         let planes = st
             .ids()
-            .filter(|_| quiet)
+            .filter(|_| board.rules.limits.antipad_price.unwrap_or(quiet) && tune.antipad_price)
             .filter(|&l| st.layer(l).kind != router_core::layer::LayerKind::Signal)
-            .map(|l| (l, st.layer(l).plane_net.as_deref().and_then(|n| board.net_by_name(n))))
+            .map(|l| {
+                // Zones on the layer may void wider than the class clearance (their own
+                // clearance, `Board::plane_void`): the price takes the layer's largest.
+                let zone = board.zones().filter(|(_, z)| z.layer == l).filter_map(|(_, z)| z.clearance).max();
+                (l, st.layer(l).plane_net.as_deref().and_then(|n| board.net_by_name(n)), zone.unwrap_or(0))
+            })
             .collect();
         Env {
             board,
@@ -397,12 +449,14 @@ impl<'a> Env<'a> {
             layers,
             delay,
             bias,
-            neck,
             extra: Vec::new(),
             bounds: None,
             avoid: Vec::new(),
             avoid_gap: 0,
             avoid_gaps: Vec::new(),
+            prefer_exits: false,
+            avoid_other_net: false,
+            strict_legs: false,
             start_dir: None,
             pin_necks: Vec::new(),
             ribbons: true,
@@ -448,12 +502,14 @@ impl<'a> Env<'a> {
             layers: self.layers.clone(),
             delay: self.delay.clone(),
             bias: self.bias.clone(),
-            neck: self.neck.clone(),
             extra,
             bounds: self.bounds,
             avoid: self.avoid.clone(),
             avoid_gap: self.avoid_gap,
             avoid_gaps: self.avoid_gaps.clone(),
+            prefer_exits: self.prefer_exits,
+            avoid_other_net: self.avoid_other_net,
+            strict_legs: self.strict_legs,
             start_dir: self.start_dir,
             pin_necks: self.pin_necks.clone(),
             ribbons: self.ribbons,
@@ -481,9 +537,44 @@ impl<'a> Env<'a> {
     }
 
     /// `true` if `shape` on `layer` keeps the avoid gap from the avoided same-net copper.
+    /// `true` when a via of padstack `ps` at `p` sits where a neck-down clearance plus its
+    /// annular ring is less than `min_hole_clearance` on some layer of its span.
+    pub(crate) fn hole_binds(&self, ps: PadstackId, p: Point) -> bool {
+        let b = self.board;
+        let hc = b.rules.limits.min_hole_clearance;
+        let pad = b.padstack(ps);
+        let Some(drill) = pad.drill.filter(|_| hc > 0) else { return false };
+        if !b.in_neckdown_region(p) {
+            return false;
+        }
+        pad.shapes.iter().any(|(l, s)| {
+            let ring = s.bbox().width().min(s.bbox().height()) / 2 - drill / 2;
+            b.neck_clearance(*l, p, p).is_some_and(|c| c + ring < hc)
+        })
+    }
+
     pub(crate) fn avoid_ok(&self, shape: &Shape, layer: LayerId) -> bool {
         let gap = self.avoid_gaps.iter().find(|(l, _)| *l == layer).map_or(self.avoid_gap, |&(_, g)| g);
-        self.avoid.iter().all(|(l, s)| *l != layer || shape.clearance_ok(s, gap))
+        let hc = self.board.rules.limits.min_hole_clearance;
+        self.avoid.iter().all(|(l, s, drill)| {
+            *l != layer
+                || (shape.clearance_ok(s, gap)
+                    && drill.is_none_or(|d| {
+                        hc <= 0 || shape.clearance_ok(&Shape::circle(crate::soft::shape_anchor(s), d / 2), hc)
+                    }))
+        })
+    }
+
+    /// `true` if a drill of diameter `d` at `p` keeps `min_hole_clearance` from the avoided
+    /// copper on `layer` when that is another net's (a new via's own hole, as DRC
+    /// `HoleClearance` judges it).
+    pub(crate) fn avoid_hole_ok(&self, p: Point, d: Coord, layer: LayerId) -> bool {
+        let hc = self.board.rules.limits.min_hole_clearance;
+        if hc <= 0 || !self.avoid_other_net {
+            return true;
+        }
+        let hole = Shape::circle(p, d / 2);
+        self.avoid.iter().all(|(l, s, _)| *l != layer || hole.clearance_ok(s, hc))
     }
 
     /// Overlaps of `shape` with other nets' tentative copper (soft index + extra).
@@ -491,9 +582,11 @@ impl<'a> Env<'a> {
         let mut n = self.soft.count(self.board, shape, layer, net);
         if !self.extra.is_empty() {
             let anchor = crate::soft::shape_anchor(shape);
+            let hc = self.board.rules.limits.min_hole_clearance;
             for it in self.extra.iter().filter(|it| it.layer == layer && it.net != net) {
                 let req = self.board.effective_clearance(layer, Some(net), Some(it.net), anchor, it.anchor());
-                if !shape.clearance_ok(&it.shape, req) {
+                let hole = |d: Coord| hc > 0 && !shape.clearance_ok(&Shape::circle(it.anchor(), d / 2), hc);
+                if !shape.clearance_ok(&it.shape, req) || it.drill.is_some_and(hole) {
                     n += 1;
                 }
             }
@@ -503,10 +596,6 @@ impl<'a> Env<'a> {
 
     pub fn layer_index(&self, l: LayerId) -> Option<usize> {
         self.layers.iter().position(|&x| x == l)
-    }
-
-    fn in_neck(&self, p: Point) -> bool {
-        self.neck.iter().any(|c| c.bbox().contains(p) && c.contains(p))
     }
 
     /// Track width for `net` on `layer` between `a` and `b` (neck-down inside courtyards).
@@ -522,9 +611,9 @@ impl<'a> Env<'a> {
         let near = |p: Point, c: Point, r: Coord| (p - c).norm2() <= r as i128 * r as i128;
         let pin = self.pin_necks.iter().filter(|&&(c, r, _)| near(a, c, r) && near(b, c, r)).map(|n| n.2).min();
         let class = pin.map_or(class, |w| w.min(class));
-        match rules.neckdown {
-            Some(nd) if self.in_neck(a) && self.in_neck(b) => nd.trace_width.max(lim.min_trace_width).min(class),
-            _ => class,
+        match self.board.neck_width_for(net, layer, a, b) {
+            Some(w) => w.min(class),
+            None => class,
         }
     }
 
@@ -580,7 +669,16 @@ impl<'a> Env<'a> {
             }
             soft += self.overlaps(&shape, *l, net);
             if let Some(d) = pad.drill {
+                if !self.board.hole_copper_conflicts(p, d, *l, Some(net)).is_empty() || !self.avoid_hole_ok(p, d, *l) {
+                    return None;
+                }
                 soft += self.soft.hole_clashes(self.board, p, d, *l, net).count();
+                // Only copper the pad itself does not already overlap (counted above).
+                soft += self
+                    .soft
+                    .hole_copper(self.board, p, d, *l, net)
+                    .filter(|&(id, _)| !self.soft.conflicts(self.board, &shape, *l, net).any(|(c, _)| c == id))
+                    .count();
             }
         }
         Some(soft)
@@ -622,8 +720,9 @@ impl<'a> Env<'a> {
         let b = self.board;
         let pad = b.padstack(ps);
         let web = b.rules.limits.min_trace_width;
+        let max_antipad = b.padstacks().filter_map(|(_, p)| p.plane_clearance).max().unwrap_or(0);
         let mut n = 0;
-        for &(l, plane) in &self.planes {
+        for &(l, plane, zone) in &self.planes {
             if plane == Some(net) {
                 continue;
             }
@@ -636,16 +735,18 @@ impl<'a> Env<'a> {
             else {
                 continue;
             };
-            let void = own + b.required_clearance(l, plane, Some(net));
-            let reach = void + web + b.rules.max_clearance() + MAX_ANTIPAD_PAD;
-            let crowds = |q: Point, other: NetId, r: Coord| {
+            let antipad = pad.plane_clearance.unwrap_or(0);
+            let void = own + b.required_clearance(l, plane, Some(net)).max(zone).max(antipad);
+            let reach = void + web + b.rules.max_clearance().max(zone).max(max_antipad) + MAX_ANTIPAD_PAD;
+            let crowds = |q: Point, other: NetId, r: Coord, theirs: Coord| {
                 if other == net || Some(other) == plane {
                     return false;
                 }
-                let need = (void + web + r + b.required_clearance(l, plane, Some(other))) as i128;
+                let need = (void + web + r + b.required_clearance(l, plane, Some(other)).max(zone).max(theirs)) as i128;
                 (q - p).norm2() < need * need
             };
             for it in b.query_rect(l, Rect::from_center(p, reach, reach)) {
+                let theirs = b.item_antipad(it);
                 let (q, other, r) = match it {
                     router_core::ItemRef::Via(v) => {
                         let v = b.via(v);
@@ -665,13 +766,22 @@ impl<'a> Env<'a> {
                     _ => continue,
                 };
                 if let (Some(other), Some(r)) = (other, r) {
-                    n += usize::from(crowds(q, other, r));
+                    n += usize::from(crowds(q, other, r, theirs));
                 }
             }
+            // Tentative holes are the router's vias: their nets' class via padstacks.
             n += self
                 .soft
                 .holes_near(l, p, reach)
-                .filter(|it| crowds(it.anchor(), it.net, it.shape.bbox().width() / 2))
+                .filter(|it| {
+                    let theirs = b
+                        .rules
+                        .class(b.net(it.net).class)
+                        .via_padstack
+                        .and_then(|v| b.padstack(v).plane_clearance)
+                        .unwrap_or(0);
+                    crowds(it.anchor(), it.net, it.shape.bbox().width() / 2, theirs)
+                })
                 .count();
         }
         n
@@ -762,12 +872,31 @@ impl<'a> Env<'a> {
         };
         let d = b - a;
         let edge = if self.weave && (d.x == 0 || d.y == 0) { edge * (1.0 + WEAVE_COST) } else { edge };
+        // Between sections of a split ground off its bridge: a flat price, so the crossing
+        // moves onto the bridge where there is a way, and stays routable where there is not.
+        // Sampled along the move as DRC does (`drc::bridge_crossings`), so a diagonal leaving
+        // a bridge's corner does not cross just off it.
+        let cross = if self.sections.crosser && self.board.partition_set(a) != self.board.partition_set(b) {
+            let n = ((len / 100_000.0).ceil() as i64).clamp(1, 32);
+            let d = b - a;
+            let at = |k: i64| a + Point::new(d.x * k / n, d.y * k / n);
+            let off = (1..=n).any(|k| {
+                let (p, q) = (at(k - 1), at(k));
+                self.board.partition_set(p) != self.board.partition_set(q)
+                    && !self.board.on_bridge(p)
+                    && !self.board.on_bridge(q)
+            });
+            if off { BRIDGE_COST } else { 0.0 }
+        } else {
+            0.0
+        };
         len * self.delay[li]
             * bias
             * reference
             * edge
             * (1.0 + self.cong.hist(li, node.0, node.1))
             * (1.0 + self.cong.pf * self.tune.pf_scale * overlaps as f64)
+            + cross
     }
 
     /// Cheapest valid dogleg from `a` to `b` on a layer: (points, cost, overlaps).
@@ -866,6 +995,364 @@ enum Step {
     Via(PadstackId),
 }
 
+/// Cleans a pair leg's joins before chamfering (the optimiser never reshapes pair nets):
+/// two segments meeting at a point with no via that double back along one line become
+/// one, and a corner sharper than 90° is cut by a chord between points on its two
+/// segments (each turn then obtuse), as far out as is clear (up to 3 widths, under 45 % of
+/// either segment, halved until clear, as `chamfer`). Leaves acute corners it cannot cut.
+/// Phase matching finds the ribbon's tracks by the leg's polyline (`ribbon`): a ribbon
+/// vertex is never removed, and a cut that shortens a ribbon segment along its own line
+/// moves that vertex in `ribbon` too.
+pub(crate) fn clean_joins(env: &Env<'_>, net: NetId, path: Path, ribbon: &mut [Point]) -> Path {
+    let board = env.board;
+    let snap = env.tune.snap.max(1);
+    let step = |v: Point| dir_of(v).map(|d| Point::new(DIRS[d].0, DIRS[d].1));
+    // The octilinear direction within 0.5° of `v` (DRC's `AngleGrid` tolerance): offset
+    // ribbon diagonals are a snap step off exact.
+    let near_step = |v: Point| {
+        if v == Point::ORIGIN {
+            return None;
+        }
+        let deg = (v.y as f64).atan2(v.x as f64).to_degrees().rem_euclid(360.0);
+        let k = (deg / 45.0).round();
+        ((deg - k * 45.0).abs() <= router_core::drc::layout::ANGLE_TOLERANCE_DEG).then(|| {
+            let (dx, dy) = DIRS.iter().copied().find(|&(x, y)| {
+                let a = (y as f64).atan2(x as f64).to_degrees().rem_euclid(360.0);
+                ((a - (k * 45.0).rem_euclid(360.0)).abs()) < 1.0
+            })?;
+            Some(Point::new(dx, dy))
+        })?
+    };
+    let mut segs = path.segs;
+    // A via whose copper on the path is all on one layer changes nothing (a drop and a
+    // hop back merged into one): it goes, so the joins around it can be cleaned.
+    let mut path_vias = path.vias;
+    // (Only mid-path: a via at an end joins a terminal on another layer.)
+    path_vias.retain(|v| {
+        let layers: Vec<LayerId> = segs.iter().filter(|s| s.a == v.at || s.b == v.at).map(|s| s.layer).collect();
+        layers.len() < 2 || layers.iter().any(|&l| l != layers[0])
+    });
+    let vias: Vec<Point> = path_vias.iter().map(|v| v.at).collect();
+    let free = |pa: Point, pb: Point, layer: LayerId, width: Coord| {
+        pa == pb || {
+            let shape = Shape::track(pa, pb, width);
+            !board.has_conflict(&shape, layer, Some(net), ProbeKind::Track)
+                && env.avoid_ok(&shape, layer)
+                && env.overlaps(&shape, layer, net) == 0
+                && crate::grid::edge_ok(board, pa, board.edge_clearance(layer) + width / 2)
+                && crate::grid::edge_ok(board, pb, board.edge_clearance(layer) + width / 2)
+        }
+    };
+    // Loops: two segments of the path on one layer, with no via between them, crossing
+    // (a breakout overshooting its ribbon's end and the ribbon running back across it, or
+    // what a fold leaves). Both are cut at the crossing and the loop between goes; ribbon
+    // vertices in it slide to the crossing (the leg keeps its vertex count). The copper
+    // left is part of the old; a crossing off the snap grid (offset ribbon diagonals) is
+    // rounded onto it, and then the two cut pieces must be clear. Run again after the
+    // folds below.
+    cut_loops(&mut segs, &vias, ribbon, snap, &free);
+    // Off-grid links (a pair via's fan joined straight to a ribbon that turns at once):
+    // the segment after the link is met with the segments before it, nearest first (up
+    // to two back); the corner where their lines cross replaces the link and the
+    // segments between, if it is not acute and the new copper is clear. Ribbon vertices
+    // on what goes slide to the corner. Negotiation saw the old link, so this only runs
+    // on settled routes.
+    // Within 0.5° of 0/45/90° (as DRC's `AngleGrid`): offset ribbon diagonals are a
+    // snap step off exact.
+    let octilinear = |v: Point| {
+        let deg = (v.y as f64).atan2(v.x as f64).to_degrees().rem_euclid(45.0);
+        deg.min(45.0 - deg) <= router_core::drc::layout::ANGLE_TOLERANCE_DEG
+    };
+    let mut i = 1;
+    while i + 1 < segs.len() {
+        let link = segs[i];
+        if link.a == link.b || octilinear(link.b - link.a) {
+            i += 1;
+            continue;
+        }
+        let next = segs[i + 1];
+        let mut done = false;
+        for k in (i.saturating_sub(2)..i).rev() {
+            let prev = segs[k];
+            let same = segs[k..=i + 1].iter().all(|s| s.layer == link.layer && s.width == link.width)
+                && segs[k + 1..=i + 1].iter().all(|s| !vias.contains(&s.a));
+            if !same {
+                break;
+            }
+            let (u, v) = (prev.b - prev.a, next.b - next.a);
+            if u == Point::ORIGIN || v == Point::ORIGIN || !octilinear(u) || !octilinear(v) {
+                continue;
+            }
+            let den = u.cross(v);
+            if den == 0 {
+                continue;
+            }
+            let w = next.a - prev.a;
+            let t = w.cross(v) as f64 / den as f64;
+            let sn = w.cross(u) as f64 / den as f64;
+            if t <= 0.0 || (k + 1 < i && t > 1.0) || sn >= 1.0 {
+                continue;
+            }
+            let r = |x: f64| ((x / snap as f64).round() as Coord) * snap;
+            let x = Point::new(prev.a.x + r(u.x as f64 * t), prev.a.y + r(u.y as f64 * t));
+            if x == prev.a || x == next.b || (prev.a - x).dot(next.b - x) > 0 {
+                continue;
+            }
+            if !free(prev.a, x, link.layer, link.width) || !free(x, next.b, link.layer, link.width) {
+                continue;
+            }
+            let doomed: Vec<Point> = segs[k..=i].iter().map(|s| s.b).collect();
+            for rv in ribbon.iter_mut().filter(|rv| doomed.contains(rv)) {
+                *rv = x;
+            }
+            segs[k].b = x;
+            segs[i + 1].a = x;
+            segs.drain(k + 1..=i);
+            i = k + 1;
+            done = true;
+            break;
+        }
+        if !done {
+            i += 1;
+        }
+    }
+    // Reversals: a→b then b→c back along the same line is a→c.
+    let mut i = 0;
+    while i + 1 < segs.len() {
+        let (a, b) = (segs[i], segs[i + 1]);
+        // Widths may differ (a breakout and its ribbon): what is left lies inside the
+        // longer piece, which keeps its width.
+        let joint = a.b == b.a && a.layer == b.layer && !vias.contains(&a.b);
+        let (ua, ub) = (near_step(a.a - a.b), near_step(b.b - a.b));
+        let longer = |a: &Seg, b: &Seg| {
+            let len = |s: &Seg| (s.b - s.a).x.abs().max((s.b - s.a).y.abs());
+            if len(b) > len(a) { b.width } else { a.width }
+        };
+        if joint && ua.is_some() && ua == ub && ribbon.contains(&a.b) {
+            // At a ribbon vertex: a breakout overshooting the ribbon's end and coming back
+            // along the ribbon's segment. The vertex slides back along that segment to the
+            // breakout's far end; when the breakout is the longer of the two, the ribbon
+            // segment is used up and the vertex lands on the next one (a zero-length ribbon
+            // segment: the leg keeps its vertex count).
+            let ribbon_seg = |s: &Seg| ribbon.contains(&s.a) && ribbon.contains(&s.b);
+            let len = |s: &Seg| (s.b - s.a).x.abs().max((s.b - s.a).y.abs());
+            let fold = match (ribbon_seg(&a), ribbon_seg(&b)) {
+                (false, true) => Some(if len(&a) < len(&b) { a.a } else { b.b }),
+                (true, false) => Some(if len(&b) < len(&a) { b.b } else { a.a }),
+                _ => None,
+            };
+            if let Some(to) = fold {
+                if let Some(v) = ribbon.iter_mut().find(|v| **v == a.b) {
+                    *v = to;
+                }
+                segs[i].width = longer(&a, &b);
+                segs[i].b = b.b;
+                segs.remove(i + 1);
+                i = i.saturating_sub(1);
+                continue;
+            }
+            // Otherwise the plain fold below; the vertex goes where the path still is.
+            let to = if a.a == b.b { a.a } else { b.b };
+            for v in ribbon.iter_mut().filter(|v| **v == a.b) {
+                *v = to;
+            }
+        }
+        if joint && ua.is_some() && ua == ub {
+            if a.a == b.b {
+                segs.drain(i..i + 2);
+            } else {
+                segs[i].width = longer(&a, &b);
+                segs[i].b = b.b;
+                segs.remove(i + 1);
+            }
+            i = i.saturating_sub(1);
+            continue;
+        }
+        i += 1;
+    }
+    // U-turns: an axis-aligned run, then (after one or two short segments) a run back the
+    // other way beside it, at most four widths off its line (a leg overshooting its via
+    // and turning back into it: near-overlapping copper, a hairpin). When the return run
+    // reaches back past where the outgoing run starts, one 45° step from that start across
+    // to the return run replaces the excursion, if it is clear and no corner turns acute.
+    // Ribbon vertices on the excursion slide to the new corner (never removed).
+    let mut i = 0;
+    'uturn: while i + 2 < segs.len() {
+        let k = segs[i];
+        for j in i + 2..(i + 4).min(segs.len()) {
+            let m = segs[j];
+            let run = &segs[i..=j];
+            let contiguous = run.windows(2).all(|w| w[0].b == w[1].a && w[0].layer == w[1].layer)
+                && run.iter().all(|s| s.width == k.width)
+                && run[..run.len() - 1].iter().all(|s| !vias.contains(&s.b));
+            let (Some(d), Some(dm)) = (step(k.b - k.a), step(m.b - m.a)) else { continue };
+            if d.x * d.y != 0 || dm != Point::new(-d.x, -d.y) {
+                continue;
+            }
+            if !contiguous {
+                continue;
+            }
+            // Offset of the return run's line from the outgoing run's, and the side.
+            let w = m.a - k.a;
+            let off = d.x * w.y - d.y * w.x; // cross(d, w): signed perpendicular distance
+            let delta = off.abs();
+            if delta == 0 || delta > 4 * k.width {
+                continue;
+            }
+            let n = if off > 0 { Point::new(-d.y, d.x) } else { Point::new(d.y, -d.x) };
+            // Where the return run ends, measured along d from the outgoing run's start.
+            let along = |p: Point| (p - k.a).dot(d);
+            let between: Coord = segs[i + 1..j].iter().map(|s| (s.b - s.a).x.abs().max((s.b - s.a).y.abs())).sum();
+            if along(m.b) > -(delta as i128) || between > 2 * delta + 2 * k.width {
+                continue;
+            }
+            let q = k.a + Point::new((n.x - d.x) * delta, (n.y - d.y) * delta);
+            // Not acute where the step leaves the segment before the run.
+            let before_ok = i.checked_sub(1).is_none_or(|p| {
+                let s = segs[p];
+                s.b != k.a || s.layer != k.layer || vias.contains(&k.a) || (s.a - k.a).dot(q - k.a) <= 0
+            });
+            if !before_ok || !free(k.a, q, k.layer, k.width) {
+                continue;
+            }
+            // Ribbon vertices on the excursion slide to the new corner (zero-length ribbon
+            // segments: the leg keeps its vertex count).
+            let gone: Vec<Point> = segs[i..j].iter().map(|s| s.b).collect();
+            for v in ribbon.iter_mut().filter(|v| gone.contains(v)) {
+                *v = q;
+            }
+            segs[i] = Seg { layer: k.layer, a: k.a, b: q, width: k.width };
+            segs[i + 1] = Seg { layer: k.layer, a: q, b: m.b, width: k.width };
+            segs.drain(i + 2..=j);
+            continue 'uturn;
+        }
+        i += 1;
+    }
+    cut_loops(&mut segs, &vias, ribbon, snap, &free);
+    // Acute corners: a chord from b + ua·c to b + ub·c.
+    let mut i = 0;
+    while i + 1 < segs.len() {
+        let (a, b) = (segs[i], segs[i + 1]);
+        let corner = a.b;
+        let (fa, fb) =
+            (ribbon.contains(&a.a) && ribbon.contains(&corner), ribbon.contains(&corner) && ribbon.contains(&b.b));
+        let joint = a.b == b.a && a.layer == b.layer && a.width == b.width && !vias.contains(&corner) && !(fa && fb);
+        if let (true, Some(ua), Some(ub)) = (joint, step(a.a - corner), step(b.b - corner))
+            && ua.x * ub.x + ua.y * ub.y > 0
+            && ua != ub
+        {
+            let la = (a.a - corner).x.abs().max((a.a - corner).y.abs());
+            let lb = (b.b - corner).x.abs().max((b.b - corner).y.abs());
+            let clear = |pa: Point, pb: Point| {
+                let shape = Shape::track(pa, pb, a.width);
+                !board.has_conflict(&shape, a.layer, Some(net), ProbeKind::Track)
+                    && env.avoid_ok(&shape, a.layer)
+                    && env.overlaps(&shape, a.layer, net) == 0
+                    && crate::grid::edge_ok(board, pa, board.edge_clearance(a.layer) + a.width / 2)
+                    && crate::grid::edge_ok(board, pb, board.edge_clearance(a.layer) + a.width / 2)
+            };
+            let mut c = (3 * a.width).min(la * 9 / 20).min(lb * 9 / 20) / snap * snap;
+            let mut cut = false;
+            while c >= (a.width / 2).max(snap) {
+                let (pa, pb) = (corner + ua * c, corner + ub * c);
+                if clear(pa, pb) {
+                    if let Some(v) = ribbon.iter_mut().find(|v| **v == corner) {
+                        *v = if fb { pb } else { pa };
+                    }
+                    segs[i].b = pa;
+                    segs[i + 1].a = pb;
+                    segs.insert(i + 1, Seg { layer: a.layer, a: pa, b: pb, width: a.width });
+                    i += 1;
+                    cut = true;
+                    break;
+                }
+                c = c / 2 / snap * snap;
+            }
+            // Too short to cut: one straight segment from a's start to b's end, if neither
+            // of its ends turns sharper than 90° into the segments beyond.
+            // Only at 0/45/90°: no any-angle joins.
+            if !cut && a.a != b.b && !ribbon.contains(&corner) && step(b.b - a.a).is_some() {
+                let obtuse = |o: Option<&Seg>, at: Point, away: Point| {
+                    o.is_none_or(|o| {
+                        let joined = o.layer == a.layer && (o.a == at || o.b == at) && !vias.contains(&at);
+                        let other = if o.a == at { o.b } else { o.a };
+                        !joined || (other - at).dot(away - at) <= 0
+                    })
+                };
+                let before = i.checked_sub(1).map(|k| &segs[k]);
+                if obtuse(before, a.a, b.b) && obtuse(segs.get(i + 2), b.b, a.a) && clear(a.a, b.b) {
+                    segs[i].b = b.b;
+                    segs.remove(i + 1);
+                    i = i.saturating_sub(1);
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    Path { segs, vias: path_vias }
+}
+
+/// The loop cut of [`clean_joins`]: cuts two crossing segments of one layer (no via
+/// between) at their crossing and drops the loop between.
+fn cut_loops(
+    segs: &mut Vec<Seg>,
+    vias: &[Point],
+    ribbon: &mut [Point],
+    snap: Coord,
+    free: &dyn Fn(Point, Point, LayerId, Coord) -> bool,
+) {
+    'cut: loop {
+        for i in 0..segs.len() {
+            for j in i + 2..segs.len() {
+                let (a, b) = (segs[i], segs[j]);
+                if segs[i..=j].iter().any(|s| s.layer != a.layer) || segs[i + 1..=j].iter().any(|s| vias.contains(&s.a))
+                {
+                    break;
+                }
+                let (u, v) = (a.b - a.a, b.b - b.a);
+                let den = u.cross(v);
+                if den == 0 {
+                    continue;
+                }
+                let (sa, sb) = (router_core::Segment::new(a.a, a.b), router_core::Segment::new(b.a, b.b));
+                if !sa.intersects(&sb) {
+                    continue;
+                }
+                let num = (b.a - a.a).cross(v);
+                let (x, y) = (u.x as i128 * num, u.y as i128 * num);
+                let exact = x % den == 0 && y % den == 0;
+                let r = |q: i128| {
+                    let f = q as f64 / den as f64;
+                    ((f / snap as f64).round() as Coord) * snap
+                };
+                let at = if exact {
+                    Point::new(a.a.x + (x / den) as Coord, a.a.y + (y / den) as Coord)
+                } else {
+                    Point::new(a.a.x + r(x), a.a.y + r(y))
+                };
+                if at == a.a || at == b.b {
+                    continue;
+                }
+                if !exact && (!free(a.a, at, a.layer, a.width) || !free(at, b.b, b.layer, b.width)) {
+                    continue;
+                }
+                let doomed: Vec<Point> = segs[i..j].iter().map(|s| s.b).collect();
+                for rv in ribbon.iter_mut() {
+                    if doomed.contains(rv) {
+                        *rv = at;
+                    }
+                }
+                segs[i].b = at;
+                segs[j].a = at;
+                segs.drain(i + 1..j);
+                continue 'cut;
+            }
+        }
+        break;
+    }
+}
+
 /// Chamfers the path's 90° corners with 45° cuts, as the post-route optimiser would (up to
 /// 3 widths, under 45 % of either segment, halved until clear of fixed copper, the avoid
 /// list and other nets' tentative copper), so delays measured on the path (detours, pair
@@ -916,6 +1403,9 @@ pub(crate) const GUIDE_MIN_SPAN: Coord = Coord::MAX;
 /// Extra cost per unit length of a move over a gap in its reference plane (a crossing
 /// costs as much as this many times its length elsewhere, plus one).
 pub(crate) const REF_GAP_COST: f64 = 10.0;
+/// Price of crossing between sections of a split ground off its bridges (nm of track):
+/// a detour up to this long to reach a bridge is preferred.
+pub(crate) const BRIDGE_COST: f64 = 50_000_000.0;
 /// Extra cost per unit length of a move ending inside its class's edge margin.
 pub(crate) const EDGE_COST: f64 = 4.0;
 /// Extra cost per unit length of a move running beside another net's track within the
@@ -1002,11 +1492,15 @@ fn search(
         for l in t.layers.iter() {
             let Some(li) = env.layer_index(l) else { continue };
             let nodes = grid.node_at(t.point).map_or_else(|| grid.near(t.point, r), |n| vec![n]);
-            let direct = t.exits.is_empty()
-                || grid.node_at(t.point).is_some()
-                || nodes.iter().any(|&(i, j)| env.landing(net, li, grid.pt(i, j), t.point).is_some());
-            for (i, j) in nodes {
-                goals.entry((i, j, li)).or_default().push(k);
+            let preferred = env.prefer_exits && !t.exits.is_empty();
+            let direct = !preferred
+                && (t.exits.is_empty()
+                    || grid.node_at(t.point).is_some()
+                    || nodes.iter().any(|&(i, j)| env.landing(net, li, grid.pt(i, j), t.point).is_some()));
+            if !preferred {
+                for (i, j) in nodes {
+                    goals.entry((i, j, li)).or_default().push(k);
+                }
             }
             if !direct {
                 for (n, mut poly, c) in env.exit_landings(net, li, t) {
@@ -1061,7 +1555,9 @@ fn search(
     for s in src {
         for l in s.layers.iter() {
             let Some(li) = env.layer_index(l) else { continue };
+            let preferred = env.prefer_exits && !s.exits.is_empty();
             let mut starts: Vec<((i64, i64), Vec<Point>, f64)> = match grid.node_at(s.point) {
+                _ if preferred => Vec::new(),
                 Some(n) => vec![(n, vec![s.point], 0.0)],
                 None => grid
                     .near(s.point, r)
@@ -1190,6 +1686,12 @@ fn search(
             // A via whose plane void merges with another net's slots the plane: kept apart
             // where there is room (Bogatin, *SI/PI Simplified* pp 247–248).
             cost += env.tune.via_cost * ANTIPAD_COST * crowd as f64;
+            // Where a neck-down clearance lets copper closer to a via pad than the hole
+            // clearance lets it to the drill, a via costs its neighbours more room than
+            // the copper rule shows: dropped outside such regions where possible.
+            if env.hole_binds(ps, here) {
+                cost += env.tune.via_cost * HOLE_NECK_COST;
+            }
             // Every change is priced as if it changed return plane, also one that keeps a
             // plane (which needs no stitching via, and gets none: see `stitch`): pricing
             // only plane changes made layer hops cheap and the delay stage worse.
@@ -1328,6 +1830,111 @@ mod tests {
     use super::*;
     use crate::soft::SoftIndex;
     use router_core::fixtures::{self, BgaFixtureSpec};
+
+    #[test]
+    fn clean_joins_folds_reversals_and_cuts_acute_corners() {
+        use router_core::{
+            Polygon, Rect, Stackup,
+            rules::{LayerRule, NetClass, Rules},
+            units::{MM, UM},
+        };
+        let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
+        let mut b = Board::new("joins", Stackup::kicad_signal(2), rules, outline);
+        let net = b.add_net("D_P", None).unwrap();
+        let grid = Grid::aligned(b.outline().bbox(), 200 * UM, Point::ORIGIN);
+        let soft = SoftIndex::new(b.stackup().len(), b.rules.max_clearance());
+        let cong = Congestion::default();
+        let env =
+            Env::new(&b, &grid, &soft, &cong, crate::pathfinder::tune(&crate::pathfinder::RouteOptions::default()));
+        let p = |x: f64, y: f64| Point::new((x * MM as f64) as Coord, (y * MM as f64) as Coord);
+        let seg = |a: Point, c: Point| Seg { layer: LayerId(0), a, b: c, width: 100 * UM };
+        // East, doubling back west part of the way, then up-left at 45° to the west run
+        // (a 45° corner): the reversal folds and the corner is cut.
+        let path = Path {
+            segs: vec![seg(p(2.0, 5.0), p(8.0, 5.0)), seg(p(8.0, 5.0), p(6.0, 5.0)), seg(p(6.0, 5.0), p(9.0, 8.0))],
+            vias: vec![],
+        };
+        let out = clean_joins(&env, net, path, &mut []);
+        assert!(out.break_point().is_none(), "{:?}", out.segs);
+        for w in out.segs.windows(2) {
+            let (u, v) = (w[0].a - w[0].b, w[1].b - w[1].a);
+            assert!(u.dot(v) <= 0, "acute join in {:?}", out.segs);
+        }
+        assert_eq!(out.segs.first().unwrap().a, p(2.0, 5.0));
+        assert_eq!(out.segs.last().unwrap().b, p(9.0, 8.0));
+        // A ribbon diagonal a snap step off exact, and a narrower breakout doubling back
+        // along it: still a reversal (folded, the wider piece's width kept).
+        let off = Point::new(100, 0);
+        let path = Path {
+            segs: vec![
+                seg(p(2.0, 2.0), p(6.0, 6.0) + off),
+                Seg { width: 80 * UM, ..seg(p(6.0, 6.0) + off, p(4.0, 4.0)) },
+                Seg { width: 80 * UM, ..seg(p(4.0, 4.0), p(4.0, 2.0)) },
+            ],
+            vias: vec![],
+        };
+        let out = clean_joins(&env, net, path, &mut []);
+        assert_eq!(out.segs.len(), 2, "{:?}", out.segs);
+        assert_eq!((out.segs[0].b, out.segs[0].width), (p(4.0, 4.0), 100 * UM));
+        // A leg coming in at 45°, running down past its via, turning back up beside
+        // itself 0.2 mm over and into the via: one 45° step across replaces the U.
+        let path = Path {
+            segs: vec![
+                seg(p(4.0, 4.0), p(5.0, 5.0)),
+                seg(p(5.0, 5.0), p(5.0, 6.0)),
+                seg(p(5.0, 6.0), p(5.2, 6.0)),
+                seg(p(5.2, 6.0), p(5.2, 4.5)),
+            ],
+            vias: vec![],
+        };
+        let out = clean_joins(&env, net, path, &mut []);
+        assert_eq!(out.segs.len(), 3, "{:?}", out.segs);
+        assert_eq!(out.segs[1].a, p(5.0, 5.0));
+        assert_eq!(out.segs[1].b, p(5.2, 4.8));
+        assert_eq!(out.segs.last().unwrap().b, p(5.2, 4.5));
+        for w in out.segs.windows(2) {
+            assert!((w[0].a - w[0].b).dot(w[1].b - w[1].a) <= 0, "acute join in {:?}", out.segs);
+        }
+    }
+
+    /// The antipad price follows `[board] antipad_price` when it is set, and the board's
+    /// match groups / length windows otherwise.
+    #[test]
+    fn antipad_price_follows_the_board_setting() {
+        use router_core::board::MatchGroup;
+        use router_core::layer::Layer;
+        use router_core::{
+            Polygon, Rect, Stackup,
+            rules::{LayerRule, NetClass, Rules},
+            units::{MM, UM},
+        };
+        let rules = Rules::new(NetClass::new("DEFAULT", LayerRule::new(100 * UM, 100 * UM)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(20 * MM, 20 * MM)));
+        let st = Stackup::new(vec![Layer::signal("F.Cu"), Layer::plane("In1.Cu", Some("GND")), Layer::signal("B.Cu")]);
+        let mut b = Board::new("antipad", st, rules, outline);
+        let gnd = b.add_net("GND", None).unwrap();
+        let grid = Grid::aligned(b.outline().bbox(), 200 * UM, Point::ORIGIN);
+        let soft = SoftIndex::new(b.stackup().len(), b.rules.max_clearance());
+        let cong = Congestion::default();
+        let tune = crate::pathfinder::tune(&crate::pathfinder::RouteOptions::default());
+        let priced = |b: &Board| !Env::new(b, &grid, &soft, &cong, tune).planes.is_empty();
+        assert!(priced(&b));
+        b.match_groups.push(MatchGroup {
+            name: "G".into(),
+            reference: None,
+            nets: vec![gnd],
+            tolerance_ps: 5.0,
+            meander_gap_multiplier: 3.0,
+            by_length: false,
+        });
+        assert!(!priced(&b));
+        b.rules.limits.antipad_price = Some(true);
+        assert!(priced(&b));
+        b.match_groups.clear();
+        b.rules.limits.antipad_price = Some(false);
+        assert!(!priced(&b));
+    }
 
     /// A merged segment keeps the neck-down status (by midpoint) of both its pieces, so it
     /// never needs more clearance than they were checked with.

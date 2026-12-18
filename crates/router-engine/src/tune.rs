@@ -291,6 +291,48 @@ fn poly_clear(
             return false;
         }
     }
+    // The meander itself: pieces that are not neighbours never touch (overlapping bumps).
+    let pieces: Vec<router_core::Segment> =
+        pts.windows(2).filter(|s| s[0] != s[1]).map(|s| router_core::Segment::new(s[0], s[1])).collect();
+    for i in 0..pieces.len() {
+        for j in i + 2..pieces.len() {
+            if pieces[i].intersects(&pieces[j]) {
+                return false;
+            }
+        }
+    }
+    // No piece of the meander may cross a track of the net (or the partner) on this layer
+    // other than at a shared end: ordinary clearance asks nothing of the net's own copper,
+    // and a meander laid over its neighbour (another meander on the next piece, or the
+    // track it hangs off) is a self-crossing with acute corners.
+    for s in pts.windows(2).filter(|s| s[0] != s[1]) {
+        let core = router_core::Segment::new(s[0], s[1]);
+        let bb = core.bbox().inflate(1);
+        for it in board.query_rect(layer, bb) {
+            let ItemRef::Track(t) = it else { continue };
+            if skip.contains(&t) || !others.contains(&board.track(t).net) {
+                continue;
+            }
+            let o = board.track(t).seg;
+            // A zero-length track is a point: it can be touched, not crossed.
+            if o.a == o.b || !core.intersects(&o) {
+                continue;
+            }
+            let shared = [s[0], s[1]].iter().any(|p| *p == o.a || *p == o.b);
+            // Touching only at a common end, not lying along each other.
+            let along = core.dist_to_point(o.a) == 0.0 && core.dist_to_point(o.b) == 0.0
+                || o.dist_to_point(s[0]) == 0.0 && o.dist_to_point(s[1]) == 0.0;
+            let only_end = shared && !along && {
+                let far = |p: Point| p != s[0] && p != s[1];
+                (!far(o.a) || core.dist_to_point(o.a) > 0.0)
+                    && (!far(o.b) || core.dist_to_point(o.b) > 0.0)
+                    && [s[0], s[1]].iter().all(|&p| p == o.a || p == o.b || o.dist_to_point(p) > 0.0)
+            };
+            if !only_end {
+                return false;
+            }
+        }
+    }
     // Self-coupling: the interior of the meander keeps `self_gap` to the net's (and the
     // pair partner's) other tracks on this layer, except the tracks it (or its partner leg)
     // attaches to at the `anchors`, which only need ordinary clearance.
@@ -678,7 +720,9 @@ fn tune_single(
         if let Some((pts, n)) = placed {
             board.remove_track(tid);
             for seg in pts.windows(2).filter(|s| s[0] != s[1]) {
-                let _ = board.add_track(net, t.layer, seg[0], seg[1], w, FixedState::Unfixed);
+                if let Ok(id) = board.add_track(net, t.layer, seg[0], seg[1], w, FixedState::Unfixed) {
+                    board.meander_tracks.insert(id);
+                }
             }
             let ps = (poly_len(&pts) - (b - a).length()) * ps_per_nm;
             added += ps;
@@ -910,10 +954,14 @@ fn tune_pair(board: &mut Board, cx: &Ctx<'_>, p: NetId, n: NetId, mut need_ps: f
             board.remove_track(pid);
             board.remove_track(nid);
             for seg in lp.windows(2).filter(|s| s[0] != s[1]) {
-                let _ = board.add_track(p, pt.layer, seg[0], seg[1], w, FixedState::Unfixed);
+                if let Ok(id) = board.add_track(p, pt.layer, seg[0], seg[1], w, FixedState::Unfixed) {
+                    board.meander_tracks.insert(id);
+                }
             }
             for seg in ln.windows(2).filter(|s| s[0] != s[1]) {
-                let _ = board.add_track(n, pt.layer, seg[0], seg[1], nt.width, FixedState::Unfixed);
+                if let Ok(id) = board.add_track(n, pt.layer, seg[0], seg[1], nt.width, FixedState::Unfixed) {
+                    board.meander_tracks.insert(id);
+                }
             }
             let ps = (poly_len(&lp) - (pt.seg.b - pt.seg.a).length()) * ps_per_nm;
             added += ps;
@@ -932,6 +980,15 @@ pub fn tune_match_groups(board: &mut Board, opts: &TuneOptions) -> TuneReport {
         if opts.groups.as_ref().is_some_and(|only| !only.contains(&g.name)) {
             continue;
         }
+        // A group whose limit is a length (KiCad `skew` in mm) is matched in length:
+        // copper plus via barrels, as KiCad measures it. Tuning runs against a copy of
+        // the stackup with one velocity everywhere (the fastest layer's, the one the
+        // tolerance was converted with), so every delay below is length × that rate.
+        let saved = g.by_length.then(|| {
+            let real = board.stackup().clone();
+            *board.stackup_mut() = real.uniform(length_dk(&real));
+            real
+        });
         // Units: pair members tuned together.
         let mut units: Vec<Unit> = Vec::new();
         for net in g.reference.into_iter().chain(g.nets.iter().copied()) {
@@ -1008,6 +1065,9 @@ pub fn tune_match_groups(board: &mut Board, opts: &TuneOptions) -> TuneReport {
         let spread =
             |v: &[f64]| v.iter().copied().fold(f64::MIN, f64::max) - v.iter().copied().fold(f64::MAX, f64::min);
         let after: Vec<f64> = nets.iter().map(|n| n.after_ps).collect();
+        if let Some(real) = saved {
+            *board.stackup_mut() = real;
+        }
         report.groups.push(GroupTune {
             name: g.name.clone(),
             target_ps: target,
@@ -1019,6 +1079,12 @@ pub fn tune_match_groups(board: &mut Board, opts: &TuneOptions) -> TuneReport {
         });
     }
     report
+}
+
+/// The Dk whose velocity a length-matched group is measured at: the fastest routable
+/// layer's (the rate its mm tolerance was converted to ps with).
+pub(crate) fn length_dk(st: &router_core::Stackup) -> f64 {
+    st.routable().iter().map(|l| st.layer(l).effective_dk()).fold(f64::INFINITY, f64::min)
 }
 
 /// One net (or pair) brought up to its length window's minimum.

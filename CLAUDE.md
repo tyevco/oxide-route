@@ -93,6 +93,8 @@ cargo run -p router-cli --release -- fixture bga --fanout --route --optimize --t
 cargo run -p router-cli --release -- fixture bga --fanout --route --optimize --tune \
     --route-nets DDR_DQ0,DDR_DQ1,DDR_DQ2,DDR_DQ3,DDR_DQ4,DDR_DQ5,DDR_DQ6,DDR_DQ7,DDR_DM0,DDR_DQS0_P,DDR_DQS0_N \
     --tune-groups DDR_BYTE_LANE_0 --out-dir out
+# Every DRC violation and warning (layout-review rules included), one per line:
+cargo run -p router-cli --release -- fixture bga --fanout --route --optimize --drc-out out/drc.txt --out-dir out
 # Whole-board routing benchmark (slow in debug):
 cargo test --release -p router-engine --test fixture -- --ignored
 # Per-board quality table against the committed baseline (fixtures, plus real KiCad boards
@@ -126,7 +128,20 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   sync. `Board` is `Clone` for speculative / parallel evaluation.
 - Design rules are looked up per `(NetClass, LayerId)` via `NetClass::rule(layer)`; never cache a
   single width per net.
-- Routing code may only move items whose `FixedState` is `Unfixed`.
+- Routing code may only move items whose `FixedState` is `Unfixed`. The one exception is
+  the optimiser's tidy and mitre (below), which may split `EscapeLocked` tracks, trim an
+  escape's stub left dangling past the point where the route joined it (or bypassed by
+  a router via in its own pad), remove a supply net's drop via that reaches no other
+  layer, plane or zone of its net (with its dog-bone), and shorten an escape's free end
+  for a mitre; never user-locked or system copper (the tidy never splits or merges it). A
+  run that routes only some nets (`--route-nets`, `--route-nets-file` for names with
+  commas, `--route-prefix`) holds every other net's unlocked copper locked for the run
+  (`router_engine::hold_other_nets`, released before output), and a loaded board not
+  `--strip-routing`ed holds all its existing copper and routes only what is open: that
+  copper is the design's to keep, and no stage may move, reshape, re-angle or delete it.
+  `write_kicad` keeps every source `segment` / `arc` / `via` whose copper the board still
+  has exactly (net, layers, geometry, size, lock) byte for byte, UUID included, and writes
+  only the rest, so an unchanged board writes its source back.
 - DSN/SES numbers are converted with exact rational arithmetic (`router_dsn::units`), never
   `f64`. `.ses` output must use the input DSN's `(resolution …)` (`DsnContext`) and declare
   every via padstack it references in `(library_out …)`.
@@ -136,6 +151,14 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   nets/layers become warnings).
 - Clearance probes and DRC share one rule (`Board::effective_clearance`, neck-down aware);
   routers must probe with `Board::clearance_conflicts` so anything they place is DRC-clean.
+  DRC alone applies KiCad's item semantics for neck regions (`Board::drc_clearance`,
+  `drc_neck_width_for`: a region relaxes a pair when either whole item touches it); probes
+  need both anchors inside, which is never looser, so routed copper still passes.
+  Two-item `.kicad_dru` rules (`B.Type`, `X.enclosedByArea`, `B.intersectsArea`,
+  `X.Pad_Type`, `X.Pad_Number !=`, …) become `Rules::pair_rules`
+  (`router_core::item_rule`: per alternative, conditions on each item, matched either way
+  round, last match wins) that DRC applies; the router keeps class clearances there, and
+  zone rules carry such `B` conditions as `PourClearance::item_conds`.
 - Everything the fanout places is `FixedState::EscapeLocked`; Phase 3 routes from the
   reported `Terminal`s. Escape bends never exceed 45° (interior angle ≥ 135°). Both balls
   of a differential pair in one array escape to one side, on one layer, the same way
@@ -179,15 +202,34 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   present factor (`FALLBACK_PF`), so it holds a route and its blockers see a conflict; it
   still steps the retry ladder (other end, more budget), which bounds the fallback.
   A pair's ribbon budget grows with the ladder too (`RIBBON_RETRY_MAX`). Jobs given up
-  before convergence get one transactional second chance on the settled board, kept only
-  if it converges with more connections and no fewer coupled pairs. Pairs still uncoupled
+  before convergence get one transactional second chance on the settled board (without
+  the antipad price), kept only if it converges with more connections and no fewer
+  coupled pairs (`Negotiation::routed_and_coupled`: routed pairs that are coupled; a
+  given-up pair is not one). Pairs still uncoupled
   at the end search again with a larger ribbon budget (`RECOUPLE_RIBBON_SCALE`) and the
   board renegotiates around them, kept only if it converges with no connection lost and
   more pairs coupled.
 - A long pad no lattice node reaches directly (a fine-pitch row off the lattice) is left
   through its exits (`Access::exits`, `Env::exit_landings`): straight along the pad's long
   axis to just past its end, then onto the lattice. Exits are a fallback only, so pads the
-  lattice reaches keep their routes.
+  lattice reaches keep their routes. A pair whose ribbon search is stuck on every layer
+  (no start or no goal end broke out) searches again with breakouts that, when the first
+  leg walls the second in, leave through the exits (`BreakoutCtx::exits`, `Env::prefer_exits`), the first leg keeping
+  clear of the partner's exit stubs: side-by-side long pads leave the same way, at their
+  own pitch.
+- A finished coupled candidate whose legs overlap (crossed at a pair via) is always
+  refused; in full it can be checked whole (`pair::legs_clash`: the soft index's
+  clearance between the two nets and each drill's hole clearance) and refused if its legs
+  clash; a breakout via's own drill keeps the hole clearance from the partner's copper
+  (`Env::avoid_hole_ok`, for partner copper only: `Env::avoid_other_net`). The whole-pair
+  check runs only where nothing negotiates afterwards (`Env::strict_legs`, exit-mode
+  retries): elsewhere refusing candidates cost connections. "No ribbon path" says how
+  many ends broke out and how close the search came. Jobs dropped at commit are searched
+  again alone on the committed board (hard obstacles), kept only if DRC finds nothing new;
+  the outcome is appended to the job's reason. The optimiser removes a short tee only if
+  the net stays as connected both with pours and without zone pours
+  (`connectivity::copper_islands`: a pour's fill is only modelled). Message positions use the source's axes (`Board::at_mm`,
+  `Board::source_y_down`).
 - Search guides (`router_engine::guide`) use only fixed copper and the outline (cached per
   run) plus per-pass history; single-ended searches use them only after failing from both
   ends (they overestimate, so they cost path quality).
@@ -198,12 +240,17 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
 - Delays are always compared in ps from `router_engine::net_delays` (layer `ps/mm` plus
   via barrels between the layers actually used, clipped to each via's own span so a
   stacked microvia counts once, from `Stackup::layer_z`), never raw length;
-  intra-pair skew is pin-to-pin (escapes included).
+  intra-pair skew is pin-to-pin (escapes included). The exception is a `.kicad_dru` mm
+  `skew` group (`MatchGroup::by_length`): it is matched in KiCad's length model (copper
+  plus barrels) by tuning on `Stackup::uniform` at the fastest layer's velocity; a sidecar
+  `[[match_groups]]` of the same name replaces it and is matched in delay.
 - Push-and-shove only moves `Unfixed` single-ended tracks (never diff-pair legs, pads, vias
   or locked copper), stays octilinear, and runs on a board clone (transactional).
 - Meanders keep ≥ `meander_gap_multiplier` widths between parallel legs, never enter
-  neck-down courtyards, and a shove made for a meander may not push another group member
-  past `target + tolerance/2`.
+  neck-down courtyards, never cross themselves or a track of their net (or the partner)
+  except at a shared end, and a shove made for a meander may not push another group
+  member past `target + tolerance/2` nor leave a shoved net with a new self-crossing or
+  acute junction.
 - Front ends (DSN, KiCad) only build a `Board`; stages and back ends never depend on the
   source format. KiCad input: y negated, copper layers in physical order, `power` layers
   are planes, pad angles absolute, class widths are defaults (`class_width_is_minimum =
@@ -220,13 +267,44 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   `[net_classes.<base>]` settings apply to them too (sidecar last, it wins). A clearance
   rule that is not understood and exceeds every class clearance warns `UNENFORCED
   CLEARANCE`; a pad-scoped clearance becomes a ring keepout (`Keepout::net`: its own net
-  may enter). A `track_width` / `clearance` rule over courtyards
-  (`A.intersectsCourtyard('REF')`) makes those components neck-down courtyards, and one
-  over named rule areas that forbid nothing (`A.intersectsArea('NAME')`, `Board::rule_areas`)
-  makes them neck-down areas (`Board::neckdown_areas`); an area clearance above every class
-  clearance stays `UNENFORCED CLEARANCE`. Neck-down only relaxes (DRC requires `min(neck
-  width, class requirement)`), never tightens, and a rule that gives no width narrows no
-  track.
+  may enter), and so does a KiCad pad / footprint local clearance above the class's. A
+  `track_width` / `clearance` rule over courtyards (`A.intersectsCourtyard('REF')`) or over
+  named rule areas that forbid nothing (`A.intersectsArea('NAME')`, `Board::rule_areas`)
+  becomes one `NeckRegion` per outline carrying only that rule's width / clearance and
+  `(layer …)` scope (`Board::neck_width_for`, `neck_clearance`): a width-only rule never
+  relaxes clearance, a clearance-only rule never narrows, and a class `min_trace_width` or
+  the fab minimum still floors the width. An area clearance above every class clearance
+  stays `UNENFORCED CLEARANCE`. Neck-down only relaxes (DRC requires `min(neck width,
+  class requirement)`), never tightens; DRC floors a region's width at the fab minimum
+  only (the area rule comes later and wins in KiCad). A layer-scoped width rule's `min`
+  is enforced only on its layers (`NetClass::min_trace_width_layers`). Zone rules
+  (`A.Type == 'Zone'`, optionally `A.NetName != 'X'`, `B` a footprint, pad or
+  `B.hasNetclass('C')`) become `Rules::pour_clearances` (used by `fill`), and `A.Parent ==
+  B.Parent` pad rules `Rules::same_part_pad_clearance`. A `hole_clearance` rule on
+  footprints / pads rings their drills (plated pads, and `Board::plain_holes` for NPTH;
+  `A.NetName == ''` selects pads without a net) with a keepout of `drill/2 + value` on its
+  layers; a `B.NetName != 'X'` exclusion makes X the ring's own net (one net at most).
+  One between items of the same part is a relaxation DRC already grants. Board-wide
+  (or `A.Type == 'Via'`) `via_diameter` / `hole_size` minimums raise the fab via limits
+  (microvias too, as KiCad checks every via), and any class via below the board's via
+  minimums is enlarged for routing with a warning; DRC `ViaSize` takes a via's drill from
+  its padstack when the via has none of its own. With
+  `KicadOptions::infer_current` (`--infer-current`) a net whose width rules cover only
+  outer layers is drawn, on every routable layer, at the IPC-2221 width of its outer
+  width's current (at most 3× the outer width; logged per net); no current is claimed, so
+  a connection that does not fit falls back to the declared minimum.
+- The router's antipad price (`Env::antipad_crowding`, single-ended nets only) runs on
+  boards without match groups or length windows unless the sidecar's `[board]
+  antipad_price` (`ManufacturingLimits::antipad_price`) says otherwise: there it trades
+  delay matching and coupled pairs for plane integrity, so it is the user's call.
+- Teardrops are the EDA tool's to build: a class's `teardrops` (sidecar, or a KiCad source
+  via's `(teardrops … (enabled yes))`) puts KiCad's default `(teardrops …)` block on each
+  written via of its nets (files from KiCad 8 on); the source's teardrop zones are read as
+  nothing and dropped when routing is written (KiCad rebuilds them on refill), and
+  `legacy_teardrops yes` warns. Teardrops never relax annular-ring checks.
+- KiCad courtyards are the outline their graphics close (`close_loops`: lines and arcs
+  chained, concave kept); the bounding box only when nothing closes.
+- DRC clearance compares with KiCad's 0.5 µm epsilon (`drc::DRC_EPSILON`); probes do not.
 - `--strip-routing` removes unlocked tracks and vias only; locked KiCad copper stays
   `UserFixed`. `--strip-locked` (`KicadOptions::strip_locked`) removes it too; `bench`
   strips it on external boards so they are routed whole, as their baselines were.
@@ -236,7 +314,16 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   tentative same-net vias of different connections are negotiated apart
   (`SoftIndex::hole_clashes`); a connection's own vias (a pair leg's breakouts and ribbon
   vias included) are checked with `Path::hole_clash`, and a candidate that clashes is
-  rejected. A `.kicad_dru` `AB.isCoupledDiffPair()` clearance is the
+  rejected. Drills keep `limits.min_hole_clearance` (KiCad `hole_clearance`) from other
+  nets' copper: `Board::hole_copper_conflicts` in via probes, fanout, stitching and via
+  arrays, the drills of fixed and tentative vias / pads in clearance probes, and DRC
+  `HoleClearance`. The via probe counts tentative copper only the hole reaches (copper
+  its pad already overlaps is counted once). Pair breakouts and legs keep it from the
+  partner's vias too (`astar::Avoid` carries each via pad's drill; a new via's own drill
+  keeps it from the partner's copper, `Env::avoid_hole_ok`), and pair vias are
+  spaced so each drill keeps it from the partner's pad. Inside neck-down
+  regions whose clearance plus a via's ring is under it, vias cost `HOLE_NECK_COST` more
+  (`Env::hole_binds`). A `.kicad_dru` `AB.isCoupledDiffPair()` clearance is the
   pair's leg-to-leg clearance (`NetClass::diff_pair_clearance`), never a net clearance.
 - Length windows (`Board::length_windows`) are lengths in mm (copper plus via barrels), not
   delays: measured with `router_engine::length_windows`, met from below by
@@ -245,7 +332,11 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   re-negotiates a settled board, is transactional: kept only if no connection or coupled
   pair is lost and the over-length shrinks.
 - Zones are copper areas (connectivity, never obstacles); plane layers are whole-board
-  areas. Cut-outs live on the area (`Zone::holes`, `Keepout::holes`), never in a `Shape`:
+  areas. A zone's own clearance (`Zone::clearance`, KiCad `connect_pads (clearance …)`)
+  sizes its voids with the pour clearance, the larger winning (`Board::plane_void`):
+  fill, antipad DRC and the router's crowding price all use it; so does a padstack's
+  declared antipad (`Padstack::plane_clearance`, sidecar `[padstacks.<name>]`). A KiCad
+  9 padstack layer's `(clearance)` is a pad clearance on that layer (`Inner`: all inner). Cut-outs live on the area (`Zone::holes`, `Keepout::holes`), never in a `Shape`:
   use `CopperArea::contains` / `touches` and `Keepout::blocks`, not the outline alone.
 - A zone joins only what its pour reaches: `connectivity::net_islands` pours each zone
   (`router_core::fill`, a 0.1 mm raster around other nets' copper) and an island holds
@@ -256,7 +347,12 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   outline's centre. A pad is entered at its centre unless a track end cannot sit there
   (keepout or another net's clearance): then at the free points of the pad itself
   (`access::pad_points`). Nets with areas are routed: islands not touching an area connect to it (via drop
-  on plane layers). Pads linked inside a part (`Board::link_pads`) need no copper.
+  on plane layers). On a net whose areas are all zones, a pour on a routable layer that
+  a capacitor pad sits over from the other side is planned as a node only capacitors
+  reach at their distance (others pay `POUR_JOIN_PENALTY`), so each capacitor drops to
+  it by its own via (`access::decap_pours`); transactional (`RouteOptions::decap_drops`):
+  a board left open is routed again without, and the run with fewer open connections
+  is kept. Pads linked inside a part (`Board::link_pads`) need no copper.
 - Impedance comes from `router_core::impedance` (2D field solution, `docs/algorithms.md`
   §H), never a closed-form formula. A trace's references are the nearest `Plane`/`Mixed`
   layers (or its `reference_plane`); with no planes declared, the adjacent copper. Dk_eff
@@ -271,10 +367,17 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   connection that fails at its class width retries at once at `NetClass::narrow_width`
   (declared minimum, never below the IPC-2221 width for the class's `current_a`, nor the
   fab minimum) and keeps it; pairs never narrow. A sidecar `current_a` widens the class to
-  its IPC-2221 width on every routable layer (`router_core::current`), over impedance.
+  its IPC-2221 width on every routable layer (`router_core::current`), over impedance;
+  `[board] current_model = "ipc2152"` sizes it from IPC-2152's chart and modifiers
+  instead (opt-in, clamped conservative, IPC-2221 outside the charts, the conservative
+  chart on boards under 76 × 76 mm), and a class's `current_derating` multiplies the
+  cross-section under either model.
 - Router vias of a `current_a` net without copper areas get parallel vias after commit
   (`via_array::reinforce`: same padstack and span, joined on every layer the net uses,
-  only where clear) until each group carries the current (`drc::via_currents`).
+  only where clear) until each group carries the current (`drc::via_currents`). Barrels
+  are rated from IPC-2152's universal chart (`current::ipc2152_universal_current`, no
+  modifiers; IPC-2221 inner outside its range); sidecar `[board] via_current_model =
+  "ipc2221_inner"` selects the conservative IPC-2221 inner rating (`ViaCurrentModel`).
 - A class's `max_vias` is a hard limit on the router vias of one connection (escape vias
   are the fanout's; a pair counts per leg, breakouts and pair vias included; a detour
   counts all its legs). `astar::route_search` searches without counting first and counts
@@ -288,6 +391,15 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   are exact whole-net delays (escapes and via spans), and detour corners are pre-chamfered.
   Members further short get priority (lower present-overlap price, `tolerance / shortfall`);
   a member that would overshoot its ceiling takes top priority for its plain route.
+- Coupled pairs short of their group's target (`elongate::pair_detours`) are searched
+  again through waypoints (`pair::ribbon_via`: a stage in the ribbon search state, the
+  centre passing each within `WAYPOINT_REACH` pitches; no waypoints, no change) that
+  make square bumps beside the old centre line, at the first pass's present factor
+  scaled by `tolerance / shortfall`. Only pairs the tuner leaves outside tolerance are
+  tried, only candidates landing in the window count, and a detour is frozen while what
+  it overlaps renegotiates; it is kept only if that converges with nothing lost and the
+  board, committed on a copy and tuned (`tuned_outside`, `bench`'s measure), ends less
+  far outside tolerance. Displaced members are judged after tuning, never by shortfall.
 - A class's `max_via_stub` bounds the unused barrel of every via of its nets
   (`Stackup::via_stub` over `Board::via_layers_used`; DRC `ViaStub`). The search never
   takes a layer change that would exceed it, and a pair leg is checked whole
@@ -304,6 +416,10 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   for the difference (`router_core::voltage`: internal column inside the board, outer
   column by `[board] coating` / `above_3050_m`), inside `Board::required_clearance`, so
   router and DRC share it; neck-down never relaxes it, and `max_clearance` covers it.
+- Split-ground bridges come from the sidecar (`[[bridges]]`, `Board::bridges`): jobs
+  whose ends are in different partitions pay `BRIDGE_COST` per crossing between
+  partitions off every bridge (sampled along each move; a price, never an obstacle), and
+  DRC `BridgeCrossing` reports such crossings. Nothing changes without declared bridges.
 - Reference-plane gaps come from `router_core::reference::ReferenceMap` (per routable
   layer: where its nearest return plane has no copper, widened by 3 dielectric heights).
   Only return-sensitive jobs (pairs, match-group members, classes with an impedance
@@ -312,12 +428,86 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
 - A pair leg whose breakout via and ribbon via clash hole-to-hole (a drop, then a hop) is
   merged into one via when both are the same padstack (`Path::merge_clashing_vias`: the
   link moves to the layer the second via led to); otherwise the candidate is rejected.
+- Layout-review rules are DRC warnings (`drc::layout`): `AngleGrid` / `AngleDrift`
+  (off 0/45/90° by over 0.5°; drift under 10°; chords of a source arc,
+  `Board::arc_tracks`, are not judged), `SelfCrossing`, `Hairpin`,
+  `ExtraBends`, `Corner90`, `MidTrackTee`, `BranchOffPad`, `PowerBranch`,
+  `DuplicateSegment`, `ViaBudget`, `Dangling`, `PourEdgeWrap`, `PourSliver` (`Hairpin` on
+  every net, exempting only the tuner's / phase matching's tagged `Board::meander_tracks`; acute corners
+  stay `AcuteAngle`), each with net, layer and a source-axis position. Pours are judged
+  as the EDA tool refills them: `PourSliver` skips pieces under `Zone::min_thickness`
+  and, when `Zone::remove_islands` (KiCad `island_removal_mode` 0 / absent: yes; 1: no),
+  islands; `PourEdgeWrap` measures to the zone outline and cut-outs, not the fill.
+  `drc::starved_thermals` (`StarvedThermal`, KiCad `starved_thermal`) casts a thermal
+  pad's four spokes (its own axes; diagonals when round) across the relief gap and 0.1 mm
+  into the fill, clear of other nets; copper of the net joined to the pad that the pour
+  reaches counts as a spoke each, a pad no spoke reaches is left to connectivity, and
+  fewer than `MIN_RESOLVED_SPOKES` (2) warns. The optimiser's
+  tidy (`optimize::tidy`, before and after the acute fix, transactional per net, pair nets
+  excluded) splits tracks at same-net joins and exact crossings, drops duplicates (the
+  locked copy stays), breaks loops, strips what dangles (escape stubs included) and merges
+  straight pieces again. `optimize::straighten` (rule 7, after the tidy, before mitres)
+  rebuilds `drc::layout::plain_chains` with more bends than their ends need by
+  `drc::layout::simpler_route` (straight, one 45° bend, two: splits or a trapezoid hump;
+  clearance-probed, off the edge, crossing no copper of the net, ends meeting other
+  copper at 90°, 45° anywhere on a pad / via): unfixed chains of one width at least the
+  class width, no partitions, net connectivity kept. `ExtraBends` is reported only where
+  `simpler_route` finds such a route (the rule's "unless no legal simpler route
+  exists"). `optimize::rejoin_branches` (rule 11, before the straightening) takes the
+  shortest branch from a free-point or via junction to a pad off and joins that pad to
+  the nearest pad of its net by a simple route (plain nets, unfixed copper, ≤ 1.5× the
+  branch + 0.5 mm), kept only with connectivity unchanged, fewer branch warnings and no
+  other layout warning up but jogs. `pathfinder::cleanup_reroute` (`RouteOptions::cleanup`,
+  on by default, at the end of `route_board`) routes each net without copper areas (not
+  pairs or length-window nets) that has a `Hairpin`, `BranchOffPad`, `PowerBranch` or
+  `ViaBudget` warning again alone on the finished board, kept only with connectivity
+  kept, those warnings down (no other net's up), the board's `FabEdgeClearance` /
+  `AntipadWeb` counts not up, no more vias and ≤ 10 % + 1 mm more copper; a match-group
+  member (whose detour it may drop) instead only if the board, tuned on a copy, ends no
+  further outside tolerance (the tuner then lays tagged meanders); it judges with
+  `drc::layout::route_shape_rules` (no pours, no `ExtraBends` search) to stay cheap.
+  `--drc-out FILE` writes every violation and warning (waived
+  ones with their reason). Sidecar `[[waivers]]` (`rule`, `net`, `at_mm` in the source's
+  axes, `radius_mm` default 0.5, `reason` required) move matching items to
+  `DrcReport::waived` (`Board::waivers`, applied in `drc::check`); `--fail-on KINDS`
+  makes a run exit non-zero when an unwaived item of those kinds is left (opt-in).
 - The optimiser leaves no acute junction (`drc::acute_angles`, DRC warnings) it can
   reshape: corners of two movable tracks with nothing else at the point, and T-joins or
-  locked-leg corners whose stub is movable; diff-pair nets are never reshaped.
+  locked-leg corners whose stub is movable; diff-pair nets are never reshaped. Coupled
+  pairs clean their own joins instead, once on the settled routes before commit and phase
+  matching (`pair::clean_route` → `astar::clean_joins`; then `pair::balance_route`: at an
+  end where one leg's breakout hops a layer and the other's does not, the other leaves
+  through a layer change of its own beside the partner's vias, kept only with equal
+  counts, no acute corner, the via / stub / hole limits, clear of other copper, its
+  delay within `BALANCE_SLACK_PS` of the partner's breakout and no more plane voids
+  crowded than the partner's hop; `clean_joins`: vias that change no layer dropped,
+  self-crossing loops cut (again after the folds), off-grid links (a pair via's fan
+  joined straight to a ribbon turning at once) replaced by the corner of their
+  neighbours' lines, doubled-back segments folded (across width steps, the longer
+  piece's width kept), U-turns (an axis run back beside itself within four widths, no
+  via in it) replaced by one 45° step across, ribbon vertices sliding to it, acute corners cut by a chord or an octilinear shortcut, the
+  partner kept at the pair clearance; directions are judged within DRC's 0.5° since
+  offset ribbon diagonals are a snap step off exact). It only runs on settled routes:
+  changing leg copper during the search (e.g. in `join_fan`) moves negotiation and can
+  cost connections. Ribbon vertices are never removed and a shortened ribbon segment
+  moves its vertex in `PairRoute::legs`, which phase matching finds tracks by.
 - Return planes come from `Stackup::return_planes` (a layer's `reference_plane`, else the
   nearest planes on each side); a via joining layers that share one keeps its return path
-  and gets no stitching via (`stitch`).
+  and gets no stitching via (`stitch`). `--stitch-radius-mm` gives return-sensitive
+  classes (pairs, impedance targets) that declare no radius one; `--stitch-all` stitches
+  every layer change (alone, within 1 mm).
+- Every inferred pair is in `RouteReport::pairs`: a branched pair whose nets have equal
+  connection counts (≤ `MAX_PAIR_SEGMENTS`), each P segment beside an N one, is routed as
+  one coupled job per segment (phase matched once, on its last); others are routed
+  single-ended and listed `coupled: false` with the reason. Unequal leg via counts warn.
+  A pair's uncoupled length is also measured as KiCad does (`drc::uncoupled_length`:
+  `max(P, N)` length minus, from P's side, the clipped length of every parallel N segment
+  on its layer whose gap is within the pair's declared `diff_pair_gap` min / max
+  (`NetClass::pair_gap_limits`) with nothing between; reported per pair
+  on the finished board, `uncoupled_total_mm`, and DRC warning `PairUncoupled` above twice
+  the per-end limit).
+- A custom pad's shape is its anchor plus filled primitives; stroked primitives (rings,
+  lines, arcs, unfilled shapes) become keepouts only the pad's net may cross.
 - Board-edge tests use `Board::edge_ok` (exact, indexed outline). Caches that live across
   negotiation passes may only remember outcomes congestion cannot change (e.g. a search
   that ran out of states, never one that ran out of budget), so speed-ups keep results

@@ -100,6 +100,17 @@ pub fn net_islands(board: &Board, items: &[ItemRef]) -> Vec<Island> {
     islands_where(board, items, &|_| true)
 }
 
+/// [`islands`] without zone pours: only plane layers join items through copper areas.
+/// For stages that must not rely on a pour's modelled fill reaching a spot (KiCad's fill
+/// may leave it out after clearances).
+pub fn copper_islands(board: &Board, items: &[ItemRef]) -> Vec<Vec<ItemRef>> {
+    islands_where(board, items, &|a| a.zone.is_none())
+        .into_iter()
+        .filter(|i| !i.items.is_empty())
+        .map(|i| i.items)
+        .collect()
+}
+
 /// [`net_islands`] for planning a board's routing: zones on routable layers do not count.
 /// Routing lays tracks across them, the pour is cut up, and what it joined before is open
 /// afterwards; only areas the router cannot enter (plane layers) are still there when it

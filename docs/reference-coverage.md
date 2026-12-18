@@ -54,16 +54,24 @@ approximations are 10–25 % off. — **Done.**
 - Source: SC 21.
 - Implementation: `router_core::current`; sidecar `current_a`.
 
-**IPC-2152 corrections (nearby planes, board thickness).** — **Open.**
+**IPC-2152 corrections (nearby planes, board thickness).** — **Done (opt-in).**
 - Sources: SC 21 pp 43–44; SC 25 pp 22–23; Bogatin, *Prototype Breadboard and PCB
   Design* pp 129–133.
-- Blocked: the library gives the method but not the correction tables.
+- The library gives the method but not the correction tables; G. Hunter's published fit
+  to the charts (CC BY 4.0) supplies them. `[board] current_model = "ipc2152"` sizes
+  widths from the universal chart times the copper, board-thickness, plane (nearest
+  return plane) and substrate (`substrate_k_w_mk`, default 0.20) modifiers
+  (`current::ipc2152_area`), each clamped toward the conservative side; outside the
+  charts IPC-2221 applies, and a board under 76 × 76 mm takes the conservative chart
+  (IPC-2221 inner on every layer). Checked against J. Olson's worked example (about
+  224 mil²). Per-class `current_derating` (≥ 1) multiplies the cross-section under
+  every model. IPC-2221 stays the default.
 - Bogatin gives IPC-2152 reference points (1 oz outer copper, 40 °C rise: a 6 mil trace
   about 1 A, a 20 mil trace about 3 A, a 13 mil through-hole via about 3 A), and bench
   tests that found IPC-2152 conservative. Our IPC-2221 trace widths land within a fifth
-  of them; our via rating (inner-layer constant) is about 0.6 of IPC-2152's, so via
-  arrays may add more vias than IPC-2152 would ask (`current` test
-  `ipc2221_against_ipc2152_reference_points`).
+  of them. Vias are rated from IPC-2152's universal chart (G. Hunter's published fit),
+  within 0.9–1.2× of the 13 mil reference; IPC-2221's inner constant (about 0.6 of it)
+  stays selectable (`current` test `ipc2221_against_ipc2152_reference_points`).
 
 **Size current widths at the least-material width (etch tolerance ±20 %).** — **Done.**
 - Sources: SC 04 p 77; EMA Hitchhiker p 89.
@@ -72,8 +80,10 @@ approximations are 10–25 % off. — **Done.**
 
 **Via current capacity: several vias for high current.** — **Done.**
 - Source: SC 20 p 40.
-- Have: `current::via_current` rates a barrel by IPC-2221 (inner constant, plating from
-  `[board] via_plating_nm`, default 25 µm). DRC warns (`drc::via_currents`) where the vias of
+- Have: `current::via_current` rates a barrel's cross-section from IPC-2152's universal
+  chart without modifiers (a barrel is heat-sunk by its traces; IPC-2221 inner outside the
+  chart's range), plating from `[board] via_plating_nm` (default 25 µm); `[board]
+  via_current_model = "ipc2221_inner"` selects the conservative IPC-2221 inner rating. DRC warns (`drc::via_currents`) where the vias of
   a `current_a` net without copper areas, grouped within 1 mm, carry less than the class
   current, and says how many are needed.
 - The router builds via arrays (`via_array::reinforce`, after commit): each of its vias on
@@ -163,9 +173,14 @@ centre-to-centre).** — **Done.**
   compared, as only they are routed coupled: the dial-me-spinner main board's buzzer
   drive, named `BZ_P` / `BZ_N` but four pads a net, is not. The routed synthetic board
   has one (DQS0, 4 against 2: crossed ends).
-- Missing: enforcement in the router. Rejecting uneven legs left the crossed DQS pairs skewed (0 → 6.7 ps).
-  Pricing uneven breakouts changed no leg counts on the synthetic board: the asymmetry
-  comes from crossed ends, where one leg must hop a layer.
+- Rejecting uneven legs left the crossed DQS pairs skewed (0 → 6.7 ps), and pricing
+  uneven breakouts changed no leg counts: the asymmetry comes from crossed ends, where
+  one leg must hop a layer. On the settled routes (`pair::balance_route`) the other leg
+  takes a layer change of its own beside the partner's vias where that fits without
+  more skew than phase matching absorbs or more crowded plane voids than the partner's
+  hop: kvm-bridge 3 → 2.
+- Missing: a mirrored split end where no such detour fits (synthetic DQS0, whose
+  candidates all crowd the BGA's voids).
 
 **Return (GND) vias next to pair vias.** — **Done.**
 - Sources: SC 20 p 55; SC 10 p 39.
@@ -285,13 +300,24 @@ cheese).** — **Partial.**
   drill + 16 mil (SC 20 p 43, SC 04 p 38, Ritchey v1 p 592) taken at its metric round
   figure. The real boards pass (0.2 mm drills in 0.6 mm holes). The synthetic board's
   0.15 mm drills in 0.54 mm holes fall 5 µm short on both planes.
-- Missing: the antipad is still the pour clearance around the item's copper, not a
-  padstack's own antipad. The router prices a via whose plane voids would merge with
+- A zone's own clearance (KiCad `(connect_pads (clearance …))`) widens its voids:
+  `Board::plane_void` is the larger of it and the pour clearance, shared by the fill,
+  both antipad checks and the router's crowding price (the layer's largest zone
+  clearance there). On the bench: dial-me-spinner main 68 → 24 web warnings at the
+  zones' true voids, caliper slider 141 → 45.
+- A padstack may declare its antipad (sidecar `[padstacks.<name>] plane_clearance_nm`,
+  for DSN designs): `plane_void` takes it too, largest wins, and the crowding price
+  uses it for fixed and tentative vias. A KiCad 9 padstack's per-layer `(clearance)`
+  (custom, or `Inner` in front/inner/back mode) rings the pad on that layer, like a
+  pad clearance. The router prices a via whose plane voids would merge with
   (or leave less than a trace width beside) another net's (`Env::antipad_crowding`),
   for nets with no delay or impedance to keep, on boards without match groups or length
   windows (there the reshuffle cost a DDR group its delay window and a USB board two
   connections). Routed from scratch: dial-me-spinner main 26 → 2 warnings, caliper
-  slider 56 → 9, base 3 → 2, all still connected.
+  slider 56 → 9, base 3 → 2, all still connected. Sidecar `[board] antipad_price = true`
+  prices it on any board, `false` never: on the synthetic DDR board it cuts web warnings
+  162 → 113 for 1.4 → 18 ps outside tolerance, on the KVM bridge with planes 489 → 324
+  for a coupled pair or two.
 
 **Remove non-functional pads.** — **Done.**
 - Sources: SC 08 p 46; Bogatin PG p 44; Bogatin SI/PI p 403; Ritchey vol. 1 pp 513, 587.
@@ -437,7 +463,13 @@ or 10H (Russ).** — **Done.**
 - DRC `SplitGround` (`drc::split_grounds`) warns where a mixed-signal design (sections
   declared, or a ground named `AGND` / `DGND` / `GNDA` / `GNDD`) has more than one ground
   net with pads.
-- Missing: the router does not plan the single crossing point a split ground needs.
+- Bridges: sidecar `[[bridges]]` (name, outline in board mm) become `Board::bridges`.
+  A job whose ends lie in different partitions pays `BRIDGE_COST` (50 mm of track) for
+  a move that crosses between partitions off every bridge (sampled along the move), a
+  price, not an obstacle, so nets stay routable; DRC `BridgeCrossing`
+  (`drc::bridge_crossings`) reports crossings off the bridges.
+- Missing: choosing the bridge automatically (under the converter that straddles the
+  boundary); it is the designer's, given in the sidecar.
 
 ## 7. Power delivery and thermal
 
@@ -459,10 +491,13 @@ capacitors.** — **Partial.**
   prices moves off the end of a capacitor pad on its way to a plane (`Env::decap`):
   routed from scratch the main board goes from 26 to 5 (and shared vias from 3 to 2),
   the slider from 7 to 4.
-- Missing: the router does not keep capacitor drops apart. On boards whose GND areas are
-  pours on routing layers (two-layer boards), routing plans without them (routing cuts
-  pours), so GND is joined as a track tree and neighbouring capacitors share its tracks
-  and vias (dial-me-spinner bench_display: 2 shared vias, routed from scratch).
+- On boards whose GND areas are pours on routing layers (two-layer boards), routing
+  plans without them (routing cuts pours), so GND is joined as a track tree. A pour on
+  the other side of a capacitor pad is planned back in as a node only capacitors reach
+  at their distance (`access::decap_pours`): each drops by its own via. Transactional:
+  caliper slider 3 → 1 shared vias, 6 → 4 off-the-end drops.
+- Missing: bench_display keeps 2 shared vias, since there the drops' pour is cut off by
+  routes and the stage falls back.
 - No rule widens the pad-to-via stub. Ott (p 429, citing Holloway and Kuester) finds a
   trace's inductance over a plane nearly independent of its width (an order of
   magnitude wider, under 5 % less), while length and loop area set it, which the drop

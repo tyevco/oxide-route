@@ -489,6 +489,8 @@ pub struct PairSummary {
     pub coupled_mm: f64,
     /// Longest uncoupled breakout (mm).
     pub uncoupled_mm: f64,
+    /// Uncoupled length of the whole pair, KiCad's measure (mm).
+    pub uncoupled_total_mm: f64,
     /// Skew before phase matching (ps).
     pub skew_ps_before: f64,
     /// Skew after phase matching (ps).
@@ -502,6 +504,16 @@ pub struct PairSummary {
 }
 
 impl RouteSummary {
+    /// Measures every pair's uncoupled length (KiCad's model) on the finished board, after
+    /// the optimiser and tuner, so branch rows of one pair agree.
+    pub fn remeasure_pairs(&mut self, board: &router_core::Board) {
+        for p in &mut self.pairs {
+            if let Some((_, d)) = board.diff_pairs().find(|(_, d)| d.name == p.name) {
+                p.uncoupled_total_mm = router_core::drc::uncoupled_length(board, d.p, d.n).0 / 1e6;
+            }
+        }
+    }
+
     /// Builds the summary from a router report.
     pub fn new(r: &router_engine::RouteReport, elapsed_ms: f64) -> Self {
         RouteSummary {
@@ -518,6 +530,7 @@ impl RouteSummary {
                     layer: p.layer.clone(),
                     coupled_mm: p.coupled_mm,
                     uncoupled_mm: p.uncoupled_mm,
+                    uncoupled_total_mm: p.uncoupled_total_mm,
                     skew_ps_before: p.skew_ps_before,
                     skew_ps: p.skew_ps,
                     bumps: p.bumps,
@@ -561,6 +574,10 @@ pub struct OptimizeSummary {
     pub vias_removed: usize,
     /// Acute junctions (acid traps) reshaped.
     pub acute_fixed: usize,
+    /// Tracks closing a loop removed (with the stubs that left).
+    pub loop_tracks_removed: usize,
+    /// Dangling router tracks and vias removed.
+    pub dangling_removed: usize,
     /// Wall time (ms).
     pub elapsed_ms: f64,
 }
@@ -573,6 +590,8 @@ impl OptimizeSummary {
             corners_kept: r.corners_kept,
             vias_removed: r.vias_removed,
             acute_fixed: r.acute_fixed,
+            loop_tracks_removed: r.loop_tracks_removed,
+            dangling_removed: r.dangling_removed,
             elapsed_ms,
         }
     }

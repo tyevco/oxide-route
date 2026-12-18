@@ -141,6 +141,16 @@ fn outline_routing_zones_and_links() {
     let tracks: Vec<_> = b.tracks().filter(|(_, t)| t.net == sig).map(|(_, t)| t.clone()).collect();
     assert!(tracks.len() > 3);
     assert!(tracks.iter().any(|t| t.fixed == FixedState::UserFixed), "the arc was locked");
+    // The arc's chords are known as such, and the angle-grid rules leave them alone.
+    assert_eq!(b.arc_tracks.len(), tracks.len() - 1, "every piece but the straight segment");
+    let angled = router_core::drc::check(b)
+        .warnings
+        .iter()
+        .filter(|w| {
+            matches!(w.kind, router_core::drc::ViolationKind::AngleGrid | router_core::drc::ViolationKind::AngleDrift)
+        })
+        .count();
+    assert_eq!(angled, 0);
     assert_eq!(b.vias().count(), 1);
     // Zones: the In1 plane and the pour on both outer layers.
     let zones: Vec<_> = b.zones().map(|(_, z)| (z.name.clone().unwrap(), z.layer)).collect();
@@ -194,6 +204,24 @@ fn strip_routing_drops_unlocked_tracks_and_vias_only() {
     assert_eq!((kb.board.vias().count(), kb.board.tracks().count()), (0, 0));
 }
 
+/// A class via below a board-wide via rule is enlarged for routing, with a warning, and
+/// the fab minimums DRC checks are raised to match.
+#[test]
+fn class_vias_meet_the_custom_via_minimums() {
+    let src = std::fs::read_to_string(fixture("mini.kicad_pcb")).unwrap();
+    let pro = std::fs::read_to_string(fixture("mini.kicad_pro")).unwrap();
+    let dru = "(version 1)\n(rule \"via\" (constraint via_diameter (min 0.9mm)))\n(rule \"hole\" (constraint hole_size (min 0.45mm)))\n";
+    let kb = router_dsn::read_kicad_with_rules(&src, Some(&pro), Some(dru), &KicadOptions::default()).unwrap();
+    let b = &kb.board;
+    assert_eq!((b.rules.limits.min_via_pad, b.rules.limits.min_via_drill), (900 * UM, 450 * UM));
+    for (_, class) in b.rules.classes() {
+        let ps = b.padstack(class.via_padstack.expect("a class via"));
+        let d = ps.shapes.iter().map(|(_, s)| s.bbox().width()).max().unwrap();
+        assert!(d >= 900 * UM && ps.drill.unwrap() >= 450 * UM, "{}: {d} / {:?}", class.name, ps.drill);
+    }
+    assert!(kb.warnings.iter().any(|w| w.message.contains("below the board's via minimums")), "{:?}", kb.warnings);
+}
+
 #[test]
 fn written_board_reads_back_identically() {
     use router_dsn::write_kicad;
@@ -201,16 +229,29 @@ fn written_board_reads_back_identically() {
         let path = fixture(name);
         let src = std::fs::read_to_string(&path).unwrap();
         let kb = load(name);
+        // Nothing changed: every source item is kept as it was (arc and UUIDs included).
         let w = write_kicad(&kb.board, &kb.context, &src).unwrap();
-        assert_eq!(w.replaced, kb.original_tracks + kb.original_vias);
-        assert_eq!((w.segments, w.vias), (kb.board.tracks().count(), kb.board.vias().count()));
-        // Everything but the routing is untouched; the routing is in the file's net syntax.
+        assert_eq!((w.replaced, w.segments, w.vias), (0, 0, 0), "{name}");
+        assert_eq!(w.text.trim_end(), src.trim_end(), "{name}: an unchanged board writes the source back");
+        // One track moved: only it is dropped, and the board's copper for it is written new
+        // in the file's net syntax; the rest stays byte for byte.
+        let mut moved = kb.board.clone();
+        let (tid, t) = moved
+            .tracks()
+            .find(|(_, t)| t.fixed == FixedState::Unfixed)
+            .map(|(id, t)| (id, t.clone()))
+            .expect("an unlocked segment");
+        moved.remove_track(tid);
+        moved.add_track(t.net, t.layer, t.seg.a, t.seg.b, t.width + 10_000, t.fixed).unwrap();
+        let w = write_kicad(&moved, &kb.context, &src).unwrap();
+        assert_eq!((w.replaced, w.segments, w.vias), (1, 1, 0), "{name}");
         assert!(w.text.contains("(footprint \"Resistor_SMD:R_0402\""));
         if name.contains("v9") {
             assert!(w.text.contains("(net 1)") && !w.text.contains("(net \"SIG\")\n\t\t(uuid"));
         } else {
             assert!(w.text.contains("(net \"SIG\")"));
         }
+        let kb = router_dsn::KicadBoard { board: moved, ..kb };
         let back = router_dsn::read_kicad(
             &w.text,
             Some(&std::fs::read_to_string(path.with_extension("kicad_pro")).unwrap()),
@@ -226,6 +267,26 @@ fn written_board_reads_back_identically() {
         assert_eq!(pos(&back.board), pos(&kb.board), "geometry, widths, layers and locks survive");
         assert!(drc::check(&back.board).is_clean());
     }
+}
+
+/// A via that asks for teardrops keeps asking after a re-route (its class carries it to
+/// every written via of its nets), and the source's teardrop zones, built for the old
+/// tracks, are dropped (KiCad rebuilds them on refill).
+#[test]
+fn teardrop_intent_survives_a_reroute_and_old_teardrop_zones_go() {
+    use router_dsn::write_kicad;
+    let src = std::fs::read_to_string(fixture("mini.kicad_pcb")).unwrap().replace(
+        "(layers \"F.Cu\" \"B.Cu\") (net \"SIG\"))",
+        "(layers \"F.Cu\" \"B.Cu\") (net \"SIG\") (teardrops (best_length_ratio 0.5) (max_length 1) (best_width_ratio 1) (max_width 2) (curved_edges no) (filter_ratio 0.9) (enabled yes) (allow_two_segments yes) (prefer_zone_connections yes)))\n\t(zone (net \"SIG\") (layer \"F.Cu\") (attr (teardrop (type padvia))) (polygon (pts (xy 116 107) (xy 118 107) (xy 118 108) (xy 116 108))))",
+    );
+    assert!(src.contains("(teardrop (type padvia))"));
+    let pro = std::fs::read_to_string(fixture("mini.kicad_pro")).unwrap();
+    let kb = router_dsn::read_kicad(&src, Some(&pro), &KicadOptions::default()).unwrap();
+    let sig = kb.board.net_by_name("SIG").unwrap();
+    assert_eq!(kb.board.rules.class(kb.board.net(sig).class).teardrops, Some(true));
+    let w = write_kicad(&kb.board, &kb.context, &src).unwrap();
+    assert!(!w.text.contains("(teardrop (type padvia))"), "old teardrop zone kept");
+    assert_eq!(w.text.matches("(enabled yes)").count(), kb.board.vias().count());
 }
 
 /// A `signal` inner layer under one board-sized zone, with no tracks while other layers
@@ -502,6 +563,16 @@ fn zone_and_pad_thermal_settings_are_read() {
     let pad = b.pads().find(|(_, p)| p.drill.is_some() && p.net.is_some_and(|n| b.net(n).name == "GND")).unwrap().1;
     assert_eq!(pad.thermal.connection, Some(ZoneConnection::Solid));
     assert_eq!(pad.thermal.spoke_width, Some(600 * UM));
+    // The zone's own clearance: the void around another net's item is at least it.
+    let zone = |name: &str| b.zones().find(|(_, z)| z.name.as_deref() == Some(name)).unwrap();
+    assert_eq!(zone("GND_POUR").1.clearance, Some(300 * UM));
+    assert_eq!(zone("GND_PLANE").1.clearance, None);
+    let (zid, z) = zone("GND_POUR");
+    let area = b.copper_areas().into_iter().find(|a| a.zone == Some(zid)).unwrap();
+    let other = b.pads().find(|(_, p)| p.net.is_some_and(|n| n != z.net)).unwrap().0;
+    let item = router_core::ItemRef::Pad(other);
+    assert_eq!(b.plane_void(&area, item), b.pour_clearance(area.layer, area.net, item).max(300 * UM));
+    assert!(b.plane_void(&area, item) >= 300 * UM);
 }
 
 #[test]
@@ -669,4 +740,138 @@ fn sidecar_partitions_name_their_classes() {
     let b = &kb.board;
     assert_eq!(b.partitions.len(), 1);
     assert_eq!(b.partitions[0].classes, vec![b.rules.class_by_name("Ground").unwrap()]);
+}
+
+#[test]
+fn a_pad_clearance_override_becomes_a_ring_only_its_net_may_enter() {
+    let src = std::fs::read_to_string(fixture("mini.kicad_pcb")).unwrap();
+    let old = r#"(roundrect_rratio 0.25) (net "SIG"))"#;
+    assert_eq!(src.matches(old).count(), 1);
+    let pro = std::fs::read_to_string(fixture("mini.kicad_pro")).unwrap();
+    let plain = router_dsn::read_kicad(&src, Some(&pro), &KicadOptions::default()).unwrap();
+    let new = r#"(roundrect_rratio 0.25) (clearance 1) (net "SIG"))"#;
+    let kb = router_dsn::read_kicad(&src.replace(old, new), Some(&pro), &KicadOptions::default()).unwrap();
+    let rings: Vec<_> = kb
+        .board
+        .keepouts()
+        .filter(|(_, k)| k.name.as_deref().is_some_and(|n| n.starts_with("pad clearance:")))
+        .map(|(_, k)| k)
+        .collect();
+    assert_eq!(rings.len(), 1);
+    assert_eq!(rings[0].kind, KeepoutKind::All);
+    assert_eq!(rings[0].net, kb.board.net_by_name("SIG"));
+    assert_eq!(kb.board.keepouts().count(), plain.board.keepouts().count() + 1);
+}
+
+/// A KiCad 9 padstack's per-layer clearance rings the pad on that layer only (`Inner`:
+/// every inner layer), over the pad's own clearance.
+#[test]
+fn padstack_layer_clearances_ring_the_pad_on_their_layers() {
+    let src = std::fs::read_to_string(fixture("mini.kicad_pcb")).unwrap();
+    let old = r#"(drill 1.0) (layers "*.Cu" "*.Mask") (net "SIG"))"#;
+    assert_eq!(src.matches(old).count(), 1);
+    let pro = std::fs::read_to_string(fixture("mini.kicad_pro")).unwrap();
+    let rings = |padstack: &str| {
+        let new = format!(r#"(drill 1.0) (layers "*.Cu" "*.Mask") (net "SIG") {padstack})"#);
+        let kb = router_dsn::read_kicad(&src.replace(old, &new), Some(&pro), &KicadOptions::default()).unwrap();
+        let st = kb.board.stackup().clone();
+        let mut out: Vec<(String, router_core::units::Coord)> = kb
+            .board
+            .keepouts()
+            .filter(|(_, k)| k.name.as_deref().is_some_and(|n| n.starts_with("pad clearance:")))
+            .map(|(_, k)| (st.layer(k.layers.iter().next().unwrap()).name.clone(), k.shape.inflate))
+            .collect();
+        out.sort();
+        out
+    };
+    let custom = rings(r#"(padstack (mode custom) (layer "In2.Cu" (clearance 0.8)))"#);
+    assert_eq!(custom.len(), 1, "{custom:?}");
+    assert_eq!(custom[0].0, "In2.Cu");
+    let inner = rings(r#"(padstack (mode front_inner_back) (layer "Inner" (clearance 0.8)))"#);
+    assert_eq!(inner.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["In1.Cu", "In2.Cu"]);
+    assert_eq!(inner[0].1, inner[1].1);
+}
+
+/// A sidecar antipad (`[padstacks.<name>] plane_clearance_nm`) widens the void planes
+/// keep around that padstack's copper; unknown names and values that change nothing warn.
+#[test]
+fn sidecar_padstack_antipads_widen_plane_voids() {
+    let mut kb = read_kicad_file(fixture("mini.kicad_pcb"), &KicadOptions::default()).unwrap();
+    let (vid, via) = kb.board.vias().next().map(|(id, v)| (id, v.clone())).unwrap();
+    let name = kb.board.padstack(via.padstack).name.clone();
+    let plane = kb.board.copper_areas().into_iter().find(|a| a.net != via.net).unwrap();
+    let item = router_core::ItemRef::Via(vid);
+    let before = kb.board.plane_void(&plane, item);
+    assert!(before < 600 * UM);
+    let toml =
+        format!("[padstacks.\"{name}\"]\nplane_clearance_nm = 600000\n[padstacks.NOPE]\nplane_clearance_nm = 1\n");
+    let applied = router_dsn::Constraints::from_toml(&toml).unwrap().apply(&mut kb.board);
+    assert_eq!(kb.board.plane_void(&plane, item), 600 * UM);
+    assert_eq!(applied.warnings.len(), 1, "{:?}", applied.warnings);
+    assert!(applied.warnings[0].to_string().contains("NOPE"));
+    let low = format!("[padstacks.\"{name}\"]\nplane_clearance_nm = 1\n");
+    let applied = router_dsn::Constraints::from_toml(&low).unwrap().apply(&mut kb.board);
+    assert!(applied.warnings.iter().any(|w| w.to_string().contains("not above")), "{:?}", applied.warnings);
+    assert_eq!(kb.board.plane_void(&plane, item), before);
+    assert!(router_dsn::Constraints::from_toml("[padstacks.X]\nantipad = 1\n").is_err());
+}
+
+/// A custom pad's stroked primitives (a ring drawn round a fiducial) are not part of its
+/// shape: the pad is its anchor, and the ring is copper only its own net may cross.
+#[test]
+fn a_custom_pads_stroked_ring_is_an_obstacle_not_its_shape() {
+    let src = std::fs::read_to_string(fixture("mini.kicad_pcb")).unwrap();
+    let old =
+        r#"(primitives (gr_poly (pts (xy -0.2 -0.2) (xy 0.6 -0.2) (xy 0.6 0.2) (xy -0.2 0.2)) (width 0) (fill yes)))"#;
+    assert_eq!(src.matches(old).count(), 1);
+    let new = r#"(primitives (gr_circle (center 0 0) (end 1 0) (width 0.2) (fill no)))"#;
+    let pro = std::fs::read_to_string(fixture("mini.kicad_pro")).unwrap();
+    let kb = router_dsn::read_kicad(&src.replace(old, new), Some(&pro), &KicadOptions::default()).unwrap();
+    let b = &kb.board;
+    let pad = b.pad(b.pad_by_pin("U1", "2").unwrap());
+    // The 0.4 mm anchor, not a 2.2 mm hull.
+    assert_eq!(pad.shapes[0].1.bbox().width(), 400 * UM);
+    let ring: Vec<_> = b.keepouts().filter(|(_, k)| k.name.as_deref() == Some("U1-2 copper")).map(|(_, k)| k).collect();
+    assert!(ring.len() >= 16, "{}", ring.len());
+    assert!(ring.iter().all(|k| k.net == b.net_by_name("GND") && k.kind == KeepoutKind::All));
+    assert!(!kb.warnings.iter().any(|w| w.message.contains("convex hull")));
+}
+
+/// A courtyard drawn as lines is the outline they close, concave or not (a C shape keeps
+/// its notch), not its bounding box.
+#[test]
+fn a_courtyard_drawn_as_lines_keeps_its_concave_outline() {
+    let src = std::fs::read_to_string(fixture("mini.kicad_pcb")).unwrap();
+    let old = r#"(fp_rect (start -0.9 -0.5) (end 0.9 0.5) (layer "F.CrtYd") (stroke (width 0.05) (type solid)))"#;
+    assert_eq!(src.matches(old).count(), 1);
+    // A C open to the right: 2 × 2 mm with a 1 × 1 mm notch.
+    let pts = [(-1.0, -1.0), (1.0, -1.0), (1.0, -0.5), (0.0, -0.5), (0.0, 0.5), (1.0, 0.5), (1.0, 1.0), (-1.0, 1.0)];
+    // Drawn out of order and with one segment reversed, as editors save them.
+    let mut lines: Vec<String> = (0..pts.len())
+        .map(|k| {
+            let (a, b) = (pts[k], pts[(k + 1) % pts.len()]);
+            let (a, b) = if k == 3 { (b, a) } else { (a, b) };
+            format!(
+                r#"(fp_line (start {} {}) (end {} {}) (layer "F.CrtYd") (stroke (width 0.05) (type solid)))"#,
+                a.0, a.1, b.0, b.1
+            )
+        })
+        .collect();
+    lines.swap(0, 5);
+    let pro = std::fs::read_to_string(fixture("mini.kicad_pro")).unwrap();
+    let kb =
+        router_dsn::read_kicad(&src.replace(old, &lines.join("\n")), Some(&pro), &KicadOptions::default()).unwrap();
+    let b = &kb.board;
+    let r1 = b.components().find(|(_, c)| c.refdes == "R1").map(|(_, c)| c).unwrap();
+    let cy = r1.courtyard.as_ref().unwrap();
+    let outer = cy.bbox();
+    assert_eq!((outer.width(), outer.height()), (2 * MM, 2 * MM));
+    assert_eq!(cy.points().len(), 8);
+    // Half a millimetre from the centre in each direction: only the notch side is outside
+    // (whatever way R1's rotation turned it).
+    let c = outer.center();
+    let h = 500 * UM;
+    let probes =
+        [Point::new(c.x + h, c.y), Point::new(c.x - h, c.y), Point::new(c.x, c.y + h), Point::new(c.x, c.y - h)];
+    assert_eq!(probes.iter().filter(|&&q| !cy.contains(q)).count(), 1);
 }

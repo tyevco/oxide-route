@@ -60,6 +60,11 @@ pub struct RouteOptions {
     pub phase_match: bool,
     /// Add GND stitching vias next to layer changes of classes that require them.
     pub stitching_vias: bool,
+    /// Stitching radius for return-sensitive classes (pairs, impedance targets) that
+    /// declare none (`None`: only classes with `require_stitching_via_radius` stitch).
+    pub stitch_radius: Option<Coord>,
+    /// Stitch every layer change, also those that keep their return plane.
+    pub stitch_all: bool,
     /// Remove existing unlocked tracks and vias of the routed nets first.
     pub remove_existing: bool,
     /// Output grid: computed geometry (pair legs, mitres, phase bumps) is rounded to
@@ -85,6 +90,14 @@ pub struct RouteOptions {
     /// The repair rounds turn it on: they connect what is still open on the board as it
     /// is, pours included.
     pub trust_pours: bool,
+    /// Decoupling capacitors over a pour of their net on the other side drop to it by
+    /// their own vias (`access::net_connections`). Transactional: when the board is left
+    /// open, it is routed again without and the run with fewer open connections is kept.
+    pub decap_drops: bool,
+    /// After routing, plain nets left with a hairpin, a branch off a pad or more vias
+    /// than their budget are routed again alone on the finished board
+    /// ([`cleanup_reroute`]), each kept only if it is better.
+    pub cleanup: bool,
 }
 
 impl Default for RouteOptions {
@@ -104,6 +117,8 @@ impl Default for RouteOptions {
             diff_pairs: true,
             phase_match: true,
             stitching_vias: true,
+            stitch_radius: None,
+            stitch_all: false,
             remove_existing: true,
             snap: 100,
             delay_detours: true,
@@ -111,6 +126,8 @@ impl Default for RouteOptions {
             pair_vias: true,
             pour_repairs: 3,
             trust_pours: false,
+            decap_drops: true,
+            cleanup: true,
         }
     }
 }
@@ -147,6 +164,9 @@ pub struct PairReport {
     pub coupled_mm: f64,
     /// Longest uncoupled breakout (mm) at either end.
     pub uncoupled_mm: f64,
+    /// Uncoupled length of the whole pair as KiCad measures it (mm,
+    /// `router_core::drc::uncoupled_length`): its limit is twice `max_uncoupled_mm`.
+    pub uncoupled_total_mm: f64,
     /// The class's `max_uncoupled_length` (mm), if any.
     pub max_uncoupled_mm: Option<f64>,
     /// Intra-pair skew before phase matching (ps).
@@ -251,6 +271,7 @@ pub(crate) fn tune(opts: &RouteOptions) -> Tune {
         landing_radius: 2,
         snap: opts.snap.max(1),
         pf_scale: 1.0,
+        antipad_price: true,
     }
 }
 
@@ -446,6 +467,16 @@ fn sections<'a>(board: &'a Board, job: &Job) -> crate::astar::Sections<'a> {
     if out.home.is_empty() {
         out.away = board.partitions.iter().map(|p| &p.outline).collect();
     }
+    if !board.bridges.is_empty() {
+        let conns: Vec<&crate::access::Conn> = match job {
+            Job::Single(c) => vec![c],
+            Job::Pair(pj) => vec![&pj.p, &pj.n],
+        };
+        out.crosser = conns.iter().any(|c| {
+            let set = |a: &[crate::access::Access]| a.first().map(|x| board.partition_set(x.point));
+            set(&c.src) != set(&c.dst)
+        });
+    }
     out
 }
 
@@ -541,6 +572,12 @@ const RIBBON_RETRY_MAX: usize = 4;
 const RECOUPLE_RIBBON_SCALE: usize = 2;
 /// Negotiation passes of the second chance given to jobs lost before the board settled.
 const SECOND_CHANCE_PASSES: usize = 20;
+
+/// Most overlaps with other copper a pair delay detour may bring into renegotiation.
+const PAIR_DETOUR_MAX_OVERLAPS: usize = 64;
+
+/// Least improvement (ps outside tolerance after tuning) a pair delay detour must bring.
+const PAIR_DETOUR_MIN_GAIN_PS: f64 = 1.0;
 /// Rounds of the length repair (each bounds the pairs still over their window) and the
 /// negotiation passes one round may take.
 /// Present factor bounded pairs pay, per round. On the KVM boards with planes kept: 16
@@ -601,11 +638,25 @@ impl Negotiation<'_> {
     /// Re-registers every route with the current reserves.
     fn reregister(&mut self) {
         for k in 0..self.jobs.len() {
-            self.soft.remove_conn(k);
-            if let Some(r) = &self.routes[k] {
-                for (net, p) in r.paths() {
-                    register(self.board, &mut self.soft, k, net, p);
-                }
+            self.reregister_job(k);
+        }
+    }
+
+    /// Connections routed, and coupled pairs among them (a pair given up is not a coupled
+    /// pair; counting jobs not marked uncoupled said it was, so a second chance that
+    /// brought it back routed single-ended looked like losing one).
+    fn routed_and_coupled(&self) -> (usize, usize) {
+        let routed = self.routes.iter().filter(|r| r.is_some()).count();
+        let coupled = self.routes.iter().filter(|r| matches!(r, Some(JobRoute::Pair(p)) if p.coupled)).count();
+        (routed, coupled)
+    }
+
+    /// Puts job `k`'s current route (alone) back in the soft index.
+    fn reregister_job(&mut self, k: usize) {
+        self.soft.remove_conn(k);
+        if let Some(r) = &self.routes[k] {
+            for (net, p) in r.paths() {
+                register(self.board, &mut self.soft, k, net, p);
             }
         }
     }
@@ -831,7 +882,7 @@ fn where_is(board: &Board, net: NetId, ends: &[crate::access::Access]) -> String
             _ => None,
         })
     });
-    let at = format!("({:.3}, {:.3}) mm", a.point.x as f64 / 1e6, a.point.y as f64 / 1e6);
+    let at = board.at_mm(a.point);
     match pad {
         Some(id) => format!("pad {} {at}", board.pad_label(id)),
         None => at,
@@ -839,10 +890,36 @@ fn where_is(board: &Board, net: NetId, ends: &[crate::access::Access]) -> String
 }
 
 /// Adds every route to the board as `Unfixed` copper. Returns (tracks, vias) added.
-fn commit(board: &mut Board, routes: &[Option<JobRoute>]) -> (usize, usize) {
+/// How far match-group members end outside their tolerance (ps) once `routes` are
+/// committed on a copy of the board and tuned, measured as `bench` does: the sum, and each
+/// member's (a pair by its P net).
+fn tuned_outside(board: &Board, routes: &[Option<JobRoute>], snap: Coord) -> (f64, Vec<(String, f64)>) {
+    let mut b = board.clone();
+    commit(&mut b, routes);
+    let r = crate::tune::tune_match_groups(&mut b, &crate::tune::TuneOptions { snap, ..Default::default() });
+    let per: Vec<(String, f64)> = r
+        .groups
+        .iter()
+        .flat_map(|g| {
+            g.nets.iter().map(|n| (n.net.clone(), ((g.target_ps - n.after_ps).abs() - g.tolerance_ps).max(0.0)))
+        })
+        .collect();
+    (per.iter().map(|x| x.1).sum(), per)
+}
+
+/// Single-ended nets are then tidied (`optimize::tidy`: copper laid back over the net's own,
+/// escape stubs past the join), so delays measured on the result count only real copper.
+pub(crate) fn commit(board: &mut Board, routes: &[Option<JobRoute>]) -> (usize, usize) {
     let (mut tracks, mut vias) = (0, 0);
+    let mut nets: Vec<NetId> = Vec::new();
     for r in routes.iter().flatten() {
         for (net, p) in r.paths() {
+            if !nets.contains(&net) {
+                nets.push(net);
+            }
+            if let Some(q) = p.break_point() {
+                tracing::warn!(phase = "route", net = %board.net(net).name, "committed copper falls apart near {}", board.at_mm(q));
+            }
             for s in &p.segs {
                 // A segment exactly on a track the net already has there (a breakout running
                 // back along its own escape) adds nothing.
@@ -878,13 +955,14 @@ fn commit(board: &mut Board, routes: &[Option<JobRoute>]) -> (usize, usize) {
             }
         }
     }
+    crate::optimize::tidy_nets(board, &nets, false, false);
     (tracks, vias)
 }
 
 /// Drops connections from the soft index until no two conflict: each time the one with
 /// the most conflicting items (single-ended before pairs, later jobs, which are longer,
 /// before earlier ones on ties). Returns the dropped jobs.
-fn shed_conflicts(board: &Board, soft: &mut SoftIndex, jobs: &[Job]) -> Vec<usize> {
+fn shed_conflicts(board: &Board, soft: &mut SoftIndex, jobs: &[Job]) -> Vec<(usize, String)> {
     let mut dropped = Vec::new();
     loop {
         let (conns, items) = soft.conflict_set(board);
@@ -901,8 +979,27 @@ fn shed_conflicts(board: &Board, soft: &mut SoftIndex, jobs: &[Job]) -> Vec<usiz
         else {
             return dropped;
         };
+        // What it still clashed with: the other nets, and where the first clash was.
+        let mut with: Vec<String> = Vec::new();
+        let mut at = None;
+        for (_, it) in soft.items().filter(|(_, it)| it.conn == k) {
+            for (_, o) in soft.conflicts(board, &it.shape, it.layer, it.net) {
+                // A pair job's legs clashing with each other (the message goes to both).
+                let name = if o.conn == k { "its own pair legs".to_owned() } else { board.net(o.net).name.clone() };
+                if !with.contains(&name) {
+                    with.push(name);
+                }
+                at.get_or_insert((it.layer, crate::soft::shape_anchor(&it.shape)));
+            }
+        }
+        let why = match at {
+            Some((l, p)) => {
+                format!(" (against {} on {} near {})", with.join(", "), board.stackup().layer(l).name, board.at_mm(p))
+            }
+            None => String::new(),
+        };
         soft.remove_conn(k);
-        dropped.push(k);
+        dropped.push((k, why));
     }
 }
 
@@ -910,11 +1007,162 @@ fn shed_conflicts(board: &Board, soft: &mut SoftIndex, jobs: &[Job]) -> Vec<usiz
 /// differential pairs, then stitching vias and phase matching.
 pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     let before: std::collections::HashSet<_> = board.vias().map(|(id, _)| id).collect();
-    let report = route_board_unsealed(board, opts);
+    let drops = opts.decap_drops && !opts.trust_pours && {
+        let by_net = items_by_net(board);
+        let nets: Vec<NetId> = match &opts.nets {
+            Some(n) => n.clone(),
+            None => board.nets().map(|(id, _)| id).collect(),
+        };
+        nets.iter().any(|&n| crate::access::plans_decap_drops(board, n, by_net.get(n).map_or(&[][..], |v| &v[..])))
+    };
+    let report = if drops {
+        // Drops lean on a pour the routes may cut up: keep them only if the board is no
+        // more open than without them.
+        let mut with = board.clone();
+        let r = route_board_unsealed(&mut with, opts);
+        let open = router_core::connectivity::ratsnest(&with).airwires.len();
+        if open == 0 {
+            *board = with;
+            r
+        } else {
+            let mut without = board.clone();
+            let r2 = route_board_unsealed(&mut without, &RouteOptions { decap_drops: false, ..opts.clone() });
+            if router_core::connectivity::ratsnest(&without).airwires.len() < open {
+                *board = without;
+                r2
+            } else {
+                *board = with;
+                r
+            }
+        }
+    } else {
+        route_board_unsealed(board, opts)
+    };
+    if opts.cleanup {
+        let n = cleanup_reroute(board, opts);
+        tracing::info!(phase = "route", rerouted = n, "cleanup reroute");
+    }
     // Vias the router drilled into soldered pads (plane drops at decoupling capacitors)
     // are specified filled and capped.
     router_core::drc::seal_vias_in_pads(board, |id, _| !before.contains(&id));
     report
+}
+
+/// Layout rules 6, 11, 12 and 13 after negotiation: each plain net (no delay, length,
+/// pair or return path to keep, no copper areas) with a `Hairpin`, `BranchOffPad`,
+/// `PowerBranch` or `ViaBudget` warning is routed again alone, with everything else
+/// fixed. Kept only if the net is as connected (with pours and on copper alone), those
+/// warnings of the net go down (no other net's go up), the board's `FabEdgeClearance` and
+/// `AntipadWeb` counts do not grow, and it has no more vias and at most 10 % (plus 1 mm)
+/// more copper. Everything else is hard, so what it commits is as clean as the router's own.
+pub fn cleanup_reroute(board: &mut Board, opts: &RouteOptions) -> usize {
+    use router_core::drc::{ViolationKind as K, layout};
+    let per_net = |b: &Board| {
+        let mut m: BTreeMap<NetId, usize> = BTreeMap::new();
+        for v in layout::route_shape_rules(b) {
+            if matches!(v.kind, K::Hairpin | K::BranchOffPad | K::PowerBranch | K::ViaBudget)
+                && let Some(n) = b.item_net(v.a)
+            {
+                *m.entry(n).or_default() += 1;
+            }
+        }
+        m
+    };
+    let copper = |b: &Board, net: NetId| {
+        let len: f64 = b
+            .tracks()
+            .filter(|(_, t)| t.net == net && t.fixed == FixedState::Unfixed)
+            .map(|(_, t)| t.seg.length())
+            .sum();
+        let vias = b.vias().filter(|(_, v)| v.net == net && v.fixed == FixedState::Unfixed).count();
+        (len, vias)
+    };
+    let mut warned: Vec<(NetId, usize)> = per_net(board)
+        .into_iter()
+        .filter(|&(n, _)| {
+            opts.nets.as_ref().is_none_or(|s| s.contains(&n))
+                // Match-group members too: the tuner sets their delay afterwards, with
+                // tagged meanders rather than zig-zags in the route. Not pairs (coupled
+                // geometry) or length windows (measured before tuning).
+                && !board.length_windows.iter().any(|w| w.nets.contains(&n))
+                && board.diff_pair_of(n).is_none()
+                && board.areas_of(n).is_empty()
+                && board.tracks().any(|(_, t)| t.net == n && t.fixed == FixedState::Unfixed)
+        })
+        .collect();
+    warned.sort_by_key(|&(n, k)| (std::cmp::Reverse(k), board.net(n).name.clone()));
+    let mut done = 0;
+    let mut cur = per_net(board);
+    // Board-wide advice the shape rules do not see: copper nearer the edge than fabs
+    // like, and plane webs between antipads; neither may grow.
+    let guard = |b: &Board| (router_core::drc::fab_edge_clearances(b).len(), router_core::drc::antipad_webs(b).len());
+    let mut cur_guard = guard(board);
+    // Delay: a match-group member's reroute (which may drop a detour) is kept only if the
+    // board, tuned on a copy, ends no further outside tolerance.
+    let has_groups = !board.match_groups.is_empty();
+    let tuned_outside_now = |b: &Board| -> f64 {
+        let mut c = b.clone();
+        let r =
+            crate::tune::tune_match_groups(&mut c, &crate::tune::TuneOptions { snap: opts.snap, ..Default::default() });
+        r.groups
+            .iter()
+            .flat_map(|g| g.nets.iter().map(move |n| ((g.target_ps - n.after_ps).abs() - g.tolerance_ps).max(0.0)))
+            .sum()
+    };
+    let mut cur_outside: Option<f64> = None;
+    for (net, _) in warned {
+        let before = cur.get(&net).copied().unwrap_or(0);
+        if before == 0 {
+            continue;
+        }
+        let islands = (crate::optimize::islands_of(board, net), crate::optimize::copper_islands_of(board, net));
+        let (len, vias) = copper(board, net);
+        let mut scratch = board.clone();
+        let sub = RouteOptions {
+            nets: Some(vec![net]),
+            remove_existing: true,
+            delay_detours: false,
+            pour_repairs: 0,
+            decap_drops: false,
+            cleanup: false,
+            ..opts.clone()
+        };
+        let rep = route_board_unsealed(&mut scratch, &sub);
+        if !rep.failed.is_empty() {
+            continue;
+        }
+        let (nlen, nvias) = copper(&scratch, net);
+        let next = per_net(&scratch);
+        let after = next.get(&net).copied().unwrap_or(0);
+        let others_ok = next.iter().all(|(n, &k)| *n == net || k <= cur.get(n).copied().unwrap_or(0));
+        if !(after < before && others_ok) {
+            continue;
+        }
+        let next_guard = guard(&scratch);
+        let member = has_groups && board.match_groups.iter().any(|g| g.nets.contains(&net) || g.reference == Some(net));
+        if next_guard.0 <= cur_guard.0
+            && next_guard.1 <= cur_guard.1
+            && nvias <= vias
+            && (member || nlen <= 1.1 * len + 1e6)
+            && (crate::optimize::islands_of(&scratch, net), crate::optimize::copper_islands_of(&scratch, net))
+                <= islands
+            && (!member || {
+                let before = *cur_outside.get_or_insert_with(|| tuned_outside_now(board));
+                let after = tuned_outside_now(&scratch);
+                let ok = after <= before + 1e-6;
+                if ok {
+                    cur_outside = Some(after);
+                }
+                ok
+            })
+        {
+            *board = scratch;
+            cur = next;
+            cur_guard = next_guard;
+            done += 1;
+        }
+    }
+    done
 }
 
 fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
@@ -948,10 +1196,11 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     let by_net = items_by_net(board);
     let mut conns: Vec<Conn> = Vec::new();
     for &n in &nets {
-        conns.extend(net_connections(board, n, by_net.get(n).map_or(&[][..], |v| &v[..]), opts.trust_pours));
+        let items = by_net.get(n).map_or(&[][..], |v| &v[..]);
+        conns.extend(net_connections(board, n, items, opts.trust_pours, opts.decap_drops));
     }
-    let (pairs, singles): (Vec<PairJob>, Vec<Conn>) =
-        if opts.diff_pairs { pair_jobs(board, conns) } else { (Vec::new(), conns) };
+    let (pairs, singles, skipped_pairs): (Vec<PairJob>, Vec<Conn>, Vec<(DiffPairId, String)>) =
+        if opts.diff_pairs { pair_jobs(board, conns) } else { (Vec::new(), conns, Vec::new()) };
     let mut jobs: Vec<Job> = pairs.into_iter().map(Job::Pair).collect();
     let n_pairs = jobs.len();
     let mut singles = singles;
@@ -964,7 +1213,10 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         board,
         jobs: &jobs,
         grid: Grid::aligned(board.outline().bbox(), opts.pitch, opts.grid_origin),
-        soft: SoftIndex::new(board.stackup().len(), board.rules.max_clearance()),
+        soft: SoftIndex::new(
+            board.stackup().len(),
+            board.rules.max_clearance().max(board.rules.limits.min_hole_clearance),
+        ),
         cong: Congestion { history: Default::default(), pf: opts.present_factor },
         tune: tune(opts),
         zone: courtyard_zone(board),
@@ -1011,9 +1263,7 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     if report.converged {
         let lost: Vec<usize> = (0..jobs.len()).filter(|&k| neg.routes[k].is_none()).collect();
         if !lost.is_empty() {
-            let score = |neg: &Negotiation<'_>| {
-                (neg.routes.iter().filter(|r| r.is_some()).count(), neg.uncoupled.iter().filter(|u| !**u).count())
-            };
+            let score = |neg: &Negotiation<'_>| neg.routed_and_coupled();
             let before = score(&neg);
             let settled = (neg.routes.clone(), neg.errors.clone(), neg.uncoupled.clone(), neg.cong.clone());
             let retries = (neg.boost.clone(), neg.reverse.clone(), neg.ribbon_memory.clone());
@@ -1022,7 +1272,11 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
                 neg.boost[k] = 1;
                 neg.reverse[k] = false;
             }
+            // Vias that keep plane voids apart are a preference: where single-ended nets
+            // that avoided vias crowded a connection out, they may take vias again.
+            neg.tune.antipad_price = false;
             let ok = neg.run(lost, SECOND_CHANCE_PASSES, opts, &mut report);
+            neg.tune.antipad_price = true;
             let after = score(&neg);
             if !ok || after.0 <= before.0 || after.1 < before.1 {
                 (neg.routes, neg.errors, neg.uncoupled, neg.cong) = settled;
@@ -1123,9 +1377,7 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
             .filter(|&k| matches!(jobs[k], Job::Pair(_)) && neg.uncoupled[k] && neg.routes[k].is_some())
             .collect();
         if !todo.is_empty() {
-            let score = |neg: &Negotiation<'_>| {
-                (neg.routes.iter().filter(|r| r.is_some()).count(), neg.uncoupled.iter().filter(|u| !**u).count())
-            };
+            let score = |neg: &Negotiation<'_>| neg.routed_and_coupled();
             let before = score(&neg);
             let settled = (neg.routes.clone(), neg.errors.clone(), neg.uncoupled.clone(), neg.cong.clone());
             let retries = (neg.boost.clone(), neg.reverse.clone(), neg.ribbon_memory.clone());
@@ -1182,14 +1434,95 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
             report.detours = crate::elongate::reports(&neg, &planned);
         }
     }
+    // Pairs short of their group's target: ribbons sent round walls (#7). One pair at a
+    // time, transactionally: the detour is frozen while what it overlaps renegotiates, and
+    // it is kept only if that converges with no connection or coupled pair lost and the
+    // groups' total shortfall shrinks.
+    if opts.delay_detours && report.converged {
+        // Outside tolerance after tuning for the routes as they stand (reset when a detour
+        // is kept).
+        let short_pairs = crate::elongate::short_pairs(&neg);
+        let mut settled_outside =
+            if short_pairs.is_empty() { None } else { Some(tuned_outside(board, &neg.routes, opts.snap)) };
+        for k in short_pairs {
+            // Only pairs the tuner leaves outside tolerance need a detour.
+            let Some((_, per)) = &settled_outside else { break };
+            let Job::Pair(pj) = &jobs[k] else { continue };
+            if per.iter().find(|x| x.0 == board.net(pj.p.net).name).is_none_or(|x| x.1 <= PAIR_DETOUR_MIN_GAIN_PS) {
+                continue;
+            }
+            neg.soft.remove_conn(k);
+            let found = crate::elongate::pair_detours(&neg, k, opts.present_factor);
+            neg.reregister_job(k);
+            for (route, overlaps, detour) in found {
+                if overlaps > PAIR_DETOUR_MAX_OVERLAPS {
+                    continue;
+                }
+                let score = |neg: &Negotiation<'_>| neg.routed_and_coupled();
+                let before = score(&neg);
+                let Job::Pair(pj) = &jobs[k] else { unreachable!() };
+                let short = crate::elongate::pair_shortfall(board, &neg.routes, pj.p.net);
+                let outside0 = settled_outside.as_ref().map_or(0.0, |x| x.0);
+                let settled = (neg.routes.clone(), neg.errors.clone(), neg.uncoupled.clone(), neg.cong.clone());
+                let retries = (neg.boost.clone(), neg.reverse.clone(), neg.ribbon_memory.clone());
+                let passes = report.iterations.len();
+                neg.soft.remove_conn(k);
+                neg.routes[k] = Some(JobRoute::Pair(route));
+                neg.reregister_job(k);
+                let mut ok = true;
+                if overlaps > 0 {
+                    neg.frozen[k] = true;
+                    neg.max_lost = Some(jobs.len() - before.0);
+                    let (conflicts, _) = neg.soft.conflict_set(board);
+                    let todo: Vec<usize> = conflicts.into_iter().filter(|&c| c != k).collect();
+                    ok = neg.run(todo, SECOND_CHANCE_PASSES, opts, &mut report);
+                    neg.frozen = vec![false; jobs.len()];
+                    neg.max_lost = None;
+                }
+                let after = score(&neg);
+                let kept = ok
+                    && neg.soft.conflict_set(board).0.is_empty()
+                    && after.0 >= before.0
+                    && after.1 >= before.1
+                    && crate::elongate::pair_shortfall(board, &neg.routes, pj.p.net) < short;
+                // Judged after tuning, as the board will be: members the detour displaced
+                // may lose delay the tuner gives back, or may not.
+                let judged = kept.then(|| tuned_outside(board, &neg.routes, opts.snap));
+                let outside = judged.as_ref().map_or(f64::INFINITY, |x| x.0);
+                let kept = kept && outside < outside0 - PAIR_DETOUR_MIN_GAIN_PS;
+                if kept {
+                    settled_outside = judged;
+                    report.detours.push(detour);
+                    break;
+                }
+                (neg.routes, neg.errors, neg.uncoupled, neg.cong) = settled;
+                (neg.boost, neg.reverse, neg.ribbon_memory) = retries;
+                neg.reregister();
+                report.iterations.truncate(passes);
+            }
+        }
+    }
 
-    let Negotiation { mut routes, mut errors, grid, mut soft, narrow, .. } = neg;
+    let Negotiation { mut routes, mut errors, grid, mut soft, narrow, cong, tune: neg_tune, .. } = neg;
 
     // Commit. Residual conflicts after the last pass are shoved apart; whatever the shove
     // cannot fix is never committed: the board is restored and the most conflicted
     // connections are dropped (reported unrouted) until the rest is conflict-free, so the
     // router never leaves shorts or clearance violations (an open net can be finished by
     // hand, a short makes the board unusable).
+    // Pair legs' joins are cleaned once, on the settled routes (before phase matching).
+    // Then the leg with fewer vias at a crossed end gets a layer change of its own (#9).
+    for (k, r) in routes.iter_mut().enumerate() {
+        if let Some(JobRoute::Pair(pr)) = r
+            && pr.coupled
+        {
+            let env = Env::new(board, &grid, &soft, &cong, neg_tune);
+            crate::pair::clean_route(&env, pr);
+            if let Job::Pair(pj) = &jobs[k] {
+                crate::pair::balance_route(&env, pj, pr);
+            }
+        }
+    }
     let before = (!report.converged).then(|| board.clone());
     (report.tracks, report.vias) = commit(board, &routes);
     if let Some(before) = before {
@@ -1198,11 +1531,63 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         if left > 0 {
             *board = before;
             report.shoves = 0;
-            for k in shed_conflicts(board, &mut soft, &jobs) {
-                routes[k] = None;
-                errors[k] = Some("dropped: still in conflict when negotiation stopped".into());
+            let dropped = shed_conflicts(board, &mut soft, &jobs);
+            for (k, why) in &dropped {
+                routes[*k] = None;
+                errors[*k] = Some(format!("dropped: still in conflict when negotiation stopped{why}"));
             }
             (report.tracks, report.vias) = commit(board, &routes);
+            // Rescue: each dropped job searched again alone on the committed board, whose
+            // copper is now a hard obstacle; a pair is held to its own clearance whole,
+            // since nothing negotiates it afterwards. Kept only if DRC finds nothing new
+            // (an uncoupled pair's two legs do not see each other).
+            let mut clean = (!dropped.is_empty()).then(|| router_core::drc::check(board).violations.len());
+            for (k, _) in &dropped {
+                let empty = SoftIndex::new(
+                    board.stackup().len(),
+                    board.rules.max_clearance().max(board.rules.limits.min_hole_clearance),
+                );
+                let mut tn = neg_tune;
+                tn.budget = tn.budget.saturating_mul(4);
+                let mut env = Env::new(board, &grid, &empty, &cong, tn);
+                env.narrow = narrow[*k];
+                env.strict_legs = true;
+                let found = match &jobs[*k] {
+                    Job::Single(c) => route(&env, c.net, &c.src, &c.dst)
+                        .map(|p| JobRoute::Single(c.net, p))
+                        .ok_or("no path".to_owned()),
+                    Job::Pair(pj) => route_pair(&env, pj).map(JobRoute::Pair),
+                };
+                // The outcome goes into the job's reason (and the log), kept or not.
+                let mut note = |why: String| {
+                    tracing::info!(phase = "route", job = *k, "rescue: {why}");
+                    if let Some(e) = errors[*k].as_mut() {
+                        *e = format!("{e}; rescue: {why}");
+                    }
+                };
+                let r = match found {
+                    Ok(r) => r,
+                    Err(e) => {
+                        note(format!("not routed alone either ({e})"));
+                        continue;
+                    }
+                };
+                let one = [Some(r)];
+                let saved = board.clone();
+                let (t, v) = commit(board, &one);
+                let now = router_core::drc::check(board).violations.len();
+                if let Some(c) = clean.filter(|&c| now > c) {
+                    *board = saved;
+                    note(format!("refused, its route would add {} DRC violation(s)", now - c));
+                    continue;
+                }
+                clean = Some(now);
+                report.tracks += t;
+                report.vias += v;
+                let [r] = one;
+                routes[*k] = r;
+                errors[*k] = None;
+            }
         }
         report.converged = left == 0 && errors.iter().all(Option::is_none);
     }
@@ -1243,8 +1628,32 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     }
     for (k, job) in jobs.iter().enumerate().take(n_pairs) {
         let Job::Pair(pj) = job else { continue };
-        let rep = crate::pair::finish_pair(board, pj, routes[k].as_ref(), errors[k].as_deref(), opts);
+        // A branched pair is matched once, on its last segment (skew is pin-to-pin over
+        // the whole nets, so every segment would otherwise correct it again).
+        let last = !jobs[k + 1..n_pairs].iter().any(|j| matches!(j, Job::Pair(q) if q.pair == pj.pair));
+        let o = RouteOptions { phase_match: opts.phase_match && last, ..opts.clone() };
+        let rep = crate::pair::finish_pair(board, pj, routes[k].as_ref(), errors[k].as_deref(), &o);
         report.pairs.push(rep);
+    }
+    // Pairs routed single-ended are listed too, with the reason.
+    for (pid, why) in skipped_pairs {
+        let d = board.diff_pair(pid);
+        let delays = crate::delay::net_delays(board, &[d.p, d.n]);
+        let skew = delays.get(&d.p).zip(delays.get(&d.n)).map_or(0.0, |(a, b)| a.total_ps() - b.total_ps());
+        report.pairs.push(PairReport {
+            name: d.name.clone(),
+            coupled: false,
+            layer: None,
+            coupled_mm: 0.0,
+            uncoupled_mm: 0.0,
+            uncoupled_total_mm: 0.0,
+            max_uncoupled_mm: None,
+            skew_ps_before: skew,
+            skew_ps: skew,
+            bumps: 0,
+            leg_vias: [0, 0],
+            note: Some(why),
+        });
     }
     // Track of return-sensitive nets left over reference-plane gaps.
     let refmap = router_core::reference::ReferenceMap::new(board);
@@ -1275,7 +1684,7 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     }
     (report.current_vias, report.current_vias_short) = crate::via_array::reinforce(board, opts.snap.max(1));
     if opts.stitching_vias {
-        let (added, missing) = crate::stitch::stitch(board, &grid, &nets);
+        let (added, missing) = crate::stitch::stitch(board, &grid, &nets, opts.stitch_radius, opts.stitch_all);
         report.stitching_vias = added;
         report.stitching_missing = missing;
     }

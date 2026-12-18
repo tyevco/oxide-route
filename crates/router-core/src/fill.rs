@@ -57,7 +57,7 @@ impl Fill {
         }
         // Other nets' copper, and regions where no copper may be at all, cut it back.
         let half = board.rules.limits.min_trace_width / 2;
-        let reach = bb.inflate(board.rules.max_clearance() + half);
+        let reach = bb.inflate(board.rules.max_clearance().max(board.area_clearance(area)) + half);
         let mut block = |shape: &Shape, d: Coord| {
             let b = shape.bbox().inflate(d);
             let (i0, i1) = (((b.min.x - origin.x) / CELL - 1).max(0), ((b.max.x - origin.x) / CELL + 1).min(nx - 1));
@@ -85,7 +85,7 @@ impl Fill {
                     if net == Some(area.net) {
                         continue;
                     }
-                    board.required_clearance(area.layer, Some(area.net), net) + half
+                    board.plane_void(area, item) + half
                 }
             };
             // Long tracks are cut into pieces so the cells tested stay near the copper.
@@ -171,6 +171,104 @@ impl Fill {
         let (ci, cj) = (si / n, sj / n);
         let (i, j) = cells().min_by_key(|&(i, j)| ((i - ci).pow(2) + (j - cj).pow(2), j, i))?;
         Some(Point::new(self.origin.x + i * CELL + CELL / 2, self.origin.y + j * CELL + CELL / 2))
+    }
+
+    /// Pieces narrower than `2 · erode` everywhere (no cell survives an erosion by
+    /// `erode`: 0 parts left) and pieces with a neck under `2 · erode` (they fall apart into
+    /// several parts when eroded), at the raster's resolution: `(piece, parts left, a point
+    /// on the piece or at the neck)`. A cell survives when every cell whose centre is within
+    /// `erode` plus half a cell of its own is copper of the same piece.
+    pub fn slivers(&self, erode: Coord) -> Vec<(u32, usize, Point)> {
+        let r = erode as f64 / CELL as f64 + 0.5;
+        let ri = r.ceil() as i64;
+        let offs: Vec<(i64, i64)> = (-ri..=ri)
+            .flat_map(|dj| (-ri..=ri).map(move |di| (di, dj)))
+            .filter(|&(di, dj)| ((di * di + dj * dj) as f64) < r * r)
+            .collect();
+        let (nx, ny) = (self.nx, self.ny);
+        let at = |i: i64, j: i64| -> u32 {
+            if i < 0 || j < 0 || i >= nx || j >= ny { 0 } else { self.piece[(j * nx + i) as usize] }
+        };
+        let mut keep = vec![false; self.piece.len()];
+        for j in 0..ny {
+            for i in 0..nx {
+                let id = at(i, j);
+                if id != 0 && offs.iter().all(|&(di, dj)| at(i + di, j + dj) == id) {
+                    keep[(j * nx + i) as usize] = true;
+                }
+            }
+        }
+        // Label what survived (4-connected), counting parts per piece.
+        let mut part = vec![0u32; self.piece.len()];
+        let mut parts = vec![0usize; self.sizes.len()];
+        let mut next = 0u32;
+        let mut stack = Vec::new();
+        for start in 0..keep.len() {
+            if !keep[start] || part[start] != 0 {
+                continue;
+            }
+            next += 1;
+            parts[self.piece[start] as usize] += 1;
+            part[start] = next;
+            stack.push(start as i64);
+            while let Some(k) = stack.pop() {
+                let (i, j) = (k % nx, k / nx);
+                for (di, dj) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let (a, b) = (i + di, j + dj);
+                    if a < 0 || b < 0 || a >= nx || b >= ny {
+                        continue;
+                    }
+                    let nk = (b * nx + a) as usize;
+                    if keep[nk] && part[nk] == 0 {
+                        part[nk] = next;
+                        stack.push(nk as i64);
+                    }
+                }
+            }
+        }
+        let centre = |k: usize| {
+            let (i, j) = (k as i64 % nx, k as i64 / nx);
+            Point::new(self.origin.x + i * CELL + CELL / 2, self.origin.y + j * CELL + CELL / 2)
+        };
+        let mut out = Vec::new();
+        for (id, &n) in parts.iter().enumerate().skip(1) {
+            if n == 1 {
+                continue;
+            }
+            let mut where_ = None;
+            if n > 1 {
+                // A cell the erosion took with surviving cells of two parts around it.
+                let reach = ri + 2;
+                'cells: for k in 0..self.piece.len() {
+                    if self.piece[k] as usize != id || keep[k] {
+                        continue;
+                    }
+                    let (i, j) = (k as i64 % nx, k as i64 / nx);
+                    let mut seen = 0u32;
+                    for dj in -reach..=reach {
+                        for di in -reach..=reach {
+                            let (a, b) = (i + di, j + dj);
+                            if a < 0 || b < 0 || a >= nx || b >= ny {
+                                continue;
+                            }
+                            let q = part[(b * nx + a) as usize];
+                            if q != 0 && self.piece[(b * nx + a) as usize] as usize == id {
+                                if seen == 0 {
+                                    seen = q;
+                                } else if q != seen {
+                                    where_ = Some(centre(k));
+                                    break 'cells;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(p) = where_.or_else(|| self.anchor(id as u32)) {
+                out.push((id as u32, n, p));
+            }
+        }
+        out
     }
 
     /// The piece under `p`, if there is copper there.
@@ -264,6 +362,9 @@ mod tests {
                 holes: vec![Polygon::from_rect(&Rect::new(mm(20.0, 8.0), mm(24.0, 12.0)))],
                 thermal: None,
                 hatched: false,
+                clearance: None,
+                min_thickness: None,
+                remove_islands: None,
             })
             .unwrap();
         let area = b.copper_areas().into_iter().find(|a| a.zone == Some(zone)).unwrap();
