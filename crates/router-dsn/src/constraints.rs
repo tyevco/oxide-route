@@ -486,6 +486,202 @@ pub struct MatchGroupSection {
     /// Member nets.
     pub nets: Vec<String>,
 }
+/// A sidecar validation failure.
+fn bad(what: String) -> Result<(), DsnError> {
+    Err(DsnError::Constraints(what))
+}
+
+/// `v`, when given, must be positive.
+fn positive(name: &str, v: Option<Coord>) -> Result<(), DsnError> {
+    match v {
+        Some(v) if v <= 0 => bad(format!("{name} must be positive, got {v}")),
+        _ => Ok(()),
+    }
+}
+
+impl BoardSection {
+    fn validate(&self) -> Result<(), DsnError> {
+        let b = self;
+        positive("board.min_trace_width_nm", b.min_trace_width_nm)?;
+        positive("board.min_clearance_nm", b.min_clearance_nm)?;
+        positive("board.min_via_drill_nm", b.min_via_drill_nm)?;
+        positive("board.min_via_pad_nm", b.min_via_pad_nm)?;
+        positive("board.min_microvia_drill_nm", b.min_microvia_drill_nm)?;
+        positive("board.min_microvia_pad_nm", b.min_microvia_pad_nm)?;
+        positive("board.min_annular_ring_nm", b.min_annular_ring_nm)?;
+        positive("board.min_pad_annular_ring_nm", b.min_pad_annular_ring_nm)?;
+        for (name, v) in
+            [("max_aspect_ratio", b.max_aspect_ratio), ("max_microvia_aspect_ratio", b.max_microvia_aspect_ratio)]
+        {
+            if v.is_some_and(|v| !(v > 0.0 && v <= 100.0)) {
+                return bad(format!("board.{name} must be in (0, 100]"));
+            }
+        }
+        if b.substrate_k_w_mk.is_some_and(|k| !(0.05..=5.0).contains(&k)) {
+            return bad("board.substrate_k_w_mk must be between 0.05 and 5 W/m·K".into());
+        }
+        if b.etch_tolerance.is_some_and(|t| t.is_nan() || !(0.0..=0.5).contains(&t)) {
+            return bad("board.etch_tolerance must be between 0 and 0.5".into());
+        }
+        if b.emc_frequency_ghz.is_some_and(|f| !(f > 0.0 && f <= 1000.0)) {
+            return bad("board.emc_frequency_ghz must be above 0 and at most 1000".into());
+        }
+        for (k, v) in [
+            ("min_inner_edge_clearance_nm", b.min_inner_edge_clearance_nm),
+            ("min_outer_edge_clearance_nm", b.min_outer_edge_clearance_nm),
+        ] {
+            if v.is_some_and(|t| !(0..=10_000_000).contains(&t)) {
+                return bad(format!("board.{k} must be between 0 and 10 mm"));
+            }
+        }
+        if b.min_drill_to_copper_nm.is_some_and(|t| t <= 0 || t > 1_000_000) {
+            return bad("board.min_drill_to_copper_nm must be above 0 and at most 1 mm".into());
+        }
+        if b.min_mask_web_nm.is_some_and(|t| t <= 0 || t > 1_000_000) {
+            return bad("board.min_mask_web_nm must be above 0 and at most 1 mm".into());
+        }
+        if b.mask_expansion_nm.is_some_and(|t| t.abs() > 1_000_000) {
+            return bad("board.mask_expansion_nm must be within ±1 mm".into());
+        }
+        if b.via_plating_nm.is_some_and(|t| t <= 0 || t > 200_000) {
+            return bad("board.via_plating_nm must be above 0 and at most 200 µm".into());
+        }
+        if b.max_stacked_microvias == Some(0) {
+            return bad("board.max_stacked_microvias must be at least 1".into());
+        }
+        if b.edge_clearance_nm.is_some_and(|v| v < 0) {
+            return bad("board.edge_clearance_nm must not be negative".into());
+        }
+        Ok(())
+    }
+}
+
+impl StackupSection {
+    fn validate(&self) -> Result<(), DsnError> {
+        positive("stackup.board_thickness_nm", self.board_thickness_nm)?;
+        if self.copper_roughness_um.is_some_and(|r| !(0.0..=20.0).contains(&r)) {
+            return bad("stackup.copper_roughness_um must be 0 to 20".into());
+        }
+        if self.dk_frequency_ghz.is_some_and(|f| !(f > 0.0 && f <= 1000.0)) {
+            return bad("stackup.dk_frequency_ghz must be above 0 and at most 1000".into());
+        }
+        if self.via_dk.is_some_and(|dk| !(1.0..=100.0).contains(&dk)) {
+            return bad("stackup.via_dk must be between 1 and 100".into());
+        }
+        for l in &self.layers {
+            positive(&format!("stackup layer {}: thickness_nm", l.name), l.thickness_nm)?;
+            if l.dk_eff.is_some_and(|dk| !(1.0..=100.0).contains(&dk)) {
+                return bad(format!("stackup layer {}: dk_eff must be between 1 and 100", l.name));
+            }
+            if l.dielectric_df.is_some_and(|df| df.is_nan() || !(0.0..1.0).contains(&df)) {
+                return bad(format!("stackup layer {}: dielectric_df must be at least 0 and below 1", l.name));
+            }
+            if l.dielectric_er.is_some_and(|er| !(1.0..=100.0).contains(&er)) {
+                return bad(format!("stackup layer {}: dielectric_er must be between 1 and 100", l.name));
+            }
+            positive(&format!("stackup layer {}: copper_thickness_nm", l.name), l.copper_thickness_nm)?;
+            positive(&format!("stackup layer {}: dielectric_thickness_nm", l.name), l.dielectric_thickness_nm)?;
+        }
+        positive("stackup.solder_mask_thickness_nm", self.solder_mask_thickness_nm)?;
+        if self.solder_mask_er.is_some_and(|er| !(1.0..=100.0).contains(&er)) {
+            return bad("stackup.solder_mask_er must be between 1 and 100".into());
+        }
+        Ok(())
+    }
+}
+
+impl BgaSection {
+    fn validate(&self, name: &str) -> Result<(), DsnError> {
+        positive(&format!("bga.{name}.max_pitch_nm"), self.max_pitch_nm)?;
+        positive(&format!("bga.{name}.neckdown_clearance_nm"), self.neckdown_clearance_nm)?;
+        positive(&format!("bga.{name}.neckdown_trace_width_nm"), self.neckdown_trace_width_nm)?;
+        Ok(())
+    }
+}
+
+impl ComponentSection {
+    fn validate(&self, name: &str) -> Result<(), DsnError> {
+        if self.power_w.is_some_and(|w| !(w > 0.0 && w <= 1e4)) {
+            return bad(format!("components.{name}.power_w must be above 0 and at most 10000 W"));
+        }
+        Ok(())
+    }
+}
+
+impl NetClassSection {
+    fn validate(&self, name: &str) -> Result<(), DsnError> {
+        let c = self;
+        for (k, v) in [("impedance_ohm", c.impedance_ohm), ("diff_impedance_ohm", c.diff_impedance_ohm)] {
+            if v.is_some_and(|z| !(1.0..=1000.0).contains(&z)) {
+                return bad(format!("net_classes.{name}.{k} must be between 1 and 1000 Ω"));
+            }
+        }
+        positive(&format!("net_classes.{name}.trace_width_nm"), c.trace_width_nm)?;
+        positive(&format!("net_classes.{name}.min_trace_width_nm"), c.min_trace_width_nm)?;
+        if c.current_a.is_some_and(|a| !(a > 0.0 && a <= 100.0)) {
+            return bad(format!("net_classes.{name}.current_a must be above 0 and at most 100 A"));
+        }
+        if c.clearance_widths.is_some_and(|k| !(k > 0.0 && k <= 20.0)) {
+            return bad(format!("net_classes.{name}.clearance_widths must be above 0 and at most 20"));
+        }
+        if c.voltage_v.is_some_and(|v| v.is_nan() || v.abs() > 100_000.0) {
+            return bad(format!("net_classes.{name}.voltage_v must be within ±100 kV"));
+        }
+        if c.current_derating.is_some_and(|d| !(1.0..=10.0).contains(&d)) {
+            return bad(format!("net_classes.{name}.current_derating must be between 1 and 10"));
+        }
+        if c.temperature_rise_c.is_some_and(|t| !(t > 0.0 && t <= 200.0)) {
+            return bad(format!("net_classes.{name}.temperature_rise_c must be above 0 and at most 200 °C"));
+        }
+        positive(&format!("net_classes.{name}.clearance_nm"), c.clearance_nm)?;
+        positive(&format!("net_classes.{name}.diff_pair_gap_nm"), c.diff_pair_gap_nm)?;
+        positive(&format!("net_classes.{name}.max_uncoupled_length_nm"), c.max_uncoupled_length_nm)?;
+        positive(&format!("net_classes.{name}.max_via_stub_nm"), c.max_via_stub_nm)?;
+        positive(&format!("net_classes.{name}.max_parallel_length_nm"), c.max_parallel_length_nm)?;
+        positive(&format!("net_classes.{name}.max_weave_run_nm"), c.max_weave_run_nm)?;
+        positive(&format!("net_classes.{name}.parallel_gap_nm"), c.parallel_gap_nm)?;
+        positive(&format!("net_classes.{name}.edge_margin_nm"), c.edge_margin_nm)?;
+        positive(&format!("net_classes.{name}.reference_margin_nm"), c.reference_margin_nm)?;
+        if [c.loss_fixed_db, c.loss_per_via_db].iter().flatten().any(|d| !(d.is_finite() && *d >= 0.0)) {
+            return bad(format!("net_classes.{name}: loss_fixed_db and loss_per_via_db must be at least 0"));
+        }
+        if c.loss_budget_db.is_some_and(|d| d.is_nan() || d <= 0.0) {
+            return bad(format!("net_classes.{name}.loss_budget_db must be positive"));
+        }
+        if c.loss_frequency_ghz.is_some_and(|f| f.is_nan() || f <= 0.0 || f > 200.0) {
+            return bad(format!("net_classes.{name}.loss_frequency_ghz must be above 0 and at most 200"));
+        }
+        if c.rise_time_ps.is_some_and(|t| t.is_nan() || t <= 0.0 || t > 1e6) {
+            return bad(format!("net_classes.{name}.rise_time_ps must be above 0 and at most 1e6"));
+        }
+        if c.loss_budget_db.is_some() != c.loss_frequency_ghz.is_some() {
+            return bad(format!("net_classes.{name}: loss_budget_db and loss_frequency_ghz go together"));
+        }
+        positive(&format!("net_classes.{name}.require_stitching_via_radius_nm"), c.require_stitching_via_radius_nm)?;
+        if c.intra_pair_skew_tolerance_ps.is_some_and(|v| v < 0.0) {
+            return bad(format!("net_classes.{name}.intra_pair_skew_tolerance_ps must not be negative"));
+        }
+        for (layer, r) in &c.layers {
+            let at = format!("net_classes.{name}.layers.\"{layer}\"");
+            positive(&format!("{at}.trace_width_nm"), r.trace_width_nm)?;
+            positive(&format!("{at}.clearance_nm"), r.clearance_nm)?;
+            positive(&format!("{at}.diff_pair_gap_nm"), r.diff_pair_gap_nm)?;
+        }
+        Ok(())
+    }
+}
+
+impl MatchGroupSection {
+    fn validate(&self) -> Result<(), DsnError> {
+        if self.tolerance_ps < 0.0 {
+            return bad(format!("match group {}: tolerance_ps must not be negative", self.name));
+        }
+        if self.meander_gap_multiplier.is_some_and(|m| m < 1.0) {
+            return bad(format!("match group {}: meander_gap_multiplier must be at least 1", self.name));
+        }
+        Ok(())
+    }
+}
 
 /// Resolved BGA fanout settings (for Milestone 3).
 #[derive(Clone, Debug, PartialEq)]
@@ -559,169 +755,21 @@ impl Constraints {
         })
     }
 
+    /// Range checks of every section, in file order; the first failure is the error.
     fn validate(&self) -> Result<(), DsnError> {
-        let bad = |what: String| Err(DsnError::Constraints(what));
-        let positive = |name: &str, v: Option<Coord>| match v {
-            Some(v) if v <= 0 => bad(format!("{name} must be positive, got {v}")),
-            _ => Ok(()),
-        };
-        let b = &self.board;
-        positive("board.min_trace_width_nm", b.min_trace_width_nm)?;
-        positive("board.min_clearance_nm", b.min_clearance_nm)?;
-        positive("board.min_via_drill_nm", b.min_via_drill_nm)?;
-        positive("board.min_via_pad_nm", b.min_via_pad_nm)?;
-        positive("board.min_microvia_drill_nm", b.min_microvia_drill_nm)?;
-        positive("board.min_microvia_pad_nm", b.min_microvia_pad_nm)?;
-        positive("board.min_annular_ring_nm", b.min_annular_ring_nm)?;
-        positive("board.min_pad_annular_ring_nm", b.min_pad_annular_ring_nm)?;
-        for (name, v) in
-            [("max_aspect_ratio", b.max_aspect_ratio), ("max_microvia_aspect_ratio", b.max_microvia_aspect_ratio)]
-        {
-            if v.is_some_and(|v| !(v > 0.0 && v <= 100.0)) {
-                return bad(format!("board.{name} must be in (0, 100]"));
-            }
-        }
-        if b.substrate_k_w_mk.is_some_and(|k| !(0.05..=5.0).contains(&k)) {
-            return bad("board.substrate_k_w_mk must be between 0.05 and 5 W/m·K".into());
-        }
-        if b.etch_tolerance.is_some_and(|t| t.is_nan() || !(0.0..=0.5).contains(&t)) {
-            return bad("board.etch_tolerance must be between 0 and 0.5".into());
-        }
-        if b.emc_frequency_ghz.is_some_and(|f| !(f > 0.0 && f <= 1000.0)) {
-            return bad("board.emc_frequency_ghz must be above 0 and at most 1000".into());
-        }
-        for (k, v) in [
-            ("min_inner_edge_clearance_nm", b.min_inner_edge_clearance_nm),
-            ("min_outer_edge_clearance_nm", b.min_outer_edge_clearance_nm),
-        ] {
-            if v.is_some_and(|t| !(0..=10_000_000).contains(&t)) {
-                return bad(format!("board.{k} must be between 0 and 10 mm"));
-            }
-        }
-        if b.min_drill_to_copper_nm.is_some_and(|t| t <= 0 || t > 1_000_000) {
-            return bad("board.min_drill_to_copper_nm must be above 0 and at most 1 mm".into());
-        }
-        if b.min_mask_web_nm.is_some_and(|t| t <= 0 || t > 1_000_000) {
-            return bad("board.min_mask_web_nm must be above 0 and at most 1 mm".into());
-        }
-        if b.mask_expansion_nm.is_some_and(|t| t.abs() > 1_000_000) {
-            return bad("board.mask_expansion_nm must be within ±1 mm".into());
-        }
-        if b.via_plating_nm.is_some_and(|t| t <= 0 || t > 200_000) {
-            return bad("board.via_plating_nm must be above 0 and at most 200 µm".into());
-        }
-        if b.max_stacked_microvias == Some(0) {
-            return bad("board.max_stacked_microvias must be at least 1".into());
-        }
-        if b.edge_clearance_nm.is_some_and(|v| v < 0) {
-            return bad("board.edge_clearance_nm must not be negative".into());
-        }
-        positive("stackup.board_thickness_nm", self.stackup.board_thickness_nm)?;
-        if self.stackup.copper_roughness_um.is_some_and(|r| !(0.0..=20.0).contains(&r)) {
-            return bad("stackup.copper_roughness_um must be 0 to 20".into());
-        }
-        if self.stackup.dk_frequency_ghz.is_some_and(|f| !(f > 0.0 && f <= 1000.0)) {
-            return bad("stackup.dk_frequency_ghz must be above 0 and at most 1000".into());
-        }
-        if self.stackup.via_dk.is_some_and(|dk| !(1.0..=100.0).contains(&dk)) {
-            return bad("stackup.via_dk must be between 1 and 100".into());
-        }
-        for l in &self.stackup.layers {
-            positive(&format!("stackup layer {}: thickness_nm", l.name), l.thickness_nm)?;
-            if l.dk_eff.is_some_and(|dk| !(1.0..=100.0).contains(&dk)) {
-                return bad(format!("stackup layer {}: dk_eff must be between 1 and 100", l.name));
-            }
-            if l.dielectric_df.is_some_and(|df| df.is_nan() || !(0.0..1.0).contains(&df)) {
-                return bad(format!("stackup layer {}: dielectric_df must be at least 0 and below 1", l.name));
-            }
-            if l.dielectric_er.is_some_and(|er| !(1.0..=100.0).contains(&er)) {
-                return bad(format!("stackup layer {}: dielectric_er must be between 1 and 100", l.name));
-            }
-            positive(&format!("stackup layer {}: copper_thickness_nm", l.name), l.copper_thickness_nm)?;
-            positive(&format!("stackup layer {}: dielectric_thickness_nm", l.name), l.dielectric_thickness_nm)?;
-        }
-        positive("stackup.solder_mask_thickness_nm", self.stackup.solder_mask_thickness_nm)?;
-        if self.stackup.solder_mask_er.is_some_and(|er| !(1.0..=100.0).contains(&er)) {
-            return bad("stackup.solder_mask_er must be between 1 and 100".into());
-        }
+        self.board.validate()?;
+        self.stackup.validate()?;
         for (name, s) in &self.bga {
-            positive(&format!("bga.{name}.max_pitch_nm"), s.max_pitch_nm)?;
-            positive(&format!("bga.{name}.neckdown_clearance_nm"), s.neckdown_clearance_nm)?;
-            positive(&format!("bga.{name}.neckdown_trace_width_nm"), s.neckdown_trace_width_nm)?;
+            s.validate(name)?;
         }
         for (name, c) in &self.components {
-            if c.power_w.is_some_and(|w| !(w > 0.0 && w <= 1e4)) {
-                return bad(format!("components.{name}.power_w must be above 0 and at most 10000 W"));
-            }
+            c.validate(name)?;
         }
         for (name, c) in &self.net_classes {
-            for (k, v) in [("impedance_ohm", c.impedance_ohm), ("diff_impedance_ohm", c.diff_impedance_ohm)] {
-                if v.is_some_and(|z| !(1.0..=1000.0).contains(&z)) {
-                    return bad(format!("net_classes.{name}.{k} must be between 1 and 1000 Ω"));
-                }
-            }
-            positive(&format!("net_classes.{name}.trace_width_nm"), c.trace_width_nm)?;
-            positive(&format!("net_classes.{name}.min_trace_width_nm"), c.min_trace_width_nm)?;
-            if c.current_a.is_some_and(|a| !(a > 0.0 && a <= 100.0)) {
-                return bad(format!("net_classes.{name}.current_a must be above 0 and at most 100 A"));
-            }
-            if c.clearance_widths.is_some_and(|k| !(k > 0.0 && k <= 20.0)) {
-                return bad(format!("net_classes.{name}.clearance_widths must be above 0 and at most 20"));
-            }
-            if c.voltage_v.is_some_and(|v| v.is_nan() || v.abs() > 100_000.0) {
-                return bad(format!("net_classes.{name}.voltage_v must be within ±100 kV"));
-            }
-            if c.current_derating.is_some_and(|d| !(1.0..=10.0).contains(&d)) {
-                return bad(format!("net_classes.{name}.current_derating must be between 1 and 10"));
-            }
-            if c.temperature_rise_c.is_some_and(|t| !(t > 0.0 && t <= 200.0)) {
-                return bad(format!("net_classes.{name}.temperature_rise_c must be above 0 and at most 200 °C"));
-            }
-            positive(&format!("net_classes.{name}.clearance_nm"), c.clearance_nm)?;
-            positive(&format!("net_classes.{name}.diff_pair_gap_nm"), c.diff_pair_gap_nm)?;
-            positive(&format!("net_classes.{name}.max_uncoupled_length_nm"), c.max_uncoupled_length_nm)?;
-            positive(&format!("net_classes.{name}.max_via_stub_nm"), c.max_via_stub_nm)?;
-            positive(&format!("net_classes.{name}.max_parallel_length_nm"), c.max_parallel_length_nm)?;
-            positive(&format!("net_classes.{name}.max_weave_run_nm"), c.max_weave_run_nm)?;
-            positive(&format!("net_classes.{name}.parallel_gap_nm"), c.parallel_gap_nm)?;
-            positive(&format!("net_classes.{name}.edge_margin_nm"), c.edge_margin_nm)?;
-            positive(&format!("net_classes.{name}.reference_margin_nm"), c.reference_margin_nm)?;
-            if [c.loss_fixed_db, c.loss_per_via_db].iter().flatten().any(|d| !(d.is_finite() && *d >= 0.0)) {
-                return bad(format!("net_classes.{name}: loss_fixed_db and loss_per_via_db must be at least 0"));
-            }
-            if c.loss_budget_db.is_some_and(|d| d.is_nan() || d <= 0.0) {
-                return bad(format!("net_classes.{name}.loss_budget_db must be positive"));
-            }
-            if c.loss_frequency_ghz.is_some_and(|f| f.is_nan() || f <= 0.0 || f > 200.0) {
-                return bad(format!("net_classes.{name}.loss_frequency_ghz must be above 0 and at most 200"));
-            }
-            if c.rise_time_ps.is_some_and(|t| t.is_nan() || t <= 0.0 || t > 1e6) {
-                return bad(format!("net_classes.{name}.rise_time_ps must be above 0 and at most 1e6"));
-            }
-            if c.loss_budget_db.is_some() != c.loss_frequency_ghz.is_some() {
-                return bad(format!("net_classes.{name}: loss_budget_db and loss_frequency_ghz go together"));
-            }
-            positive(
-                &format!("net_classes.{name}.require_stitching_via_radius_nm"),
-                c.require_stitching_via_radius_nm,
-            )?;
-            if c.intra_pair_skew_tolerance_ps.is_some_and(|v| v < 0.0) {
-                return bad(format!("net_classes.{name}.intra_pair_skew_tolerance_ps must not be negative"));
-            }
-            for (layer, r) in &c.layers {
-                let at = format!("net_classes.{name}.layers.\"{layer}\"");
-                positive(&format!("{at}.trace_width_nm"), r.trace_width_nm)?;
-                positive(&format!("{at}.clearance_nm"), r.clearance_nm)?;
-                positive(&format!("{at}.diff_pair_gap_nm"), r.diff_pair_gap_nm)?;
-            }
+            c.validate(name)?;
         }
         for g in &self.match_groups {
-            if g.tolerance_ps < 0.0 {
-                return bad(format!("match group {}: tolerance_ps must not be negative", g.name));
-            }
-            if g.meander_gap_multiplier.is_some_and(|m| m < 1.0) {
-                return bad(format!("match group {}: meander_gap_multiplier must be at least 1", g.name));
-            }
+            g.validate()?;
         }
         Ok(())
     }
