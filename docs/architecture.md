@@ -367,7 +367,8 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        hairpins 12 → 10, via budget 31 → 26). It now takes nets with planes and zones
        too (GND hairpins, supply branches): their own pours are poured once per net and
        reused (a pour ignores its own net's copper), other nets' zones near the moved
-       copper must not split (at most four are poured per candidate), and ground vias
+       copper must not split (only those, at most four, are poured again per candidate;
+       their nets' other pours are reused from the board), and ground vias
        that stitched other nets' layer changes are laid again or the candidate is
        refused. Decap drops stay off in that reroute (no with/without comparison there),
        so a supply net whose capacitors share a branch keeps it. The fixtures have no

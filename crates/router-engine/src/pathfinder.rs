@@ -1109,9 +1109,9 @@ pub fn cleanup_reroute(board: &mut Board, opts: &RouteOptions) -> usize {
     // counts as stitching, so coverage is checked again (and restored) on each candidate.
     let scope: Vec<NetId> = opts.nets.clone().unwrap_or_else(|| board.nets().map(|(id, _)| id).collect());
     let grid = Grid::aligned(board.outline().bbox(), opts.pitch, opts.grid_origin);
-    // Island counts of other nets' zones, on the board as it stands (reset when a
+    // Island counts and zone pours of other nets, on the board as it stands (reset when a
     // candidate is kept).
-    let mut zone_islands: BTreeMap<NetId, usize> = BTreeMap::new();
+    let mut zone_islands: ZoneIslands = BTreeMap::new();
     for (net, _) in warned {
         let before = cur.get(&net).copied().unwrap_or(0);
         if before == 0 {
@@ -1172,8 +1172,13 @@ pub fn cleanup_reroute(board: &mut Board, opts: &RouteOptions) -> usize {
             && next_guard.1 <= cur_guard.1
             && nvias <= vias
             && (member || nlen <= 1.1 * len + 1e6)
-            && (crate::optimize::islands_with(&scratch, net, &fills), crate::optimize::copper_islands_of(&scratch, net))
-                <= islands
+            && no_more_islands(
+                (
+                    crate::optimize::islands_with(&scratch, net, &fills),
+                    crate::optimize::copper_islands_of(&scratch, net),
+                ),
+                islands,
+            )
             && other_pours_kept(board, &scratch, net, &mut zone_islands)
             && (!member || {
                 let before = *cur_outside.get_or_insert_with(|| tuned_outside_now(board));
@@ -1195,28 +1200,41 @@ pub fn cleanup_reroute(board: &mut Board, opts: &RouteOptions) -> usize {
     done
 }
 
-/// Most other nets' zones a cleanup candidate may reach into: each is poured twice to judge
-/// it, so a candidate touching more is refused unpoured (it keeps the fill work bounded).
+/// `true` if a candidate's `(with pours, copper alone)` island counts are each no more than
+/// the board's: the net stays as connected both ways (a modelled pour may not reach where
+/// the EDA tool's refill does, so fewer pour islands never pay for more copper islands).
+fn no_more_islands(after: (usize, usize), before: (usize, usize)) -> bool {
+    after.0 <= before.0 && after.1 <= before.1
+}
+
+/// Most other nets' zones a cleanup candidate may reach into: each is poured again on the
+/// candidate to judge it, so a candidate touching more is refused unpoured (it keeps the
+/// fill work per candidate bounded).
 const CLEANUP_MAX_ZONES: usize = 4;
 
+/// Per other net, on the board as it stands: its island count and its zones' pours.
+type ZoneIslands = BTreeMap<NetId, (usize, router_core::connectivity::FillCache)>;
+
 /// `true` if rerouting `net` (from `board` to `scratch`) leaves every other net's zones in
-/// no more islands. Only zones near copper of the net that changed (removed or added,
-/// within the clearance a pour keeps from it) are poured; `before` caches their nets'
-/// counts on `board`.
-fn other_pours_kept(board: &Board, scratch: &Board, net: NetId, before: &mut BTreeMap<NetId, usize>) -> bool {
-    type TrackKey = (LayerId, Point, Point, Coord);
+/// no more islands. Only zones near unfixed copper that changed (of any net: the reroute's
+/// shove may move other nets; removed or added, within the clearance a pour keeps from it)
+/// can pour differently: on `scratch` only those are poured again, at most
+/// [`CLEANUP_MAX_ZONES`], and every other zone of their nets keeps its pour on `board`.
+/// `before` caches those nets' counts and pours on `board` (each poured once per board).
+fn other_pours_kept(board: &Board, scratch: &Board, net: NetId, before: &mut ZoneIslands) -> bool {
+    type TrackKey = (NetId, LayerId, Point, Point, Coord);
     let tracks = |b: &Board| -> BTreeSet<TrackKey> {
         b.tracks()
-            .filter(|(_, t)| t.net == net && t.fixed == FixedState::Unfixed)
-            .map(|(_, t)| (t.layer, t.seg.a, t.seg.b, t.width))
+            .filter(|(_, t)| t.fixed == FixedState::Unfixed)
+            .map(|(_, t)| (t.net, t.layer, t.seg.a, t.seg.b, t.width))
             .collect()
     };
-    let vias = |b: &Board| -> BTreeSet<(Point, Vec<LayerId>, Coord)> {
+    let vias = |b: &Board| -> BTreeSet<(NetId, Point, Vec<LayerId>, Coord)> {
         b.vias()
-            .filter(|(_, v)| v.net == net && v.fixed == FixedState::Unfixed)
+            .filter(|(_, v)| v.fixed == FixedState::Unfixed)
             .map(|(_, v)| {
                 let r = v.shapes.iter().map(|(_, s)| s.bbox().width().max(s.bbox().height()) / 2).max().unwrap_or(0);
-                (v.position, v.layers.iter().collect(), r)
+                (v.net, v.position, v.layers.iter().collect(), r)
             })
             .collect()
     };
@@ -1224,10 +1242,10 @@ fn other_pours_kept(board: &Board, scratch: &Board, net: NetId, before: &mut BTr
     let (v0, v1) = (vias(board), vias(scratch));
     // Changed copper: (layers, bounding box).
     let mut changed: Vec<(Vec<LayerId>, Rect)> = Vec::new();
-    for &(l, a, b, w) in t0.symmetric_difference(&t1) {
+    for &(_, l, a, b, w) in t0.symmetric_difference(&t1) {
         changed.push((vec![l], Rect::new(a, b).inflate(w / 2)));
     }
-    for (p, ls, r) in v0.symmetric_difference(&v1) {
+    for (_, p, ls, r) in v0.symmetric_difference(&v1) {
         changed.push((ls.clone(), Rect::new(*p, *p).inflate(*r)));
     }
     if changed.is_empty() {
@@ -1237,26 +1255,35 @@ fn other_pours_kept(board: &Board, scratch: &Board, net: NetId, before: &mut BTr
     let mut zoned: Vec<NetId> = board.zones().map(|(_, z)| z.net).filter(|&n| n != net).collect();
     zoned.sort();
     zoned.dedup();
-    let mut nets: Vec<NetId> = Vec::new();
+    // Per net with a zone near the change: the zones to pour again.
+    let mut near: Vec<(NetId, Vec<router_core::ids::ZoneId>)> = Vec::new();
     let mut zones = 0;
     for n in zoned {
-        for area in board.areas_of(n).into_iter().filter(|a| a.zone.is_some()) {
+        let mut ids = Vec::new();
+        for area in board.areas_of(n) {
+            let Some(z) = area.zone else { continue };
             let reach = board.rules.max_clearance().max(board.area_clearance(&area)) + half + router_core::fill::CELL;
             let bb = area.outline.bbox().inflate(reach);
             if changed.iter().any(|(ls, r)| ls.contains(&area.layer) && r.intersects(&bb)) {
                 zones += 1;
-                if !nets.contains(&n) {
-                    nets.push(n);
-                }
+                ids.push(z);
             }
+        }
+        if !ids.is_empty() {
+            near.push((n, ids));
         }
     }
     if zones > CLEANUP_MAX_ZONES {
         return false;
     }
-    nets.iter().all(|&n| {
-        let b = *before.entry(n).or_insert_with(|| crate::optimize::islands_of(board, n));
-        crate::optimize::islands_of(scratch, n) <= b
+    near.iter().all(|(n, ids)| {
+        let (b, fills) = before.entry(*n).or_insert_with(|| {
+            let fills = router_core::connectivity::zone_fills(board, *n);
+            (crate::optimize::islands_with(board, *n, &fills), fills)
+        });
+        let kept: router_core::connectivity::FillCache =
+            fills.iter().filter(|(z, _)| !ids.contains(z)).map(|(z, f)| (*z, f.clone())).collect();
+        crate::optimize::islands_with(scratch, *n, &kept) <= *b
     })
 }
 
@@ -1887,7 +1914,7 @@ mod tests {
         let mut cut = b.clone();
         cut.add_track(gnd, LayerId(0), mm(2, 9), mm(12, 9), w, u).unwrap();
         assert!(!other_pours_kept(&b, &cut, gnd, &mut cache));
-        assert_eq!(cache.get(&vcc), Some(&1));
+        assert_eq!(cache.get(&vcc).map(|c| c.0), Some(1));
         // On the other layer, or into the band's end without splitting it: kept.
         let mut back = b.clone();
         back.add_track(gnd, LayerId(1), mm(2, 9), mm(12, 9), w, u).unwrap();
@@ -1901,5 +1928,73 @@ mod tests {
         let mut empty = BTreeMap::new();
         assert!(other_pours_kept(&b, &far, gnd, &mut empty));
         assert!(empty.is_empty());
+        // Another net's copper the reroute moved (a shove) counts as changed too.
+        let sig = b.add_net("SIG", None).unwrap();
+        let mut b2 = b.clone();
+        b2.add_track(sig, LayerId(0), mm(10, 12), mm(12, 12), w, u).unwrap();
+        let mut shoved = b2.clone();
+        let id = shoved.tracks().find(|(_, t)| t.net == sig).map(|(id, _)| id).unwrap();
+        shoved.remove_track(id);
+        shoved.add_track(sig, LayerId(0), mm(2, 12), mm(12, 12), w, u).unwrap();
+        shoved.add_track(gnd, LayerId(0), mm(14, 2), mm(18, 2), w, u).unwrap();
+        assert!(!other_pours_kept(&b2, &shoved, gnd, &mut BTreeMap::new()));
+    }
+
+    #[test]
+    fn far_zones_keep_their_board_pour() {
+        let rules = Rules::new(NetClass::new("default", LayerRule::new(150 * UM, 150 * UM)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, mm(30, 20)));
+        let mut b = Board::new("t", router_core::Stackup::kicad_signal(2), rules, outline);
+        let gnd = b.add_net("GND", None).unwrap();
+        let vcc = b.add_net("VCC", None).unwrap();
+        let ps = b.add_padstack(Padstack::smd("tp", LayerId(0), Shape::circle(Point::ORIGIN, 300 * UM)));
+        let fp = b.add_footprint(Footprint {
+            name: "TP".into(),
+            pins: vec![FootprintPin { name: "1".into(), padstack: ps, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+            courtyard: None,
+        });
+        for (name, at) in [("V1", mm(7, 3)), ("V2", mm(7, 15)), ("V3", mm(23, 9))] {
+            let c = b.place_component(name, fp, Placement::front(at, 0)).unwrap();
+            let pad = b.component(c).pads[0];
+            b.connect_pad(pad, vcc).unwrap();
+        }
+        for x in [(6, 8), (22, 24)] {
+            b.add_zone(Zone {
+                name: None,
+                net: vcc,
+                layer: LayerId(0),
+                outline: Polygon::from_rect(&Rect::new(mm(x.0, 1), mm(x.1, 17))),
+                priority: 0,
+                holes: Vec::new(),
+                thermal: None,
+                hatched: false,
+                clearance: None,
+                min_thickness: None,
+                remove_islands: None,
+            })
+            .unwrap();
+        }
+        let (w, u) = (150 * UM, FixedState::Unfixed);
+        b.add_track(gnd, LayerId(0), mm(2, 19), mm(4, 19), w, u).unwrap();
+        // A change near the first zone only: both are poured once on the board, and the
+        // candidate pours only the near one (the far one's board pour is reused).
+        let mut nick = b.clone();
+        nick.add_track(gnd, LayerId(0), mm(2, 9), mm(6, 9), w, u).unwrap();
+        let mut cache = BTreeMap::new();
+        assert!(other_pours_kept(&b, &nick, gnd, &mut cache));
+        let (count, fills) = &cache[&vcc];
+        assert_eq!((*count, fills.len()), (2, 2));
+        let mut cut = b.clone();
+        cut.add_track(gnd, LayerId(0), mm(2, 9), mm(12, 9), w, u).unwrap();
+        assert!(!other_pours_kept(&b, &cut, gnd, &mut cache));
+    }
+
+    #[test]
+    fn island_counts_compare_each_way() {
+        assert!(no_more_islands((1, 3), (2, 3)));
+        assert!(no_more_islands((2, 3), (2, 3)));
+        // Fewer pour islands never pay for more copper islands, nor the other way round.
+        assert!(!no_more_islands((1, 4), (2, 3)));
+        assert!(!no_more_islands((3, 2), (2, 3)));
     }
 }

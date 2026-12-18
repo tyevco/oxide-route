@@ -470,11 +470,13 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   each net (not pairs or length-window nets; nets with planes and zones too, without
   decap drops) that has a `Hairpin`, `BranchOffPad`, `PowerBranch` or
   `ViaBudget` warning again alone on the finished board, kept only with connectivity
-  kept (pours judged with the net's own fills poured once per net,
-  `connectivity::zone_fills` / `net_islands_with`: a pour does not depend on its own
-  net's copper), those warnings down (no other net's up), the board's `FabEdgeClearance` /
-  `AntipadWeb` counts not up, no other net's zone near the changed copper in more islands
-  (at most `CLEANUP_MAX_ZONES` such zones, else refused unpoured), every layer change
+  kept with pours and on copper alone, each count no higher (pours judged with the net's
+  own fills poured once per net, `connectivity::zone_fills` / `net_islands_with`: a pour
+  does not depend on its own net's copper), those warnings down (no other net's up), the board's `FabEdgeClearance` /
+  `AntipadWeb` counts not up, no other net's zone near the changed unfixed copper (of any
+  net, shoves included) in more islands (only those zones poured again on the candidate,
+  the rest of their nets' pours reused from the board; at most `CLEANUP_MAX_ZONES`, else
+  refused unpoured), every layer change
   that had a ground via within its stitching radius still having one (`stitch_needs`;
   lost ones laid again on the stitching ground net, `place_stitches`, else refused), no
   more vias (stitching included) and ≤ 10 % + 1 mm more copper; a match-group
