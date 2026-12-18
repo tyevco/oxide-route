@@ -723,15 +723,6 @@ fn set_per_layer<T: Copy>(
     }
 }
 
-/// Applies the rules to `board` (differential pairs are inferred from net names first, as
-/// KiCad does). Returns what could not be applied.
-pub fn apply_custom_rules(board: &mut Board, rules: &CustomRules) -> Vec<Diagnostic> {
-    apply_custom_rules_with(board, rules, false)
-}
-
-/// [`apply_custom_rules`]; with `infer_current`, a net whose width rules cover only the
-/// outer layers gets the current its outer width carries (IPC-2221, the layer's copper,
-/// `current::DEFAULT_RISE_C`), so every other routable layer is drawn wide enough too.
 /// One term as a condition on one item of the pair, names resolved against `board`;
 /// `None` for terms a two-item rule cannot use.
 fn item_cond(board: &Board, t: &Selector) -> Option<(Side, ItemCond)> {
@@ -776,41 +767,74 @@ fn item_cond(board: &Board, t: &Selector) -> Option<(Side, ItemCond)> {
 /// of the same copper needs about 2.6 times; past this the current belongs in a pour).
 const INFERRED_WIDTH_CAP: Coord = 3;
 
+/// Applies the rules to `board` (differential pairs are inferred from net names first, as
+/// KiCad does). Returns what could not be applied.
+pub fn apply_custom_rules(board: &mut Board, rules: &CustomRules) -> Vec<Diagnostic> {
+    apply_custom_rules_with(board, rules, false)
+}
+
+/// [`apply_custom_rules`]; with `infer_current`, a net whose width rules cover only the
+/// outer layers gets the current its outer width carries (IPC-2221, the layer's copper,
+/// `current::DEFAULT_RISE_C`), so every other routable layer is drawn wide enough too.
+///
+/// Each rule is applied by the function for its kind (same-part pad spacing, pours, rules
+/// over two items, courtyards and rule areas, pads, nets); widths, clearances and pair
+/// limits are collected and become derived classes once every rule is read.
 pub fn apply_custom_rules_with(board: &mut Board, rules: &CustomRules, infer_current: bool) -> Vec<Diagnostic> {
     let mut warnings = Vec::new();
-    // Clearance rules not understood: loud when they ask for more than any class gives.
     let class_max = board.rules.max_clearance();
-    for u in &rules.unapplied_clearances {
-        if u.min > class_max {
-            warn(
-                &mut warnings,
-                format!(
-                    "UNENFORCED CLEARANCE: custom rule `{}` asks for {} mm (more than any net class's {} mm) \
-                     under a condition not understood ({}); the router will not keep it",
-                    u.name,
-                    u.min as f64 / 1e6,
-                    class_max as f64 / 1e6,
-                    u.condition
-                ),
-            );
-        }
-    }
+    warn_unapplied_clearances(rules, class_max, &mut warnings);
     if rules.rules.is_empty() {
         return warnings;
     }
     board.infer_diff_pairs();
-    let n_layers = board.stackup().len();
     let signal: Vec<LayerId> = {
         let st = board.stackup();
         st.ids().filter(|&l| st.layer(l).kind == LayerKind::Signal).collect()
     };
-    // Net names and classes as the design gives them (rules select on these, not on the
-    // classes derived below).
-    let nets: Vec<(NetId, String, String)> =
-        board.nets().map(|(id, n)| (id, n.name.clone(), board.rules.class(n.class).name.clone())).collect();
-    let net_info: HashMap<NetId, (String, String)> =
-        nets.iter().map(|(id, n, c)| (*id, (n.clone(), c.clone()))).collect();
-    let net_match = |board: &Board, s: &Selector, id: NetId| -> bool {
+    let fastest = signal.iter().map(|&l| board.stackup().layer(l).ps_per_mm()).fold(f64::INFINITY, f64::min);
+    let env = Facts { n_layers: board.stackup().len(), signal, class_max, fastest };
+    let design = Design::new(board);
+    let mut acc = Collected::default();
+    for rule in &rules.rules {
+        let Some((scope, keys)) = rule_scope(board, rule, env.n_layers, &mut warnings) else { continue };
+        if rule.mentions(&|s| matches!(s, Selector::SameParent)) {
+            apply_same_part_rule(board, rule, scope, &mut warnings);
+        } else if rule.mentions(&|s| matches!(s, Selector::Zone)) {
+            apply_pour_rule(board, rule, scope, &design, &mut warnings);
+        } else if rule.mentions(&|s| matches!(s, Selector::Item(..))) {
+            apply_item_pair_rule(board, rule, scope, &mut warnings);
+        } else if rule.selectors.iter().any(Selector::has_courtyard) {
+            apply_courtyard_rule(board, rule, scope, &env, &mut warnings);
+        } else if rule.selectors.iter().any(Selector::is_pad_term) {
+            apply_pad_rule(board, rule, scope, &design, &mut acc, &mut warnings);
+        } else {
+            apply_net_rule(board, rule, &keys, &design, &env, &mut acc, &mut warnings);
+        }
+    }
+    derive_net_classes(board, &acc, &env, infer_current, &mut warnings);
+    derive_pair_classes(board, &acc, &env, &mut warnings);
+    add_pad_rings(board, acc.rings, &mut warnings);
+    extend_pour_classes(board);
+    warnings
+}
+
+/// Net names and classes as the design gives them: rules select on these, not on the
+/// classes derived from them.
+struct Design {
+    nets: Vec<NetId>,
+    info: HashMap<NetId, (String, String)>,
+}
+
+impl Design {
+    fn new(board: &Board) -> Design {
+        let info: HashMap<NetId, (String, String)> =
+            board.nets().map(|(id, n)| (id, (n.name.clone(), board.rules.class(n.class).name.clone()))).collect();
+        Design { nets: board.nets().map(|(id, _)| id).collect(), info }
+    }
+
+    /// Whether net `id` meets selector `s`.
+    fn net_match(&self, board: &Board, s: &Selector, id: NetId) -> bool {
         fn go(board: &Board, s: &Selector, id: NetId, name: &str, class: &str) -> bool {
             match s {
                 Selector::InDiffPair(g) => board.diff_pair_of(id).is_some() && glob_match(g, name),
@@ -832,22 +856,12 @@ pub fn apply_custom_rules_with(board: &mut Board, rules: &CustomRules, infer_cur
                 Selector::Footprint(_) | Selector::Pad | Selector::PadNumber(_) | Selector::ExceptFootprint(_) => false,
             }
         }
-        let (name, class) = &net_info[&id];
+        let (name, class) = &self.info[&id];
         go(board, s, id, name, class)
-    };
-    // A plain hole of footprint `refdes` (KiCad selects it as an NPTH pad).
-    fn hole_match(s: &Selector, refdes: &str) -> bool {
-        match s {
-            Selector::Footprint(g) => glob_match(g, refdes),
-            // A plain hole has no net.
-            Selector::Pad | Selector::NotZone | Selector::Any | Selector::OtherNetNot(_) => true,
-            Selector::NetName(g) => g.is_empty(),
-            Selector::ExceptFootprint(g) => !glob_match(g, refdes),
-            Selector::All(v) => v.iter().all(|t| hole_match(t, refdes)),
-            _ => false,
-        }
     }
-    let pad_match = |board: &Board, s: &Selector, pad: PadId| -> bool {
+
+    /// Whether pad `pad` meets selector `s` (net terms are asked of its net).
+    fn pad_match(&self, board: &Board, s: &Selector, pad: PadId) -> bool {
         fn go(board: &Board, s: &Selector, pad: PadId, net: &dyn Fn(&Selector) -> bool) -> bool {
             let p = board.pad(pad);
             match s {
@@ -869,717 +883,808 @@ pub fn apply_custom_rules_with(board: &mut Board, rules: &CustomRules, infer_cur
             }
         }
         let net = board.pad(pad).net;
-        go(board, s, pad, &|t| net.is_some_and(|n| net_match(board, t, n)))
-    };
+        go(board, s, pad, &|t| net.is_some_and(|n| self.net_match(board, t, n)))
+    }
+}
 
-    let mut pair_limits: HashMap<DiffPairId, PairLimits> = HashMap::new();
-    let mut pair_order: Vec<DiffPairId> = Vec::new();
-    let mut net_limits: HashMap<NetId, NetLimits> = HashMap::new();
-    let mut net_order: Vec<NetId> = Vec::new();
-    // Pad clearance rings: (pad, layer) → (clearance, rule).
-    let mut rings: BTreeMap<(PadId, u8), (Coord, String)> = BTreeMap::new();
-    let fastest = signal.iter().map(|&l| board.stackup().layer(l).ps_per_mm()).fold(f64::INFINITY, f64::min);
+/// A plain hole of footprint `refdes` (KiCad selects it as an NPTH pad).
+fn hole_match(s: &Selector, refdes: &str) -> bool {
+    match s {
+        Selector::Footprint(g) => glob_match(g, refdes),
+        // A plain hole has no net.
+        Selector::Pad | Selector::NotZone | Selector::Any | Selector::OtherNetNot(_) => true,
+        Selector::NetName(g) => g.is_empty(),
+        Selector::ExceptFootprint(g) => !glob_match(g, refdes),
+        Selector::All(v) => v.iter().all(|t| hole_match(t, refdes)),
+        _ => false,
+    }
+}
 
-    for rule in &rules.rules {
-        // Layers the rule is limited to; `keys` are the per-layer keys it writes.
-        let scope: Option<LayerSet> = match &rule.layer {
-            None => None,
-            Some(LayerScope::Outer) => {
-                let st = board.stackup();
-                Some(LayerSet::single(st.top()).union(LayerSet::single(st.bottom())))
-            }
-            Some(LayerScope::Inner) => {
-                let st = board.stackup();
-                let mut s = st.all();
-                s.remove(st.top());
-                s.remove(st.bottom());
-                Some(s)
-            }
-            Some(LayerScope::Named(n)) => match board.stackup().by_name(n) {
-                Some(l) => Some(LayerSet::single(l)),
-                None => {
-                    warn(
-                        &mut warnings,
-                        format!("custom rule `{}`: layer `{n}` not understood, rule not applied", rule.name),
-                    );
-                    continue;
-                }
-            },
-        };
-        let keys: Vec<Option<u8>> = match scope {
-            None => vec![None],
-            Some(s) => s.iter().filter(|l| l.idx() < n_layers).map(|l| Some(l.0)).collect(),
-        };
-        // Rules between pads of one footprint: the land pattern's own spacing (DRC only).
-        let has = |f: &dyn Fn(&Selector) -> bool| {
-            rule.selectors.iter().any(|s| f(s) || matches!(s, Selector::All(v) if v.iter().any(f)))
-        };
-        if has(&|s| matches!(s, Selector::SameParent)) {
-            let simple = rule.selectors.iter().all(|s| match s {
-                Selector::All(v) => {
-                    v.iter().all(|t| matches!(t, Selector::Pad | Selector::OtherPad | Selector::SameParent))
-                }
-                _ => matches!(s, Selector::SameParent),
-            });
-            match rule.constraints.iter().find_map(|c| if let Constraint::Clearance(v) = *c { Some(v) } else { None }) {
-                Some(v) if simple && scope.is_none() => board.rules.same_part_pad_clearance = Some(v),
-                _ => warn(
-                    &mut warnings,
-                    format!("custom rule `{}`: condition not understood, rule not applied", rule.name),
+/// What the rules collect for the classes derived once every rule is read.
+#[derive(Default)]
+struct Collected {
+    pairs: HashMap<DiffPairId, PairLimits>,
+    pair_order: Vec<DiffPairId>,
+    nets: HashMap<NetId, NetLimits>,
+    net_order: Vec<NetId>,
+    /// Pad clearance rings: (pad, layer) → (clearance, rule).
+    rings: BTreeMap<(PadId, u8), (Coord, String)>,
+}
+
+impl Collected {
+    /// Pair `p`'s limits (in first-seen order).
+    fn pair(&mut self, p: DiffPairId) -> &mut PairLimits {
+        if !self.pair_order.contains(&p) {
+            self.pair_order.push(p);
+        }
+        self.pairs.entry(p).or_default()
+    }
+
+    /// Net `n`'s limits (in first-seen order).
+    fn net(&mut self, n: NetId) -> &mut NetLimits {
+        if !self.net_order.contains(&n) {
+            self.net_order.push(n);
+        }
+        self.nets.entry(n).or_default()
+    }
+}
+
+/// Board facts every rule reads.
+struct Facts {
+    n_layers: usize,
+    signal: Vec<LayerId>,
+    /// The largest class clearance before any rule applied.
+    class_max: Coord,
+    /// ps/mm of the fastest signal layer (infinite with none).
+    fastest: f64,
+}
+
+impl Rule {
+    /// Whether a term of the rule, or of one of its conjunctions, meets `f`.
+    fn mentions(&self, f: &dyn Fn(&Selector) -> bool) -> bool {
+        self.selectors.iter().any(|s| f(s) || matches!(s, Selector::All(v) if v.iter().any(f)))
+    }
+}
+
+/// Clearance rules not understood: loud when they ask for more than any class gives.
+fn warn_unapplied_clearances(rules: &CustomRules, class_max: Coord, warnings: &mut Vec<Diagnostic>) {
+    for u in &rules.unapplied_clearances {
+        if u.min > class_max {
+            warn(
+                warnings,
+                format!(
+                    "UNENFORCED CLEARANCE: custom rule `{}` asks for {} mm (more than any net class's {} mm) \
+                 under a condition not understood ({}); the router will not keep it",
+                    u.name,
+                    u.min as f64 / 1e6,
+                    class_max as f64 / 1e6,
+                    u.condition
                 ),
+            );
+        }
+    }
+}
+
+/// The layers `rule` is limited to (`None`: all) and the per-layer keys it writes;
+/// `None` (with a warning) when its layer is not understood.
+fn rule_scope(
+    board: &Board,
+    rule: &Rule,
+    n_layers: usize,
+    warnings: &mut Vec<Diagnostic>,
+) -> Option<(Option<LayerSet>, Vec<Option<u8>>)> {
+    let st = board.stackup();
+    let scope: Option<LayerSet> = match &rule.layer {
+        None => None,
+        Some(LayerScope::Outer) => Some(LayerSet::single(st.top()).union(LayerSet::single(st.bottom()))),
+        Some(LayerScope::Inner) => {
+            let mut s = st.all();
+            s.remove(st.top());
+            s.remove(st.bottom());
+            Some(s)
+        }
+        Some(LayerScope::Named(n)) => match st.by_name(n) {
+            Some(l) => Some(LayerSet::single(l)),
+            None => {
+                warn(warnings, format!("custom rule `{}`: layer `{n}` not understood, rule not applied", rule.name));
+                return None;
             }
+        },
+    };
+    let keys: Vec<Option<u8>> = match scope {
+        None => vec![None],
+        Some(s) => s.iter().filter(|l| l.idx() < n_layers).map(|l| Some(l.0)).collect(),
+    };
+    Some((scope, keys))
+}
+
+/// Rules between pads of one footprint: the land pattern's own spacing (DRC only).
+fn apply_same_part_rule(board: &mut Board, rule: &Rule, scope: Option<LayerSet>, warnings: &mut Vec<Diagnostic>) {
+    let simple = rule.selectors.iter().all(|s| match s {
+        Selector::All(v) => v.iter().all(|t| matches!(t, Selector::Pad | Selector::OtherPad | Selector::SameParent)),
+        _ => matches!(s, Selector::SameParent),
+    });
+    match rule.constraints.iter().find_map(|c| if let Constraint::Clearance(v) = *c { Some(v) } else { None }) {
+        Some(v) if simple && scope.is_none() => board.rules.same_part_pad_clearance = Some(v),
+        _ => warn(warnings, format!("custom rule `{}`: condition not understood, rule not applied", rule.name)),
+    }
+}
+
+/// Rules on pours: the clearance a pour keeps (connectivity raster only; pours are never
+/// obstacles).
+fn apply_pour_rule(
+    board: &mut Board,
+    rule: &Rule,
+    scope: Option<LayerSet>,
+    design: &Design,
+    warnings: &mut Vec<Diagnostic>,
+) {
+    let Some(cl) = rule.constraints.iter().find_map(|c| if let Constraint::Clearance(v) = *c { Some(v) } else { None })
+    else {
+        warn(warnings, format!("custom rule `{}`: only clearance applies to pours", rule.name));
+        return;
+    };
+    for conj in &rule.selectors {
+        let terms: Vec<&Selector> = match conj {
+            Selector::All(v) => v.iter().collect(),
+            t => vec![t],
+        };
+        let mut zone_nets: Option<Vec<NetId>> = None;
+        let mut comps: Option<Vec<router_core::ids::ComponentId>> = None;
+        let mut item_classes: Option<Vec<NetClassId>> = None;
+        let mut other: Vec<ItemCond> = Vec::new();
+        let mut ok = terms.iter().any(|t| matches!(t, Selector::Zone));
+        for t in &terms {
+            match t {
+                Selector::Zone => {}
+                // Conditions on the item the pour keeps away from.
+                Selector::Item(Side::B, _) | Selector::OtherPad => match item_cond(board, t) {
+                    Some((_, c)) => other.push(c),
+                    None => ok = false,
+                },
+                Selector::OtherClass(c) => {
+                    let ids: Vec<NetClassId> =
+                        board.rules.classes().filter(|(_, k)| &k.name == c).map(|(id, _)| id).collect();
+                    if ids.is_empty() {
+                        warn(warnings, format!("custom rule `{}`: no net class `{c}`", rule.name));
+                    }
+                    item_classes.get_or_insert_with(Vec::new).extend(ids);
+                }
+                Selector::NetName(_) | Selector::NetNameNot(_) | Selector::NetClass(_) => {
+                    let ids: Vec<NetId> =
+                        design.nets.iter().copied().filter(|&id| design.net_match(board, t, id)).collect();
+                    zone_nets =
+                        Some(zone_nets.map_or(ids.clone(), |n| n.into_iter().filter(|x| ids.contains(x)).collect()));
+                }
+                Selector::OtherFootprint(g) => {
+                    let ids: Vec<_> =
+                        board.components().filter(|(_, c)| glob_match(g, &c.refdes)).map(|(id, _)| id).collect();
+                    comps = Some(ids);
+                }
+                _ => ok = false,
+            }
+        }
+        if !ok {
+            warn(warnings, format!("custom rule `{}`: condition not understood, rule not applied", rule.name));
             continue;
         }
-        // Rules on pours: the clearance a pour keeps (connectivity raster only; pours are
-        // never obstacles).
-        if has(&|s| matches!(s, Selector::Zone)) {
-            let Some(cl) =
-                rule.constraints.iter().find_map(|c| if let Constraint::Clearance(v) = *c { Some(v) } else { None })
-            else {
-                warn(&mut warnings, format!("custom rule `{}`: only clearance applies to pours", rule.name));
-                continue;
+        board.rules.pour_clearances.push(router_core::rules::PourClearance {
+            zone_nets,
+            components: comps,
+            layers: scope,
+            item_classes,
+            item_conds: (!other.is_empty()).then(|| vec![other]),
+            clearance: cl,
+        });
+    }
+}
+
+/// Rules over both items (`B.Type`, `X.enclosedByArea`, `X.Pad_Type`, …): a pair rule DRC
+/// applies (the router keeps the class clearances).
+fn apply_item_pair_rule(board: &mut Board, rule: &Rule, scope: Option<LayerSet>, warnings: &mut Vec<Diagnostic>) {
+    let Some(cl) = rule.constraints.iter().find_map(|c| if let Constraint::Clearance(v) = *c { Some(v) } else { None })
+    else {
+        warn(warnings, format!("custom rule `{}`: only clearance applies between two items", rule.name));
+        return;
+    };
+    let alternatives: Option<Vec<(Vec<ItemCond>, Vec<ItemCond>)>> = rule
+        .selectors
+        .iter()
+        .map(|conj| {
+            let terms: Vec<&Selector> = match conj {
+                Selector::All(v) => v.iter().collect(),
+                t => vec![t],
             };
-            for conj in &rule.selectors {
-                let terms: Vec<&Selector> = match conj {
-                    Selector::All(v) => v.iter().collect(),
-                    t => vec![t],
-                };
-                let mut zone_nets: Option<Vec<NetId>> = None;
-                let mut comps: Option<Vec<router_core::ids::ComponentId>> = None;
-                let mut item_classes: Option<Vec<NetClassId>> = None;
-                let mut other: Vec<ItemCond> = Vec::new();
-                let mut ok = terms.iter().any(|t| matches!(t, Selector::Zone));
-                for t in &terms {
-                    match t {
-                        Selector::Zone => {}
-                        // Conditions on the item the pour keeps away from.
-                        Selector::Item(Side::B, _) | Selector::OtherPad => match item_cond(board, t) {
-                            Some((_, c)) => other.push(c),
-                            None => ok = false,
-                        },
-                        Selector::OtherClass(c) => {
-                            let ids: Vec<NetClassId> =
-                                board.rules.classes().filter(|(_, k)| &k.name == c).map(|(id, _)| id).collect();
-                            if ids.is_empty() {
-                                warn(&mut warnings, format!("custom rule `{}`: no net class `{c}`", rule.name));
-                            }
-                            item_classes.get_or_insert_with(Vec::new).extend(ids);
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            for t in terms {
+                match item_cond(board, t)? {
+                    (Side::A, c) => a.push(c),
+                    (Side::B, c) => b.push(c),
+                }
+            }
+            Some((a, b))
+        })
+        .collect();
+    let Some(alternatives) = alternatives else {
+        warn(warnings, format!("custom rule `{}`: condition not understood, rule not applied", rule.name));
+        return;
+    };
+    if rule.constraints.len() > 1 {
+        warn(warnings, format!("custom rule `{}`: only clearance applies between two items", rule.name));
+    }
+    let widest = board.rules.classes().map(|(_, c)| c.max_clearance()).max().unwrap_or(0);
+    if cl > widest {
+        warn(
+            warnings,
+            format!(
+                "UNENFORCED CLEARANCE: custom rule `{}` asks {:.3} mm between two items; DRC checks it, the router does not keep it",
+                rule.name,
+                cl as f64 / 1e6
+            ),
+        );
+    }
+    board.rules.pair_rules.push(PairRule { name: rule.name.clone(), layers: scope, alternatives, clearance: cl });
+}
+
+/// Courtyard / rule-area rules: neck-down regions.
+fn apply_courtyard_rule(
+    board: &mut Board,
+    rule: &Rule,
+    scope: Option<LayerSet>,
+    env: &Facts,
+    warnings: &mut Vec<Diagnostic>,
+) {
+    if !rule.selectors.iter().all(Selector::is_courtyard_term) {
+        warn(
+            warnings,
+            format!("custom rule `{}`: courtyards mixed with other conditions, rule not applied", rule.name),
+        );
+        return;
+    }
+    fn globs<'a>(s: &'a Selector, cy: &mut Vec<&'a str>, ar: &mut Vec<&'a str>) {
+        match s {
+            Selector::Courtyard(g) => cy.push(g),
+            Selector::Area(g) => ar.push(g),
+            Selector::All(v) => v.iter().for_each(|s| globs(s, cy, ar)),
+            _ => {}
+        }
+    }
+    let (mut pats, mut area_pats) = (Vec::new(), Vec::new());
+    rule.selectors.iter().for_each(|s| globs(s, &mut pats, &mut area_pats));
+    let comps: Vec<_> = board
+        .components()
+        .filter(|(_, c)| c.courtyard.is_some() && pats.iter().any(|g| glob_match(g, &c.refdes)))
+        .map(|(id, _)| id)
+        .collect();
+    let areas: Vec<router_core::Polygon> = board
+        .rule_areas
+        .iter()
+        .filter(|a| area_pats.iter().any(|g| glob_match(g, &a.name)))
+        .map(|a| a.outline.clone())
+        .collect();
+    if !area_pats.is_empty() {
+        // An area clearance above every class's is an isolation rule, not a neck-down.
+        let wide = rule.constraints.iter().any(|c| matches!(*c, Constraint::Clearance(cl) if cl > env.class_max));
+        if wide {
+            warn(
+                warnings,
+                format!(
+                    "UNENFORCED CLEARANCE: custom rule `{}` asks for more than any net class's {} mm \
+                     in a rule area; the router will not keep it",
+                    rule.name,
+                    env.class_max as f64 / 1e6
+                ),
+            );
+            return;
+        }
+    }
+    if comps.is_empty() && areas.is_empty() {
+        warn(warnings, format!("custom rule `{}` selects no component with a courtyard and no rule area", rule.name));
+        return;
+    }
+    // This rule's own values: a width-only rule relaxes no clearance and a
+    // clearance-only rule narrows nothing.
+    let (mut width, mut clearance) = (None::<Coord>, None::<Coord>);
+    for c in &rule.constraints {
+        match *c {
+            Constraint::TrackWidth(r) => {
+                if let Some(w) = r.opt.or(r.min) {
+                    width = Some(width.map_or(w, |e| e.min(w)));
+                }
+            }
+            Constraint::Clearance(cl) => clearance = Some(clearance.map_or(cl, |e| e.min(cl))),
+            _ => warn(
+                warnings,
+                format!("custom rule `{}`: only track_width and clearance apply in courtyards", rule.name),
+            ),
+        }
+    }
+    if width.is_none() && clearance.is_none() {
+        return;
+    }
+    let outlines =
+        comps.iter().filter_map(|&id| board.component(id).courtyard.clone()).chain(areas).collect::<Vec<_>>();
+    for outline in outlines {
+        let region = NeckRegion { name: rule.name.clone(), outline, width, clearance, layers: scope };
+        if !board.neck_regions.contains(&region) {
+            board.neck_regions.push(region);
+        }
+    }
+}
+
+/// Pad rules: hole clearance rings go on the board at once; clearance rings around the
+/// selected pads are collected (made at the end, against the derived classes).
+fn apply_pad_rule(
+    board: &mut Board,
+    rule: &Rule,
+    scope: Option<LayerSet>,
+    design: &Design,
+    acc: &mut Collected,
+    warnings: &mut Vec<Diagnostic>,
+) {
+    if !rule.selectors.iter().all(Selector::is_pad_term) {
+        warn(warnings, format!("custom rule `{}`: mixes pad and net conditions, rule not applied", rule.name));
+        return;
+    }
+    let pads: Vec<PadId> = board
+        .pads()
+        .map(|(id, _)| id)
+        .filter(|&id| rule.selectors.iter().any(|s| design.pad_match(board, s, id)))
+        .collect();
+    let holes: Vec<usize> = (0..board.plain_holes.len())
+        .filter(|&k| rule.selectors.iter().any(|s| hole_match(s, &board.plain_holes[k].refdes)))
+        .collect();
+    // Between pads of one part (`B` of the same footprint, or the same parent): a
+    // relaxation of what DRC already exempts there.
+    let same_part = rule.selectors.iter().all(Selector::is_same_part);
+    if rule.constraints.iter().all(|c| matches!(c, Constraint::HoleClearance(_))) && same_part {
+        return;
+    }
+    if pads.is_empty() && holes.is_empty() {
+        warn(warnings, format!("custom rule `{}` selects no pad", rule.name));
+        return;
+    }
+    for c in &rule.constraints {
+        match *c {
+            Constraint::HoleClearance(min) => add_hole_rings(board, rule, scope, min, &pads, &holes, warnings),
+            Constraint::Clearance(min) => {
+                for &p in &pads {
+                    for l in board.pad(p).layers.iter() {
+                        if scope.is_none_or(|s| s.contains(l)) {
+                            acc.rings.insert((p, l.0), (min, rule.name.clone()));
                         }
-                        Selector::NetName(_) | Selector::NetNameNot(_) | Selector::NetClass(_) => {
-                            let ids: Vec<NetId> =
-                                nets.iter().map(|(id, _, _)| *id).filter(|&id| net_match(board, t, id)).collect();
-                            zone_nets = Some(
-                                zone_nets.map_or(ids.clone(), |n| n.into_iter().filter(|x| ids.contains(x)).collect()),
-                            );
-                        }
-                        Selector::OtherFootprint(g) => {
-                            let ids: Vec<_> = board
-                                .components()
-                                .filter(|(_, c)| glob_match(g, &c.refdes))
-                                .map(|(id, _)| id)
-                                .collect();
-                            comps = Some(ids);
-                        }
-                        _ => ok = false,
                     }
                 }
-                if !ok {
-                    warn(
-                        &mut warnings,
-                        format!("custom rule `{}`: condition not understood, rule not applied", rule.name),
-                    );
+            }
+            _ => warn(warnings, format!("custom rule `{}`: only clearance is applied to pads", rule.name)),
+        }
+    }
+}
+
+/// A hole clearance of `min` around the drilled `pads` and plain `holes`: a ring keepout
+/// per hole that only its own net (or the one the rule excludes) may enter.
+fn add_hole_rings(
+    board: &mut Board,
+    rule: &Rule,
+    scope: Option<LayerSet>,
+    min: Coord,
+    pads: &[PadId],
+    holes: &[usize],
+    warnings: &mut Vec<Diagnostic>,
+) {
+    if min <= board.rules.limits.min_hole_clearance {
+        return;
+    }
+    let all = board.stackup().all();
+    let on = |set: LayerSet| -> LayerSet {
+        let mut out = LayerSet::EMPTY;
+        for l in set.iter().filter(|&l| scope.is_none_or(|s| s.contains(l))) {
+            out.insert(l);
+        }
+        out
+    };
+    // `B.NetName != 'X'`: net X may enter the ring (one net at most; with
+    // more, none is exempt, the safe side).
+    fn exempt_names(s: &Selector, out: &mut Vec<String>) {
+        match s {
+            Selector::OtherNetNot(g) if !g.is_empty() => out.push(g.clone()),
+            Selector::All(v) => v.iter().for_each(|t| exempt_names(t, out)),
+            _ => {}
+        }
+    }
+    let mut names = Vec::new();
+    rule.selectors.iter().for_each(|t| exempt_names(t, &mut names));
+    names.sort();
+    names.dedup();
+    let exempt = match names.as_slice() {
+        [] => None,
+        [one] => {
+            let id = board.net_by_name(one);
+            if id.is_none() {
+                warn(warnings, format!("custom rule `{}`: no net `{one}`", rule.name));
+            }
+            id
+        }
+        _ => {
+            warn(warnings, format!("custom rule `{}`: only one excluded net is honoured; none is exempt", rule.name));
+            None
+        }
+    };
+    let mut rings_here = Vec::new();
+    for &p in pads {
+        let pad = board.pad(p);
+        let Some(d) = pad.drill.filter(|&d| d > 0) else { continue };
+        let name = format!("{}: {}-{}", rule.name, board.component(pad.component).refdes, pad.pin);
+        rings_here.push((name, pad.position, d, on(pad.layers), pad.net.or(exempt)));
+    }
+    for &k in holes {
+        let h = &board.plain_holes[k];
+        rings_here.push((format!("{}: {} hole", rule.name, h.refdes), h.at, h.drill, on(all), exempt));
+    }
+    for (name, at, drill, layers, net) in rings_here.into_iter().filter(|r| !r.3.is_empty()) {
+        let k = Keepout {
+            name: Some(name),
+            shape: router_core::Shape::circle(at, drill / 2 + min),
+            layers,
+            kind: KeepoutKind::All,
+            holes: Vec::new(),
+            net,
+        };
+        if let Err(e) = board.add_keepout(k) {
+            warn(warnings, format!("custom rule `{}`: {e}", rule.name));
+        }
+    }
+}
+
+/// Net rules: board-wide hole / edge / via limits, match groups and length windows go on
+/// the board at once; widths, clearances and pair limits are collected into `acc`.
+fn apply_net_rule(
+    board: &mut Board,
+    rule: &Rule,
+    keys: &[Option<u8>],
+    design: &Design,
+    env: &Facts,
+    acc: &mut Collected,
+    warnings: &mut Vec<Diagnostic>,
+) {
+    let hit: Vec<NetId> = design
+        .nets
+        .iter()
+        .copied()
+        .filter(|&id| rule.selectors.iter().any(|s| design.net_match(board, s, id)))
+        .collect();
+    if hit.is_empty() {
+        warn(warnings, format!("custom rule `{}` selects no net", rule.name));
+        return;
+    }
+    let mut pairs: Vec<DiffPairId> = hit.iter().filter_map(|&n| board.diff_pair_of(n)).collect();
+    pairs.dedup();
+    let board_wide = rule.selectors == [Selector::Any];
+    let coupled = rule.selectors.iter().any(Selector::is_coupled);
+    for c in &rule.constraints {
+        match *c {
+            // A clearance between the legs of one pair (`NetClass::diff_pair_clearance`);
+            // it must not lower the pair nets' clearance to everything else.
+            Constraint::Clearance(c) if coupled => {
+                for &p in &pairs {
+                    acc.pair(p).legs = Some(c);
+                }
+                continue;
+            }
+            // Board-wide clearance is the project's minimum and the classes'.
+            Constraint::Clearance(_) if board_wide => {
+                warn(warnings, format!("custom rule `{}`: board-wide clearance not applied (classes rule)", rule.name));
+                continue;
+            }
+            Constraint::HoleToHole(v)
+            | Constraint::EdgeClearance(v)
+            | Constraint::ViaDiameter(v)
+            | Constraint::HoleSize(v)
+                if !board_wide || rule.layer.is_some() =>
+            {
+                let _ = v;
+                warn(warnings, format!("custom rule `{}`: only board-wide hole / edge rules are applied", rule.name));
+                continue;
+            }
+            Constraint::HoleToHole(v) => {
+                let lim = &mut board.rules.limits;
+                lim.min_hole_to_hole = lim.min_hole_to_hole.max(v);
+                continue;
+            }
+            Constraint::EdgeClearance(v) => {
+                board.rules.edge_clearance = board.rules.edge_clearance.max(v);
+                continue;
+            }
+            // KiCad checks every via against these, microvias included.
+            Constraint::ViaDiameter(v) => {
+                let lim = &mut board.rules.limits;
+                lim.min_via_pad = lim.min_via_pad.max(v);
+                lim.min_microvia_pad = lim.min_microvia_pad.max(v);
+                continue;
+            }
+            Constraint::HoleSize(v) => {
+                let lim = &mut board.rules.limits;
+                lim.min_via_drill = lim.min_via_drill.max(v);
+                lim.min_microvia_drill = lim.min_microvia_drill.max(v);
+                continue;
+            }
+            _ => {}
+        }
+        let mut on_pairs = |f: &dyn Fn(&mut PairLimits)| {
+            if pairs.is_empty() {
+                warn(warnings, format!("custom rule `{}`: no differential pair among its nets", rule.name));
+            }
+            for &p in &pairs {
+                f(acc.pair(p));
+            }
+        };
+        match *c {
+            Constraint::DiffPairGap(r) => on_pairs(&|l| {
+                for &k in keys {
+                    l.gap.insert(k, r);
+                }
+            }),
+            Constraint::DiffPairUncoupled(max) => on_pairs(&|l| l.uncoupled = Some(max)),
+            Constraint::Skew { max, within_diff_pairs: true } => on_pairs(&|l| l.skew = Some(max)),
+            Constraint::Skew { max, within_diff_pairs: false } => {
+                // KiCad's cross-net skew is a match group; a length on the fastest layer
+                // is the tightest reading of it as a delay.
+                if !env.fastest.is_finite() {
                     continue;
                 }
-                board.rules.pour_clearances.push(router_core::rules::PourClearance {
-                    zone_nets,
-                    components: comps,
-                    layers: scope,
-                    item_classes,
-                    item_conds: (!other.is_empty()).then(|| vec![other]),
-                    clearance: cl,
+                board.match_groups.retain(|g| g.name != rule.name);
+                board.match_groups.push(MatchGroup {
+                    name: rule.name.clone(),
+                    reference: None,
+                    nets: hit.clone(),
+                    tolerance_ps: max as f64 / 1e6 * env.fastest,
+                    meander_gap_multiplier: 3.0,
+                    by_length: true,
                 });
             }
-            continue;
-        }
-        // Rules over both items (`B.Type`, `X.enclosedByArea`, `X.Pad_Type`, …): a pair rule
-        // DRC applies (the router keeps the class clearances).
-        if has(&|s| matches!(s, Selector::Item(..))) {
-            let Some(cl) =
-                rule.constraints.iter().find_map(|c| if let Constraint::Clearance(v) = *c { Some(v) } else { None })
-            else {
-                warn(&mut warnings, format!("custom rule `{}`: only clearance applies between two items", rule.name));
-                continue;
-            };
-            let alternatives: Option<Vec<(Vec<ItemCond>, Vec<ItemCond>)>> = rule
-                .selectors
-                .iter()
-                .map(|conj| {
-                    let terms: Vec<&Selector> = match conj {
-                        Selector::All(v) => v.iter().collect(),
-                        t => vec![t],
-                    };
-                    let (mut a, mut b) = (Vec::new(), Vec::new());
-                    for t in terms {
-                        match item_cond(board, t)? {
-                            (Side::A, c) => a.push(c),
-                            (Side::B, c) => b.push(c),
-                        }
-                    }
-                    Some((a, b))
-                })
-                .collect();
-            let Some(alternatives) = alternatives else {
-                warn(&mut warnings, format!("custom rule `{}`: condition not understood, rule not applied", rule.name));
-                continue;
-            };
-            if rule.constraints.len() > 1 {
-                warn(&mut warnings, format!("custom rule `{}`: only clearance applies between two items", rule.name));
-            }
-            let widest = board.rules.classes().map(|(_, c)| c.max_clearance()).max().unwrap_or(0);
-            if cl > widest {
-                warn(
-                    &mut warnings,
-                    format!(
-                        "UNENFORCED CLEARANCE: custom rule `{}` asks {:.3} mm between two items; DRC checks it, the router does not keep it",
-                        rule.name,
-                        cl as f64 / 1e6
-                    ),
-                );
-            }
-            board.rules.pair_rules.push(PairRule {
-                name: rule.name.clone(),
-                layers: scope,
-                alternatives,
-                clearance: cl,
-            });
-            continue;
-        }
-        // Courtyard rules: neck-down regions.
-        if rule.selectors.iter().any(Selector::has_courtyard) {
-            if !rule.selectors.iter().all(Selector::is_courtyard_term) {
-                warn(
-                    &mut warnings,
-                    format!("custom rule `{}`: courtyards mixed with other conditions, rule not applied", rule.name),
-                );
-                continue;
-            }
-            fn globs<'a>(s: &'a Selector, cy: &mut Vec<&'a str>, ar: &mut Vec<&'a str>) {
-                match s {
-                    Selector::Courtyard(g) => cy.push(g),
-                    Selector::Area(g) => ar.push(g),
-                    Selector::All(v) => v.iter().for_each(|s| globs(s, cy, ar)),
-                    _ => {}
+            Constraint::Length(r) => {
+                if rule.layer.is_some() {
+                    warn(warnings, format!("custom rule `{}`: length is per net, layer ignored", rule.name));
                 }
+                // A later rule replaces an earlier window on the same nets.
+                for w in &mut board.length_windows {
+                    w.nets.retain(|n| !hit.contains(n));
+                }
+                board.length_windows.retain(|w| !w.nets.is_empty());
+                board.length_windows.push(LengthWindow {
+                    name: rule.name.clone(),
+                    nets: hit.clone(),
+                    min: r.min,
+                    max: r.max,
+                });
             }
-            let (mut pats, mut area_pats) = (Vec::new(), Vec::new());
-            rule.selectors.iter().for_each(|s| globs(s, &mut pats, &mut area_pats));
-            let comps: Vec<_> = board
-                .components()
-                .filter(|(_, c)| c.courtyard.is_some() && pats.iter().any(|g| glob_match(g, &c.refdes)))
-                .map(|(id, _)| id)
-                .collect();
-            let areas: Vec<router_core::Polygon> = board
-                .rule_areas
-                .iter()
-                .filter(|a| area_pats.iter().any(|g| glob_match(g, &a.name)))
-                .map(|a| a.outline.clone())
-                .collect();
-            if !area_pats.is_empty() {
-                // An area clearance above every class's is an isolation rule, not a neck-down.
-                let wide = rule.constraints.iter().any(|c| matches!(*c, Constraint::Clearance(cl) if cl > class_max));
-                if wide {
-                    warn(
-                        &mut warnings,
-                        format!(
-                            "UNENFORCED CLEARANCE: custom rule `{}` asks for more than any net class's {} mm \
-                             in a rule area; the router will not keep it",
-                            rule.name,
-                            class_max as f64 / 1e6
-                        ),
-                    );
-                    continue;
-                }
-            }
-            if comps.is_empty() && areas.is_empty() {
-                warn(
-                    &mut warnings,
-                    format!("custom rule `{}` selects no component with a courtyard and no rule area", rule.name),
-                );
-                continue;
-            }
-            // This rule's own values: a width-only rule relaxes no clearance and a
-            // clearance-only rule narrows nothing.
-            let (mut width, mut clearance) = (None::<Coord>, None::<Coord>);
-            for c in &rule.constraints {
-                match *c {
-                    Constraint::TrackWidth(r) => {
-                        if let Some(w) = r.opt.or(r.min) {
-                            width = Some(width.map_or(w, |e| e.min(w)));
-                        }
-                    }
-                    Constraint::Clearance(cl) => clearance = Some(clearance.map_or(cl, |e| e.min(cl))),
-                    _ => warn(
-                        &mut warnings,
-                        format!("custom rule `{}`: only track_width and clearance apply in courtyards", rule.name),
-                    ),
-                }
-            }
-            if width.is_none() && clearance.is_none() {
-                continue;
-            }
-            let outlines =
-                comps.iter().filter_map(|&id| board.component(id).courtyard.clone()).chain(areas).collect::<Vec<_>>();
-            for outline in outlines {
-                let region = NeckRegion { name: rule.name.clone(), outline, width, clearance, layers: scope };
-                if !board.neck_regions.contains(&region) {
-                    board.neck_regions.push(region);
-                }
-            }
-            continue;
-        }
-        let pad_terms = rule.selectors.iter().filter(|s| s.is_pad_term()).count();
-        if pad_terms > 0 {
-            if pad_terms < rule.selectors.len() {
-                warn(
-                    &mut warnings,
-                    format!("custom rule `{}`: mixes pad and net conditions, rule not applied", rule.name),
-                );
-                continue;
-            }
-            let pads: Vec<PadId> = board
-                .pads()
-                .map(|(id, _)| id)
-                .filter(|&id| rule.selectors.iter().any(|s| pad_match(board, s, id)))
-                .collect();
-            let holes: Vec<usize> = (0..board.plain_holes.len())
-                .filter(|&k| rule.selectors.iter().any(|s| hole_match(s, &board.plain_holes[k].refdes)))
-                .collect();
-            // Between pads of one part (`B` of the same footprint, or the same parent): a
-            // relaxation of what DRC already exempts there.
-            let same_part = rule.selectors.iter().all(Selector::is_same_part);
-            if rule.constraints.iter().all(|c| matches!(c, Constraint::HoleClearance(_))) && same_part {
-                continue;
-            }
-            if pads.is_empty() && holes.is_empty() {
-                warn(&mut warnings, format!("custom rule `{}` selects no pad", rule.name));
-                continue;
-            }
-            for c in &rule.constraints {
-                match *c {
-                    Constraint::HoleClearance(min) => {
-                        if min <= board.rules.limits.min_hole_clearance {
-                            continue;
-                        }
-                        let all = board.stackup().all();
-                        let on = |set: LayerSet| -> LayerSet {
-                            let mut out = LayerSet::EMPTY;
-                            for l in set.iter().filter(|&l| scope.is_none_or(|s| s.contains(l))) {
-                                out.insert(l);
-                            }
-                            out
-                        };
-                        // `B.NetName != 'X'`: net X may enter the ring (one net at most; with
-                        // more, none is exempt, the safe side).
-                        fn exempt_names(s: &Selector, out: &mut Vec<String>) {
-                            match s {
-                                Selector::OtherNetNot(g) if !g.is_empty() => out.push(g.clone()),
-                                Selector::All(v) => v.iter().for_each(|t| exempt_names(t, out)),
-                                _ => {}
-                            }
-                        }
-                        let mut names = Vec::new();
-                        rule.selectors.iter().for_each(|t| exempt_names(t, &mut names));
-                        names.sort();
-                        names.dedup();
-                        let exempt = match names.as_slice() {
-                            [] => None,
-                            [one] => {
-                                let id = board.net_by_name(one);
-                                if id.is_none() {
-                                    warn(&mut warnings, format!("custom rule `{}`: no net `{one}`", rule.name));
-                                }
-                                id
-                            }
-                            _ => {
-                                warn(
-                                    &mut warnings,
-                                    format!(
-                                        "custom rule `{}`: only one excluded net is honoured; none is exempt",
-                                        rule.name
-                                    ),
-                                );
-                                None
-                            }
-                        };
-                        let mut rings_here = Vec::new();
-                        for &p in &pads {
-                            let pad = board.pad(p);
-                            let Some(d) = pad.drill.filter(|&d| d > 0) else { continue };
-                            let name = format!("{}: {}-{}", rule.name, board.component(pad.component).refdes, pad.pin);
-                            rings_here.push((name, pad.position, d, on(pad.layers), pad.net.or(exempt)));
-                        }
-                        for &k in &holes {
-                            let h = &board.plain_holes[k];
-                            rings_here.push((
-                                format!("{}: {} hole", rule.name, h.refdes),
-                                h.at,
-                                h.drill,
-                                on(all),
-                                exempt,
-                            ));
-                        }
-                        for (name, at, drill, layers, net) in rings_here.into_iter().filter(|r| !r.3.is_empty()) {
-                            let k = Keepout {
-                                name: Some(name),
-                                shape: router_core::Shape::circle(at, drill / 2 + min),
-                                layers,
-                                kind: KeepoutKind::All,
-                                holes: Vec::new(),
-                                net,
-                            };
-                            if let Err(e) = board.add_keepout(k) {
-                                warn(&mut warnings, format!("custom rule `{}`: {e}", rule.name));
-                            }
-                        }
-                    }
-                    Constraint::Clearance(min) => {
-                        for &p in &pads {
-                            for l in board.pad(p).layers.iter() {
-                                if scope.is_none_or(|s| s.contains(l)) {
-                                    rings.insert((p, l.0), (min, rule.name.clone()));
-                                }
-                            }
-                        }
-                    }
-                    _ => warn(&mut warnings, format!("custom rule `{}`: only clearance is applied to pads", rule.name)),
-                }
-            }
-            continue;
-        }
-
-        let hit: Vec<NetId> = nets
-            .iter()
-            .map(|(id, _, _)| *id)
-            .filter(|&id| rule.selectors.iter().any(|s| net_match(board, s, id)))
-            .collect();
-        if hit.is_empty() {
-            warn(&mut warnings, format!("custom rule `{}` selects no net", rule.name));
-            continue;
-        }
-        let mut pairs: Vec<DiffPairId> = hit.iter().filter_map(|&n| board.diff_pair_of(n)).collect();
-        pairs.dedup();
-        let board_wide = rule.selectors == [Selector::Any];
-        let coupled = rule.selectors.iter().any(Selector::is_coupled);
-        for c in &rule.constraints {
-            match *c {
-                // A clearance between the legs of one pair (`NetClass::diff_pair_clearance`);
-                // it must not lower the pair nets' clearance to everything else.
-                Constraint::Clearance(c) if coupled => {
-                    for &p in &pairs {
-                        if !pair_order.contains(&p) {
-                            pair_order.push(p);
-                        }
-                        pair_limits.entry(p).or_default().legs = Some(c);
-                    }
-                    continue;
-                }
-                // Board-wide clearance is the project's minimum and the classes'.
-                Constraint::Clearance(_) if board_wide => {
-                    warn(
-                        &mut warnings,
-                        format!("custom rule `{}`: board-wide clearance not applied (classes rule)", rule.name),
-                    );
-                    continue;
-                }
-                Constraint::HoleToHole(v)
-                | Constraint::EdgeClearance(v)
-                | Constraint::ViaDiameter(v)
-                | Constraint::HoleSize(v)
-                    if !board_wide || rule.layer.is_some() =>
-                {
-                    let _ = v;
-                    warn(
-                        &mut warnings,
-                        format!("custom rule `{}`: only board-wide hole / edge rules are applied", rule.name),
-                    );
-                    continue;
-                }
-                Constraint::HoleToHole(v) => {
-                    let lim = &mut board.rules.limits;
-                    lim.min_hole_to_hole = lim.min_hole_to_hole.max(v);
-                    continue;
-                }
-                Constraint::EdgeClearance(v) => {
-                    board.rules.edge_clearance = board.rules.edge_clearance.max(v);
-                    continue;
-                }
-                // KiCad checks every via against these, microvias included.
-                Constraint::ViaDiameter(v) => {
-                    let lim = &mut board.rules.limits;
-                    lim.min_via_pad = lim.min_via_pad.max(v);
-                    lim.min_microvia_pad = lim.min_microvia_pad.max(v);
-                    continue;
-                }
-                Constraint::HoleSize(v) => {
-                    let lim = &mut board.rules.limits;
-                    lim.min_via_drill = lim.min_via_drill.max(v);
-                    lim.min_microvia_drill = lim.min_microvia_drill.max(v);
-                    continue;
-                }
-                _ => {}
-            }
-            let mut on_pairs = |f: &dyn Fn(&mut PairLimits)| {
-                if pairs.is_empty() {
-                    warn(&mut warnings, format!("custom rule `{}`: no differential pair among its nets", rule.name));
-                }
-                for &p in &pairs {
-                    if !pair_order.contains(&p) {
-                        pair_order.push(p);
-                    }
-                    f(pair_limits.entry(p).or_default());
-                }
-            };
-            let mut on_nets = |f: &dyn Fn(&mut NetLimits)| {
+            Constraint::TrackWidth(r) => {
                 for &n in &hit {
-                    if !net_order.contains(&n) {
-                        net_order.push(n);
-                    }
-                    f(net_limits.entry(n).or_default());
-                }
-            };
-            match *c {
-                Constraint::DiffPairGap(r) => on_pairs(&|l| {
-                    for &k in &keys {
-                        l.gap.insert(k, r);
-                    }
-                }),
-                Constraint::DiffPairUncoupled(max) => on_pairs(&|l| l.uncoupled = Some(max)),
-                Constraint::Skew { max, within_diff_pairs: true } => on_pairs(&|l| l.skew = Some(max)),
-                Constraint::Skew { max, within_diff_pairs: false } => {
-                    // KiCad's cross-net skew is a match group; a length on the fastest layer
-                    // is the tightest reading of it as a delay.
-                    if !fastest.is_finite() {
-                        continue;
-                    }
-                    board.match_groups.retain(|g| g.name != rule.name);
-                    board.match_groups.push(MatchGroup {
-                        name: rule.name.clone(),
-                        reference: None,
-                        nets: hit.clone(),
-                        tolerance_ps: max as f64 / 1e6 * fastest,
-                        meander_gap_multiplier: 3.0,
-                        by_length: true,
-                    });
-                }
-                Constraint::Length(r) => {
-                    if rule.layer.is_some() {
-                        warn(&mut warnings, format!("custom rule `{}`: length is per net, layer ignored", rule.name));
-                    }
-                    // A later rule replaces an earlier window on the same nets.
-                    for w in &mut board.length_windows {
-                        w.nets.retain(|n| !hit.contains(n));
-                    }
-                    board.length_windows.retain(|w| !w.nets.is_empty());
-                    board.length_windows.push(LengthWindow {
-                        name: rule.name.clone(),
-                        nets: hit.clone(),
-                        min: r.min,
-                        max: r.max,
-                    });
-                }
-                Constraint::TrackWidth(r) => on_nets(&|l| {
-                    for &k in &keys {
+                    let l = acc.net(n);
+                    for &k in keys {
                         l.width.insert(k, r);
                     }
-                }),
-                Constraint::Clearance(c) => on_nets(&|l| {
-                    for &k in &keys {
+                }
+            }
+            Constraint::Clearance(c) => {
+                for &n in &hit {
+                    let l = acc.net(n);
+                    for &k in keys {
                         l.clearance.insert(k, c);
                     }
-                }),
-                Constraint::HoleToHole(_)
-                | Constraint::EdgeClearance(_)
-                | Constraint::ViaDiameter(_)
-                | Constraint::HoleSize(_) => unreachable!("handled above"),
-                Constraint::HoleClearance(_) => warn(
-                    &mut warnings,
-                    format!("custom rule `{}`: hole clearance applies to pads / footprints only", rule.name),
-                ),
+                }
+            }
+            Constraint::HoleToHole(_)
+            | Constraint::EdgeClearance(_)
+            | Constraint::ViaDiameter(_)
+            | Constraint::HoleSize(_) => unreachable!("handled above"),
+            Constraint::HoleClearance(_) => {
+                warn(warnings, format!("custom rule `{}`: hole clearance applies to pads / footprints only", rule.name))
             }
         }
     }
+}
 
-    // Width / clearance: one derived class per (base class, limits); pairs then derive
-    // from the nets' new class.
-    let mut net_derived: HashMap<(NetClassId, NetLimits), NetClassId> = HashMap::new();
+/// What current inference reads, fixed while classes are derived.
+struct CurrentFacts {
+    infer: bool,
+    st: router_core::layer::Stackup,
+    fab: router_core::rules::ManufacturingLimits,
+    routable: Vec<LayerId>,
+}
+
+/// Width / clearance: one derived class per (base class, limits); pairs then derive
+/// from the nets' new class.
+fn derive_net_classes(
+    board: &mut Board,
+    acc: &Collected,
+    env: &Facts,
+    infer_current: bool,
+    warnings: &mut Vec<Diagnostic>,
+) {
+    let mut derived: HashMap<(NetClassId, NetLimits), NetClassId> = HashMap::new();
     let st = board.stackup().clone();
-    let fab = board.rules.limits;
-    let last = st.len().saturating_sub(1) as u8;
-    let routable: Vec<LayerId> = st.routable().iter().collect();
-    for net in net_order {
-        let lim = net_limits[&net].clone();
+    let cf =
+        CurrentFacts { infer: infer_current, fab: board.rules.limits, routable: st.routable().iter().collect(), st };
+    for &net in &acc.net_order {
+        let lim = acc.nets[&net].clone();
         let base = board.net(net).class;
-        // The current an outer-only width rule implies (it says nothing about inner layers).
-        // Only rules that ask for a width (`opt`) count; a bare `min` is a fab floor.
-        let asks: Vec<_> = lim.width.iter().filter(|(_, w)| w.opt.is_some()).collect();
-        let outer_only = !asks.is_empty()
-            && asks.iter().all(|(k, _)| matches!(k, Some(l) if *l == 0 || *l == last))
-            && routable.iter().any(|l| l.0 != 0 && l.0 != last);
-        let amps = (infer_current && outer_only && board.rules.class(base).current_a.is_none())
-            .then(|| {
-                asks.iter()
-                    .filter_map(|&(k, w)| {
-                        let l = LayerId(k.expect("scoped"));
-                        let copper = st.layer(l).copper_thickness.unwrap_or(router_core::impedance::DEFAULT_COPPER);
-                        let w = w.opt.or(w.min)?;
-                        Some(router_core::current::current_for_width(
-                            w,
-                            copper,
-                            router_core::current::DEFAULT_RISE_C,
-                            true,
-                        ))
-                    })
-                    .fold(0.0f64, f64::max)
-            })
-            .filter(|&a| a > 0.0);
-        // Widths for that current on every routable layer (IPC-2221, drawn for the etch
-        // tolerance), at most `INFERRED_WIDTH_CAP` times the outer width. Only the drawn
-        // widths change: a connection that does not fit falls back to the declared minimum
-        // (`NetClass::narrow_width`), and no current is claimed for DRC or via arrays.
-        let mut inferred: Vec<(LayerId, Coord)> = Vec::new();
-        if let Some(a) = amps {
-            let mut probe = board.rules.class(base).clone();
-            probe.current_a = Some(a);
-            let outer = routable
-                .iter()
-                .filter(|l| l.0 == 0 || l.0 == last)
-                .map(|&l| probe.current_width(&st, l, &fab))
-                .max()
-                .unwrap_or(0);
-            let mut capped = Vec::new();
-            for &l in &routable {
-                let need = probe.current_width(&st, l, &fab);
-                let w = need.min(INFERRED_WIDTH_CAP * outer);
-                if w < need {
-                    capped.push(st.layer(l).name.clone());
-                }
-                inferred.push((l, w));
-            }
-            let mm = |v: Coord| v as f64 / 1e6;
-            let widths: Vec<String> =
-                inferred.iter().map(|&(l, w)| format!("{} {:.2} mm", st.layer(l).name, mm(w))).collect();
-            let mut msg = format!(
-                "net `{}`: inferred {a:.2} A from its outer width; drawn {}",
-                board.net(net).name,
-                widths.join(", ")
-            );
-            if !capped.is_empty() {
-                msg += &format!(" (capped at {INFERRED_WIDTH_CAP}x the outer width on {})", capped.join(", "));
-            }
-            warn(&mut warnings, msg);
-        }
-        let id = match net_derived.get(&(base, lim.clone())) {
+        let inferred = inferred_widths(board, net, base, &lim, &cf, warnings);
+        let id = match derived.get(&(base, lim.clone())) {
             Some(&id) => id,
             None => {
-                let inferred = &inferred;
-                let id = derive_class(board, base, |class| {
-                    for &(l, w) in inferred {
-                        let mut r = class.rule(l);
-                        if r.trace_width < w {
-                            r.trace_width = w;
-                            class.set_layer_rule(l, r);
-                        }
-                    }
-                    set_per_layer(class, &lim.width, n_layers, |r, w: Range| {
-                        r.trace_width = w.fit(Some(r.trace_width)).unwrap_or(r.trace_width);
-                    });
-                    // With an `opt` above it, a rule's `min` is how narrow the router may go
-                    // where `opt` does not fit (a wide power net through a pin field); DRC
-                    // enforces it (never above a layer's own width). A `min` alone is a
-                    // floor the width is already raised to.
-                    let asks: Vec<_> = lim
-                        .width
-                        .iter()
-                        .filter(|(_, w)| w.opt.is_some_and(|o| Some(o) > w.min) && w.min.is_some())
-                        .collect();
-                    if let Some(m) = asks.iter().filter_map(|(_, w)| w.min).min() {
-                        class.min_trace_width = Some(m);
-                        // Scoped rules declare it on their layers only.
-                        if asks.iter().all(|(k, _)| k.is_some()) {
-                            let mut ls = LayerSet::EMPTY;
-                            asks.iter().filter_map(|(k, _)| **k).for_each(|l| ls.insert(LayerId(l)));
-                            class.min_trace_width_layers = Some(ls);
-                        }
-                    }
-                    set_per_layer(class, &lim.clearance, n_layers, |r, c| r.clearance = c);
-                });
-                net_derived.insert((base, lim), id);
+                let id = derive_class(board, base, |class| net_class(class, &lim, &inferred, env.n_layers));
+                derived.insert((base, lim), id);
                 id
             }
         };
         board.set_net_class(net, id);
     }
+}
 
-    // Pair limits: one derived class per (base class, limits).
+/// Widths for the current an outer-only width rule implies (with current inference on):
+/// none unless the net's width rules ask for widths on the outer layers only.
+fn inferred_widths(
+    board: &Board,
+    net: NetId,
+    base: NetClassId,
+    lim: &NetLimits,
+    cf: &CurrentFacts,
+    warnings: &mut Vec<Diagnostic>,
+) -> Vec<(LayerId, Coord)> {
+    let (st, fab, routable) = (&cf.st, &cf.fab, cf.routable.as_slice());
+    let last = st.len().saturating_sub(1) as u8;
+    // The current an outer-only width rule implies (it says nothing about inner layers).
+    // Only rules that ask for a width (`opt`) count; a bare `min` is a fab floor.
+    let asks: Vec<_> = lim.width.iter().filter(|(_, w)| w.opt.is_some()).collect();
+    let outer_only = !asks.is_empty()
+        && asks.iter().all(|(k, _)| matches!(k, Some(l) if *l == 0 || *l == last))
+        && routable.iter().any(|l| l.0 != 0 && l.0 != last);
+    let amps = (cf.infer && outer_only && board.rules.class(base).current_a.is_none())
+        .then(|| {
+            asks.iter()
+                .filter_map(|&(k, w)| {
+                    let l = LayerId(k.expect("scoped"));
+                    let copper = st.layer(l).copper_thickness.unwrap_or(router_core::impedance::DEFAULT_COPPER);
+                    let w = w.opt.or(w.min)?;
+                    Some(router_core::current::current_for_width(w, copper, router_core::current::DEFAULT_RISE_C, true))
+                })
+                .fold(0.0f64, f64::max)
+        })
+        .filter(|&a| a > 0.0);
+    // Widths for that current on every routable layer (IPC-2221, drawn for the etch
+    // tolerance), at most `INFERRED_WIDTH_CAP` times the outer width. Only the drawn
+    // widths change: a connection that does not fit falls back to the declared minimum
+    // (`NetClass::narrow_width`), and no current is claimed for DRC or via arrays.
+    let mut inferred: Vec<(LayerId, Coord)> = Vec::new();
+    if let Some(a) = amps {
+        let mut probe = board.rules.class(base).clone();
+        probe.current_a = Some(a);
+        let outer = routable
+            .iter()
+            .filter(|l| l.0 == 0 || l.0 == last)
+            .map(|&l| probe.current_width(st, l, fab))
+            .max()
+            .unwrap_or(0);
+        let mut capped = Vec::new();
+        for &l in routable {
+            let need = probe.current_width(st, l, fab);
+            let w = need.min(INFERRED_WIDTH_CAP * outer);
+            if w < need {
+                capped.push(st.layer(l).name.clone());
+            }
+            inferred.push((l, w));
+        }
+        let mm = |v: Coord| v as f64 / 1e6;
+        let widths: Vec<String> =
+            inferred.iter().map(|&(l, w)| format!("{} {:.2} mm", st.layer(l).name, mm(w))).collect();
+        let mut msg = format!(
+            "net `{}`: inferred {a:.2} A from its outer width; drawn {}",
+            board.net(net).name,
+            widths.join(", ")
+        );
+        if !capped.is_empty() {
+            msg += &format!(" (capped at {INFERRED_WIDTH_CAP}x the outer width on {})", capped.join(", "));
+        }
+        warn(warnings, msg);
+    }
+    inferred
+}
+
+/// Writes a net's limits (and inferred widths) into its (copied) class.
+fn net_class(class: &mut NetClass, lim: &NetLimits, inferred: &[(LayerId, Coord)], n_layers: usize) {
+    for &(l, w) in inferred {
+        let mut r = class.rule(l);
+        if r.trace_width < w {
+            r.trace_width = w;
+            class.set_layer_rule(l, r);
+        }
+    }
+    set_per_layer(class, &lim.width, n_layers, |r, w: Range| {
+        r.trace_width = w.fit(Some(r.trace_width)).unwrap_or(r.trace_width);
+    });
+    // With an `opt` above it, a rule's `min` is how narrow the router may go
+    // where `opt` does not fit (a wide power net through a pin field); DRC
+    // enforces it (never above a layer's own width). A `min` alone is a
+    // floor the width is already raised to.
+    let asks: Vec<_> =
+        lim.width.iter().filter(|(_, w)| w.opt.is_some_and(|o| Some(o) > w.min) && w.min.is_some()).collect();
+    if let Some(m) = asks.iter().filter_map(|(_, w)| w.min).min() {
+        class.min_trace_width = Some(m);
+        // Scoped rules declare it on their layers only.
+        if asks.iter().all(|(k, _)| k.is_some()) {
+            let mut ls = LayerSet::EMPTY;
+            asks.iter().filter_map(|(k, _)| **k).for_each(|l| ls.insert(LayerId(l)));
+            class.min_trace_width_layers = Some(ls);
+        }
+    }
+    set_per_layer(class, &lim.clearance, n_layers, |r, c| r.clearance = c);
+}
+
+/// Pair limits: one derived class per (base class, limits).
+fn derive_pair_classes(board: &mut Board, acc: &Collected, env: &Facts, warnings: &mut Vec<Diagnostic>) {
     let mut derived: HashMap<(NetClassId, PairLimits), NetClassId> = HashMap::new();
-    for pair in pair_order {
-        let lim = pair_limits[&pair].clone();
+    for &pair in &acc.pair_order {
+        let lim = acc.pairs[&pair].clone();
         let d = board.diff_pair(pair);
         let (base, pair_name) = (d.class.unwrap_or(board.net(d.p).class), d.name.clone());
         let id = match derived.get(&(base, lim.clone())) {
             Some(&id) => id,
             None => {
-                let signal = &signal;
-                let id = derive_class(board, base, |class| {
-                    // Unscoped gaps go on every signal layer and the default; scoped ones on
-                    // their layers only (an outer rule must not set the inner gap).
-                    for (&l, r) in &lim.gap {
-                        let l = l.map(LayerId);
-                        class.pair_gap_limits.retain(|e| e.0 != l);
-                        class.pair_gap_limits.push((l, r.min, r.max));
-                    }
-                    if let Some(&r) = lim.gap.get(&None) {
-                        for &l in signal {
-                            let mut lr = class.rule(l);
-                            if lr.diff_pair_gap != r.fit(lr.diff_pair_gap) {
-                                lr.diff_pair_gap = r.fit(lr.diff_pair_gap);
-                                class.set_layer_rule(l, lr);
-                            }
-                        }
-                        class.default_rule.diff_pair_gap = r.fit(class.default_rule.diff_pair_gap);
-                    }
-                    for (&l, &r) in &lim.gap {
-                        let Some(l) = l else { continue };
-                        let mut lr = class.rule(LayerId(l));
-                        lr.diff_pair_gap = r.fit(lr.diff_pair_gap);
-                        class.set_layer_rule(LayerId(l), lr);
-                    }
-                    if let Some(c) = lim.legs {
-                        class.diff_pair_clearance = Some(c);
-                    }
-                    // KiCad limits the pair's whole uncoupled length; ours is per end.
-                    if let Some(u) = lim.uncoupled {
-                        class.max_uncoupled_length = Some(class.max_uncoupled_length.map_or(u / 2, |m| m.min(u / 2)));
-                    }
-                    // A length on the fastest layer is the tightest reading of it as a delay.
-                    if let Some(s) = lim.skew.filter(|_| fastest.is_finite()) {
-                        let ps = s as f64 / 1e6 * fastest;
-                        class.intra_pair_skew_tolerance_ps =
-                            Some(class.intra_pair_skew_tolerance_ps.map_or(ps, |t| t.min(ps)));
-                    }
-                });
+                let id = derive_class(board, base, |class| pair_class(class, &lim, env));
                 derived.insert((base, lim), id);
                 id
             }
         };
         let class = board.rules.class(id);
-        if signal.iter().all(|&l| class.rule(l).diff_pair_gap.is_none()) {
-            warn(&mut warnings, format!("pair `{pair_name}`: custom rules give it no gap, it routes uncoupled"));
+        if env.signal.iter().all(|&l| class.rule(l).diff_pair_gap.is_none()) {
+            warn(warnings, format!("pair `{pair_name}`: custom rules give it no gap, it routes uncoupled"));
         }
         board.set_diff_pair_class(pair, Some(id));
     }
+}
 
-    // Pad clearance rings: a keepout around the pad that only its own net may enter.
+/// Writes a pair's limits into its (copied) class.
+fn pair_class(class: &mut NetClass, lim: &PairLimits, env: &Facts) {
+    // Unscoped gaps go on every signal layer and the default; scoped ones on
+    // their layers only (an outer rule must not set the inner gap).
+    for (&l, r) in &lim.gap {
+        let l = l.map(LayerId);
+        class.pair_gap_limits.retain(|e| e.0 != l);
+        class.pair_gap_limits.push((l, r.min, r.max));
+    }
+    if let Some(&r) = lim.gap.get(&None) {
+        for &l in &env.signal {
+            let mut lr = class.rule(l);
+            if lr.diff_pair_gap != r.fit(lr.diff_pair_gap) {
+                lr.diff_pair_gap = r.fit(lr.diff_pair_gap);
+                class.set_layer_rule(l, lr);
+            }
+        }
+        class.default_rule.diff_pair_gap = r.fit(class.default_rule.diff_pair_gap);
+    }
+    for (&l, &r) in &lim.gap {
+        let Some(l) = l else { continue };
+        let mut lr = class.rule(LayerId(l));
+        lr.diff_pair_gap = r.fit(lr.diff_pair_gap);
+        class.set_layer_rule(LayerId(l), lr);
+    }
+    if let Some(c) = lim.legs {
+        class.diff_pair_clearance = Some(c);
+    }
+    // KiCad limits the pair's whole uncoupled length; ours is per end.
+    if let Some(u) = lim.uncoupled {
+        class.max_uncoupled_length = Some(class.max_uncoupled_length.map_or(u / 2, |m| m.min(u / 2)));
+    }
+    // A length on the fastest layer is the tightest reading of it as a delay.
+    if let Some(s) = lim.skew.filter(|_| env.fastest.is_finite()) {
+        let ps = s as f64 / 1e6 * env.fastest;
+        class.intra_pair_skew_tolerance_ps = Some(class.intra_pair_skew_tolerance_ps.map_or(ps, |t| t.min(ps)));
+    }
+}
+
+/// Pad clearance rings: a keepout around the pad that only its own net may enter.
+fn add_pad_rings(board: &mut Board, rings: BTreeMap<(PadId, u8), (Coord, String)>, warnings: &mut Vec<Diagnostic>) {
     for ((pad, l), (min, name)) in rings {
         let layer = LayerId(l);
         let p = board.pad(pad);
@@ -1599,10 +1704,13 @@ pub fn apply_custom_rules_with(board: &mut Board, rules: &CustomRules, infer_cur
             net,
         };
         if let Err(e) = board.add_keepout(k) {
-            warn(&mut warnings, format!("custom rule `{name}`: {refdes}-{pin}: {e}"));
+            warn(warnings, format!("custom rule `{name}`: {refdes}-{pin}: {e}"));
         }
     }
-    // A class named in a pour rule covers the classes derived from it above.
+}
+
+/// A class named in a pour rule covers the classes derived from it.
+fn extend_pour_classes(board: &mut Board) {
     let stems: Vec<(NetClassId, String)> =
         board.rules.classes().map(|(id, c)| (id, c.name.split("+rules").next().unwrap_or("").to_owned())).collect();
     let names: HashMap<NetClassId, String> = board.rules.classes().map(|(id, c)| (id, c.name.clone())).collect();
@@ -1616,7 +1724,6 @@ pub fn apply_custom_rules_with(board: &mut Board, rules: &CustomRules, infer_cur
             }
         }
     }
-    warnings
 }
 
 #[cfg(test)]
