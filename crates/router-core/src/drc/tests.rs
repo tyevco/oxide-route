@@ -1129,7 +1129,7 @@ fn thermal_board(zone_clearance: Option<Coord>) -> (Board, crate::ids::PadId, cr
     let smd = b.add_padstack(Padstack::smd(
         "P",
         LayerId(0),
-        Shape::rect(Rect::from_center(Point::ORIGIN, 700 * UM, 700 * UM)),
+        Shape::rect(Rect::from_center(Point::ORIGIN, 350 * UM, 350 * UM)),
     ));
     let fp = b.add_footprint(Footprint {
         name: "C".into(),
@@ -2212,4 +2212,34 @@ fn breakouts_start_where_the_locked_escape_ends() {
     }
     assert!(pair_breakout_lengths(&locked).is_empty(), "{:#?}", pair_breakout_lengths(&locked));
     assert!(pair_breakout_asymmetry(&locked).is_empty(), "{:#?}", pair_breakout_asymmetry(&locked));
+}
+
+/// A pad left on two spokes (two sides blocked) has both guarded: a track of another net
+/// across either spoke's end, or a via beside it, hits the guard; one clear of them, or of
+/// the pad's own net, does not. A pad with four spokes has none guarded.
+#[test]
+fn spokes_a_pad_cannot_spare_are_guarded() {
+    let c = Point::new(10 * MM, 10 * MM);
+    let (b, _, gnd, sig) = thermal_board(None);
+    assert!(SpokeGuard::new(&b).is_empty(), "four spokes: any one can go");
+    let (mut b, _, gnd2, sig2) = thermal_board(None);
+    assert_eq!((gnd, sig), (gnd2, sig2));
+    for dx in [1, -1] {
+        let mid = c + Point::new(dx * 800 * UM, 0);
+        let along = Point::new(0, 2 * MM);
+        b.add_track(sig, LayerId(0), mid - along, mid + along, 150 * UM, FixedState::Unfixed).unwrap();
+    }
+    let g = SpokeGuard::new(&b);
+    assert_eq!(g.len(), 2, "the ±y spokes");
+    let across = |y: Coord| (Point::new(8 * MM, y), Point::new(12 * MM, y));
+    let (a, z) = across(10 * MM + 700 * UM);
+    assert!(g.hits(LayerId(0), a, z, 0, &[sig]), "across the +y spoke's end");
+    assert!(!g.hits(LayerId(0), a, z, 0, &[gnd]), "the pad's own net may cross");
+    let (a, z) = across(10 * MM - 700 * UM);
+    assert!(g.hits(LayerId(0), a, z, 0, &[sig]), "across the -y spoke's end");
+    let (a, z) = across(10 * MM + 1_500 * UM);
+    assert!(!g.hits(LayerId(0), a, z, 0, &[sig]), "well clear");
+    let v = Point::new(10 * MM, 10 * MM + 1_100 * UM);
+    assert!(!g.hits(LayerId(0), v, v, 0, &[sig]) && g.hits(LayerId(0), v, v, 250 * UM, &[sig]), "a via pad's radius");
+    assert!(!g.hits(LayerId(1), a, z, 0, &[sig]), "other layers are free");
 }

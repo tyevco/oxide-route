@@ -540,6 +540,12 @@ capacitors.** — **Partial.**
   class with `current_a` that joins its pour through spokes needs four spokes as wide in
   all as the class's current width on that layer. Vias always join solid. Pours are still
   rastered without spokes for connectivity.
+- Spoke count (KiCad `min_resolved_spokes`, `starved_thermal`): DRC warning
+  `StarvedThermal` (`drc::thermal_pads`) builds and keeps spokes as KiCad's filler does and
+  counts joined tracks and vias as its DRC does; on request routed copper that starves a
+  pad is routed again with the spokes kept clear (`--thermal-relief`,
+  `router_engine::relieve_starved_thermals`) and the search prices spokes a pad cannot
+  spare (`--price-spokes`, `drc::SpokeGuard`).
 
 ## 8. Manufacturing
 

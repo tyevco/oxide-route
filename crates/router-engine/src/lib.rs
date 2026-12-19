@@ -30,6 +30,7 @@ mod prefs;
 mod shove;
 mod soft;
 mod stitch;
+mod thermals;
 mod tune;
 mod via_array;
 mod widen;
@@ -41,6 +42,7 @@ pub use overlaps::merge_overlaps;
 pub use pathfinder::{
     ConnReport, IterationReport, PairReport, RouteOptions, RouteReport, cleanup_reroute, route_board,
 };
+pub use thermals::relieve_starved_thermals;
 
 /// Unlocked copper of the nets a run does not route, locked for the run
 /// ([`hold_other_nets`]) so routing, shove, optimiser and tuner leave it exactly as it is.

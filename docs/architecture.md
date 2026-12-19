@@ -260,7 +260,8 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
 5. **Pours are rastered, and only for connectivity.** A zone's fill is a 0.1 mm raster
    (`router_core::fill`): fine for deciding which pads a pour joins, not a geometry. No
    thermal reliefs or spokes, no minimum island size, no zone priorities where zones of
-   different nets overlap, no `min_thickness` or zone clearance from the board file (the
+   different nets overlap (the starved-thermal check alone models reliefs, spokes,
+   minimum width and priorities, exactly around each thermal pad), no `min_thickness` or zone clearance from the board file (the
    net class clearance plus half the minimum track width is used), and the board edge
    clearance is not applied to the raster. Plane layers are still ideal: a whole-layer
    plane joins everything that drops a via into it, however many antipads there are.
@@ -304,7 +305,14 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
    segments) and leaves zone fills stale. Refill in KiCad after opening.
 10. **Pours cut by routing.** Router tracks still cut pours: the pour repair reconnects
     islands of zoned nets afterwards, but routes are not priced for splitting a pour or
-    starving a thermal below `min_resolved_spokes` while they are searched. A partial
+    splitting a pour while they are searched. Thermal spokes a pad cannot spare (it
+    reaches its pour through no more than `min_resolved_spokes`) can be priced
+    (`drc::SpokeGuard`, `--price-spokes`, taken once as routing starts), but that is
+    opt-in: on a real board's full re-route it moved the negotiation enough to grow
+    other warnings. Starved pads can also be repaired after routing (`--thermal-relief`,
+    `router_engine::relieve_starved_thermals`: the blocking nets routed again with the
+    spokes kept clear, transactional; a few pads per board), opt-in too since a kept
+    reroute can still end with an extra bend once the optimiser has run. A partial
     route (`RouteOptions::nets`) may not repair the nets it holds, so there the cuts are
     found after routing (`router_engine::held`: held zones rastered once without the
     routed copper, culprits by halving) and the cells they took are priced
@@ -420,9 +428,15 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        runs of chords turning under 20° within a 60 µm sagitta, exempt; report-only). `PourSliver`
        works on the 0.1 mm fill raster, judged as KiCad's refill leaves it (pieces under
        the zone's `min_thickness` and, unless the zone keeps them, islands are dropped);
-       `StarvedThermal` checks thermal spokes as KiCad's `starved_thermal` does (0 on
-       every bench board as designed, matching KiCad's reports, and after routing); the
-       router does not yet price blocking another pad's spokes.
+       `StarvedThermal` checks thermal spokes as KiCad 9/10's filler and DRC do
+       (`drc::thermal_pads`: the filler's spoke test points, the minimum-width opening,
+       relief gaps, higher-priority zones, joined tracks and vias counted as KiCad's
+       connected-track walk does; 0 on a real designed board where KiCad reports 0, and
+       per-pad spoke counts agreeing with KiCad's saved fill on nine pads in ten; on
+       routed boards it reports about half of what KiCad reported for the same runs, an
+       open gap). Rerouting the nets whose copper starves a pad
+       (`relieve_starved_thermals`) and pricing spokes in the search (`SpokeGuard`) are
+       both opt-in; the router does not avoid starving thermals by default.
     *  Same-net overlaps (`SelfOverlap`, the board checker's `TRACK_SELF_OVERLAP`):
        duplicates, sliver tracks, fold-backs and copper of one net touching where the
        on-layer route between the two tracks is long or missing. The router still lays

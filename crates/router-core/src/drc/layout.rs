@@ -837,8 +837,15 @@ pub fn simple_routes(a: Point, b: Point, snap: Coord, width: Coord) -> Vec<Vec<P
 /// its length, crosses no other copper of the net, and meets the copper at the chain's
 /// ends at 90° or more (45° for anything leaving the same pad or via). This is the test
 /// behind `ExtraBends` (layout rule 7: a simpler legal route existed) and what the
-/// optimiser's straightening applies.
-pub fn simpler_route(board: &Board, chain: &PlainChain, snap: Coord) -> Option<Vec<Point>> {
+/// optimiser's straightening applies. With `spokes`, a route that would take a thermal
+/// spoke a pad cannot spare (`SpokeGuard::hits`) is not legal either: the detour round it
+/// is what the route needs.
+pub fn simpler_route(
+    board: &Board,
+    chain: &PlainChain,
+    snap: Coord,
+    spokes: Option<&super::SpokeGuard>,
+) -> Option<Vec<Point>> {
     let (net, layer, pts, ids) = (chain.net, chain.layer, &chain.pts, &chain.tracks);
     if pts.len() < 2 {
         return None;
@@ -852,6 +859,7 @@ pub fn simpler_route(board: &Board, chain: &PlainChain, snap: Coord) -> Option<V
         let rb = bends(r).0;
         (rb < n_bends || long && rb <= n_bends && poly_len(r) <= (1.0 + EXTRA_LENGTH) * oct + 1_000.0)
             && route_legal(board, net, layer, width, ids, r)
+            && spokes.is_none_or(|g| !r.windows(2).any(|w| g.hits(layer, w[0], w[1], 0, &[net])))
     })
 }
 
@@ -1011,6 +1019,7 @@ pub fn hairpins(pts: &[Point], exempt: impl Fn(usize) -> bool) -> Vec<HairpinSpa
 /// `Hairpin` and `ExtraBends`.
 fn chain_rules(board: &Board, nets: &NetTracks, extra_bends: bool) -> Vec<Violation> {
     let mut out = Vec::new();
+    let spokes = extra_bends.then(|| super::SpokeGuard::new(board)).filter(|g| !g.is_empty());
     for c in chains(board, nets) {
         let pts = &c.pts;
         if pts.len() < 2 {
@@ -1043,7 +1052,7 @@ fn chain_rules(board: &Board, nets: &NetTracks, extra_bends: bool) -> Vec<Violat
         let extra = len - octile;
         let chain = PlainChain { net: c.net, layer: c.layer, pts: c.pts.clone(), tracks: c.tracks.clone() };
         if (bends > least + 1 || extra > EXTRA_LENGTH * octile + 1_000.0)
-            && let Some(r) = simpler_route(board, &chain, 1)
+            && let Some(r) = simpler_route(board, &chain, 1, spokes.as_ref())
         {
             let rb = super::layout::bends(&r).0;
             out.push(warn(

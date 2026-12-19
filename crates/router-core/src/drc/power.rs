@@ -1,6 +1,11 @@
 //! Power and heat: thermal vias and reliefs, copper weights, via current capacity.
 
 use super::*;
+use std::collections::{BTreeMap, HashMap};
+
+use crate::geom::{Core, Segment};
+use crate::ids::NetId;
+use crate::units::UM;
 
 /// Heat one thermal via carries at a 10–20 °C rise: 150 mW for a 10 mil drill plated with
 /// 1 oz copper (Sierra Circuits, *PCB Via Design Guide* p 25: 100–200 mW), scaled by the
@@ -519,6 +524,118 @@ pub fn thermal_pads(board: &Board) -> Vec<ThermalPad> {
         }
     }
     out
+}
+
+/// Largest `extra` [`SpokeGuard::hits`] is asked about (a via pad's radius beyond a
+/// track's half width); larger is clamped.
+const VIA_EXTRA_MAX: Coord = 400 * UM;
+
+/// Bucket size of [`SpokeGuard`]'s index.
+const BUCKET: Coord = 500 * UM;
+
+/// One guarded spoke: its copper across the gap, its end, and how far (from a track's
+/// centre line) other copper must stay from each.
+#[derive(Clone, Debug, PartialEq)]
+struct GuardSpoke {
+    net: NetId,
+    body: Shape,
+    end: Point,
+    /// The pour's void around another net's track plus the track's half width.
+    body_reach: Coord,
+    /// That plus half the zone's minimum width: the room the spoke's end needs.
+    end_reach: Coord,
+}
+
+/// The thermal spokes routing must not take ([`SpokeGuard::new`]), per layer.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SpokeGuard {
+    spokes: Vec<GuardSpoke>,
+    index: BTreeMap<LayerId, HashMap<(i64, i64), Vec<usize>>>,
+}
+
+fn bucket(p: Point) -> (i64, i64) {
+    (p.x.div_euclid(BUCKET), p.y.div_euclid(BUCKET))
+}
+
+impl SpokeGuard {
+    /// The kept spokes of every thermal pad that reaches its pour through some spoke but no
+    /// more than [`MIN_RESOLVED_SPOKES`] spokes and joining tracks (`drc::thermal_pads`):
+    /// losing any of them starves the pad (or cuts it off). The reach uses the default
+    /// class's track width on the layer and the larger of the class clearance to the pour's
+    /// net and the zone's own clearance.
+    pub fn new(board: &Board) -> SpokeGuard {
+        let mut g = SpokeGuard::default();
+        let areas = board.copper_areas();
+        let class = board.rules.class(board.rules.default_class());
+        for tp in thermal_pads(board) {
+            if tp.fill_spokes() == 0 || tp.spokes_reached() > MIN_RESOLVED_SPOKES {
+                continue;
+            }
+            let area = &areas[tp.area];
+            let half_min =
+                area.zone.and_then(|z| board.zone(z).min_thickness).unwrap_or(board.rules.limits.min_trace_width) / 2;
+            let void = board.required_clearance(tp.layer, Some(tp.net), None).max(board.area_clearance(area));
+            let body_reach = void + class.rule(tp.layer).trace_width / 2;
+            for (s, _) in tp.spokes.iter().zip(&tp.resolved).filter(|(_, r)| **r) {
+                let spoke = GuardSpoke {
+                    net: tp.net,
+                    body: Shape::track(s.edge, s.end, s.width),
+                    end: s.end,
+                    body_reach,
+                    end_reach: body_reach + half_min,
+                };
+                // Room for a via pad's `extra` too.
+                let bb = spoke.body.bbox().inflate(spoke.end_reach + VIA_EXTRA_MAX);
+                let (lo, hi) = (bucket(bb.min), bucket(bb.max));
+                let k = g.spokes.len();
+                let layer = g.index.entry(tp.layer).or_default();
+                for i in lo.0..=hi.0 {
+                    for j in lo.1..=hi.1 {
+                        layer.entry((i, j)).or_default().push(k);
+                    }
+                }
+                g.spokes.push(spoke);
+            }
+        }
+        g
+    }
+
+    /// Guarded spokes.
+    pub fn len(&self) -> usize {
+        self.spokes.len()
+    }
+
+    /// `true` if no spoke is guarded.
+    pub fn is_empty(&self) -> bool {
+        self.spokes.is_empty()
+    }
+
+    /// `true` if copper of another net than `own` along `a → b` on `layer` (a track's
+    /// centre line, `extra` wider on each side than the default track: a via pad's
+    /// radius beyond the track's half width) would take a guarded spoke.
+    pub fn hits(&self, layer: LayerId, a: Point, b: Point, extra: Coord, own: &[NetId]) -> bool {
+        let extra = extra.clamp(0, VIA_EXTRA_MAX);
+        let Some(map) = self.index.get(&layer) else { return false };
+        let (lo, hi) = (bucket(Point::new(a.x.min(b.x), a.y.min(b.y))), bucket(Point::new(a.x.max(b.x), a.y.max(b.y))));
+        let seg = Shape { core: if a == b { Core::Point(a) } else { Core::Segment(Segment::new(a, b)) }, inflate: 0 };
+        for i in lo.0..=hi.0 {
+            for j in lo.1..=hi.1 {
+                let Some(ks) = map.get(&(i, j)) else { continue };
+                for &k in ks {
+                    let s = &self.spokes[k];
+                    if own.contains(&s.net) {
+                        continue;
+                    }
+                    if !seg.clearance_ok(&s.body, s.body_reach + extra)
+                        || !seg.clearance_ok(&Shape::circle(s.end, 0), s.end_reach + extra)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
 }
 
 /// Pads joined to a pour of their net through thermal spokes of which fewer than

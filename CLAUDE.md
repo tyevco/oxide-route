@@ -348,8 +348,11 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   pair is lost and the over-length shrinks.
 - Zones are copper areas (connectivity, never obstacles); plane layers are whole-board
   areas. A zone's own clearance (`Zone::clearance`, KiCad `connect_pads (clearance …)`)
-  sizes its voids with the pour clearance, the larger winning (`Board::plane_void`):
-  fill, antipad DRC and the router's crowding price all use it; so does a padstack's
+  sizes its voids with the nets' clearance, the larger winning, unless a `.kicad_dru`
+  zone rule (`Rules::pour_clearances`, `Board::pour_rule`) matches the item: KiCad takes
+  the zone's clearance as an implicit rule that custom rules override, so the rule's
+  value stands (`Board::plane_void`): fill, antipad DRC and the router's crowding price
+  all use it; so does a padstack's
   declared antipad (`Padstack::plane_clearance`, sidecar `[padstacks.<name>]`). A KiCad
   9 padstack layer's `(clearance)` is a pad clearance on that layer (`Inner`: all inner). Cut-outs live on the area (`Zone::holes`, `Keepout::holes`), never in a `Shape`:
   use `CopperArea::contains` / `touches` and `Keepout::blocks`, not the outline alone.
@@ -464,11 +467,36 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   nothing else of the net (nor nearby pours) gets worse; via joins stay at the centre.
   `PourEdgeAngle` (own check `pour_edge_angles`) flags outline / cut-out edges off
   0/45/90° by over 0.5°, runs of gently turning chords within an arc sagitta (flattened arcs) exempt.
-  `drc::starved_thermals` (`StarvedThermal`, KiCad `starved_thermal`) casts a thermal
-  pad's four spokes (its own axes; diagonals when round) across the relief gap and 0.1 mm
-  into the fill, clear of other nets; copper of the net joined to the pad that the pour
-  reaches counts as a spoke each, a pad no spoke reaches is left to connectivity, and
-  fewer than `MIN_RESOLVED_SPOKES` (2) warns. The optimiser's
+  `drc::starved_thermals` (`StarvedThermal`, KiCad `starved_thermal`) counts as KiCad
+  9/10's filler and DRC do (`drc::thermal_pads`): four spokes on the pad's axes
+  (diagonals when round), width clamped to the pad's smaller size, none under the zone's
+  `min_thickness`, tested at the pad's box plus the gap, `SPOKE_EPSILON` and half the
+  minimum width; a spoke is kept when that end lies in the pour's minimum-width opening
+  (`PourTest::holds`: exact distances to `plane_void`s, out of every thermal relief and
+  of higher-priority other-net zones' fills less their islands, `POUR_SLACK` for KiCad's
+  polygon slack) or on a facing spoke of another pad, and still crosses the relief gap
+  at the minimum width; each track or via joined to the pad with one end within half the
+  gap and the other on the pour (or a kept spoke) adds one; a pad with no kept spoke is
+  left to connectivity, and fewer than `MIN_RESOLVED_SPOKES` (2) warns.
+  On request the search prices spokes a pad cannot spare (`drc::SpokeGuard`, taken as
+  `route_board` starts: every kept spoke of a pad reaching its pour through at most
+  `MIN_RESOLVED_SPOKES` spokes and tracks; `RouteOptions::price_spokes`,
+  `--price-spokes`, off by default: on a real board's full re-route it halved the
+  starved pads but moved the negotiation enough to grow other kinds and open a
+  connection): another net's move across one, or into the room its end needs, costs
+  `SPOKE_FACTOR` times its length, a via there that many vias more. `simpler_route`
+  (so `ExtraBends` and `straighten`) always refuses a route taking a guarded spoke, so a
+  detour round one is neither flagged nor undone.
+  `router_engine::relieve_starved_thermals` (`RouteOptions::thermal_relief`,
+  `--thermal-relief`, off by default: on a real board's full re-route one kept reroute
+  ended with an `ExtraBends` after the optimiser), at the end of `route_board`: each net (single-ended, of the
+  run, no areas, pairs, groups or windows) whose `Unfixed` copper alone blocks spokes of
+  a starved pad that would then reach the minimum is routed again alone with those
+  spokes under temporary keepouts (the pad's net exempt), kept only with no connection
+  lost, islands not up, fewer starved pads and no `drc::check` kind up (both boards as
+  routed, before the optimiser, the net straightened on each) and no `Hairpin` /
+  `ExtraBends` on the rerouted net (`drc::layout::net_chain_rules`).
+  The optimiser's
   tidy (`optimize::tidy`, before and after the acute fix, transactional per net, pair nets
   excluded) splits tracks at same-net joins and exact crossings, drops duplicates (the
   locked copy stays), breaks loops, strips what dangles (escape stubs included) and merges

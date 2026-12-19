@@ -220,6 +220,16 @@ struct RouteArgs {
     /// a partial run's held pours) unpredictably.
     #[arg(long)]
     via_budgets: bool,
+    /// Route again the nets whose routed copper starves a thermal pad of its spokes, with
+    /// the spokes kept clear (each kept only if fewer pads are starved and no warning kind
+    /// grows). Opt-in: a kept reroute can still end with an extra bend after optimising.
+    #[arg(long)]
+    thermal_relief: bool,
+    /// Price routes that would take a thermal spoke a pad cannot spare (a move across one
+    /// costs as much as a ten times longer one). Opt-in: fewer starved pads, but the
+    /// negotiation moves and other warnings can grow.
+    #[arg(long)]
+    price_spokes: bool,
     /// GND stitching via within this radius (mm) of every router via of a differential
     /// pair or impedance-controlled class that declares no `require_stitching_via_radius`.
     #[arg(long)]
@@ -620,6 +630,8 @@ fn build_pipeline(
                 delay_detours: !args.no_detours,
                 pair_vias: !args.no_pair_vias,
                 via_budgets: args.via_budgets,
+                thermal_relief: args.thermal_relief,
+                price_spokes: args.price_spokes,
                 // `--stitch-all` alone stitches pairs and impedance classes within 1 mm.
                 stitch_radius: args
                     .stitch_radius_mm

@@ -419,3 +419,103 @@ fn a_partial_route_spares_a_held_pour() {
     assert!(!b.tracks().any(|(_, t)| t.net == gnd) && !b.vias().any(|(_, v)| v.net == gnd));
     assert!(b.vias().any(|(_, v)| v.net == sig), "the signal crosses under the pour");
 }
+
+/// A thermal pad whose spokes along x end on pads of other nets, so it reaches its pour
+/// through two spokes (±y), and a signal net S whose pads sit either side of it 0.9 mm up:
+/// the straight route between them runs across the +y spoke's end.
+fn starving_board() -> (Board, NetId) {
+    use router_core::board::{ThermalRelief, ZoneConnection};
+    let mut b = board();
+    let gnd = b.add_net("GND", None).unwrap();
+    let sig = b.add_net("S", None).unwrap();
+    let square = b.add_padstack(Padstack::smd(
+        "sq350",
+        LayerId(0),
+        Shape::rect(Rect::from_center(Point::ORIGIN, 350 * UM, 350 * UM)),
+    ));
+    let place = |b: &mut Board, name: &str, at: Point, net: NetId| {
+        let fp = b.add_footprint(Footprint {
+            name: name.into(),
+            pins: vec![FootprintPin { name: "1".into(), padstack: square, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+            courtyard: None,
+        });
+        let c = b.place_component(name, fp, Placement::front(at, 0)).unwrap();
+        let pad = b.component(c).pads[0];
+        b.connect_pad(pad, net).unwrap();
+    };
+    place(&mut b, "G", mm(15.0, 10.0), gnd);
+    // Pads of two unrouted nets 1 mm either side take the spokes along x.
+    for (k, x) in [14.0, 16.0].into_iter().enumerate() {
+        let n = b.add_net(format!("X{k}"), None).unwrap();
+        place(&mut b, &format!("X{k}"), mm(x, 10.0), n);
+    }
+    smd(&mut b, "S1", mm(5.0, 10.9), LayerId(0), sig);
+    smd(&mut b, "S2", mm(25.0, 10.9), LayerId(0), sig);
+    b.add_zone(Zone {
+        name: Some("GND_TOP".into()),
+        net: gnd,
+        layer: LayerId(0),
+        outline: Polygon::from_rect(&Rect::new(mm(8.0, 6.0), mm(22.0, 14.0))),
+        priority: 0,
+        holes: Vec::new(),
+        thermal: Some(ThermalRelief { connection: ZoneConnection::Thermal, spoke_width: 300 * UM, gap: 300 * UM }),
+        hatched: false,
+        clearance: None,
+        min_thickness: Some(200 * UM),
+        remove_islands: None,
+    })
+    .unwrap();
+    (b, sig)
+}
+
+fn net_items(b: &Board, net: NetId) -> Vec<router_core::ItemRef> {
+    b.net(net)
+        .pads
+        .iter()
+        .map(|&p| router_core::ItemRef::Pad(p))
+        .chain(b.tracks().filter(|(_, t)| t.net == net).map(|(id, _)| router_core::ItemRef::Track(id)))
+        .chain(b.vias().filter(|(_, v)| v.net == net).map(|(id, _)| router_core::ItemRef::Via(id)))
+        .collect()
+}
+
+/// With `price_spokes` the search prices a spoke a thermal pad cannot spare: S is routed
+/// round the +y spoke's end, so the pad keeps both spokes; unpriced and unrepaired, the
+/// straight route starves it.
+#[test]
+fn routes_keep_off_spokes_a_thermal_pad_needs() {
+    let (mut b, sig) = starving_board();
+    assert!(drc::starved_thermals(&b).is_empty());
+    let plain = RouteOptions { price_spokes: false, thermal_relief: false, ..RouteOptions::default() };
+    let mut unpriced = b.clone();
+    let r = route_board(&mut unpriced, &plain);
+    assert!(r.failed.is_empty());
+    assert_eq!(drc::starved_thermals(&unpriced).len(), 1, "{:#?}", drc::thermal_pads(&unpriced));
+    let r = route_board(&mut b, &RouteOptions { price_spokes: true, thermal_relief: false, ..RouteOptions::default() });
+    assert!(r.failed.is_empty());
+    assert!(drc::starved_thermals(&b).is_empty(), "{:#?}", drc::thermal_pads(&b));
+    assert_eq!(net_islands(&b, &net_items(&b, sig)).len(), 1, "S stays connected");
+}
+
+/// A routed track across the one free spoke of a thermal pad (its other spokes end on
+/// pads of other nets) starves it; the relief pass routes that net again clear of the
+/// spoke and the pad reaches its pour through two.
+#[test]
+fn routed_copper_does_not_starve_a_thermal_pad() {
+    use router_core::board::FixedState;
+    let (mut b, sig) = starving_board();
+    // A route dipping to a run 0.9 mm off the pad's centre: across its +y spoke.
+    let path = [mm(5.0, 10.9), mm(25.0, 10.9)];
+    for w in path.windows(2) {
+        b.add_track(sig, LayerId(0), w[0], w[1], 150 * UM, FixedState::Unfixed).unwrap();
+    }
+    // Only -y is free: one spoke, starved.
+    assert_eq!(drc::starved_thermals(&b).len(), 1, "{:#?}", drc::thermal_pads(&b));
+    let kept = router_engine::relieve_starved_thermals(
+        &mut b,
+        &RouteOptions { thermal_relief: true, ..RouteOptions::default() },
+    );
+    assert_eq!(kept, 1);
+    assert!(drc::starved_thermals(&b).is_empty(), "{:#?}", drc::thermal_pads(&b));
+    assert_eq!(net_islands(&b, &net_items(&b, sig)).len(), 1, "S stays connected");
+    assert!(drc::check(&b).is_clean());
+}
