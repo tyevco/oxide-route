@@ -93,12 +93,15 @@ fn touched(board: &Board, shape: &Shape, layer: LayerId, net: NetId, own: &[Trac
 /// its current, given on the outer layers only), at least that rule's width on the
 /// layers it does not name. Copper inside the board needs more width than outer copper
 /// for the same current (IPC-2221), so the outer width is a floor there, and only taken
-/// where it fits.
+/// where it fits. That holds for rails only (supply nets, or nets the design gives copper
+/// areas): on a signal net such a rule is as likely an outer impedance width (microstrip),
+/// which stripline must not take, so a rule with `(layer …)` reaches no other layer there.
 fn class_width(board: &Board, net: NetId, layer: LayerId) -> Coord {
     let class = board.rules.class(board.net(net).class);
     let own = class.rule(layer).trace_width.max(board.rules.limits.min_trace_width);
+    let rail_net = || board.net(net).kind.is_supply() || !board.areas_of(net).is_empty();
     match (class.min_trace_width, class.min_trace_width_layers) {
-        (Some(min), Some(scoped)) if !scoped.contains(layer) => {
+        (Some(min), Some(scoped)) if !scoped.contains(layer) && rail_net() => {
             let rail = scoped.iter().map(|l| class.rule(l).trace_width).max().unwrap_or(0);
             if rail > min { own.max(rail) } else { own }
         }
@@ -196,7 +199,8 @@ mod tests {
     }
 
     /// A class whose width rule names the outer layers only (0.4 mm at least, 1 mm
-    /// wanted) has its narrow inner tracks widened towards the outer width too.
+    /// wanted) has its narrow inner tracks of rails widened towards the outer width too,
+    /// not those of signal nets.
     #[test]
     fn inner_tracks_of_an_outer_width_rule_widen_to_it() {
         let st = Stackup::new(vec![Layer::signal("F.Cu"), Layer::signal("In1.Cu"), Layer::signal("B.Cu")]);
@@ -208,10 +212,16 @@ mod tests {
         class.min_trace_width = Some(400 * UM);
         class.min_trace_width_layers = Some([LayerId(0), LayerId(2)].into_iter().collect());
         let mut b = Board::new("widen", st, Rules::new(class), outline);
-        let p = b.add_net("P", None).unwrap();
+        let p = b.add_net("VCC5V0", None).unwrap();
         b.add_track(p, LayerId(1), mm(2.0, 10.0), mm(12.0, 10.0), 400 * UM, FixedState::Unfixed).unwrap();
-        assert_eq!(widen_narrowed(&mut b, &[p]), 1);
-        assert!(b.tracks().all(|(_, t)| t.width == 1_000 * UM));
+        // A signal net of the class: the outer rule may be an impedance width, so its
+        // inner track keeps the inner class width.
+        let sig = b.add_net("SIG", None).unwrap();
+        b.add_track(sig, LayerId(1), mm(2.0, 15.0), mm(12.0, 15.0), 400 * UM, FixedState::Unfixed).unwrap();
+        assert_eq!(widen_narrowed(&mut b, &[p, sig]), 1);
+        assert!(b.tracks().all(|(_, t)| t.width == if t.net == p { 1_000 * UM } else { 400 * UM }));
+        let st = b.tracks().find(|(_, t)| t.net == sig).unwrap().0;
+        b.remove_track(st);
         // Without the scoped rule the inner class width (0.4 mm) is all it asks for.
         let mut b2 = b.clone();
         let c = b2.rules.default_class();
