@@ -575,6 +575,16 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   negotiation passes may only remember outcomes congestion cannot change (e.g. a search
   that ran out of states, never one that ran out of budget), so speed-ups keep results
   identical; check with `bench` that every board's numbers are unchanged.
+- The optimiser's judges re-pour only what changed, with results identical to pouring
+  afresh: `optimize_on` runs inside `router_core::memo::with_memo` (a zone's pour and its
+  pour warnings are reused while everything they read compares equal in full: tracks and
+  vias by id and value, no hashes; a stage inside it must not change pads, keepouts,
+  zones or rules); `pours::PourCache` (trim of anchor stubs) keeps each zone's raster for
+  the board as it stands and re-pours a candidate only round the copper it changes
+  (`FillMask::patched`: the changed items' voids' cells, against every item near them),
+  as `dejog` does for its windows; judges that only count use `pours_count` /
+  `Fill::sliver_parts`. Per-candidate board clones stay: undoing by re-adding removed
+  copper gives it new ids, which changes iteration order and so the output.
 - Vias the fanout or router drill into a soldered SMD pad are specified filled and capped
   (`drc::seal_vias_in_pads`); DRC `OpenViaInPad` flags any other open via in a pasted pad.
   Non-functional inner via pads are removed only on request (`router_core::nfp`,

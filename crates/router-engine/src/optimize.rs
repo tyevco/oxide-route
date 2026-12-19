@@ -513,6 +513,7 @@ pub(crate) fn trim_anchor_stubs(board: &mut Board, nets: &[NetId], snap: Coord) 
     use router_core::drc::layout;
     let measured = measured_nets(board);
     let mut done = 0;
+    let mut pours = crate::pours::PourCache::new(board);
     for &net in nets {
         // Nets with nothing to judge are skipped before the (whole-board) judge runs.
         if board.diff_pair_of(net).is_some()
@@ -544,8 +545,9 @@ pub(crate) fn trim_anchor_stubs(board: &mut Board, nets: &[NetId], snap: Coord) 
                     rect = rect.union(&board.track(t).seg.bbox());
                 }
                 if let Some(next) = state.improved_by(&copy, net)
-                    && pours_kept(board, &copy, &[(l, rect)])
+                    && let (true, judged) = pours.kept(board, &copy, net, &[(l, rect)])
                 {
+                    pours.accept(board, &copy, judged);
                     *board = copy;
                     state = next;
                     done += 1;
@@ -559,8 +561,9 @@ pub(crate) fn trim_anchor_stubs(board: &mut Board, nets: &[NetId], snap: Coord) 
             if !gone.is_empty()
                 && let Some(next) = state.improved_by(&copy, net)
                 && next.tees < state.tees
-                && pours_kept(board, &copy, &gone)
+                && let (true, judged) = pours.kept(board, &copy, net, &gone)
             {
+                pours.accept(board, &copy, judged);
                 *board = copy;
                 done += 1;
             }
@@ -755,16 +758,6 @@ fn drop_pad_stubs(board: &mut Board, net: NetId) -> Vec<(LayerId, Rect)> {
         .map(|(id, _)| id)
         .collect();
     stubs.into_iter().filter_map(|id| board.remove_track(id)).map(|t| (t.layer, t.seg.bbox())).collect()
-}
-
-/// Whether the pour warnings (`PourSliver`, `PourEdgeWrap`) of the zones on each layer
-/// near each changed box (1 mm round it) are no more on `after` than on `before`.
-fn pours_kept(before: &Board, after: &Board, changed: &[(LayerId, Rect)]) -> bool {
-    use router_core::drc::layout::pours_near;
-    changed.iter().all(|&(l, r)| {
-        let r = r.inflate(1_000_000);
-        pours_near(after, l, r).len() <= pours_near(before, l, r).len()
-    })
 }
 
 /// Short `Unfixed` segments with an end teed onto the middle of another track of their
@@ -1369,6 +1362,17 @@ pub fn optimize_on(
     snap: Coord,
     lattice: Option<(Coord, Point)>,
 ) -> OptimizeReport {
+    // Its passes judge many copies of the board; each zone is poured again only where
+    // what it reads changed (the stage moves no pad, zone or rule).
+    router_core::memo::with_memo(|| optimize_passes(board, nets, snap, lattice))
+}
+
+fn optimize_passes(
+    board: &mut Board,
+    nets: Option<&[NetId]>,
+    snap: Coord,
+    lattice: Option<(Coord, Point)>,
+) -> OptimizeReport {
     let all: Vec<NetId> = match nets {
         Some(n) => n.to_vec(),
         None => board.nets().map(|(id, _)| id).collect(),
@@ -1628,41 +1632,9 @@ const DEJOG_REACH: usize = 6;
 /// A dejogged chain may grow by this much.
 const DEJOG_SLACK: f64 = 100_000.0;
 
-/// How far round a dejogged piece other nets' pours are judged ([`pour_shape`]).
+/// How far round a dejogged piece other nets' pours are judged
+/// (`pours::window_shape`).
 const DEJOG_POUR_MARGIN: Coord = 2_000_000;
-
-/// Slivers / necks (the DRC's `PourSliver` measure), the parts the necks leave, and
-/// pieces of the pours of nets other
-/// than `net` on `layer`, within `window`: compared before and after a local change.
-fn pour_shape(
-    board: &Board,
-    areas: &[router_core::board::CopperArea],
-    net: NetId,
-    layer: LayerId,
-    window: Rect,
-) -> (usize, usize, usize) {
-    let mut out = (0, 0, 0);
-    for a in areas {
-        let Some(zone) = a.zone else { continue };
-        if a.net == net || a.layer != layer || !a.outline.bbox().intersects(&window) {
-            continue;
-        }
-        let fill = router_core::fill::Fill::of_window(board, a, window);
-        // Pieces the EDA tool's refill drops (under the zone's minimum width) do not count.
-        let vanish: Vec<u32> = board.zone(zone).min_thickness.map_or_else(Vec::new, |t| {
-            fill.slivers(t / 2).into_iter().filter(|&(_, parts, _)| parts == 0).map(|(id, _, _)| id).collect()
-        });
-        for (id, parts, _) in fill.slivers(router_core::drc::layout::POUR_MIN_WIDTH / 2) {
-            if parts == 0 && vanish.contains(&id) {
-                continue;
-            }
-            out.0 += 1;
-            out.1 += parts;
-        }
-        out.2 += fill.pieces();
-    }
-    out
-}
 
 /// A run of a chain [`dejog`] works on: collinear tracks of one width and lock merged.
 struct JogSeg {
@@ -1784,7 +1756,8 @@ pub fn dejog(board: &mut Board, nets: &[NetId], snap: Coord) -> usize {
                         let window = Rect::from_points(pts[s..=e].iter().chain(&r).copied())
                             .expect("points")
                             .inflate(DEJOG_POUR_MARGIN);
-                        let pour_before = pour_shape(board, &areas, net, chain.layer, window);
+                        let masks = crate::pours::window_masks(board, &areas, net, chain.layer, window);
+                        let pour_before = crate::pours::window_shape(board, &areas, &masks);
                         let saved = board.clone();
                         for g in &segs[s..e] {
                             for &t in &g.ids {
@@ -1799,7 +1772,9 @@ pub fn dejog(board: &mut Board, nets: &[NetId], snap: Coord) -> usize {
                                 Some(JogSeg { width, movable: true, ids: vec![id] })
                             })
                             .collect();
-                        let pour_after = pour_shape(board, &areas, net, chain.layer, window);
+                        let ch = crate::pours::Changes::of(&saved, board, net);
+                        let after = crate::pours::window_after(&saved, board, &areas, &masks, &ch);
+                        let pour_after = crate::pours::window_shape(board, &areas, &after);
                         let kept = new.filter(|_| {
                             pour_after.0 <= pour_before.0
                                 && pour_after.1 <= pour_before.1

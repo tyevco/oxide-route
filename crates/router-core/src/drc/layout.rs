@@ -1350,79 +1350,130 @@ pub fn pours_near(board: &Board, layer: LayerId, rect: Rect) -> Vec<Violation> {
 fn pours_where(board: &Board, pick: impl Fn(&crate::board::CopperArea) -> bool) -> Vec<Violation> {
     let mut out = Vec::new();
     for area in board.copper_areas().into_iter().filter(|a| pick(a)) {
-        let Some(zone) = area.zone else { continue };
-        let fill = crate::fill::Fill::of(board, &area);
-        let name = net_name(board, area.net).to_owned();
-        let zone = board.zone(zone);
-        // Zones are not indexed items: name a pad of the net.
-        let Some(&pad) = board.net(area.net).pads.first() else { continue };
-        let item = ItemRef::Pad(pad);
-        // Judged as the EDA tool's refill leaves the pour: pieces under its minimum width
-        // vanish there (narrower than `min_thickness` everywhere), and so do islands when
-        // it removes them.
-        let vanish: HashSet<u32> = zone.min_thickness.map_or_else(HashSet::new, |t| {
-            fill.slivers(t / 2).into_iter().filter(|&(_, parts, _)| parts == 0).map(|(id, _, _)| id).collect()
-        });
-        for (id, parts, at) in fill.slivers(POUR_MIN_WIDTH / 2) {
-            if parts == 0 && vanish.contains(&id) {
-                continue;
-            }
-            let what = if parts == 0 {
-                format!("a piece of {name}'s pour is narrower than {:.1} mm", POUR_MIN_WIDTH as f64 / 1e6)
-            } else {
-                format!("{name}'s pour necks under {:.1} mm ({parts} parts)", POUR_MIN_WIDTH as f64 / 1e6)
-            };
-            out.push(warn(board, ViolationKind::PourSliver, Some(area.layer), item, None, at, parts as f64, what));
-        }
-        // Islands: pieces nothing of the net touches (unless the refill removes them).
-        let mut reached: HashSet<u32> = HashSet::new();
-        if zone.remove_islands == Some(true) {
-            reached.extend(1..=fill.pieces() as u32);
-        }
-        for it in board.query_rect(area.layer, area.outline.bbox()) {
-            if board.item_net(it) != Some(area.net) {
-                continue;
-            }
-            if let Some(sh) = board.item_shape(it, area.layer) {
-                reached.extend(fill.pieces_touching(&sh));
-            }
-        }
-        for id in 1..=fill.pieces() as u32 {
-            if !reached.contains(&id) {
-                if let Some(at) = fill.anchor(id) {
-                    out.push(warn(
-                        board,
-                        ViolationKind::PourSliver,
-                        Some(area.layer),
-                        item,
-                        None,
-                        at,
-                        0.0,
-                        format!("an island of {name}'s pour touches nothing of its net"),
-                    ));
-                }
-            }
-        }
-        if !board.net(area.net).kind.is_supply() {
+        if area.zone.is_none() {
             continue;
         }
-        // The outline the designer drew (and its cut-outs), not the fill's boundary: the
-        // fill is voided round every other net's track, so its edge passes near any via.
-        let edges: Vec<crate::geom::Segment> = std::iter::once(&zone.outline)
-            .chain(zone.holes.iter())
-            .flat_map(|poly| {
-                let v = poly.points();
-                (0..v.len()).map(move |i| crate::geom::Segment::new(v[i], v[(i + 1) % v.len()]))
-            })
-            .collect();
-        let bb = area.outline.bbox().inflate(POUR_EDGE_MARGIN * 4);
-        for (vid, v) in board.vias() {
-            if v.net == area.net || !v.layers.contains(area.layer) || !bb.contains(v.position) {
-                continue;
+        let found = crate::memo::pours(board, &area, POUR_EDGE_MARGIN * 4, || {
+            pours_of(board, &area, &crate::fill::Fill::shared(board, &area))
+        });
+        out.extend(found.iter().cloned());
+    }
+    out
+}
+
+/// The pour rules (`PourSliver`, `PourEdgeWrap`) of one zone's copper area, poured as
+/// `fill` (`Fill::of(board, area)`, or the same raster built another way); none for an
+/// area that is not a zone's.
+pub fn pours_of(board: &Board, area: &crate::board::CopperArea, fill: &crate::fill::Fill) -> Vec<Violation> {
+    let mut out = Vec::new();
+    pours_scan(board, area, fill, Some(&mut out));
+    out
+}
+
+/// How many warnings [`pours_of`] gives, without placing them (for judges that compare
+/// counts: every warning it gives has a place, so the counts are equal).
+pub fn pours_count(board: &Board, area: &crate::board::CopperArea, fill: &crate::fill::Fill) -> usize {
+    pours_scan(board, area, fill, None)
+}
+
+/// [`pours_of`] into `out`, or only counted when `out` is `None`; the count either way.
+fn pours_scan(
+    board: &Board,
+    area: &crate::board::CopperArea,
+    fill: &crate::fill::Fill,
+    mut out: Option<&mut Vec<Violation>>,
+) -> usize {
+    let mut count = 0;
+    let Some(zone) = area.zone else { return count };
+    let name = net_name(board, area.net).to_owned();
+    let zone = board.zone(zone);
+    // Zones are not indexed items: name a pad of the net.
+    let Some(&pad) = board.net(area.net).pads.first() else { return count };
+    let item = ItemRef::Pad(pad);
+    // Judged as the EDA tool's refill leaves the pour: pieces under its minimum width
+    // vanish there (narrower than `min_thickness` everywhere), and so do islands when
+    // it removes them.
+    let vanish: HashSet<u32> = zone.min_thickness.map_or_else(HashSet::new, |t| {
+        fill.sliver_parts(t / 2).into_iter().filter(|&(_, parts)| parts == 0).map(|(id, _)| id).collect()
+    });
+    match out.as_deref_mut() {
+        Some(out) => {
+            for (id, parts, at) in fill.slivers(POUR_MIN_WIDTH / 2) {
+                if parts == 0 && vanish.contains(&id) {
+                    continue;
+                }
+                let what = if parts == 0 {
+                    format!("a piece of {name}'s pour is narrower than {:.1} mm", POUR_MIN_WIDTH as f64 / 1e6)
+                } else {
+                    format!("{name}'s pour necks under {:.1} mm ({parts} parts)", POUR_MIN_WIDTH as f64 / 1e6)
+                };
+                out.push(warn(board, ViolationKind::PourSliver, Some(area.layer), item, None, at, parts as f64, what));
+                count += 1;
             }
-            let Some(sh) = board.item_shape(ItemRef::Via(vid), area.layer) else { continue };
-            let r = sh.bbox().width() / 2 + POUR_EDGE_MARGIN;
-            if edges.iter().any(|e| e.dist_to_point(v.position) < r as f64) {
+        }
+        None => {
+            count += fill
+                .sliver_parts(POUR_MIN_WIDTH / 2)
+                .into_iter()
+                .filter(|&(id, parts)| !(parts == 0 && vanish.contains(&id)))
+                .count();
+        }
+    }
+    // Islands: pieces nothing of the net touches (unless the refill removes them).
+    let mut reached: HashSet<u32> = HashSet::new();
+    if zone.remove_islands == Some(true) {
+        reached.extend(1..=fill.pieces() as u32);
+    }
+    for it in board.query_rect(area.layer, area.outline.bbox()) {
+        if board.item_net(it) != Some(area.net) {
+            continue;
+        }
+        if let Some(sh) = board.item_shape(it, area.layer) {
+            reached.extend(fill.pieces_touching(&sh));
+        }
+    }
+    let islands: Vec<u32> = (1..=fill.pieces() as u32).filter(|id| !reached.contains(id)).collect();
+    match out.as_deref_mut() {
+        Some(out) => {
+            for at in fill.anchors(&islands).into_iter().flatten() {
+                out.push(warn(
+                    board,
+                    ViolationKind::PourSliver,
+                    Some(area.layer),
+                    item,
+                    None,
+                    at,
+                    0.0,
+                    format!("an island of {name}'s pour touches nothing of its net"),
+                ));
+                count += 1;
+            }
+        }
+        // Every piece has cells, so an anchor.
+        None => count += islands.len(),
+    }
+    if !board.net(area.net).kind.is_supply() {
+        return count;
+    }
+    // The outline the designer drew (and its cut-outs), not the fill's boundary: the
+    // fill is voided round every other net's track, so its edge passes near any via.
+    let edges: Vec<crate::geom::Segment> = std::iter::once(&zone.outline)
+        .chain(zone.holes.iter())
+        .flat_map(|poly| {
+            let v = poly.points();
+            (0..v.len()).map(move |i| crate::geom::Segment::new(v[i], v[(i + 1) % v.len()]))
+        })
+        .collect();
+    let bb = area.outline.bbox().inflate(POUR_EDGE_MARGIN * 4);
+    for (vid, v) in board.vias() {
+        if v.net == area.net || !v.layers.contains(area.layer) || !bb.contains(v.position) {
+            continue;
+        }
+        let Some(sh) = board.item_shape(ItemRef::Via(vid), area.layer) else { continue };
+        let r = sh.bbox().width() / 2 + POUR_EDGE_MARGIN;
+        if edges.iter().any(|e| e.dist_to_point(v.position) < r as f64) {
+            count += 1;
+            if let Some(out) = out.as_deref_mut() {
                 out.push(warn(
                     board,
                     ViolationKind::PourEdgeWrap,
@@ -1436,7 +1487,7 @@ fn pours_where(board: &Board, pick: impl Fn(&crate::board::CopperArea) -> bool) 
             }
         }
     }
-    out
+    count
 }
 
 /// `PourEdgeAngle`: zone outline and cut-out edges off the octilinear directions. Edges
@@ -2156,12 +2207,21 @@ mod tests {
                 remove_islands,
             })
             .unwrap();
+            counted_as_reported(&b);
             pours(&b).iter().filter(|v| v.kind == ViolationKind::PourSliver).count()
         };
         assert_eq!(slivers(None, None), 2, "settings unknown: sliver and island");
         assert_eq!(slivers(Some(0.35), Some(true)), 0, "the refill drops both");
         assert_eq!(slivers(Some(0.2), Some(true)), 1, "kept by the refill, under 0.4 mm");
         assert_eq!(slivers(Some(0.2), Some(false)), 2, "islands kept");
+    }
+
+    /// `pours_count` counts what `pours_of` reports, zone by zone.
+    fn counted_as_reported(b: &Board) {
+        for area in b.copper_areas() {
+            let fill = crate::fill::Fill::of(b, &area);
+            assert_eq!(pours_count(b, &area, &fill), pours_of(b, &area, &fill).len());
+        }
     }
 
     /// `PourEdgeWrap` measures to the zone outline the designer drew, not to the fill's
@@ -2200,6 +2260,7 @@ mod tests {
         b.add_via(sig, pt(5.0, 6.0), ps, None, FixedState::Unfixed).unwrap();
         let wraps: Vec<_> = pours(&b).into_iter().filter(|v| v.kind == ViolationKind::PourEdgeWrap).collect();
         assert_eq!(wraps.len(), 1, "{wraps:?}");
+        counted_as_reported(&b);
         assert_eq!(wraps[0].location, pt(8.6, 5.0));
     }
     /// `PourEdgeAngle` over a zone with `outline` and `holes` (mm), on a net with a pad.

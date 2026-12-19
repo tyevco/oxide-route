@@ -137,6 +137,32 @@ Three changes left every result identical and cut the run from 66 s to 39 s (bef
 * once a pair has a route, the probes of further layers run in parallel, and the layer
   loop still stops where it would have.
 
+**Optimiser speed.** On a real 6-layer board (signals re-routed with the rest held, and a
+full re-route) the optimise stage took 191 s and 278 s, most of it pouring zones again
+for every candidate change: the anchor-stub trim judged each candidate by the pour
+warnings of every zone near it, both before and after, and the branch rejoin by the
+whole board's layout rules. Four changes left every output byte for byte the same
+(routed board, DRC report, fixture bench values):
+* `Fill::slivers` placed each piece with no neck by its own scan of the whole raster
+  (`Fill::anchor` per piece; a pour cut into hundreds of slivers scanned it hundreds of
+  times): `Fill::anchors` places them all in two scans, and judges that only count use
+  `Fill::sliver_parts` / `drc::layout::pours_count` (every piece has a place, so the
+  counts are the same);
+* `router_core::memo::with_memo` (around `optimize_on`) remembers each zone's pour and
+  its pour warnings while everything they read compares equal in full (tracks and vias by
+  id and value); a net's own copper never cuts its pour, so its islands are judged
+  without pouring at all;
+* `FillMask::patched` re-pours a raster only in the cells a change's voids reach,
+  against every item near them, which is the whole re-pour cell for cell:
+  `pours::PourCache` keeps each zone's raster for the board as it stands through the
+  trim, and `dejog` re-pours its windows that way;
+* `glob_match` (KiCad rule conditions, matched per item per raster) no longer allocates.
+
+Per-candidate board clones stay: an undo that re-adds removed copper gives it new ids,
+which changes iteration order and so the output. Optimise stage after: 10.5 s and
+24.5 s; whole runs 225 s → 37 s and 751 s → 496 s (base and new run side by side on a
+shared 4-core machine; the full re-route's routing itself, 468 s, is unchanged).
+
 The via counts are not like for like: the originals include GND stitching fields, which
 oxide-route does not generate (only per-class stitching next to signal vias). The table is
 reproducible: `OXIDE_KICAD_BOARDS=<dirs> cargo run -p router-cli --release -- bench

@@ -26,6 +26,7 @@ mod optimize;
 mod overlaps;
 mod pair;
 mod pathfinder;
+mod pours;
 mod prefs;
 mod shove;
 mod soft;

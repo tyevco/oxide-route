@@ -12,15 +12,29 @@ use crate::units::Coord;
 
 /// Glob match with `*` (any run) and `?` (one character).
 pub fn glob_match(pattern: &str, text: &str) -> bool {
+    // Without wildcards the match below is equality; on ASCII a char is a byte. Neither
+    // shortcut changes the answer, they only spare the allocations on hot paths (pour
+    // rules are matched per item per raster).
+    if !pattern.contains(['*', '?']) {
+        return pattern == text;
+    }
+    if pattern.is_ascii() && text.is_ascii() {
+        return glob_slices(pattern.as_bytes(), text.as_bytes(), b'*', b'?');
+    }
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
+    glob_slices(&p, &t, '*', '?')
+}
+
+/// [`glob_match`] over symbols, `star` matching any run and `one` any single symbol.
+fn glob_slices<T: PartialEq + Copy>(p: &[T], t: &[T], star_sym: T, one: T) -> bool {
     let (mut pi, mut ti) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+        if pi < p.len() && (p[pi] == one || p[pi] == t[ti]) {
             pi += 1;
             ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
+        } else if pi < p.len() && p[pi] == star_sym {
             star = Some((pi, ti));
             pi += 1;
         } else if let Some((sp, st)) = star {
@@ -31,7 +45,7 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
             return false;
         }
     }
-    p[pi..].iter().all(|&c| c == '*')
+    p[pi..].iter().all(|&c| c == star_sym)
 }
 
 /// Kind of a copper item, as KiCad's `A.Type` names it.
@@ -98,4 +112,30 @@ pub struct PairRule {
     pub alternatives: Vec<(Vec<ItemCond>, Vec<ItemCond>)>,
     /// The clearance (nm).
     pub clearance: Coord,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::glob_match;
+
+    /// The shortcuts (no wildcard; ASCII) answer as the general match does.
+    #[test]
+    fn glob_shortcuts_agree() {
+        for (p, t, want) in [
+            ("B1", "B1", true),
+            ("B1", "B12", false),
+            ("", "", true),
+            ("", "x", false),
+            ("A?", "A7", true),
+            ("*_N", "CLK_N", true),
+            ("a*b*c", "a__b__b_c", true),
+            ("a*b*c", "a__b__b_d", false),
+            ("Ω*", "Ωmega", true),
+            ("?mega", "Ωmega", true),
+            ("Ωmega", "Ωmega", true),
+            ("Ω?", "Ω", false),
+        ] {
+            assert_eq!(glob_match(p, t), want, "{p} {t}");
+        }
+    }
 }

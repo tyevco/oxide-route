@@ -131,7 +131,7 @@ pub fn planning_islands(board: &Board, items: &[ItemRef]) -> Vec<Island> {
 }
 
 fn islands_where(board: &Board, items: &[ItemRef], keep: &dyn Fn(&CopperArea) -> bool) -> Vec<Island> {
-    islands_poured(board, items, keep, &|area| std::sync::Arc::new(crate::fill::Fill::of(board, area)))
+    islands_poured(board, items, keep, &|area| crate::fill::Fill::shared(board, area))
 }
 
 fn islands_poured(
