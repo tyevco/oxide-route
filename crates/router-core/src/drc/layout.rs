@@ -2001,7 +2001,7 @@ mod tests {
         assert_eq!(overlap_kinds(dot, &[]), vec![ZeroLength]);
         let fold: &[(&[(f64, f64)], f64)] = &[(&[(1.0, 1.0), (5.0, 1.0)], 0.3), (&[(1.0, 1.0), (5.0, 2.0)], 0.3)];
         assert_eq!(overlap_kinds(fold, &[]), vec![FoldBack]);
-        // Two tracks that touch only inside a via of the net are its copper.
+        // Two tracks meeting at a shared end almost straight on are a join, not a fold-back.
         let at_via: &[(&[(f64, f64)], f64)] = &[(&[(1.0, 1.0), (5.0, 1.0)], 0.3), (&[(5.0, 1.0), (9.0, 1.1)], 0.3)];
         assert_eq!(overlap_kinds(at_via, &[]), vec![]);
         let near: &[(&[(f64, f64)], f64)] =
