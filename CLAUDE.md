@@ -261,7 +261,8 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   `[[match_groups]]` of the same name replaces it and is matched in delay. Likewise a
   pair whose class has a `.kicad_dru` mm `skew (within_diff_pairs)`
   (`NetClass::intra_pair_skew_nm`) is phase-matched in that length model
-  (`drc::kicad_lengths`), not in delay. DRC `SkewOutOfRange` (`drc::skew_out_of_range`)
+  (`drc::kicad_lengths`), not in delay; a sidecar `intra_pair_skew_tolerance_ps` for
+  the class replaces it and is matched in delay. DRC `SkewOutOfRange` (`drc::skew_out_of_range`)
   mirrors KiCad's `skew_out_of_range` over `Board::skew_rules`: each net is checked
   against its last matching `skew` rule only (KiCad's precedence: a later lane-group rule
   takes the pair rule's nets), lengths are copper plus the via barrels used, and runs
