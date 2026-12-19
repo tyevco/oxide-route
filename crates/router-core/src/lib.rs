@@ -29,6 +29,7 @@ pub mod impedance;
 pub mod item_rule;
 pub mod layer;
 pub mod loss;
+pub mod memo;
 pub mod nfp;
 pub mod reference;
 pub mod rules;
