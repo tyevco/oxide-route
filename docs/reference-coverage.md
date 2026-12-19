@@ -288,6 +288,10 @@ centre-to-centre).** — **Done.**
 - The router plans a net of a class with a rise time (and no copper areas) as a daisy
   chain (`access::net_connections`): each island joins an end of the chain so far, the
   nearest, instead of the spanning tree's nearest point.
+- Plain signal nets (no supply, areas, pair, delay or length goal) left with a strict tee
+  (`StrictTee`: a pad or via with a third track end) are routed again after negotiation
+  as one open chain of their pads (`pathfinder::chain_reroute`, `access::chain_order`),
+  kept only where the chain is better; `--no-daisy-chains` turns it off.
 
 ## 5. Vias
 

@@ -404,7 +404,21 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        model find them only there). Not done: pair nets (their pair-via fans and pad exits
        are most of a full re-route's count), supply nets (they may branch at pads), steps
        whose rebuilt route is blocked, and real branches (two connections meeting at a
-       pad or via).
+       pad or via). For those, after negotiation `pathfinder::chain_reroute` (default
+       on, `--no-daisy-chains` off) routes each plain signal net with a `StrictTee`
+       again alone on the finished board as one open chain of its islands
+       (`access::chain_order`: exact shortest open path up to 12 islands, nearest
+       neighbour + 2-opt above), each island entered and left once, and keeps it only
+       if the net's tees go down and nothing else gets worse (shape warnings per net and
+       kind, topology, edge / antipad advice, held pours, open connections; ≤ 50 % + 2 mm
+       more copper; a via more only per tee removed and within the checker's via
+       budget). Unlike planning every net as a chain up front (tried earlier, it cost
+       connections), only nets where the chain wins change. On a real 6-layer board it
+       took the routed signals' tee spots 63 → 54 (partial run) and 431 → 429 (full
+       re-route, where pair nets' fans and pad exits are 358 of them), with less copper
+       and fewer vias. Most nets it tries stay trees: the chain routes but still meets
+       a pad three ways (a via in the pad, a last grid step), or costs vias. Judging
+       the tees after a trial `trim_anchor_stubs` was ten times slower and kept no more.
     *  Hairpins are judged on every net; only the tuner's and phase matching's own
        meanders (`Board::meander_tracks`) are exempt. That shows the router's hairpins on
        pair and delay nets (kvm boards 7–18, mostly pair legs) and the delay detours' bumps

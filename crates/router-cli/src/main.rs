@@ -220,6 +220,10 @@ struct RouteArgs {
     /// a partial run's held pours) unpredictably.
     #[arg(long)]
     via_budgets: bool,
+    /// Leave multi-pad signal nets as the router's spanning trees: no daisy-chain
+    /// reroute of nets with a strict tee (a pad or via with a third track end).
+    #[arg(long)]
+    no_daisy_chains: bool,
     /// GND stitching via within this radius (mm) of every router via of a differential
     /// pair or impedance-controlled class that declares no `require_stitching_via_radius`.
     #[arg(long)]
@@ -620,6 +624,7 @@ fn build_pipeline(
                 delay_detours: !args.no_detours,
                 pair_vias: !args.no_pair_vias,
                 via_budgets: args.via_budgets,
+                daisy_chains: !args.no_daisy_chains,
                 // `--stitch-all` alone stitches pairs and impedance classes within 1 mm.
                 stitch_radius: args
                     .stitch_radius_mm

@@ -408,7 +408,10 @@ fn open_held_vias(board: &Board, items: &[ItemRef]) -> Vec<Access> {
 
 /// Connections needed to join the islands of `net` (Prim's minimum spanning tree). Copper
 /// areas (zones, plane fills) are islands too, so pads can drop straight into a plane;
-/// areas are only ever destinations.
+/// areas are only ever destinations. With `daisy` (and a net [`daisy_chainable`] with
+/// three islands or more) the islands are joined as one open chain instead
+/// ([`chain_order`]): each island is entered and left once, so no pad or via of the net
+/// ends up with a third track end (the board checker's strict tee rule).
 pub(crate) fn net_connections(
     board: &Board,
     net: NetId,
@@ -416,10 +419,38 @@ pub(crate) fn net_connections(
     trust_pours: bool,
     decap_drops: bool,
     bare_areas: bool,
+    daisy: bool,
 ) -> Vec<Conn> {
     let Some((mut groups, pours)) = planned_islands(board, net, items, trust_pours, decap_drops, bare_areas) else {
         return Vec::new();
     };
+    if daisy && pours.is_empty() && groups.len() > 2 && groups.iter().all(|g| g.areas.is_empty()) {
+        let access: Vec<Vec<Access>> = groups.iter().map(|g| access_of(board, g)).collect();
+        if access.iter().all(|a| a.iter().all(|x| x.area.is_none())) {
+            let n = access.len();
+            let mut d = vec![vec![0.0; n]; n];
+            for i in 0..n {
+                for j in i + 1..n {
+                    let v = island_distance(&access[i], &access[j]);
+                    d[i][j] = v;
+                    d[j][i] = v;
+                }
+            }
+            let order = chain_order(&d);
+            let mut out = Vec::new();
+            for w in order.windows(2) {
+                let (s, t) = (w[0], w[1]);
+                let est = d[s][t];
+                let points = |k: usize| access[k].iter().filter(|a| a.area.is_none()).cloned().collect::<Vec<_>>();
+                let (s, t) = if points(s).is_empty() { (t, s) } else { (s, t) };
+                let src = points(s);
+                if est.is_finite() && !src.is_empty() {
+                    out.push(Conn { net, src, dst: access[t].clone(), est });
+                }
+            }
+            return out;
+        }
+    }
     let is_cap: Vec<bool> = groups.iter().map(|g| !decap_pads(board, net, g).is_empty()).collect();
     let pour_start = groups.len();
     groups.extend(pours);
@@ -485,6 +516,118 @@ pub(crate) fn net_connections(
         }
     }
     out
+}
+
+/// Exact open-path search ([`chain_order`]) up to this many islands; a greedy path
+/// improved by 2-opt above it.
+const CHAIN_EXACT_MAX: usize = 12;
+
+/// An order of the islands (distances `d`, symmetric) as one open path of small total
+/// length: exact (Held–Karp over subsets) up to [`CHAIN_EXACT_MAX`] islands, else the
+/// shortest nearest-neighbour path from any start, improved by 2-opt. Ties break on the
+/// lower index, so the order is deterministic.
+pub(crate) fn chain_order(d: &[Vec<f64>]) -> Vec<usize> {
+    let n = d.len();
+    if n <= 2 {
+        return (0..n).collect();
+    }
+    if n <= CHAIN_EXACT_MAX {
+        let full = 1usize << n;
+        // cost[mask][j]: shortest path visiting `mask`, ending at `j`.
+        let mut cost = vec![f64::INFINITY; full * n];
+        let mut prev = vec![usize::MAX; full * n];
+        for j in 0..n {
+            cost[(1 << j) * n + j] = 0.0;
+        }
+        for mask in 1..full {
+            for j in 0..n {
+                let c = cost[mask * n + j];
+                if mask & (1 << j) == 0 || !c.is_finite() {
+                    continue;
+                }
+                for k in 0..n {
+                    if mask & (1 << k) != 0 {
+                        continue;
+                    }
+                    let m2 = mask | (1 << k);
+                    let v = c + d[j][k];
+                    if v < cost[m2 * n + k] {
+                        cost[m2 * n + k] = v;
+                        prev[m2 * n + k] = j;
+                    }
+                }
+            }
+        }
+        let last = full - 1;
+        let mut end = 0;
+        for j in 1..n {
+            if cost[last * n + j] < cost[last * n + end] {
+                end = j;
+            }
+        }
+        if cost[last * n + end].is_finite() {
+            let mut out = Vec::with_capacity(n);
+            let (mut mask, mut j) = (last, end);
+            while j != usize::MAX {
+                out.push(j);
+                let p = prev[mask * n + j];
+                mask &= !(1 << j);
+                j = p;
+            }
+            out.reverse();
+            return out;
+        }
+    }
+    let len = |o: &[usize]| o.windows(2).map(|w| d[w[0]][w[1]]).sum::<f64>();
+    let mut best: Option<(f64, Vec<usize>)> = None;
+    for s in 0..n {
+        let mut used = vec![false; n];
+        let mut o = vec![s];
+        used[s] = true;
+        while o.len() < n {
+            let at = *o.last().expect("non-empty");
+            let k = (0..n).filter(|&k| !used[k]).min_by(|&a, &b| d[at][a].total_cmp(&d[at][b]).then(a.cmp(&b)));
+            let k = k.expect("unvisited island");
+            used[k] = true;
+            o.push(k);
+        }
+        // 2-opt: reverse a stretch while that shortens the path.
+        let mut improved = true;
+        while improved {
+            improved = false;
+            for i in 0..n - 1 {
+                for j in i + 1..n {
+                    let before = (if i > 0 { d[o[i - 1]][o[i]] } else { 0.0 })
+                        + (if j + 1 < n { d[o[j]][o[j + 1]] } else { 0.0 });
+                    let after = (if i > 0 { d[o[i - 1]][o[j]] } else { 0.0 })
+                        + (if j + 1 < n { d[o[i]][o[j + 1]] } else { 0.0 });
+                    if after + 1e-6 < before {
+                        o[i..=j].reverse();
+                        improved = true;
+                    }
+                }
+            }
+        }
+        let l = len(&o);
+        if best.as_ref().is_none_or(|(b, _)| l < *b) {
+            best = Some((l, o));
+        }
+    }
+    best.map(|(_, o)| o).unwrap_or_default()
+}
+
+/// `true` if `net` may be planned as a daisy chain (`net_connections` with `daisy`): a
+/// plain signal net, as the board checker's strict tee rule judges anchors (not a
+/// supply: `drc::layout::strict_power`), without copper areas, not a differential pair
+/// leg, and with no delay or length goal (match group, length window) or rise time (those
+/// are chained already, end-attached, by `net_connections`).
+pub(crate) fn daisy_chainable(board: &Board, net: NetId) -> bool {
+    !router_core::drc::layout::strict_power(board, net)
+        && board.areas_of(net).is_empty()
+        && board.diff_pair_of(net).is_none()
+        && board.rules.class(board.net(net).class).rise_time_ps.is_none()
+        && !board.match_groups.iter().any(|g| g.nets.contains(&net) || g.reference == Some(net))
+        && !board.length_windows.iter().any(|w| w.nets.contains(&net))
 }
 
 /// What a non-capacitor island pays (nm) to reach a pour put back for decoupling drops.
@@ -601,4 +744,39 @@ fn decap_pieces(board: &Board, net: NetId, groups: &[Island], candidates: Vec<Co
 /// deliberate plane connections.
 pub(crate) fn is_plane_net(board: &Board, net: NetId) -> bool {
     !board.areas_of(net).is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::chain_order;
+
+    fn dists(p: &[(f64, f64)]) -> Vec<Vec<f64>> {
+        p.iter().map(|a| p.iter().map(|b| ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt()).collect()).collect()
+    }
+
+    fn length(d: &[Vec<f64>], o: &[usize]) -> f64 {
+        o.windows(2).map(|w| d[w[0]][w[1]]).sum()
+    }
+
+    /// The chain visits every island once and, on a line, runs end to end.
+    #[test]
+    fn chain_order_is_the_short_open_path() {
+        let d = dists(&[(5.0, 0.0), (0.0, 0.0), (9.0, 0.0), (2.0, 0.0), (7.0, 0.0)]);
+        let o = chain_order(&d);
+        assert_eq!(o.len(), 5);
+        assert!((length(&d, &o) - 9.0).abs() < 1e-9, "{o:?}");
+        // A star: the open path runs along the bar and leaves it once for the arm
+        // (A-B-C, then C or A to D).
+        let d = dists(&[(10.0, 10.0), (6.0, 10.0), (14.0, 10.0), (10.0, 14.5)]);
+        let o = chain_order(&d);
+        assert!((length(&d, &o) - (8.0 + (16.0f64 + 20.25).sqrt())).abs() < 1e-6, "{o:?}");
+        // Above the exact limit: greedy + 2-opt still finds the line.
+        let pts: Vec<(f64, f64)> = (0..20).map(|k| (((k * 7) % 20) as f64, 0.0)).collect();
+        let d = dists(&pts);
+        let o = chain_order(&d);
+        let mut seen = o.clone();
+        seen.sort_unstable();
+        assert_eq!(seen, (0..20).collect::<Vec<_>>());
+        assert!((length(&d, &o) - 19.0).abs() < 1e-9, "{o:?}");
+    }
 }

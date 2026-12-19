@@ -712,6 +712,27 @@ fn the_cleanup_reroutes_a_hairpin() {
     assert_clean_and_connected(&b);
 }
 
+/// The strict tee rule: a plain signal net is a daisy chain. Four pads round a centre one
+/// make a spanning tree with three track ends on the centre pad; the daisy-chain reroute
+/// routes the net again pad to pad and keeps it (no pad or via with a third track end).
+#[test]
+fn a_star_net_is_routed_again_as_a_daisy_chain() {
+    let star = |daisy: bool| {
+        let mut b = board(2, true);
+        let s = b.add_net("S", None).unwrap();
+        tp(&mut b, "B", mm(10.0, 10.0), 300 * UM, s);
+        tp(&mut b, "A", mm(6.0, 10.0), 300 * UM, s);
+        tp(&mut b, "C", mm(14.0, 10.0), 300 * UM, s);
+        tp(&mut b, "D", mm(10.0, 14.5), 300 * UM, s);
+        let report = route_board(&mut b, &RouteOptions { daisy_chains: daisy, ..RouteOptions::default() });
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert_clean_and_connected(&b);
+        drc::layout::net_strict_tees(&b, s).len()
+    };
+    assert!(star(false) > 0, "the tree branches at the centre pad");
+    assert_eq!(star(true), 0, "the chain enters and leaves each pad once");
+}
+
 /// Dead escape copper goes: a supply ball's drop via with no plane or zone of its net
 /// (and its dog-bone), and an escape a route bypassed by a via in the ball's own pad.
 #[test]
