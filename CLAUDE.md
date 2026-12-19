@@ -456,6 +456,12 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   as the EDA tool refills them: `PourSliver` skips pieces under `Zone::min_thickness`
   and, when `Zone::remove_islands` (KiCad `island_removal_mode` 0 / absent: yes; 1: no),
   islands; `PourEdgeWrap` measures to the zone outline and cut-outs, not the fill;
+  `StrictTee` (own check `strict_tees`) mirrors the board checker's strict tee rule
+  (tees off pads / vias on any net, a signal net with ≥ 3 track ends on one pad or via,
+  splits under 45°); the optimiser's last pass (`optimize::trim_anchor_stubs`, plain
+  signal nets) rebuilds a chain end whose last turn sits inside a via's copper by a simple
+  route turning outside it and drops stubs lying wholly in a pad, per step kept only if
+  nothing else of the net (nor nearby pours) gets worse; via joins stay at the centre.
   `PourEdgeAngle` (own check `pour_edge_angles`) flags outline / cut-out edges off
   0/45/90° by over 0.5°, runs of gently turning chords within an arc sagitta (flattened arcs) exempt.
   `drc::starved_thermals` (`StarvedThermal`, KiCad `starved_thermal`) casts a thermal

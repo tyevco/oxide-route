@@ -378,6 +378,20 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        candidate (synthetic BGA, `VDD_CORE`) would trade its `PowerBranch` for a jog on
        locked escape copper and is refused; the external boards are the real test. What
        is left needs another net to move.
+    *  Strict tees (`StrictTee`, `drc::layout::strict_tees`): the board checker's strict
+       `TRACK_T_JUNCTION` (no tee off a pad or via on any net, no signal net with three
+       or more track ends on one pad or via, no split under 45°), one warning per spot.
+       Most of what the router itself leaves are not branches but its last grid step into
+       a via or pad: a diagonal ending 0.2 mm short of a via's centre (inside its copper)
+       and a step into the centre count three ends. `optimize::trim_anchor_stubs` (last
+       in the optimise stage) rebuilds such a chain end by a simple route whose last turn
+       is outside the via (no longer, no more bends, legal), and drops stubs lying wholly
+       in a pad; per step, kept only if the net's other warnings and nearby pours do not
+       get worse. Via joins stay at the centre (`Board::via_layers_used` and the delay
+       model find them only there). Not done: pair nets (their pair-via fans and pad exits
+       are most of a full re-route's count), supply nets (they may branch at pads), steps
+       whose rebuilt route is blocked, and real branches (two connections meeting at a
+       pad or via).
     *  Hairpins are judged on every net; only the tuner's and phase matching's own
        meanders (`Board::meander_tracks`) are exempt. That shows the router's hairpins on
        pair and delay nets (kvm boards 7–18, mostly pair legs) and the delay detours' bumps
