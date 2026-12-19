@@ -514,7 +514,11 @@ pub(crate) fn trim_anchor_stubs(board: &mut Board, nets: &[NetId], snap: Coord) 
     let measured = measured_nets(board);
     let mut done = 0;
     for &net in nets {
-        if board.diff_pair_of(net).is_some() || layout::strict_power(board, net) {
+        // Nets with nothing to judge are skipped before the (whole-board) judge runs.
+        if board.diff_pair_of(net).is_some()
+            || layout::strict_power(board, net)
+            || layout::net_strict_tees(board, net).is_empty()
+        {
             continue;
         }
         let mut state = AnchorState::of(board, net);
@@ -583,7 +587,7 @@ impl AnchorState {
         {
             *faults.entry(format!("{:?}", v.kind)).or_default() += 1;
         }
-        let acute = router_core::drc::acute_angles(b).iter().filter(|v| b.item_net(v.a) == Some(net)).count();
+        let acute = router_core::drc::acute_angles_of(b, Some(net)).len();
         faults.insert("acute".into(), acute);
         let layers: std::collections::BTreeSet<LayerId> =
             b.tracks().filter(|(_, t)| t.net == net).map(|(_, t)| t.layer).collect();
@@ -724,7 +728,7 @@ fn via_step_routes(
 /// Candidate routes [`trim_anchor_stubs`] judges per via step.
 const VIA_STEP_TRIES: usize = 6;
 
-/// Vertices back from a via's centre [`slide_via_steps`] may rebuild.
+/// Vertices back from a via's centre [`trim_anchor_stubs`] may rebuild.
 const VIA_STEP_REACH: usize = 4;
 
 fn poly_len(r: &[Point]) -> f64 {
