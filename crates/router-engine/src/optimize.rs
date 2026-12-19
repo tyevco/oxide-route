@@ -43,6 +43,9 @@ pub struct OptimizeReport {
     /// Tracks routed at their class's narrow width widened again as far as their run has
     /// room, up to the class width (`widen::widen_narrowed`).
     pub widened: usize,
+    /// Same-net overlaps (`SelfOverlap`: doubled runs, branches lying on each other,
+    /// sliver pieces) taken out (layout rule 19, `overlaps::merge_overlaps`).
+    pub overlaps_removed: usize,
 }
 
 /// Where segment `b` crosses segment `a` at a single point inside both, when that point
@@ -532,7 +535,7 @@ fn remove_tee_stubs(board: &mut Board, net: NetId) -> usize {
 }
 
 /// Removes [`loose_copper`] of `net` until none is left; returns how many items went.
-fn strip_loose(board: &mut Board, net: NetId) -> usize {
+pub(crate) fn strip_loose(board: &mut Board, net: NetId) -> usize {
     let mut n = 0;
     while let Some((tracks, vias)) = loose_copper(board, net) {
         n += tracks.len() + vias.len();
@@ -1108,10 +1111,13 @@ pub fn optimize_on(
     };
     let straightened = straighten(board, &all, snap.max(1));
     let dejogged = dejog(board, &all, snap.max(1));
+    let mut overlaps_removed = crate::overlaps::merge_overlaps(board, &all, snap.max(1));
     let (corners_mitred, corners_kept) = mitre(board, &all, snap.max(1));
     // Again on the mitred board: chamfered corners (the net's own and its neighbours')
     // leave room a square corner took. It adds no square corner, so nothing to mitre.
     let dejogged = dejogged + dejog(board, &all, snap.max(1));
+    // A chamfer can leave a sliver piece on the grid's last step.
+    overlaps_removed += crate::overlaps::merge_overlaps(board, &all, snap.max(1));
     let dangling_removed = remove_dangling(board, &all);
     let widened = crate::widen::widen_narrowed(board, &all);
     OptimizeReport {
@@ -1127,6 +1133,7 @@ pub fn optimize_on(
         rejoined,
         branches_rerouted,
         widened,
+        overlaps_removed,
     }
 }
 

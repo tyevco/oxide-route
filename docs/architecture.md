@@ -396,6 +396,15 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        `StarvedThermal` checks thermal spokes as KiCad's `starved_thermal` does (0 on
        every bench board as designed, matching KiCad's reports, and after routing); the
        router does not yet price blocking another pad's spokes.
+    *  Same-net overlaps (`SelfOverlap`, the board checker's `TRACK_SELF_OVERLAP`):
+       duplicates, sliver tracks, fold-backs and copper of one net touching where the
+       on-layer route between the two tracks is long or missing. The router still lays
+       them (two connections of a supply net run side by side, or end beside each other
+       in one pad); the optimiser's `overlaps::merge_overlaps` takes them out afterwards
+       by dropping redundant runs, joining the runs inside the pad or by a short
+       connector where they touch, and collapsing slivers (a real 6-layer board's full
+       reroute: 260 to 2, the two left a 3.6 mm trunk beside 0.4 mm pad entries). Pair
+       nets get only the sliver collapse; overlaps in held or locked copper stay.
 
 ## Closed
 
