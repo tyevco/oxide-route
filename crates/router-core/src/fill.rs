@@ -37,10 +37,263 @@ pub struct Fill {
     sizes: Vec<u32>,
 }
 
+/// A group of cuts ([`FillMask::cut_groups`]): indices into the cuts, the pieces its cells
+/// border, and the box of its cell centres.
+pub type CutGroup = (Vec<usize>, Vec<u32>, crate::geom::Rect);
+
+/// A [`CutGroup`] being gathered (no cell seen yet: no box).
+type PartGroup = (Vec<usize>, Vec<u32>, Option<crate::geom::Rect>);
+
+/// A zone's raster before its pieces are labelled: which cells may hold copper. Built
+/// once without some items ([`FillMask::without`]) and copied with those items blocked
+/// ([`FillMask::block`]), it pours the zone again around copper that changes (a partial
+/// route's new tracks) without testing the outline and the fixed copper each time.
+#[derive(Clone, Debug)]
+pub struct FillMask {
+    origin: Point,
+    nx: i64,
+    ny: i64,
+    /// Per cell (row-major): copper may be there.
+    cells: Vec<bool>,
+    /// Half the minimum track width: a pour narrower than that does not exist.
+    half: Coord,
+}
+
+impl FillMask {
+    /// The raster of `area` on `board` as it stands, every other item blocking it.
+    pub fn of(board: &Board, area: &CopperArea) -> FillMask {
+        FillMask::without(board, area, &|_| false)
+    }
+
+    /// The raster of `area` with the items `skip` selects left out (as if they were not
+    /// on the board).
+    pub fn without(board: &Board, area: &CopperArea, skip: &dyn Fn(ItemRef) -> bool) -> FillMask {
+        FillMask::without_in(board, area, skip, area.outline.bbox())
+    }
+
+    /// [`FillMask::without`] over the box `bb` only (its cells on the raster from `bb.min`).
+    fn without_in(
+        board: &Board,
+        area: &CopperArea,
+        skip: &dyn Fn(ItemRef) -> bool,
+        bb: crate::geom::Rect,
+    ) -> FillMask {
+        let origin = bb.min;
+        let nx = (bb.width() / CELL + 1).max(1);
+        let ny = (bb.height() / CELL + 1).max(1);
+        let mut cells = vec![false; (nx * ny) as usize];
+        let half = board.rules.limits.min_trace_width / 2;
+        let mut mask = FillMask { origin, nx, ny, cells: Vec::new(), half };
+        for j in 0..ny {
+            for i in 0..nx {
+                let c = mask.centre(i, j);
+                if area.outline.contains(c) && !area.holes.iter().any(|h| h.contains(c)) {
+                    cells[(j * nx + i) as usize] = true;
+                }
+            }
+        }
+        mask.cells = cells;
+        // Other nets' copper, and regions where no copper may be at all, cut it back.
+        let reach = bb.inflate(board.rules.max_clearance().max(board.area_clearance(area)) + half);
+        for item in board.query_rect(area.layer, reach) {
+            if !skip(item) {
+                mask.block(board, area, item);
+            }
+        }
+        mask
+    }
+
+    /// Where items that can cut the pour of `area` are looked for: its outline's box
+    /// grown by the widest void.
+    pub fn reach(&self, board: &Board, area: &CopperArea) -> crate::geom::Rect {
+        area.outline.bbox().inflate(board.rules.max_clearance().max(board.area_clearance(area)) + self.half)
+    }
+
+    fn centre(&self, i: i64, j: i64) -> Point {
+        Point::new(self.origin.x + i * CELL + CELL / 2, self.origin.y + j * CELL + CELL / 2)
+    }
+
+    /// How far around its copper `item` keeps the pour of `area` away (its void plus half
+    /// the minimum width), with its shape there; `None` when it does not cut the pour
+    /// (the area's own net, keepouts that exempt it, rule areas that forbid no copper).
+    pub fn void_of<'b>(
+        &self,
+        board: &'b Board,
+        area: &CopperArea,
+        item: ItemRef,
+    ) -> Option<(std::borrow::Cow<'b, Shape>, Coord)> {
+        let shape = board.item_shape(item, area.layer)?;
+        let d = match item {
+            ItemRef::Keepout(k) if board.keepout(k).exempts(Some(area.net)) => return None,
+            ItemRef::Keepout(k) => match board.keepout(k).kind {
+                // Holes and board cut-outs (their clearance is in the shape already).
+                KeepoutKind::All if board.keepout(k).holes.is_empty() => self.half,
+                _ => return None,
+            },
+            _ => {
+                if board.item_net(item) == Some(area.net) {
+                    return None;
+                }
+                board.plane_void(area, item) + self.half
+            }
+        };
+        Some((shape, d))
+    }
+
+    /// Takes `item`'s copper (and its void) out of the raster.
+    pub fn block(&mut self, board: &Board, area: &CopperArea, item: ItemRef) {
+        if let Some((shape, d)) = self.void_of(board, area, item) {
+            for k in self.cells_near(&shape, d) {
+                self.cells[k] = false;
+            }
+        }
+    }
+
+    /// Centres of the copper cells `item` would take out of the raster.
+    pub fn cut_by(&self, board: &Board, area: &CopperArea, item: ItemRef) -> Vec<Point> {
+        self.void_of(board, area, item).map_or_else(Vec::new, |(shape, d)| {
+            self.cells_near(&shape, d)
+                .into_iter()
+                .map(|k| self.centre(k as i64 % self.nx, k as i64 / self.nx))
+                .collect()
+        })
+    }
+
+    /// Indices of the copper cells `item` would take out of the raster.
+    pub fn cut_cells(&self, board: &Board, area: &CopperArea, item: ItemRef) -> Vec<usize> {
+        self.void_of(board, area, item).map_or_else(Vec::new, |(shape, d)| self.cells_near(&shape, d))
+    }
+
+    /// Takes the cells `cells` (indices from [`FillMask::cut_cells`]) out of the raster.
+    pub fn clear(&mut self, cells: &[usize]) {
+        for &k in cells {
+            self.cells[k] = false;
+        }
+    }
+
+    /// Groups of `cuts` (cell index lists from [`FillMask::cut_cells`], e.g. one per item)
+    /// whose cells meet (8-connected): per group, the indices into `cuts`, the pieces of
+    /// `fill` (this raster labelled with every cut taken out) its cells border, and the box
+    /// of its cell centres. A group bordering two pieces is a cut that splits the pour.
+    pub fn cut_groups(&self, fill: &Fill, cuts: &[Vec<usize>]) -> Vec<CutGroup> {
+        let (nx, ny) = (self.nx, self.ny);
+        let mut owner: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        let mut parent: Vec<usize> = (0..cuts.len()).collect();
+        fn find(p: &mut [usize], mut i: usize) -> usize {
+            while p[i] != i {
+                p[i] = p[p[i]];
+                i = p[i];
+            }
+            i
+        }
+        let union = |p: &mut Vec<usize>, a: usize, b: usize| {
+            let (ra, rb) = (find(p, a), find(p, b));
+            if ra != rb {
+                p[ra.max(rb)] = ra.min(rb);
+            }
+        };
+        for (c, cells) in cuts.iter().enumerate() {
+            for &k in cells {
+                if let Some(&o) = owner.get(&k) {
+                    union(&mut parent, o, c);
+                } else {
+                    owner.insert(k, c);
+                }
+            }
+        }
+        // Cuts whose cells touch (8-connected) are one group.
+        for (&k, &c) in &owner.clone() {
+            let (i, j) = (k as i64 % nx, k as i64 / nx);
+            for (di, dj) in [(1, 0), (0, 1), (1, 1), (1, -1)] {
+                let (a, b) = (i + di, j + dj);
+                if a < 0 || b < 0 || a >= nx || b >= ny {
+                    continue;
+                }
+                if let Some(&o) = owner.get(&((b * nx + a) as usize)) {
+                    union(&mut parent, o, c);
+                }
+            }
+        }
+        let mut groups: std::collections::BTreeMap<usize, PartGroup> = std::collections::BTreeMap::new();
+        for c in 0..cuts.len() {
+            if cuts[c].is_empty() {
+                continue;
+            }
+            let r = find(&mut parent, c);
+            groups.entry(r).or_default().0.push(c);
+        }
+        for (&k, &c) in &owner {
+            let r = find(&mut parent, c);
+            let g = groups.get_mut(&r).expect("owned cells belong to a group");
+            let (i, j) = (k as i64 % nx, k as i64 / nx);
+            let p = self.centre(i, j);
+            g.2 = Some(g.2.map_or(crate::geom::Rect::new(p, p), |b| b.union(&crate::geom::Rect::new(p, p))));
+            for (di, dj) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let (a, b) = (i + di, j + dj);
+                if a < 0 || b < 0 || a >= nx || b >= ny {
+                    continue;
+                }
+                let q = fill.piece[(b * nx + a) as usize];
+                if q != 0 && !g.1.contains(&q) {
+                    g.1.push(q);
+                }
+            }
+        }
+        groups
+            .into_values()
+            .filter_map(|(c, mut p, r)| {
+                r.map(|r| {
+                    p.sort_unstable();
+                    (c, p, r)
+                })
+            })
+            .collect()
+    }
+
+    /// Copper cells whose centre lies within `d` of `shape`.
+    fn cells_near(&self, shape: &Shape, d: Coord) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut one = |part: &Shape| {
+            let b = part.bbox().inflate(d);
+            let (nx, ny) = (self.nx, self.ny);
+            let (i0, i1) =
+                (((b.min.x - self.origin.x) / CELL - 1).max(0), ((b.max.x - self.origin.x) / CELL + 1).min(nx - 1));
+            let (j0, j1) =
+                (((b.min.y - self.origin.y) / CELL - 1).max(0), ((b.max.y - self.origin.y) / CELL + 1).min(ny - 1));
+            for j in j0..=j1 {
+                for i in i0..=i1 {
+                    let k = (j * nx + i) as usize;
+                    if self.cells[k] && !part.clearance_ok(&Shape::circle(self.centre(i, j), 0), d) {
+                        out.push(k);
+                    }
+                }
+            }
+        };
+        // Long tracks are cut into pieces so the cells tested stay near the copper.
+        match &shape.core {
+            crate::geom::Core::Segment(s) => {
+                let len = s.a.dist(s.b);
+                let n = ((len / (10 * CELL) as f64).ceil() as i64).max(1);
+                let at = |t: i64| Point::new(s.a.x + (s.b.x - s.a.x) * t / n, s.a.y + (s.b.y - s.a.y) * t / n);
+                for t in 0..n {
+                    one(&Shape {
+                        core: crate::geom::Core::Segment(crate::geom::Segment::new(at(t), at(t + 1))),
+                        inflate: shape.inflate,
+                    });
+                }
+            }
+            _ => one(shape),
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+}
+
 impl Fill {
     /// Pours `area` on `board` as it stands.
     pub fn of(board: &Board, area: &CopperArea) -> Fill {
-        Self::of_in(board, area, area.outline.bbox())
+        Fill::label(FillMask::of(board, area))
     }
 
     /// [`Fill::of`] for the part of the pour inside `window` only (cells on the same
@@ -54,76 +307,14 @@ impl Fill {
         };
         let snap = |v: Coord, o: Coord| o + (v - o).div_euclid(CELL) * CELL;
         let min = Point::new(snap(w.min.x, bb.min.x), snap(w.min.y, bb.min.y));
-        Self::of_in(board, area, crate::geom::Rect::new(min, w.max))
+        Fill::label(FillMask::without_in(board, area, &|_| false, crate::geom::Rect::new(min, w.max)))
     }
 
-    fn of_in(board: &Board, area: &CopperArea, bb: crate::geom::Rect) -> Fill {
-        let origin = bb.min;
-        let nx = (bb.width() / CELL + 1).max(1);
-        let ny = (bb.height() / CELL + 1).max(1);
-        let centre = |i: i64, j: i64| Point::new(origin.x + i * CELL + CELL / 2, origin.y + j * CELL + CELL / 2);
+    /// The pieces of a raster (4-connected copper cells).
+    pub fn label(mask: FillMask) -> Fill {
+        let FillMask { origin, nx, ny, cells, .. } = mask;
         // 1 = copper so far.
-        let mut piece = vec![0u32; (nx * ny) as usize];
-        for j in 0..ny {
-            for i in 0..nx {
-                let c = centre(i, j);
-                if area.outline.contains(c) && !area.holes.iter().any(|h| h.contains(c)) {
-                    piece[(j * nx + i) as usize] = 1;
-                }
-            }
-        }
-        // Other nets' copper, and regions where no copper may be at all, cut it back.
-        let half = board.rules.limits.min_trace_width / 2;
-        let reach = bb.inflate(board.rules.max_clearance().max(board.area_clearance(area)) + half);
-        let mut block = |shape: &Shape, d: Coord| {
-            let b = shape.bbox().inflate(d);
-            let (i0, i1) = (((b.min.x - origin.x) / CELL - 1).max(0), ((b.max.x - origin.x) / CELL + 1).min(nx - 1));
-            let (j0, j1) = (((b.min.y - origin.y) / CELL - 1).max(0), ((b.max.y - origin.y) / CELL + 1).min(ny - 1));
-            for j in j0..=j1 {
-                for i in i0..=i1 {
-                    let k = (j * nx + i) as usize;
-                    if piece[k] != 0 && !shape.clearance_ok(&Shape::circle(centre(i, j), 0), d) {
-                        piece[k] = 0;
-                    }
-                }
-            }
-        };
-        for item in board.query_rect(area.layer, reach) {
-            let Some(shape) = board.item_shape(item, area.layer) else { continue };
-            let d = match item {
-                ItemRef::Keepout(k) if board.keepout(k).exempts(Some(area.net)) => continue,
-                ItemRef::Keepout(k) => match board.keepout(k).kind {
-                    // Holes and board cut-outs (their clearance is in the shape already).
-                    KeepoutKind::All if board.keepout(k).holes.is_empty() => half,
-                    _ => continue,
-                },
-                _ => {
-                    let net = board.item_net(item);
-                    if net == Some(area.net) {
-                        continue;
-                    }
-                    board.plane_void(area, item) + half
-                }
-            };
-            // Long tracks are cut into pieces so the cells tested stay near the copper.
-            match &shape.core {
-                crate::geom::Core::Segment(s) => {
-                    let len = s.a.dist(s.b);
-                    let n = ((len / (10 * CELL) as f64).ceil() as i64).max(1);
-                    let at = |t: i64| Point::new(s.a.x + (s.b.x - s.a.x) * t / n, s.a.y + (s.b.y - s.a.y) * t / n);
-                    for t in 0..n {
-                        block(
-                            &Shape {
-                                core: crate::geom::Core::Segment(crate::geom::Segment::new(at(t), at(t + 1))),
-                                inflate: shape.inflate,
-                            },
-                            d,
-                        );
-                    }
-                }
-                _ => block(&shape, d),
-            }
-        }
+        let mut piece: Vec<u32> = cells.iter().map(|&c| u32::from(c)).collect();
         // Label the pieces (4-connected).
         let mut sizes = vec![0u32];
         let mut stack = Vec::new();
@@ -164,6 +355,22 @@ impl Fill {
     /// Number of pieces.
     pub fn pieces(&self) -> usize {
         self.sizes.len() - 1
+    }
+
+    /// Cells of piece `id`.
+    pub fn size(&self, id: u32) -> usize {
+        self.sizes.get(id as usize).map_or(0, |&n| n as usize)
+    }
+
+    /// Centres of the cells of piece `id`.
+    pub fn cells_of(&self, id: u32) -> Vec<Point> {
+        (0..self.piece.len())
+            .filter(|&k| self.piece[k] == id)
+            .map(|k| {
+                let (i, j) = (k as i64 % self.nx, k as i64 / self.nx);
+                Point::new(self.origin.x + i * CELL + CELL / 2, self.origin.y + j * CELL + CELL / 2)
+            })
+            .collect()
     }
 
     /// The largest piece, if the zone has any copper.
@@ -423,6 +630,21 @@ mod tests {
         assert_eq!(both, want);
         // Nothing in the cut-out.
         assert!(f.pieces_touching(&Shape::circle(mm(22.0, 10.0), 250 * UM)).is_empty());
+
+        // Rastered without the signal's copper and then blocked by it, the pour comes out
+        // the same; the cells the cross track takes are those it would cut.
+        let is_sig = |it: ItemRef| b.item_net(it) == Some(sig);
+        let mask = FillMask::without(&b, &area, &is_sig);
+        assert_eq!(Fill::label(mask.clone()).pieces(), 1);
+        let cross = b.query_rect(LayerId(0), mask.reach(&b, &area)).find(|&it| is_sig(it)).unwrap();
+        assert!(!mask.cut_by(&b, &area, cross).is_empty());
+        let mut all = mask.clone();
+        for it in b.query_rect(LayerId(0), mask.reach(&b, &area)).filter(|&it| is_sig(it)) {
+            all.block(&b, &area, it);
+        }
+        let g = Fill::label(all);
+        assert_eq!(g.pieces(), 3);
+        assert_eq!(g.piece, f.piece);
 
         // A window over the cross track sees its two sides, on the whole pour's raster;
         // one left of it sees one piece; one off the zone sees none.

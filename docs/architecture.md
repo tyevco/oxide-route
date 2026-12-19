@@ -304,7 +304,12 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
    segments) and leaves zone fills stale. Refill in KiCad after opening.
 10. **Pours cut by routing.** Router tracks still cut pours: the pour repair reconnects
     islands of zoned nets afterwards, but routes are not priced for splitting a pour or
-    starving a thermal below `min_resolved_spokes` while they are searched.
+    starving a thermal below `min_resolved_spokes` while they are searched. A partial
+    route (`RouteOptions::nets`) may not repair the nets it holds, so there the cuts are
+    found after routing (`router_engine::held`: held zones rastered once without the
+    routed copper, culprits by halving) and the cells they took are priced
+    (`PourGuard`, `POUR_CUT_FACTOR`) in a reroute of the culprits, then of the whole run,
+    kept only if nothing is lost; necks a route has no other way past stay cut.
 11. **Branched pairs.** A pair whose nets branch differently (unequal connection counts,
     or branches that do not run side by side) is routed single-ended and reported so.
 12. **Hole clearance in relaxed regions.** Where a neck-down clearance is far below

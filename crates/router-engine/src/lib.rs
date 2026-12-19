@@ -21,6 +21,7 @@ mod elongate;
 mod fx;
 mod grid;
 mod guide;
+mod held;
 mod optimize;
 mod pair;
 mod pathfinder;

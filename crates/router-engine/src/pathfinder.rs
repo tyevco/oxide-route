@@ -108,6 +108,10 @@ pub struct RouteOptions {
     /// than their budget are routed again alone on the finished board
     /// ([`cleanup_reroute`]), each kept only if it is better.
     pub cleanup: bool,
+    /// Cells of pours of nets the run holds that routed copper must not take again
+    /// (`crate::held`): moves over them cost more. Set by `route_board` itself when a
+    /// partial route cuts a held pour; `None` prices nothing.
+    pub pour_guard: Option<std::sync::Arc<crate::held::PourGuard>>,
 }
 
 impl Default for RouteOptions {
@@ -139,6 +143,7 @@ impl Default for RouteOptions {
             trust_pours: false,
             decap_drops: true,
             cleanup: true,
+            pour_guard: None,
         }
     }
 }
@@ -413,6 +418,8 @@ pub(crate) struct Negotiation<'b> {
     pub masks: crate::guide::Masks,
     /// Gaps in the reference planes (fixed for the run).
     pub refmap: router_core::reference::ReferenceMap,
+    /// Held pours' cells routed copper must not take again (`RouteOptions::pour_guard`).
+    pub pour_guard: Option<std::sync::Arc<crate::held::PourGuard>>,
 }
 
 /// The negotiation state of one job. Adding per-job state means adding a field here and
@@ -566,6 +573,7 @@ impl Negotiation<'_> {
             env.masks = Some(&self.masks);
             env.refmap = self.facts[k].needs_ref.then_some(&self.refmap);
             env.prefs.for_job(board, &self.jobs[k]);
+            env.prefs.pour_guard = self.pour_guard.as_deref();
             env.breakouts = Some(&self.facts[k].breakouts);
             env.ribbon_boost = 3;
             let fresh = crate::pair::route_pair(&env, pj)
@@ -723,6 +731,7 @@ impl Negotiation<'_> {
                         env.masks = Some(&self.masks);
                         env.refmap = self.facts[k].needs_ref.then_some(&self.refmap);
                         env.prefs.for_job(board, &self.jobs[k]);
+                        env.prefs.pour_guard = self.pour_guard.as_deref();
                         // A job that failed twice (from both ends) is guided whatever its length.
                         if self.state[k].boost >= 4 {
                             env.guide_span = 0;
@@ -1005,6 +1014,33 @@ fn shed_conflicts(board: &Board, soft: &mut SoftIndex, jobs: &[Job]) -> Vec<(usi
 /// differential pairs, then stitching vias and phase matching.
 pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     let before: std::collections::HashSet<_> = board.vias().map(|(id, _)| id).collect();
+    // Nets with copper areas this run does not route (held): the routes must not cut their
+    // pours apart (`spare_held_pours`).
+    let watch = match &opts.nets {
+        Some(ns) if opts.pour_repairs > 0 && !opts.trust_pours && opts.pour_guard.is_none() => {
+            let held: Vec<NetId> = board
+                .nets()
+                .map(|(id, _)| id)
+                .filter(|id| !ns.contains(id) && board.zones().any(|(_, z)| z.net == *id))
+                .collect();
+            (!held.is_empty()).then(|| crate::held::HeldPours::new(board, &held, ns)).filter(|w| !w.is_empty())
+        }
+        _ => None,
+    };
+    let start = watch.as_ref().map(|_| board.clone());
+    let mut report = route_once(board, opts);
+    if let (Some(watch), Some(start)) = (&watch, &start) {
+        report = spare_held_pours(board, start, opts, watch, report);
+    }
+    // Vias the router drilled into soldered pads (plane drops at decoupling capacitors)
+    // are specified filled and capped.
+    router_core::drc::seal_vias_in_pads(board, |id, _| !before.contains(&id));
+    report
+}
+
+/// One routing of the board: negotiation, decoupling drops (transactional) and the
+/// cleanup reroute.
+fn route_once(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     let drops = opts.decap_drops && !opts.trust_pours && {
         let by_net = items_by_net(board);
         let nets: Vec<NetId> = match &opts.nets {
@@ -1016,17 +1052,6 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
             crate::access::plans_decap_drops(board, n, by_net.get(n).map_or(&[][..], |v| &v[..]), fed, !fed)
         })
     };
-    // Nets with copper areas this run does not route (held): the routes must not cut their
-    // pours apart (`spare_held_pours`).
-    let held: Vec<NetId> = match &opts.nets {
-        Some(ns) if opts.pour_repairs > 0 && !opts.trust_pours => board
-            .nets()
-            .map(|(id, _)| id)
-            .filter(|id| !ns.contains(id) && board.zones().any(|(_, z)| z.net == *id))
-            .collect(),
-        _ => Vec::new(),
-    };
-    let held_base: BTreeMap<NetId, usize> = held.iter().map(|&n| (n, island_count(board, n))).collect();
     let report = if drops {
         // Drops lean on a pour the routes may cut up: keep them only if the board is no
         // more open than without them.
@@ -1054,16 +1079,183 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         let n = cleanup_reroute(board, opts);
         tracing::info!(phase = "route", rerouted = n, "cleanup reroute");
     }
-    if !held.is_empty() {
-        let (rerouted, left) = spare_held_pours(board, opts, &held_base);
-        if rerouted + left > 0 {
-            tracing::info!(phase = "route", rerouted, pours_still_cut = left, "held pours spared");
-        }
-    }
-    // Vias the router drilled into soldered pads (plane drops at decoupling capacitors)
-    // are specified filled and capped.
-    router_core::drc::seal_vias_in_pads(board, |id, _| !before.contains(&id));
     report
+}
+
+/// Rounds of [`spare_held_pours`].
+const POUR_GUARD_ROUNDS: usize = 8;
+/// [`spare_held_pours`] stops after this many rounds in a row kept nothing.
+const POUR_GUARD_STALE: usize = 2;
+
+/// A run that routes some nets lays tracks across the pours of nets it holds (planning
+/// does not count pours on routable layers: routing cuts them), and nothing may add copper
+/// to a held net. Where the routed copper cuts a held pour into more islands than it had,
+/// the copper that does it is found (`HeldPours::cutting`), and the pour cells it takes and
+/// the pieces it cuts off join a [`crate::held::PourGuard`] that prices moves over them
+/// (`prefs::held_pour`). Each round then routes the culprit nets again together on the
+/// board as kept (the rest of it fixed); if that does not help, the whole run is routed
+/// again from `start` with every routed net priced, so they settle round those necks
+/// together, by another way or under on another layer. Rounds repeat with the culprits of
+/// the last try added, until nothing is cut, the guard stops growing, or
+/// [`POUR_GUARD_STALE`] rounds in a row keep nothing. A try is kept only if the held nets
+/// have fewer islands in all (the board fewer open connections) and the routed nets lose
+/// nothing (open connections; for a whole run, failed jobs and coupled pairs too).
+fn spare_held_pours(
+    board: &mut Board,
+    start: &Board,
+    opts: &RouteOptions,
+    watch: &crate::held::HeldPours,
+    mut report: RouteReport,
+) -> RouteReport {
+    let t0 = std::time::Instant::now();
+    let routed: Vec<NetId> = opts.nets.clone().unwrap_or_default();
+    let mut cuts = watch.cuts(board);
+    let first: usize = cuts.iter().sum();
+    let mut quality = routed_quality(board, &routed, &report);
+    let mut guard = crate::held::PourGuard::default();
+    let mut probe = (board.clone(), cuts.clone());
+    let (mut rounds, mut kept, mut stale) = (0, 0, 0);
+    let mut culprits: Vec<NetId> = Vec::new();
+    while cuts.iter().sum::<usize>() > 0 && rounds < POUR_GUARD_ROUNDS {
+        rounds += 1;
+        culprits.clear();
+        let mut added = 0;
+        for k in 0..watch.len() {
+            if probe.1[k] > 0 {
+                let t = std::time::Instant::now();
+                let items = watch.cutting(&probe.0, k);
+                if tracing::enabled!(tracing::Level::DEBUG) {
+                    let b = &probe.0;
+                    let what: Vec<String> = items
+                        .iter()
+                        .map(|&it| {
+                            let net = b.item_net(it).map_or("?", |n| b.net(n).name.as_str());
+                            format!("{net}@{}", b.at_mm(b.item_anchor(it)))
+                        })
+                        .collect();
+                    tracing::debug!(
+                        held = %b.net(watch.net(k)).name,
+                        cut = probe.1[k],
+                        ms = t.elapsed().as_secs_f64() * 1e3,
+                        "held pours: cut by {}",
+                        what.join(" ")
+                    );
+                }
+                added += watch.guard(&probe.0, k, &items, &mut guard);
+                for &it in &items {
+                    if let Some(n) = probe.0.item_net(it)
+                        && !culprits.contains(&n)
+                    {
+                        culprits.push(n);
+                    }
+                }
+            }
+        }
+        if added == 0 {
+            break;
+        }
+        let guarded = Some(std::sync::Arc::new(guard.clone()));
+        // First the culprits alone (on the board as kept, the rest of it fixed): cheap,
+        // and enough where another way is free. Pairs and nets with delay or length goals
+        // are left to the whole run.
+        culprits.retain(|&n| {
+            board.diff_pair_of(n).is_none()
+                && !board.match_groups.iter().any(|g| g.nets.contains(&n))
+                && !board.length_windows.iter().any(|w| w.nets.contains(&n))
+        });
+        if !culprits.is_empty() {
+            let mut trial = board.clone();
+            let o = RouteOptions {
+                nets: Some(std::mem::take(&mut culprits)),
+                remove_existing: true,
+                pour_repairs: 0,
+                cleanup: false,
+                pour_guard: guarded.clone(),
+                ..opts.clone()
+            };
+            let _ = route_board_unsealed(&mut trial, &o);
+            let tc = watch.cuts(&trial);
+            let open = routed_quality(&trial, &routed, &report).0;
+            let keep = tc.iter().sum::<usize>() < cuts.iter().sum::<usize>() && open <= quality.0;
+            tracing::debug!(
+                round = rounds,
+                nets = o.nets.as_ref().map_or(0, Vec::len),
+                cut_before = cuts.iter().sum::<usize>(),
+                cut_after = tc.iter().sum::<usize>(),
+                open,
+                keep,
+                "held pours: culprits rerouted"
+            );
+            if keep {
+                *board = trial;
+                cuts = tc;
+                quality.0 = open;
+                kept += 1;
+                stale = 0;
+                probe = (board.clone(), cuts.clone());
+                continue;
+            }
+        }
+        // Then the whole run again, every routed net priced over the guarded cells.
+        let mut trial = start.clone();
+        let o = RouteOptions { pour_guard: guarded, ..opts.clone() };
+        let r = route_once(&mut trial, &o);
+        let tc = watch.cuts(&trial);
+        let q = routed_quality(&trial, &routed, &r);
+        let fewer = tc.iter().sum::<usize>() < cuts.iter().sum::<usize>();
+        let keep = fewer && q.0 <= quality.0 && q.1 <= quality.1 && q.2 >= quality.2;
+        tracing::debug!(
+            round = rounds,
+            guarded = guard.len(),
+            cut_before = cuts.iter().sum::<usize>(),
+            cut_after = tc.iter().sum::<usize>(),
+            open = q.0,
+            failed = q.1,
+            coupled = q.2,
+            keep,
+            "held pours: guarded reroute"
+        );
+        if keep {
+            *board = trial.clone();
+            report = r;
+            cuts = tc.clone();
+            quality = q;
+            kept += 1;
+            stale = 0;
+        } else {
+            stale += 1;
+            if stale >= POUR_GUARD_STALE {
+                break;
+            }
+        }
+        probe = (trial, tc);
+    }
+    if first > 0 {
+        let left: usize = cuts.iter().sum();
+        let nets: Vec<&str> =
+            (0..watch.len()).filter(|&k| cuts[k] > 0).map(|k| board.net(watch.net(k)).name.as_str()).collect();
+        tracing::info!(
+            phase = "route",
+            cut_before = first,
+            cut_after = left,
+            rounds,
+            kept,
+            elapsed_ms = t0.elapsed().as_secs_f64() * 1e3,
+            "held pours spared{}",
+            if nets.is_empty() { String::new() } else { format!(" (still cut: {})", nets.join(", ")) }
+        );
+    }
+    report
+}
+
+/// What a reroute may not lose: (open connections of the routed nets, failed jobs,
+/// coupled pairs).
+fn routed_quality(board: &Board, routed: &[NetId], report: &RouteReport) -> (usize, usize, usize) {
+    let open = routed
+        .iter()
+        .map(|&n| router_core::connectivity::islands(board, &crate::held::net_items(board, n)).len().saturating_sub(1))
+        .sum();
+    (open, report.failed.len(), report.pairs.iter().filter(|p| p.coupled).count())
 }
 
 /// A net with a pour on a routable layer and no plane is fed by that pour: its
@@ -1082,264 +1274,6 @@ fn pour_fed(board: &Board, net: NetId) -> bool {
     board.net(net).kind != router_core::board::NetKind::Ground
         && board.zones().any(|(_, z)| z.net == net && routable.contains(z.layer))
         && board.areas_of(net).iter().all(|a| routable.contains(a.layer))
-}
-
-/// Islands of `net`'s copper, its pours as poured (`connectivity::net_islands`).
-fn island_count(board: &Board, net: NetId) -> usize {
-    router_core::connectivity::islands(board, &net_items(board, net)).len()
-}
-
-/// `net`'s pads, tracks and vias.
-fn net_items(board: &Board, net: NetId) -> Vec<ItemRef> {
-    let mut items: Vec<ItemRef> = board.net(net).pads.iter().map(|&p| ItemRef::Pad(p)).collect();
-    items.extend(board.tracks().filter(|(_, t)| t.net == net).map(|(id, _)| ItemRef::Track(id)));
-    items.extend(board.vias().filter(|(_, v)| v.net == net).map(|(id, _)| ItemRef::Via(id)));
-    items
-}
-
-/// Rounds of [`spare_held_pours`].
-const POUR_SPARE_ROUNDS: usize = 3;
-/// How far from a split-off piece of a held net's copper the cutting routes are looked for.
-const POUR_SPARE_REACH: Coord = 1_500 * UM;
-
-/// A run that routes some nets lays tracks across the pours of nets it holds (planning
-/// does not count pours on routable layers: routing cuts them), and the pour repair may
-/// not add copper to a held net. Here each held net with copper areas whose islands grew
-/// since the run started (its pours refilled around the new copper) has the routed nets
-/// whose new copper near the split-off pieces cuts it found (taking that copper off joins
-/// the islands again); those nets are routed again with that copper's places forbidden
-/// on the pour's layers (temporary keepouts), kept only if no held net ends with more
-/// islands, the held nets' islands go down overall, and the rerouted nets are as
-/// connected. Returns (nets rerouted, held nets still cut).
-fn spare_held_pours(board: &mut Board, opts: &RouteOptions, base: &BTreeMap<NetId, usize>) -> (usize, usize) {
-    let routed: Vec<NetId> = opts.nets.clone().unwrap_or_default();
-    let counts = |b: &Board| -> BTreeMap<NetId, usize> { base.keys().map(|&n| (n, island_count(b, n))).collect() };
-    let cut = |c: &BTreeMap<NetId, usize>| -> usize { c.iter().map(|(n, &k)| k.saturating_sub(base[n])).sum() };
-    let mut now = counts(board);
-    let mut rerouted = 0;
-    for _ in 0..POUR_SPARE_ROUNDS {
-        if cut(&now) == 0 {
-            break;
-        }
-        // Culprit nets with the copper of theirs to forbid: (layer, shape).
-        let mut forbid: BTreeMap<NetId, Vec<(LayerId, Shape)>> = BTreeMap::new();
-        for (&victim, &k) in &now {
-            if k <= base[&victim] {
-                continue;
-            }
-            let cand = cut_candidates(board, victim, &routed);
-            let nets: Vec<NetId> = cand.keys().copied().collect();
-            let found = culprits(board, victim, k, &nets, &cand);
-            for &net in &found {
-                // Within the net, only the copper that cuts (the rest of the culprits off
-                // alongside, for cuts several nets make together).
-                let others: Vec<ItemRef> =
-                    found.iter().filter(|&&n| n != net).flat_map(|n| cand[n].iter().map(|c| c.2)).collect();
-                let mine: Vec<ItemRef> = cand[&net].iter().map(|c| c.2).collect();
-                let cutting = cutting_items(board, victim, k, &mine, &others);
-                let keep = if cutting.is_empty() { mine } else { cutting };
-                let items = cand[&net].iter().filter(|c| keep.contains(&c.2)).map(|(l, sh, _)| (*l, sh.clone()));
-                forbid.entry(net).or_default().extend(items);
-            }
-        }
-        if forbid.is_empty() {
-            break;
-        }
-        let before = cut(&now);
-        // One culprit at a time, most-cutting first is not known cheaply: in net order.
-        for (net, shapes) in forbid {
-            let mut trial = board.clone();
-            let clear = trial.rules.max_clearance();
-            let ids: Vec<_> = shapes
-                .iter()
-                .filter_map(|(l, sh)| {
-                    trial
-                        .add_keepout(router_core::board::Keepout {
-                            name: Some("pour spare".into()),
-                            shape: Shape { core: sh.core.clone(), inflate: sh.inflate + clear },
-                            layers: LayerSet::single(*l),
-                            kind: router_core::board::KeepoutKind::All,
-                            holes: Vec::new(),
-                            net: None,
-                        })
-                        .ok()
-                })
-                .collect();
-            let open_before = island_count(board, net);
-            let _ = route_board_unsealed(
-                &mut trial,
-                &RouteOptions {
-                    nets: Some(vec![net]),
-                    remove_existing: true,
-                    pour_repairs: 0,
-                    cleanup: false,
-                    ..opts.clone()
-                },
-            );
-            for id in ids {
-                trial.remove_keepout(id);
-            }
-            let after = counts(&trial);
-            let open_after = island_count(&trial, net);
-            let worse = after.iter().any(|(n, &k)| k > now[n].max(base[n]));
-            tracing::debug!(net = %board.net(net).name, cut_before = cut(&now), cut_after = cut(&after), open_before, open_after, worse, "pour spare: trial");
-            if !worse && cut(&after) < cut(&now) && open_after <= open_before {
-                *board = trial;
-                now = after;
-                rerouted += 1;
-            }
-        }
-        if cut(&now) >= before {
-            break;
-        }
-    }
-    (rerouted, now.iter().filter(|&(n, &k)| k > base[n]).count())
-}
-
-/// Routed copper (by net) near the pieces `victim`'s copper split into, on its pour
-/// layers: track and via shapes there, not those touching the net's own pads (its way in
-/// and out of them stays open).
-fn cut_candidates(board: &Board, victim: NetId, routed: &[NetId]) -> BTreeMap<NetId, Vec<(LayerId, Shape, ItemRef)>> {
-    let layers: LayerSet = board.zones().filter(|(_, z)| z.net == victim).fold(LayerSet::EMPTY, |mut s, (_, z)| {
-        s.insert(z.layer);
-        s
-    });
-    let items = net_items(board, victim);
-    let mut isl = router_core::connectivity::islands(board, &items);
-    isl.sort_by_key(|i| std::cmp::Reverse(i.len()));
-    let near: Vec<Rect> = isl
-        .iter()
-        .skip(1)
-        .filter_map(|piece| Rect::from_points(piece.iter().map(|&it| board.item_anchor(it))))
-        .map(|r| r.inflate(POUR_SPARE_REACH))
-        .collect();
-    let on_own_pad = |net: NetId, layer: LayerId, sh: &Shape| {
-        board.net(net).pads.iter().any(|&p| board.pad(p).shape_on(layer).is_some_and(|ps| ps.intersects(sh)))
-    };
-    let mut cand: BTreeMap<NetId, Vec<(LayerId, Shape, ItemRef)>> = BTreeMap::new();
-    for (tid, t) in board.tracks() {
-        if t.fixed != FixedState::Unfixed || !routed.contains(&t.net) || !layers.contains(t.layer) {
-            continue;
-        }
-        let sh = t.shape();
-        if near.iter().any(|r| r.intersects(&sh.bbox())) && !on_own_pad(t.net, t.layer, &sh) {
-            cand.entry(t.net).or_default().push((t.layer, sh, ItemRef::Track(tid)));
-        }
-    }
-    for (vid, v) in board.vias() {
-        if v.fixed != FixedState::Unfixed || !routed.contains(&v.net) {
-            continue;
-        }
-        for (l, sh) in &v.shapes {
-            if layers.contains(*l) && near.iter().any(|r| r.intersects(&sh.bbox())) && !on_own_pad(v.net, *l, sh) {
-                cand.entry(v.net).or_default().push((*l, sh.clone(), ItemRef::Via(vid)));
-            }
-        }
-    }
-    cand
-}
-
-/// Board without `items` (tracks and vias).
-fn without(board: &Board, items: &[ItemRef]) -> Board {
-    let mut b = board.clone();
-    for &it in items {
-        match it {
-            ItemRef::Track(t) => {
-                b.remove_track(t);
-            }
-            ItemRef::Via(v) => {
-                b.remove_via(v);
-            }
-            _ => {}
-        }
-    }
-    b
-}
-
-/// The items among `items` whose removal (with `others` off too) joins some of `victim`'s
-/// `k` islands, found by halving like [`culprits`]; empty when `items` cannot.
-fn cutting_items(board: &Board, victim: NetId, k: usize, items: &[ItemRef], others: &[ItemRef]) -> Vec<ItemRef> {
-    let joins = |g: &[ItemRef]| island_count(&without(board, &[g, others].concat()), victim) < k;
-    let mut out = Vec::new();
-    let mut stack: Vec<(Vec<ItemRef>, Vec<ItemRef>)> =
-        if items.is_empty() || !joins(items) { Vec::new() } else { vec![(items.to_vec(), Vec::new())] };
-    while let Some((group, with)) = stack.pop() {
-        if group.len() == 1 {
-            out.push(group[0]);
-            continue;
-        }
-        let (l, r) = group.split_at(group.len() / 2);
-        let off = |g: &[ItemRef]| [g, &with[..]].concat();
-        let (jl, jr) = (joins(&off(l)), joins(&off(r)));
-        if jl {
-            stack.push((l.to_vec(), with.clone()));
-        }
-        if jr {
-            stack.push((r.to_vec(), with.clone()));
-        }
-        if !jl && !jr {
-            stack.push((l.to_vec(), off(r)));
-            stack.push((r.to_vec(), off(l)));
-        }
-    }
-    out
-}
-
-/// The nets among `nets` whose candidate copper, taken off, joins some of `victim`'s
-/// `k` islands: found by halving (one pour per test of a group), so a few culprits
-/// among many candidates cost a few pours each.
-fn culprits(
-    board: &Board,
-    victim: NetId,
-    k: usize,
-    nets: &[NetId],
-    cand: &BTreeMap<NetId, Vec<(LayerId, Shape, ItemRef)>>,
-) -> Vec<NetId> {
-    let joins = |group: &[NetId]| {
-        let mut b = board.clone();
-        for n in group {
-            for &(_, _, it) in &cand[n] {
-                match it {
-                    ItemRef::Track(t) => {
-                        b.remove_track(t);
-                    }
-                    ItemRef::Via(v) => {
-                        b.remove_via(v);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        island_count(&b, victim) < k
-    };
-    // Groups to split, each with the candidates taken off alongside it (a cut two nets
-    // make side by side joins only when both are off).
-    let mut out = Vec::new();
-    let mut stack: Vec<(Vec<NetId>, Vec<NetId>)> =
-        if nets.is_empty() || !joins(nets) { Vec::new() } else { vec![(nets.to_vec(), Vec::new())] };
-    while let Some((group, with)) = stack.pop() {
-        if group.len() == 1 {
-            out.push(group[0]);
-            continue;
-        }
-        let (l, r) = group.split_at(group.len() / 2);
-        let off = |g: &[NetId]| [g, &with[..]].concat();
-        let (jl, jr) = (joins(&off(l)), joins(&off(r)));
-        if jl {
-            stack.push((l.to_vec(), with.clone()));
-        }
-        if jr {
-            stack.push((r.to_vec(), with.clone()));
-        }
-        if !jl && !jr {
-            // Each half matters only with the other off: search each with the other taken off.
-            stack.push((l.to_vec(), off(r)));
-            stack.push((r.to_vec(), off(l)));
-        }
-    }
-    out.sort();
-    out.dedup();
-    out
 }
 
 /// Layout rules 6, 11, 12 and 13 after negotiation: each plain net (no delay, length,
@@ -1541,6 +1475,7 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         ribbon_scale: 1,
         masks: crate::guide::Masks::new(board),
         refmap: router_core::reference::ReferenceMap::new(board),
+        pour_guard: opts.pour_guard.clone(),
     };
     report.converged = neg.run((0..jobs.len()).collect(), opts.max_iterations.max(1), opts, &mut report);
     // Second chance for jobs given up before the board settled.

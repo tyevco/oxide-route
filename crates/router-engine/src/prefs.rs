@@ -44,7 +44,7 @@ pub(crate) const BEND_SQUARE: f64 = std::f64::consts::PI / 180.0;
 type Term = fn(&Env<'_>, usize, Point, Point) -> Option<f64>;
 
 /// Every preference, in the order its multiplier is applied.
-const TERMS: &[Term] = &[edge, section, flex_stagger, decap, flex_bend, crosstalk, weave];
+const TERMS: &[Term] = &[edge, section, flex_stagger, decap, flex_bend, crosstalk, weave, held_pour];
 
 /// A flat price added to a planar move `a → b` of length `len` (nm) on routable layer
 /// index `li` (0 where the preference does not apply).
@@ -93,6 +93,9 @@ pub(crate) struct Preferences<'a> {
     /// `drc::DECAP_REACH`) cost more, so the drop via lands beside the pad (Ott, *EMC
     /// Engineering* pp 480–481).
     pub decap: Option<(Point, Point)>,
+    /// Cells of pours of nets the run holds that routed copper cut off before
+    /// ([`crate::held`]): a move covering one costs `POUR_CUT_FACTOR` times its length.
+    pub pour_guard: Option<&'a crate::held::PourGuard>,
 }
 
 /// A job's nets and, per routable layer, the layers a move there couples to with their
@@ -241,6 +244,14 @@ fn crosstalk(env: &Env<'_>, li: usize, a: Point, b: Point) -> Option<f64> {
 fn weave(env: &Env<'_>, _li: usize, a: Point, b: Point) -> Option<f64> {
     let d = b - a;
     (env.prefs.weave && (d.x == 0 || d.y == 0)).then_some(1.0 + WEAVE_COST)
+}
+
+/// Over a held net's pour where routed copper cut it before (`crate::held`): priced per
+/// length, so the route goes round, or under on another layer, where it can, and a
+/// search that cannot avoid it does not flood the board first (a flat price per move
+/// made a 10 mm crossing cost a metre).
+fn held_pour(env: &Env<'_>, li: usize, a: Point, b: Point) -> Option<f64> {
+    env.prefs.pour_guard.filter(|g| g.hits(env.layers[li], a, b)).map(|_| crate::held::POUR_CUT_FACTOR)
 }
 
 /// Between sections of a split ground off its bridge: a flat price, so the crossing moves

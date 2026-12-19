@@ -1673,6 +1673,12 @@ fn search(
             if stitch.is_some_and(|rad| !env.gnd_via_near(here, rad)) {
                 cost += env.tune.stitch_penalty;
             }
+            // A via pad on a held pour where routed copper cut it before (`crate::held`).
+            if let Some(g) = env.prefs.pour_guard
+                && span.iter().any(|l| g.hits(l, here, here))
+            {
+                cost += env.tune.via_cost * crate::held::POUR_CUT_FACTOR;
+            }
             for (lj, &layer) in env.layers.iter().enumerate() {
                 if lj == li || !span.contains(layer) || !stub_ok(ps, env.layers[li], layer) {
                     continue;
