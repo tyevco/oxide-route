@@ -478,7 +478,7 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   clearance-probed, off the edge, crossing no copper of the net, ends meeting other
   copper at 90°, 45° anywhere on a pad / via): unfixed chains of one width at least the
   class width, no partitions, net connectivity kept, other nets' pours nearby not cut
-  apart (more pieces in the dejog's `pour_shape` window and more islands of their net)
+  apart (more pieces in the dejog's window by `pours::window_shape`, and more islands of their net)
   and no thermal pad nearby starved (`drc::starved_thermals_in`). `ExtraBends` is reported only where
   `simpler_route` finds such a route (the rule's "unless no legal simpler route
   exists"). `optimize::rejoin_branches` (rule 11, before the straightening) takes the

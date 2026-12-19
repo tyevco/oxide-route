@@ -1585,7 +1585,7 @@ pub fn rejoin_branches(board: &mut Board, nets: &[NetId], snap: Coord) -> usize 
 /// other copper of its net, and meets the copper at its ends at 90° or more (45° at a pad
 /// or via, as `PowerBranch` asks); the net
 /// must stay as connected (with and without pours), other nets' pours nearby may not
-/// be cut apart (more pieces in `pour_shape`'s window and more islands of their nets)
+/// be cut apart (more pieces in `pours::window_shape`'s window and more islands of their nets)
 /// and thermal pads within
 /// [`STRAIGHTEN_THERMAL_REACH`] their spokes (`drc::starved_thermals_in`), else it is
 /// restored.
@@ -1624,7 +1624,8 @@ pub fn straighten(board: &mut Board, nets: &[NetId], snap: Coord) -> usize {
         let pours = window.inflate(DEJOG_POUR_MARGIN);
         let pads = window.inflate(STRAIGHTEN_THERMAL_REACH);
         let others = |b: &Board| {
-            (pour_shape(b, &areas, net, chain.layer, pours), router_core::drc::starved_thermals_in(b, Some(pads)).len())
+            let masks = crate::pours::window_masks(b, &areas, net, chain.layer, pours);
+            (crate::pours::window_shape(b, &areas, &masks), router_core::drc::starved_thermals_in(b, Some(pads)).len())
         };
         let others_before = others(board);
         let saved = board.clone();
@@ -1696,7 +1697,7 @@ struct JogSeg {
 /// corners, no crossing of its own, the new piece is clear
 /// (`drc::layout::route_legal`), the chain grows by at most [`DEJOG_SLACK`], and, laid
 /// on the board, other nets' pours nearby get no more slivers, necks or pieces
-/// ([`pour_shape`]) and the net stays as connected (else it is taken back). Returns the
+/// (`pours::window_shape`) and the net stays as connected (else it is taken back). Returns the
 /// jogs taken out.
 pub fn dejog(board: &mut Board, nets: &[NetId], snap: Coord) -> usize {
     use router_core::drc::layout::{jogs_of, merged_polyline, route_legal, simple_routes};
