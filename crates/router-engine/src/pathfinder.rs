@@ -83,11 +83,15 @@ pub struct RouteOptions {
     /// and what a pour no longer joins (pads behind a track that now crosses it) is
     /// connected. Each round routes only nets with zones that are still open.
     pub pour_repairs: usize,
-    /// Plan supply nets that have a pour on a routable layer on their pours as poured
-    /// (`pour_fed`): only what no pour reaches gets a track. Off by default: planning
-    /// leaves routable-layer pours out (routes cut them) and decoupling drops are planned
-    /// on that basis; on boards whose rails are carried by pours, this keeps the router
-    /// from threading narrow tracks between pads the pour already joins.
+    /// Plan rails (nets other than ground, with a pour on a routable layer and no plane)
+    /// on their pours as poured (`pour_fed`): only what no pour reaches gets a track.
+    /// Off by default: the main negotiation then lays no copper where the pour joins
+    /// pads, other nets' routes cut those pours, and the pour repair has to find a way
+    /// through a settled board; on a 6-layer field-trial board that left 5 connections
+    /// open (0 without). Planning leaves routable-layer pours out otherwise; decoupling
+    /// capacitors over a rail's pour still drop to it by their own vias either way. On
+    /// boards whose rails are carried by pours, it keeps the router from threading
+    /// narrow tracks between pads the pour already joins.
     pub plan_on_supply_pours: bool,
     /// Plan connections counting pours on routable layers as copper. Off by default:
     /// routing cuts such pours up, and a pad that relied on one can end up boxed in with
@@ -1062,15 +1066,22 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     report
 }
 
-/// A supply net with a pour on a routable layer is fed by that pour: its connections are
-/// planned on the pours as poured (`connectivity::net_islands`), so only what no pour
-/// reaches gets a track, rather than a tree of tracks between pads the pour already joins
-/// (thin, since full width rarely fits, and a rail carrying amps belongs in copper area:
-/// the board checker's `RAIL_DISTRIBUTION`, a current path judged by max-flow through
-/// pours). What later routes cut is reconnected by the pour repair.
+/// A net with a pour on a routable layer and no plane is fed by that pour: its
+/// connections are planned on the pours as poured (`connectivity::net_islands`), so only
+/// what no pour reaches gets a track, rather than a tree of tracks between pads the pour
+/// already joins (thin, since full width rarely fits, and a rail carrying amps belongs in
+/// copper area: the board checker's `RAIL_DISTRIBUTION`, a current path judged by
+/// max-flow through pours). What later routes cut is reconnected by the pour repair.
+/// Ground is not: its pours on signal layers are return copper the signals cut, and its
+/// pads drop to the reference plane by vias of their own. Nor is a net with a plane
+/// layer (an area off the routable layers): the plane carries it, its pads drop to it.
+/// Any other net the design gives a pour is taken to be distributed by it, whatever its
+/// name (rail names do not always say so, nor do hierarchical names such as `/sheet/VIN`).
 fn pour_fed(board: &Board, net: NetId) -> bool {
     let routable = board.stackup().routable();
-    board.net(net).kind.is_supply() && board.zones().any(|(_, z)| z.net == net && routable.contains(z.layer))
+    board.net(net).kind != router_core::board::NetKind::Ground
+        && board.zones().any(|(_, z)| z.net == net && routable.contains(z.layer))
+        && board.areas_of(net).iter().all(|a| routable.contains(a.layer))
 }
 
 /// Islands of `net`'s copper, its pours as poured (`connectivity::net_islands`).

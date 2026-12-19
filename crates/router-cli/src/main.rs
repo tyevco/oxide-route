@@ -222,9 +222,10 @@ struct RouteArgs {
     /// (with no `--stitch-radius-mm`, within 1 mm).
     #[arg(long)]
     stitch_all: bool,
-    /// Plan supply nets that have a pour on a routable layer on that pour: only pads the
-    /// pour does not reach get tracks (rails carried by pours rather than a tree of narrow
-    /// tracks).
+    /// Plan rails (nets other than ground that have a pour on a routable layer and no
+    /// plane) on their pours: only pads the pours do not reach get tracks (rails carried
+    /// by pours rather than a tree of narrow tracks). Routes may cut the pours; the pour
+    /// repair must then reconnect them, which can leave connections open.
     #[arg(long)]
     plan_on_supply_pours: bool,
     /// Do not detour match-group members that are short of their group's target delay
