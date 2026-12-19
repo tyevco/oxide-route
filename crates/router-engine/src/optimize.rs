@@ -1,7 +1,7 @@
 //! Post-route optimisation (Phase 4): 45° mitres on 90° corners and removal of redundant
 //! vias. Only `Unfixed` copper is touched; every change is clearance-checked.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use router_core::board::ProbeKind;
 use router_core::ids::{ItemRef, NetId, TrackId, ViaId};
@@ -1584,11 +1584,16 @@ pub fn rejoin_branches(board: &mut Board, nets: &[NetId], snap: Coord) -> usize 
 /// clearance-probed (all but the chain's own tracks), kept off the board edge, crosses no
 /// other copper of its net, and meets the copper at its ends at 90° or more (45° at a pad
 /// or via, as `PowerBranch` asks); the net
-/// must stay as connected (with and without pours), else it is restored.
+/// must stay as connected (with and without pours), other nets' pours nearby may not
+/// be cut apart (more pieces in `pour_shape`'s window and more islands of their nets)
+/// and thermal pads within
+/// [`STRAIGHTEN_THERMAL_REACH`] their spokes (`drc::starved_thermals_in`), else it is
+/// restored.
 pub fn straighten(board: &mut Board, nets: &[NetId], snap: Coord) -> usize {
     if !board.partitions.is_empty() {
         return 0;
     }
+    let areas = board.copper_areas();
     let mut done = 0;
     for chain in router_core::drc::layout::plain_chains(board) {
         let net = chain.net;
@@ -1610,6 +1615,18 @@ pub fn straighten(board: &mut Board, nets: &[NetId], snap: Coord) -> usize {
             continue;
         }
         let before = (islands_of(board, net), copper_islands_of(board, net));
+        // Other nets' pours nearby are not cut apart (pieces in the dejog's window, then
+        // the nets' islands) and thermal pads near the route keep their spokes (a
+        // straighter track beside a pad can take one, or cut a pour's neck). New slivers
+        // are not refused: that left three times as many chains bent on a real board as it
+        // saved slivers.
+        let window = Rect::from_points(chain.pts.iter().chain(&route).copied()).expect("points");
+        let pours = window.inflate(DEJOG_POUR_MARGIN);
+        let pads = window.inflate(STRAIGHTEN_THERMAL_REACH);
+        let others = |b: &Board| {
+            (pour_shape(b, &areas, net, chain.layer, pours), router_core::drc::starved_thermals_in(b, Some(pads)).len())
+        };
+        let others_before = others(board);
         let saved = board.clone();
         for &t in &chain.tracks {
             board.remove_track(t);
@@ -1618,7 +1635,26 @@ pub fn straighten(board: &mut Board, nets: &[NetId], snap: Coord) -> usize {
         for w in route.windows(2) {
             ok &= board.add_track(net, chain.layer, w[0], w[1], width, FixedState::Unfixed).is_ok();
         }
-        if ok && (islands_of(board, net), copper_islands_of(board, net)) == before {
+        if ok && (islands_of(board, net), copper_islands_of(board, net)) == before && {
+            let ((_, _, p0), t0) = others_before;
+            let ((_, _, p1), t1) = others(board);
+            // More pieces in the window: judged on the whole board, the pours' nets as
+            // connected as before (a piece cut off locally may still join round about).
+            t1 <= t0
+                && (p1 <= p0
+                    || areas
+                        .iter()
+                        .filter(|a| {
+                            a.zone.is_some()
+                                && a.net != net
+                                && a.layer == chain.layer
+                                && a.outline.bbox().intersects(&pours)
+                        })
+                        .map(|a| a.net)
+                        .collect::<BTreeSet<NetId>>()
+                        .into_iter()
+                        .all(|n| islands_of(board, n) <= islands_of(&saved, n)))
+        } {
             done += 1;
         } else {
             *board = saved;
@@ -1626,6 +1662,9 @@ pub fn straighten(board: &mut Board, nets: &[NetId], snap: Coord) -> usize {
     }
     done
 }
+
+/// How far round a straightened chain thermal pads are judged for starved spokes.
+const STRAIGHTEN_THERMAL_REACH: Coord = 1_500_000;
 
 /// Widest window around a jog, in chain segments on each side.
 const DEJOG_REACH: usize = 6;

@@ -427,10 +427,15 @@ fn a_signal_keeps_its_net_via_budget_across_connections() {
     // A short wall: a via is cheaper than the 5 mm round it, until the budget is spent.
     let (free, budget, _) = run(power, 5.0, RouteOptions::default());
     assert_eq!((free, budget), (4, None), "both connections hop their wall");
-    // Budgets are opt-in: by default the signal hops both walls as the supply does.
-    let (free, budget, warned) = run(None, 5.0, RouteOptions::default());
-    assert_eq!((free, budget, warned), (4, Some(3), 1), "default routing ignores the budget");
-    let budgets = RouteOptions { via_budgets: true, ..RouteOptions::default() };
+    // Without budgets the signal hops both walls as the supply does.
+    let off = RouteOptions { cleanup_via_budgets: false, ..RouteOptions::default() };
+    let (free, budget, warned) = run(None, 5.0, off.clone());
+    assert_eq!((free, budget, warned), (4, Some(3), 1), "routing without budgets ignores them");
+    // By default the cleanup reroute routes the net again within its budget.
+    let (vias, budget, warned) = run(None, 5.0, RouteOptions::default());
+    assert_eq!(budget, Some(3));
+    assert!(vias <= 3 && warned == 0, "{vias} vias");
+    let budgets = RouteOptions { via_budgets: true, ..off };
     let (vias, budget, warned) = run(None, 5.0, budgets.clone());
     assert_eq!(budget, Some(3));
     assert!(vias <= 3 && warned == 0, "{vias} vias");
@@ -467,6 +472,60 @@ fn a_via_budget_never_costs_a_connection() {
     assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
     let rn = ratsnest(&b);
     assert_eq!(rn.incomplete_nets, 0, "{:?}", rn.airwires);
+}
+
+#[test]
+fn a_via_budget_never_runs_over_a_held_pour() {
+    // The bays of `a_signal_keeps_its_net_via_budget_across_connections` (short walls),
+    // with a held ground pour on F.Cu over the walls' tops: the way round a wall runs
+    // across it. Keeping the budget there would buy a via with a pour crossing, so both
+    // connections hop their wall under it, as without the budget; the pour stays whole.
+    use router_core::board::Zone;
+    let run = |budgets: bool| {
+        let mut b = board(2, true);
+        let a = b.add_net("A", None).unwrap();
+        let gnd = b.add_net("GND", None).unwrap();
+        b.set_net_kind(gnd, router_core::board::NetKind::Ground);
+        tp(&mut b, "T1", mm(2.0, 3.0), 300 * UM, a);
+        tp(&mut b, "T2", mm(10.0, 3.0), 300 * UM, a);
+        tp(&mut b, "T3", mm(18.0, 3.0), 300 * UM, a);
+        tp(&mut b, "G1", mm(3.0, 10.0), 300 * UM, gnd);
+        tp(&mut b, "G2", mm(17.0, 10.0), 300 * UM, gnd);
+        for x in [6.0, 13.0] {
+            b.add_keepout(Keepout {
+                name: None,
+                shape: Shape::rect(Rect::new(mm(x, 0.0), mm(x + 1.0, 5.0))),
+                layers: LayerSet::single(LayerId(0)),
+                kind: KeepoutKind::All,
+                holes: Vec::new(),
+                net: None,
+            })
+            .unwrap();
+        }
+        b.add_zone(Zone {
+            name: None,
+            net: gnd,
+            layer: LayerId(0),
+            outline: Polygon::from_rect(&Rect::new(mm(0.5, 4.2), mm(19.5, 12.0))),
+            priority: 0,
+            holes: Vec::new(),
+            thermal: None,
+            hatched: false,
+            clearance: None,
+            min_thickness: None,
+            remove_islands: None,
+        })
+        .unwrap();
+        // No pour repairs: the search alone keeps off the pour.
+        let opts =
+            RouteOptions { nets: Some(vec![a]), pour_repairs: 0, via_budgets: budgets, ..RouteOptions::default() };
+        let rep = route_board(&mut b, &opts);
+        assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
+        let over = b.tracks().any(|(_, t)| t.net == a && t.layer == LayerId(0) && t.seg.a.y.max(t.seg.b.y) > 4 * MM);
+        (b.vias().count(), over, ratsnest(&b).incomplete_nets)
+    };
+    assert_eq!(run(false), (4, false, 0), "without the budget both connections hop");
+    assert_eq!(run(true), (4, false, 0), "the budget is not kept across the held pour");
 }
 
 #[test]
@@ -600,6 +659,49 @@ fn the_optimiser_straightens_jogs() {
     assert_eq!(b.tracks().filter(|(_, t)| t.net == b.net_by_name("A").unwrap()).count(), 3);
     assert_eq!(bends(&b), 0);
     assert_clean_and_connected(&b);
+}
+
+/// The straightening never cuts another net's pour: a jog that goes round a strip of
+/// pour joining two pads stays a jog rather than split the strip in two.
+#[test]
+fn the_optimiser_does_not_straighten_across_a_pour() {
+    use router_core::board::Zone;
+    let mut b = board(2, false);
+    let a = b.add_net("A", None).unwrap();
+    let g = b.add_net("G", None).unwrap();
+    let (l, w, u) = (LayerId(0), 150 * UM, FixedState::Unfixed);
+    tp(&mut b, "A1", mm(2.0, 5.0), 300 * UM, a);
+    tp(&mut b, "A2", mm(10.0, 5.0), 300 * UM, a);
+    // Two pads of G the strip joins, one on each side of the straight line.
+    tp(&mut b, "G1", mm(6.0, 4.3), 100 * UM, g);
+    tp(&mut b, "G2", mm(6.0, 5.6), 100 * UM, g);
+    for (p, q) in [
+        ((2.0, 5.0), (4.0, 5.0)),
+        ((4.0, 5.0), (5.0, 6.0)),
+        ((5.0, 6.0), (7.0, 6.0)),
+        ((7.0, 6.0), (8.0, 5.0)),
+        ((8.0, 5.0), (10.0, 5.0)),
+    ] {
+        b.add_track(a, l, mm(p.0, p.1), mm(q.0, q.1), w, u).unwrap();
+    }
+    b.add_zone(Zone {
+        name: None,
+        net: g,
+        layer: l,
+        outline: Polygon::from_rect(&Rect::new(mm(5.0, 4.0), mm(7.0, 5.8))),
+        priority: 0,
+        holes: Vec::new(),
+        thermal: None,
+        hatched: false,
+        clearance: None,
+        min_thickness: None,
+        remove_islands: None,
+    })
+    .unwrap();
+    let r = router_engine::optimize(&mut b, None, 10 * UM);
+    assert_eq!(r.straightened, 0, "{r:?}");
+    assert!(b.tracks().all(|(_, t)| t.seg.a.y.min(t.seg.b.y) >= 5 * MM), "nothing runs through the strip");
+    assert_eq!(ratsnest(&b).incomplete_nets, 0);
 }
 
 /// The tidy never splits or merges user-locked copper, even where its own net tees onto it.

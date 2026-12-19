@@ -110,11 +110,20 @@ pub struct RouteOptions {
     pub cleanup: bool,
     /// Single-ended connections of low-speed signal nets price vias higher where their
     /// net would exceed its via budget (`router_core::drc::layout::via_budget`, the vias
-    /// shared by the net's connections; soft: `Env::via_budget`), and [`cleanup_reroute`]
-    /// also searches within it (`via_budget_cap`). Opt-in (`--via-budgets`): the changed
-    /// congestion moves pairs, delay tuning and supply pours (in partial runs the held
-    /// pours too) unpredictably; off, nothing of it runs.
+    /// shared by the net's connections; soft: `Env::via_budget`) while negotiating, and
+    /// [`cleanup_reroute`] also searches within it (`via_budget_cap`). The dearer-via
+    /// search prices other nets' pours by the same scale and refuses a path running
+    /// further over them, so no via is bought with a pour crossing. Opt-in
+    /// (`--via-budgets`): the changed congestion still moves pairs, delay tuning and
+    /// supply pours unpredictably; off, nothing of it runs while negotiating.
     pub via_budgets: bool,
+    /// Once routing is settled (after the held-pour sparing), nets over the board
+    /// checker's via budget (`drc::layout::via_budget`) are routed again alone within it
+    /// ([`budget_reroute`]), kept only on the cleanup's terms and where no other net's
+    /// pour is cut into more pieces. On by default (`--no-cleanup-via-budgets` turns it
+    /// off): negotiation, the first cleanup and the sparing are untouched, so it moves
+    /// nothing else. Needs `cleanup`.
+    pub cleanup_via_budgets: bool,
     /// With `via_budgets`, a path still over the budget is searched again within it and
     /// kept if one exists (`Env::via_budget_cap`). Set by [`cleanup_reroute`] for the nets
     /// it routes again when `via_budgets` is on.
@@ -155,6 +164,7 @@ impl Default for RouteOptions {
             decap_drops: true,
             cleanup: true,
             via_budgets: false,
+            cleanup_via_budgets: true,
             via_budget_cap: false,
             pour_guard: None,
         }
@@ -1089,6 +1099,12 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     if let (Some(watch), Some(start)) = (&watch, &start) {
         report = spare_held_pours(board, start, opts, watch, report);
     }
+    // Nets over their via budget, routed again within it on the settled board (unless
+    // negotiation and the cleanup already kept budgets, `via_budgets`).
+    if opts.cleanup && opts.cleanup_via_budgets && !opts.via_budgets && !opts.trust_pours {
+        let n = budget_reroute(board, opts);
+        tracing::info!(phase = "route", rerouted = n, "via budget reroute");
+    }
     // Vias the router drilled into soldered pads (plane drops at decoupling capacitors)
     // are specified filled and capped.
     router_core::drc::seal_vias_in_pads(board, |id, _| !before.contains(&id));
@@ -1138,6 +1154,10 @@ fn route_once(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     }
     report
 }
+
+/// Copper (nm) [`budget_reroute`] may add for each via it saves, beyond the cleanup's
+/// 10 % plus 1 mm.
+const BUDGET_VIA_LENGTH: f64 = 3_000_000.0;
 
 /// Rounds of [`spare_held_pours`].
 const POUR_GUARD_ROUNDS: usize = 8;
@@ -1342,16 +1362,36 @@ fn pour_fed(board: &Board, net: NetId) -> bool {
 /// warnings of the net go down (no other net's go up), the board's `FabEdgeClearance` and
 /// `AntipadWeb` counts do not grow, and it has no more vias and at most 10 % (plus 1 mm)
 /// more copper. Everything else is hard, so what it commits is as clean as the router's own.
-/// With `RouteOptions::via_budgets` (opt-in) each reroute keeps its net's via budget, and
-/// searches within it where a path does (`via_budget_cap`).
+/// With `RouteOptions::via_budgets` (opt-in) nets are picked and judged by the board
+/// checker's via budget, each reroute searches within it where a path does
+/// (`via_budget_cap`), and a reroute is never kept where it cuts another net's pour into
+/// more pieces ([`pours_whole`]) or starves more thermal pads.
 pub fn cleanup_reroute(board: &mut Board, opts: &RouteOptions) -> usize {
+    cleanup_pass(board, opts, opts.via_budgets, false)
+}
+
+/// The via budget's own cleanup pass (`RouteOptions::cleanup_via_budgets`, default), run
+/// once routing is settled (after the held-pour sparing): each plain net over the board
+/// checker's via budget (`drc::layout::via_budget`) is routed again alone within it, kept
+/// on [`cleanup_reroute`]'s terms with the checker's count, and never where it cuts
+/// another net's pour, held or not, into more pieces ([`pours_whole`]) or leaves more
+/// thermal pads starved of spokes (`drc::starved_thermals`). Negotiation, the
+/// first cleanup and the sparing are untouched, so nothing else moves.
+pub fn budget_reroute(board: &mut Board, opts: &RouteOptions) -> usize {
+    cleanup_pass(board, opts, true, true)
+}
+
+/// [`cleanup_reroute`] judging via budgets as the board checker does (`checker`, which
+/// also searches within them and keeps every pour whole), on the nets over their via
+/// budget only (`only_budget`) or on every net with a warning it fixes.
+fn cleanup_pass(board: &mut Board, opts: &RouteOptions, checker: bool, only_budget: bool) -> usize {
     use router_core::drc::{ViolationKind as K, layout};
     let per_net = |b: &Board| {
         let mut m: BTreeMap<NetId, usize> = BTreeMap::new();
-        // The router judges via budgets per piece of copper; with `via_budgets` (opt-in)
-        // as the board checker counts them (`layout::via_budget`), which it then keeps.
-        let shapes = layout::route_shape_rules(b).into_iter().filter(|v| !opts.via_budgets || v.kind != K::ViaBudget);
-        let budgets = if opts.via_budgets { layout::via_budget_rules(b) } else { Vec::new() };
+        // The router judges via budgets per piece of copper; with budgets on as the
+        // board checker counts them (`layout::via_budget`), which it then keeps.
+        let shapes = layout::route_shape_rules(b).into_iter().filter(|v| !checker || v.kind != K::ViaBudget);
+        let budgets = if checker { layout::via_budget_rules(b) } else { Vec::new() };
         for v in shapes.chain(budgets) {
             if matches!(v.kind, K::Hairpin | K::BranchOffPad | K::PowerBranch | K::ViaBudget)
                 && let Some(n) = b.item_net(v.a)
@@ -1383,6 +1423,11 @@ pub fn cleanup_reroute(board: &mut Board, opts: &RouteOptions) -> usize {
                 && board.tracks().any(|(_, t)| t.net == n && t.fixed == FixedState::Unfixed)
         })
         .collect();
+    if only_budget {
+        let over: BTreeSet<NetId> =
+            layout::via_budget_rules(board).iter().filter_map(|v| board.item_net(v.a)).collect();
+        warned.retain(|(n, _)| over.contains(n));
+    }
     warned.sort_by_key(|&(n, k)| (std::cmp::Reverse(k), board.net(n).name.clone()));
     let mut done = 0;
     let mut cur = per_net(board);
@@ -1403,6 +1448,7 @@ pub fn cleanup_reroute(board: &mut Board, opts: &RouteOptions) -> usize {
             .sum()
     };
     let mut cur_outside: Option<f64> = None;
+    let mut cur_starved: Option<usize> = None;
     for (net, _) in warned {
         let before = cur.get(&net).copied().unwrap_or(0);
         if before == 0 {
@@ -1418,9 +1464,10 @@ pub fn cleanup_reroute(board: &mut Board, opts: &RouteOptions) -> usize {
             pour_repairs: 0,
             decap_drops: false,
             cleanup: false,
-            // With `--via-budgets`, the net's via budget, searched within where a path
-            // keeps it; off by default.
-            via_budget_cap: opts.via_budgets,
+            // The net's via budget (`cleanup_via_budgets`, `--via-budgets`), searched
+            // within where a path keeps it.
+            via_budgets: checker,
+            via_budget_cap: checker,
             ..opts.clone()
         };
         let rep = route_board_unsealed(&mut scratch, &sub);
@@ -1439,7 +1486,8 @@ pub fn cleanup_reroute(board: &mut Board, opts: &RouteOptions) -> usize {
         if next_guard.0 <= cur_guard.0
             && next_guard.1 <= cur_guard.1
             && nvias <= vias
-            && (member || nlen <= 1.1 * len + 1e6)
+            // The budget pass may spend some length on each via it saves.
+            && (member || nlen <= 1.1 * len + 1e6 + if only_budget { BUDGET_VIA_LENGTH * (vias - nvias) as f64 } else { 0.0 })
             && (crate::optimize::islands_of(&scratch, net), crate::optimize::copper_islands_of(&scratch, net))
                 <= islands
             && (!member || {
@@ -1451,6 +1499,17 @@ pub fn cleanup_reroute(board: &mut Board, opts: &RouteOptions) -> usize {
                 }
                 ok
             })
+            && (!checker || pours_whole(board, &scratch, net))
+            // Nor starves a thermal pad of the spokes its pour reaches it by.
+            && (!checker || {
+                let before = *cur_starved.get_or_insert_with(|| router_core::drc::starved_thermals(board).len());
+                let after = router_core::drc::starved_thermals(&scratch).len();
+                let ok = after <= before;
+                if ok {
+                    cur_starved = Some(after);
+                }
+                ok
+            })
         {
             *board = scratch;
             cur = next;
@@ -1459,6 +1518,29 @@ pub fn cleanup_reroute(board: &mut Board, opts: &RouteOptions) -> usize {
         }
     }
     done
+}
+
+/// `true` if `net`'s router copper on `after` leaves every other net whose zones it
+/// lies over (bounding boxes, per layer) in no more islands than on `before`, pours
+/// included (`connectivity::net_islands`): a reroute that saves a via or a bend never
+/// cuts a pour apart, held or not.
+fn pours_whole(before: &Board, after: &Board, net: NetId) -> bool {
+    let mut near: Vec<(LayerId, router_core::Rect)> = after
+        .tracks()
+        .filter(|(_, t)| t.net == net && t.fixed == FixedState::Unfixed)
+        .map(|(_, t)| (t.layer, Rect::new(t.seg.a, t.seg.b).inflate(t.width)))
+        .collect();
+    for (_, v) in after.vias().filter(|(_, v)| v.net == net && v.fixed == FixedState::Unfixed) {
+        let r = Rect::from_center(v.position, 1, 1);
+        near.extend(v.shapes.iter().map(|(l, s)| (*l, s.bbox().union(&r))));
+    }
+    let mut nets: BTreeSet<NetId> = BTreeSet::new();
+    for (_, z) in after.zones() {
+        if z.net != net && near.iter().any(|(l, r)| *l == z.layer && z.outline.bbox().intersects(r)) {
+            nets.insert(z.net);
+        }
+    }
+    nets.into_iter().all(|z| crate::optimize::islands_of(after, z) <= crate::optimize::islands_of(before, z))
 }
 
 fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
@@ -2042,5 +2124,63 @@ fn pair_delay_detours(neg: &mut Negotiation<'_>, opts: &RouteOptions, report: &m
             neg.restore(settled);
             report.iterations.truncate(passes);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use router_core::board::{Footprint, FootprintPin, Padstack, Placement, Zone};
+    use router_core::rules::{LayerRule, NetClass, Rules};
+    use router_core::{Polygon, Stackup};
+
+    fn mm(x: f64, y: f64) -> Point {
+        Point::new((x * 1e6).round() as i64, (y * 1e6).round() as i64)
+    }
+
+    #[test]
+    fn a_track_that_splits_another_nets_pour_is_not_whole() {
+        // A ground pour on F.Cu joining two ground pads; a signal track across it, between
+        // them, splits it in two; one beside it, or on B.Cu, does not.
+        let rules = Rules::new(NetClass::new("default", LayerRule::new(150 * UM, 150 * UM)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, mm(20.0, 20.0)));
+        let mut b = Board::new("t", Stackup::kicad_signal(2), rules, outline);
+        let gnd = b.add_net("GND", None).unwrap();
+        let sig = b.add_net("S", None).unwrap();
+        let ps = b.add_padstack(Padstack::smd("tp", LayerId(0), Shape::circle(Point::ORIGIN, 300 * UM)));
+        for (name, x) in [("G1", 4.0), ("G2", 16.0)] {
+            let fp = b.add_footprint(Footprint {
+                name: name.into(),
+                pins: vec![FootprintPin { name: "1".into(), padstack: ps, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+                courtyard: None,
+            });
+            let c = b.place_component(name, fp, Placement::front(mm(x, 10.0), 0)).unwrap();
+            let pad = b.component(c).pads[0];
+            b.connect_pad(pad, gnd).unwrap();
+        }
+        b.add_zone(Zone {
+            name: None,
+            net: gnd,
+            layer: LayerId(0),
+            outline: Polygon::from_rect(&Rect::new(mm(2.0, 7.0), mm(18.0, 13.0))),
+            priority: 0,
+            holes: Vec::new(),
+            thermal: None,
+            hatched: false,
+            clearance: None,
+            min_thickness: None,
+            remove_islands: None,
+        })
+        .unwrap();
+        let with = |layer: LayerId, a: Point, c: Point| {
+            let mut after = b.clone();
+            after.add_track(sig, layer, a, c, 150 * UM, FixedState::Unfixed).unwrap();
+            after
+        };
+        let across = with(LayerId(0), mm(10.0, 5.0), mm(10.0, 15.0));
+        assert!(!pours_whole(&b, &across, sig), "the track cuts the pour between the pads");
+        assert!(pours_whole(&b, &with(LayerId(1), mm(10.0, 5.0), mm(10.0, 15.0)), sig), "under it");
+        assert!(pours_whole(&b, &with(LayerId(0), mm(1.0, 5.0), mm(19.0, 5.0)), sig), "beside it");
+        assert!(pours_whole(&b, &with(LayerId(0), mm(10.0, 5.0), mm(10.0, 10.0)), sig), "into it");
     }
 }

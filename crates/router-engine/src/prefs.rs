@@ -44,7 +44,7 @@ pub(crate) const BEND_SQUARE: f64 = std::f64::consts::PI / 180.0;
 type Term = fn(&Env<'_>, usize, Point, Point) -> Option<f64>;
 
 /// Every preference, in the order its multiplier is applied.
-const TERMS: &[Term] = &[edge, section, flex_stagger, decap, flex_bend, crosstalk, weave, held_pour];
+const TERMS: &[Term] = &[edge, section, flex_stagger, decap, flex_bend, crosstalk, weave, held_pour, budget_pour];
 
 /// A flat price added to a planar move `a → b` of length `len` (nm) on routable layer
 /// index `li` (0 where the preference does not apply).
@@ -96,6 +96,11 @@ pub(crate) struct Preferences<'a> {
     /// Cells of pours of nets the run holds that routed copper cut off before
     /// ([`crate::held`]): a move covering one costs `POUR_CUT_FACTOR` times its length.
     pub pour_guard: Option<&'a crate::held::PourGuard>,
+    /// The via budget's dearer-via search (`astar::route_search`): per routable layer
+    /// index, the zones of other nets there, and the multiplier a move over one pays (the
+    /// via price's own `BUDGET_VIA_SCALE`), so a via the budget saves is never bought with
+    /// a pour crossing priced as it was before vias got dearer.
+    pub budget_pours: Option<(Vec<Vec<&'a router_core::board::Zone>>, f64)>,
 }
 
 /// A job's nets and, per routable layer, the layers a move there couples to with their
@@ -252,6 +257,15 @@ fn weave(env: &Env<'_>, _li: usize, a: Point, b: Point) -> Option<f64> {
 /// made a 10 mm crossing cost a metre).
 fn held_pour(env: &Env<'_>, li: usize, a: Point, b: Point) -> Option<f64> {
     env.prefs.pour_guard.filter(|g| g.hits(env.layers[li], a, b)).map(|_| crate::held::POUR_CUT_FACTOR)
+}
+
+/// Over another net's pour in the via budget's dearer-via search (`Preferences::budget_pours`):
+/// the share of the move over one pays the via price's scale.
+fn budget_pour(env: &Env<'_>, li: usize, a: Point, b: Point) -> Option<f64> {
+    let (zones, scale) = env.prefs.budget_pours.as_ref()?;
+    let zones = zones.get(li).filter(|z| !z.is_empty())?;
+    let (over, len) = crate::astar::over_zones(zones, a, b);
+    (over > 0.0).then(|| 1.0 + (scale - 1.0) * over / len.max(1.0))
 }
 
 /// Between sections of a split ground off its bridge: a flat price, so the crossing moves

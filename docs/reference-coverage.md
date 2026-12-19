@@ -294,6 +294,10 @@ centre-to-centre).** — **Done.**
 **Maximum vias per connection, by interface.** — **Done.**
 - Source: TI pp 16–19.
 - Implementation: `NetClass::max_vias` is a hard limit in the search, detours and pair legs.
+  Low-speed signals also get the board checker's whole-net via budget (2 + 1 per pad past
+  the second, DRC `ViaBudget`) as a soft goal: by default `budget_reroute` routes nets
+  over it again alone once routing is settled, never cutting another net's pour;
+  `--via-budgets` also prices it while negotiating.
 
 **Via stub limit (below about 10–15 mil above a few Gbps), or backdrill.** — **Done.**
 - Sources: TI p 11; Bogatin SI/PI p 482; SC 20 p 49; SC 03 pp 23–24.

@@ -31,7 +31,7 @@
     "window_misses": 0,
     "warnings": {
       "AntipadSize": 2,
-      "AntipadWeb": 139,
+      "AntipadWeb": 125,
       "BranchOffPad": 3,
       "Corner90": 16,
       "ExtraBends": 13,
@@ -44,10 +44,10 @@
       "PowerBranch": 1,
       "StitchingCapacitor": 68,
       "StrictTee": 17,
-      "ViaBudget": 6
+      "ViaBudget": 1
     },
-    "vias": 157,
-    "length_mm": 2451.050546206808,
+    "vias": 148,
+    "length_mm": 2459.4824754210445,
     "converged": true,
     "route_s": 25.339291171,
     "total_s": 25.495028931,
@@ -147,7 +147,7 @@
     "groups": [
       {
         "name": "DDR_BYTE_LANE_0",
-        "spread_ps": 2.834493710884786,
+        "spread_ps": 2.834983928828649,
         "within": true
       }
     ],
@@ -169,7 +169,7 @@
       "StrictTee": 6
     },
     "vias": 13,
-    "length_mm": 173.72343042416372,
+    "length_mm": 173.72369929945353,
     "converged": true,
     "route_s": 5.737009501,
     "total_s": 5.757709611,
@@ -206,7 +206,7 @@
       "StitchingCapacitor": 14
     },
     "vias": 17,
-    "length_mm": 163.52711912010852,
+    "length_mm": 163.46268261196957,
     "converged": true,
     "route_s": 1.663763739,
     "total_s": 1.687470184,
@@ -267,7 +267,7 @@
       "ExtraBends": 1
     },
     "vias": 2,
-    "length_mm": 8.435533905932738,
+    "length_mm": 8.294112549695429,
     "converged": true,
     "route_s": 0.008271851,
     "total_s": 0.262609075,
