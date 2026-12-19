@@ -42,12 +42,21 @@
 //! - `PourSliver`: a zone's pour has a piece narrower than 0.4 mm, a neck under 0.4 mm, or
 //!   an island touching nothing of its net.
 //!
+//! - `StrictTee`: the board checker's strict `TRACK_T_JUNCTION` rule, on every net (high
+//!   speed and supply nets included): a tee (three or more track ends at a point off the
+//!   net's pads and vias on that layer, an end on another track's inside counting as
+//!   three), an anchor branch (a signal net with three or more track ends on one pad, the
+//!   net's vias in the pad counted, or on one via over all its layers) and an acute split
+//!   (three or more tracks at a point, two leaving under 45° apart, pads and vias
+//!   included). Its own check (`strict_tees`), outside [`layout_rules`]; one warning per
+//!   spot, its message naming the sub-rule (`tee`, `anchor`, `acute split`).
+//!
 //! Acute corners are `AcuteAngle` (`drc::acute_angles`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{Violation, ViolationKind};
-use crate::board::Board;
+use crate::board::{Board, NetKind};
 use crate::geom::{Point, Rect, Shape};
 use crate::ids::{ItemRef, NetId, PadId, TrackId};
 use crate::layer::LayerId;
@@ -1237,8 +1246,18 @@ fn dangling(board: &Board, nets: &NetTracks) -> Vec<Violation> {
 
 /// `PourEdgeWrap` (supply zones) and `PourSliver` (every zone).
 fn pours(board: &Board) -> Vec<Violation> {
+    pours_where(board, |_| true)
+}
+
+/// The pour rules (`PourSliver`, `PourEdgeWrap`) over the zones' copper areas on `layer`
+/// whose outline's bounding box meets `rect`: what moving copper inside `rect` can change.
+pub fn pours_near(board: &Board, layer: LayerId, rect: Rect) -> Vec<Violation> {
+    pours_where(board, |a| a.layer == layer && a.outline.bbox().intersects(&rect))
+}
+
+fn pours_where(board: &Board, pick: impl Fn(&crate::board::CopperArea) -> bool) -> Vec<Violation> {
     let mut out = Vec::new();
-    for area in board.copper_areas() {
+    for area in board.copper_areas().into_iter().filter(|a| pick(a)) {
         let Some(zone) = area.zone else { continue };
         let fill = crate::fill::Fill::of(board, &area);
         let name = net_name(board, area.net).to_owned();
@@ -1716,6 +1735,164 @@ fn self_overlap_warnings(board: &Board, nets: &NetTracks) -> Vec<Violation> {
     out
 }
 
+/// Smallest angle between split directions under which a split is acute (`StrictTee`).
+pub const STRICT_SPLIT_DEG: f64 = 45.0;
+
+/// `StrictTee` (see the module notes): the strict tee rule over the whole board.
+pub fn strict_tees(board: &Board) -> Vec<Violation> {
+    strict_tees_of(board, &NetTracks::new(board))
+}
+
+/// `StrictTee` over one net's copper only.
+pub fn net_strict_tees(board: &Board, net: NetId) -> Vec<Violation> {
+    strict_tees_of(board, &NetTracks::of(board, Some(net)))
+}
+
+/// A supply net as the board checker's tee rule sees one: a supply net kind, a class
+/// named like power, or a base name (after the last `/` of a hierarchical name) of a
+/// rail: `+…`, `V` and a digit, or holding `VCC`, `VDD`, `VBUS`, `VIN` or `VSYS`.
+pub fn strict_power(board: &Board, net: NetId) -> bool {
+    let n = board.net(net);
+    if n.kind.is_supply() {
+        return true;
+    }
+    let class = board.rules.class(n.class).name.to_ascii_uppercase();
+    if class.contains("POWER") || class.contains("PWR") {
+        return true;
+    }
+    let name = n.name.to_ascii_uppercase();
+    let base = name.rsplit('/').next().unwrap_or(&name);
+    let b = base.as_bytes();
+    base.starts_with('+')
+        || (b.first() == Some(&b'V') && b.get(1).is_some_and(u8::is_ascii_digit))
+        || ["VCC", "VDD", "VBUS", "VIN", "VSYS"].iter().any(|k| base.contains(k))
+        || NetKind::classify(base).is_supply()
+}
+
+/// Track ends of `ids` inside `shape` (both ends of a track lying wholly inside count).
+fn ends_inside(board: &Board, ids: &[TrackId], shape: &Shape) -> usize {
+    let bb = shape.bbox();
+    ids.iter()
+        .flat_map(|&t| {
+            let s = board.track(t).seg;
+            if s.a == s.b { vec![] } else { vec![s.a, s.b] }
+        })
+        .filter(|&p| bb.contains(p) && shape.intersects(&Shape::circle(p, 0)))
+        .count()
+}
+
+fn strict_tees_of(board: &Board, nets: &NetTracks) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for (&(net, layer), ids) in &nets.groups {
+        let mut ends: BTreeMap<(Coord, Coord), usize> = BTreeMap::new();
+        for &t in ids {
+            let s = board.track(t).seg;
+            if s.a != s.b {
+                *ends.entry((s.a.x, s.a.y)).or_default() += 1;
+                *ends.entry((s.b.x, s.b.y)).or_default() += 1;
+            }
+        }
+        for (&(x, y), &n) in &ends {
+            let p = Point::new(x, y);
+            let mid = ids.iter().filter(|&&t| inside(&board.track(t).seg, p)).count();
+            let k = n + 2 * mid;
+            if k < 3 {
+                continue;
+            }
+            let r = rays(board, ids, p);
+            if covered(board, net, layer, p).is_none() {
+                out.push(warn(
+                    board,
+                    ViolationKind::StrictTee,
+                    Some(layer),
+                    ItemRef::Track(r[0].0),
+                    r.get(1).map(|x| ItemRef::Track(x.0)),
+                    p,
+                    k as f64,
+                    format!("tee: {} meets {k} ways off its pads and vias", net_name(board, net)),
+                ));
+            }
+            let mut deg: Vec<f64> = r.iter().map(|(_, v)| (v.y as f64).atan2(v.x as f64).to_degrees()).collect();
+            deg.sort_by(f64::total_cmp);
+            let gap = (0..deg.len())
+                .map(|i| (deg[(i + 1) % deg.len()] - deg[i]).rem_euclid(360.0))
+                .fold(f64::INFINITY, f64::min);
+            if deg.len() >= 3 && gap < STRICT_SPLIT_DEG - 1e-6 {
+                out.push(warn(
+                    board,
+                    ViolationKind::StrictTee,
+                    Some(layer),
+                    ItemRef::Track(r[0].0),
+                    r.get(1).map(|x| ItemRef::Track(x.0)),
+                    p,
+                    gap,
+                    format!("acute split: {} splits {} ways, two {gap:.0}° apart", net_name(board, net), deg.len()),
+                ));
+            }
+        }
+    }
+    // Anchor branches: a signal net is a daisy chain, each pad and via entered and left once.
+    let judged = |net: NetId| nets.only.is_none_or(|o| o == net) && !strict_power(board, net);
+    for (vid, v) in board.vias() {
+        if !judged(v.net) {
+            continue;
+        }
+        let mut n = 0;
+        for l in v.layers.iter() {
+            let (Some(shape), Some(ids)) = (board.item_shape(ItemRef::Via(vid), l), nets.groups.get(&(v.net, l)))
+            else {
+                continue;
+            };
+            n += ends_inside(board, ids, &shape);
+        }
+        if n >= 3 {
+            out.push(warn(
+                board,
+                ViolationKind::StrictTee,
+                None,
+                ItemRef::Via(vid),
+                None,
+                v.position,
+                n as f64,
+                format!("anchor: {} branches {n} ways at a via", net_name(board, v.net)),
+            ));
+        }
+    }
+    for (pid, pad) in board.pads() {
+        let Some(net) = pad.net.filter(|&n| judged(n)) else { continue };
+        let mut n = 0;
+        let mut vias: HashSet<crate::ids::ViaId> = HashSet::new();
+        for (l, _) in &pad.shapes {
+            let Some(shape) = board.item_shape(ItemRef::Pad(pid), *l) else { continue };
+            if let Some(ids) = nets.groups.get(&(net, *l)) {
+                n += ends_inside(board, ids, &shape);
+            }
+            for it in board.query_rect(*l, shape.bbox()) {
+                if let ItemRef::Via(vid) = it
+                    && board.via(vid).net == net
+                    && shape.intersects(&Shape::circle(board.via(vid).position, 0))
+                {
+                    vias.insert(vid);
+                }
+            }
+        }
+        n += vias.len();
+        if n >= 3 {
+            out.push(warn(
+                board,
+                ViolationKind::StrictTee,
+                None,
+                ItemRef::Pad(pid),
+                None,
+                pad.position,
+                n as f64,
+                format!("anchor: {} branches {n} ways at pad {}", net_name(board, net), board.pad_label(pid)),
+            ));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2014,5 +2191,54 @@ mod tests {
         let back: &[(&[(f64, f64)], f64)] =
             &[(&[(1.0, 1.0), (5.0, 1.0), (6.0, 2.0), (6.0, 4.0), (4.0, 4.0), (4.0, 1.2), (2.0, 1.2)], 0.3)];
         assert_eq!(overlap_kinds(back, &[]), vec![Merge, Merge], "a loop run back beside itself");
+    }
+
+    /// `StrictTee`: off-pad tees on any net, a signal net branching at a pad or via, and
+    /// splits under 45°; a daisy chain through a pad passes.
+    #[test]
+    fn strict_tees_mirror_the_checker() {
+        use crate::board::{Footprint, FootprintPin, Padstack, Placement};
+        let (mut b, sig) = board();
+        let gnd = b.add_net("GND", None).unwrap();
+        let smd = b.add_padstack(Padstack::smd("P", LayerId(0), Shape::circle(Point::ORIGIN, 300 * UM)));
+        let fp = b.add_footprint(Footprint {
+            name: "P".into(),
+            pins: vec![FootprintPin { name: "1".into(), padstack: smd, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+            courtyard: None,
+        });
+        for (r, x, y, n) in [("J1", 3.0, 3.0, sig), ("J2", 3.0, 12.0, gnd)] {
+            b.place_component(r, fp, Placement::front(pt(x, y), 0)).unwrap();
+            let pad = b.pad_by_pin(r, "1").unwrap();
+            b.connect_pad(pad, n).unwrap();
+        }
+        let tr = |b: &mut Board, n, a: (f64, f64), c: (f64, f64)| {
+            b.add_track(n, LayerId(0), pt(a.0, a.1), pt(c.0, c.1), 100 * UM, FixedState::Unfixed).unwrap();
+        };
+        let strict =
+            |b: &Board| strict_tees(b).into_iter().filter(|v| v.kind == ViolationKind::StrictTee).collect::<Vec<_>>();
+        // A daisy chain through J1: two ends on the pad.
+        tr(&mut b, sig, (3.0, 3.0), (6.0, 3.0));
+        tr(&mut b, sig, (3.0, 3.0), (0.5, 3.0));
+        assert!(strict(&b).is_empty(), "{:?}", strict(&b));
+        // A third leg on the pad: an anchor branch (a signal net).
+        tr(&mut b, sig, (3.0, 3.0), (3.0, 6.0));
+        let v = strict(&b);
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert!(v[0].message.contains("anchor"), "{}", v[0].message);
+        // The supply net may branch at its pad, but not off it.
+        for c in [(6.0, 12.0), (0.5, 12.0), (3.0, 15.0)] {
+            tr(&mut b, gnd, (3.0, 12.0), c);
+        }
+        assert_eq!(strict(&b).len(), 1);
+        tr(&mut b, gnd, (5.0, 12.0), (5.0, 15.0));
+        let v = strict(&b);
+        assert_eq!(v.len(), 2, "{v:?}");
+        assert!(v.iter().any(|v| v.message.contains("tee:") && v.location == pt(5.0, 12.0)));
+        // Three ends at a free point, two 45° apart: a tee; at 26.6° also an acute split.
+        tr(&mut b, sig, (6.0, 3.0), (9.0, 3.0));
+        tr(&mut b, sig, (6.0, 3.0), (8.0, 4.0));
+        let v = strict(&b);
+        assert_eq!(v.iter().filter(|v| v.location == pt(6.0, 3.0)).count(), 2, "{v:?}");
+        assert!(v.iter().any(|v| v.message.contains("acute split")));
     }
 }

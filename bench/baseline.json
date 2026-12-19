@@ -43,6 +43,7 @@
       "PairViaCount": 1,
       "PowerBranch": 1,
       "StitchingCapacitor": 68,
+      "StrictTee": 17,
       "ViaBudget": 6
     },
     "vias": 157,
@@ -83,7 +84,8 @@
       "PairBreakoutLength": 2,
       "PairUncoupled": 1,
       "PairViaCount": 1,
-      "StitchingCapacitor": 16
+      "StitchingCapacitor": 16,
+      "StrictTee": 2
     },
     "vias": 15,
     "length_mm": 159.76085685355545,
@@ -122,7 +124,8 @@
       "PairBreakoutAsymmetry": 1,
       "PairUncoupled": 1,
       "PairViaCount": 1,
-      "StitchingCapacitor": 16
+      "StitchingCapacitor": 16,
+      "StrictTee": 2
     },
     "vias": 14,
     "length_mm": 172.34246682119544,
@@ -162,7 +165,8 @@
       "PairBreakoutAsymmetry": 1,
       "PairBreakoutLength": 1,
       "PairUncoupled": 1,
-      "StitchingCapacitor": 9
+      "StitchingCapacitor": 9,
+      "StrictTee": 6
     },
     "vias": 13,
     "length_mm": 173.72343042416372,
@@ -235,7 +239,8 @@
       "LayerSkew": 2,
       "PairBreakoutAsymmetry": 1,
       "PairUncoupled": 2,
-      "StitchingCapacitor": 4
+      "StitchingCapacitor": 4,
+      "StrictTee": 2
     },
     "vias": 23,
     "length_mm": 256.2107151422418,

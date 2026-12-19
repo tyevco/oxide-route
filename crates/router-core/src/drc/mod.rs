@@ -183,6 +183,11 @@ pub enum ViolationKind {
     BranchOffPad,
     /// A supply net branches at a free point, or leaves a pad or via at under 45°.
     PowerBranch,
+    /// The strict tee rule (`layout::strict_tees`): three or more track ends meeting off
+    /// the net's pads and vias (or an end on another track's inside) on any net, a signal
+    /// net with three or more track ends on one pad or via, or a split of three or more
+    /// tracks with two leaving under 45° apart. Branch at a pad, chain the loads.
+    StrictTee,
     /// A zero-length track, or overlapping collinear tracks of one net.
     DuplicateSegment,
     /// Tracks of one net on a layer overlapping other than at a join: doubled, folded
@@ -305,6 +310,7 @@ pub const CHECKS: &[Check] = &[
     Check { name: "layout_rules", run: layout::layout_rules },
     Check { name: "pour_edge_angles", run: layout::pour_edge_angles },
     Check { name: "self_overlaps", run: layout::self_overlaps },
+    Check { name: "strict_tees", run: layout::strict_tees },
 ];
 
 /// Which warning checks run, and which count as errors. The default runs every check

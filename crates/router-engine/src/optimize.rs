@@ -46,6 +46,9 @@ pub struct OptimizeReport {
     /// Same-net overlaps (`SelfOverlap`: doubled runs, branches lying on each other,
     /// sliver pieces) taken out (layout rule 19, `overlaps::merge_overlaps`).
     pub overlaps_removed: usize,
+    /// Tracks lying wholly inside a pad or via of their net removed (their ends counted
+    /// as a branch there; [`trim_anchor_stubs`]).
+    pub anchor_stubs_removed: usize,
 }
 
 /// Where segment `b` crosses segment `a` at a single point inside both, when that point
@@ -483,6 +486,285 @@ fn remove_dangling(board: &mut Board, nets: &[NetId]) -> usize {
         }
     }
     removed
+}
+
+/// The strict tee rule (`StrictTee`, the board checker's `TRACK_T_JUNCTION`) counts every
+/// track end inside a pad or via of a signal net: a chain entered and left once there
+/// has two. The router leaves more where its last grid step into the anchor lies inside
+/// the anchor's copper: a diagonal ending one step short of a via's centre, finished by a
+/// 0.2 mm axis step (three ends where the chain has one), or a stub across a pad. This
+/// pass takes them out of plain signal nets (not supply nets, which may branch at their
+/// pads, and not pair nets, whose legs are coupled and phase matched):
+///
+/// - at a via, the chain's last pieces are rebuilt by a simple route into the centre
+///   whose last turn is outside the via's copper, no longer and with no more bends
+///   ([`via_step_routes`]; first of all the parallelogram: the step taken first, at the
+///   diagonal's far end, then the diagonal straight into the centre, the same length);
+/// - unfixed tracks lying wholly inside a pad of the net with no end on a via's centre
+///   go (the pad's copper joins what met them; a via's joins stay at its centre, where
+///   `Board::via_layers_used` and the delay model find them), on nets whose length or
+///   delay is not measured.
+///
+/// Each via step (its candidate routes in turn), then the net's pad stubs together, on a
+/// copy: kept only if the net's islands (with pours and without) do not grow, its
+/// `StrictTee` count goes down, and none of its other layout warnings
+/// (`drc::layout::net_review_rules`, `ExtraBends`, acute junctions, `SelfOverlap`) grows.
+pub(crate) fn trim_anchor_stubs(board: &mut Board, nets: &[NetId], snap: Coord) -> usize {
+    use router_core::drc::layout;
+    let measured = measured_nets(board);
+    let mut done = 0;
+    for &net in nets {
+        // Nets with nothing to judge are skipped before the (whole-board) judge runs.
+        if board.diff_pair_of(net).is_some()
+            || layout::strict_power(board, net)
+            || layout::net_strict_tees(board, net).is_empty()
+        {
+            continue;
+        }
+        let mut state = AnchorState::of(board, net);
+        if state.tees == 0 {
+            continue;
+        }
+        // Each step on its own: the first candidate route that the judge keeps.
+        for (vid, l, ts) in via_steps(board, net) {
+            if board.get_track(ts).is_none() {
+                continue;
+            }
+            for (own, route) in via_step_routes(board, net, vid, l, ts, snap) {
+                let mut copy = board.clone();
+                for &t in &own {
+                    copy.remove_track(t);
+                }
+                for w in route.windows(2) {
+                    let _ = copy.add_track(net, l, w[0], w[1], board.track(ts).width, FixedState::Unfixed);
+                }
+                merge_straight(&mut copy, net);
+                let mut rect = Rect::from_points(route.iter().copied()).expect("a route");
+                for &t in &own {
+                    rect = rect.union(&board.track(t).seg.bbox());
+                }
+                if let Some(next) = state.improved_by(&copy, net)
+                    && pours_kept(board, &copy, &[(l, rect)])
+                {
+                    *board = copy;
+                    state = next;
+                    done += 1;
+                    break;
+                }
+            }
+        }
+        if !measured.contains(&net) {
+            let mut copy = board.clone();
+            let gone = drop_pad_stubs(&mut copy, net);
+            if !gone.is_empty()
+                && let Some(next) = state.improved_by(&copy, net)
+                && next.tees < state.tees
+                && pours_kept(board, &copy, &gone)
+            {
+                *board = copy;
+                done += 1;
+            }
+        }
+    }
+    done
+}
+
+/// What [`trim_anchor_stubs`] judges a net by: its `StrictTee` warnings, its other layout
+/// warnings by kind, and its islands with and without pours.
+struct AnchorState {
+    tees: usize,
+    faults: std::collections::BTreeMap<String, usize>,
+    islands: (usize, usize),
+}
+
+impl AnchorState {
+    fn of(b: &Board, net: NetId) -> Self {
+        use router_core::drc::{ViolationKind as K, layout};
+        let mut faults: std::collections::BTreeMap<String, usize> = Default::default();
+        for v in layout::net_review_rules(b, net)
+            .into_iter()
+            .chain(layout::net_chain_rules(b, net).into_iter().filter(|v| v.kind == K::ExtraBends))
+        {
+            *faults.entry(format!("{:?}", v.kind)).or_default() += 1;
+        }
+        let acute = router_core::drc::acute_angles_of(b, Some(net)).len();
+        faults.insert("acute".into(), acute);
+        let layers: std::collections::BTreeSet<LayerId> =
+            b.tracks().filter(|(_, t)| t.net == net).map(|(_, t)| t.layer).collect();
+        let overlaps: usize = layers
+            .into_iter()
+            .map(|l| {
+                let ids: Vec<TrackId> =
+                    b.tracks().filter(|(_, t)| t.net == net && t.layer == l).map(|(id, _)| id).collect();
+                layout::self_overlaps_of(b, net, l, &ids).len()
+            })
+            .sum();
+        faults.insert("overlap".into(), overlaps);
+        // Ends past two at each pad or via, so taking one step out of a via with three
+        // more counts; any other strict tee as ten.
+        let tees = layout::net_strict_tees(b, net)
+            .iter()
+            .map(|v| if v.message.contains("anchor:") { (v.actual as usize).saturating_sub(2) } else { 10 })
+            .sum();
+        AnchorState { tees, faults, islands: (islands_of(b, net), copper_islands_of(b, net)) }
+    }
+
+    /// The state of `b` if it is better: fewer `StrictTee`s, no other kind up, no island
+    /// more.
+    fn improved_by(&self, b: &Board, net: NetId) -> Option<Self> {
+        let next = Self::of(b, net);
+        let ok = next.tees < self.tees
+            && next.faults.iter().all(|(k, &v)| v <= self.faults.get(k).copied().unwrap_or(0))
+            && next.islands.0 <= self.islands.0
+            && next.islands.1 <= self.islands.1;
+        ok.then_some(next)
+    }
+}
+
+/// Steps of `net` into a via's centre that start inside the via's copper on their layer
+/// (via, layer, the step's track).
+fn via_steps(board: &Board, net: NetId) -> Vec<(ViaId, LayerId, TrackId)> {
+    let mut out = Vec::new();
+    for (vid, via) in board.vias().filter(|(_, v)| v.net == net) {
+        let c = via.position;
+        for l in via.layers.iter() {
+            let Some(sh) = via.shape_on(l) else { continue };
+            for (id, t) in board.tracks().filter(|(_, t)| t.net == net && t.layer == l) {
+                let x = if t.seg.a == c {
+                    t.seg.b
+                } else if t.seg.b == c {
+                    t.seg.a
+                } else {
+                    continue;
+                };
+                if x != c && t.fixed == FixedState::Unfixed && sh.intersects(&Shape::circle(x, 0)) {
+                    out.push((vid, l, id));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// [`trim_anchor_stubs`] at a via step `ts` (see [`via_steps`]): the chain's last pieces
+/// back from the centre (up to [`VIA_STEP_REACH`] vertices, through plain joins of
+/// unfixed tracks of the step's width) and, for each, the simple routes
+/// (`drc::layout::simple_routes`) from one of their vertices to the centre whose last
+/// turn is outside the via, no longer and with no more bends than what they replace, and
+/// legal (`drc::layout::route_legal`); simplest first, the parallelogram (the step taken
+/// at the far end of the piece before it) among the first.
+fn via_step_routes(
+    board: &Board,
+    net: NetId,
+    vid: ViaId,
+    l: LayerId,
+    ts: TrackId,
+    snap: Coord,
+) -> Vec<(Vec<TrackId>, Vec<Point>)> {
+    use router_core::drc::layout;
+    let via = board.via(vid);
+    let c = via.position;
+    let Some(sh) = via.shape_on(l) else { return vec![] };
+    let inside = |p: Point| sh.intersects(&Shape::circle(p, 0));
+    let at = |p: Point| -> Vec<TrackId> {
+        board
+            .query_rect(l, Rect::from_center(p, 1, 1))
+            .filter_map(|it| match it {
+                ItemRef::Track(t) => Some(t),
+                _ => None,
+            })
+            .filter(|&t| {
+                let tr = board.track(t);
+                tr.net == net && tr.layer == l && (tr.seg.a == p || tr.seg.b == p)
+            })
+            .collect()
+    };
+    let step = board.track(ts);
+    let x = if step.seg.a == c { step.seg.b } else { step.seg.a };
+    if (step.seg.a != c && step.seg.b != c) || x == c || !inside(x) {
+        return vec![];
+    }
+    // The chain back from the centre: [c, x, p0, p1, …] and its tracks.
+    let (mut pts, mut own) = (vec![c, x], vec![ts]);
+    while pts.len() < VIA_STEP_REACH + 2 {
+        let here = *pts.last().expect("chain");
+        let anchored = board.query_rect(l, Rect::from_center(here, 1, 1)).any(|it| {
+            matches!(it, ItemRef::Pad(_) | ItemRef::Via(_))
+                && board.item_net(it) == Some(net)
+                && board.item_shape(it, l).is_some_and(|sh| sh.intersects(&Shape::circle(here, 0)))
+        });
+        let next: Vec<TrackId> = at(here).into_iter().filter(|t| !own.contains(t)).collect();
+        // A pad, a via or a fork past the step ends the chain.
+        if pts.len() > 2 && (anchored || next.len() != 1) {
+            break;
+        }
+        let [t] = next[..] else { break };
+        let tr = board.track(t);
+        if tr.fixed != FixedState::Unfixed || tr.width != step.width {
+            break;
+        }
+        own.push(t);
+        pts.push(if tr.seg.a == here { tr.seg.b } else { tr.seg.a });
+    }
+    let mut out = Vec::new();
+    for k in 2..pts.len() {
+        let old: Vec<Point> = pts[..=k].iter().rev().copied().collect();
+        let (old_len, old_bends) = (poly_len(&old), layout::bends(&old).0);
+        for r in layout::simple_routes(pts[k], c, snap, step.width) {
+            if r.len() >= 2
+                && !inside(r[r.len() - 2])
+                && poly_len(&r) <= old_len + 1.0
+                && layout::bends(&r).0 <= old_bends
+                && layout::route_legal(board, net, l, step.width, &own[..k], &r)
+            {
+                out.push((own[..k].to_vec(), r));
+            }
+        }
+    }
+    out.truncate(VIA_STEP_TRIES);
+    out
+}
+
+/// Candidate routes [`trim_anchor_stubs`] judges per via step.
+const VIA_STEP_TRIES: usize = 6;
+
+/// Vertices back from a via's centre [`trim_anchor_stubs`] may rebuild.
+const VIA_STEP_REACH: usize = 4;
+
+fn poly_len(r: &[Point]) -> f64 {
+    r.windows(2).map(|w| w[0].dist(w[1])).sum()
+}
+
+/// [`trim_anchor_stubs`] at the pads of `net`: unfixed tracks lying wholly inside one of
+/// its pads, with no end on the centre of a via of the net, removed (their layers and
+/// boxes).
+fn drop_pad_stubs(board: &mut Board, net: NetId) -> Vec<(LayerId, Rect)> {
+    let centres: std::collections::HashSet<Point> =
+        board.vias().filter(|(_, v)| v.net == net).map(|(_, v)| v.position).collect();
+    let stubs: Vec<TrackId> = board
+        .tracks()
+        .filter(|(_, t)| t.net == net && t.fixed == FixedState::Unfixed && t.seg.a != t.seg.b)
+        .filter(|(_, t)| !centres.contains(&t.seg.a) && !centres.contains(&t.seg.b))
+        .filter(|(_, t)| {
+            board.net(net).pads.iter().any(|&pd| {
+                board.pad(pd).shape_on(t.layer).is_some_and(|sh| {
+                    sh.intersects(&Shape::circle(t.seg.a, 0)) && sh.intersects(&Shape::circle(t.seg.b, 0))
+                })
+            })
+        })
+        .map(|(id, _)| id)
+        .collect();
+    stubs.into_iter().filter_map(|id| board.remove_track(id)).map(|t| (t.layer, t.seg.bbox())).collect()
+}
+
+/// Whether the pour warnings (`PourSliver`, `PourEdgeWrap`) of the zones on each layer
+/// near each changed box (1 mm round it) are no more on `after` than on `before`.
+fn pours_kept(before: &Board, after: &Board, changed: &[(LayerId, Rect)]) -> bool {
+    use router_core::drc::layout::pours_near;
+    changed.iter().all(|&(l, r)| {
+        let r = r.inflate(1_000_000);
+        pours_near(after, l, r).len() <= pours_near(before, l, r).len()
+    })
 }
 
 /// Short `Unfixed` segments with an end teed onto the middle of another track of their
@@ -1118,7 +1400,9 @@ pub fn optimize_on(
     let dejogged = dejogged + dejog(board, &all, snap.max(1));
     // A chamfer can leave a sliver piece on the grid's last step.
     overlaps_removed += crate::overlaps::merge_overlaps(board, &all, snap.max(1));
+    // Last, once nothing reshapes the joins: steps lying inside a pad or via.
     let dangling_removed = remove_dangling(board, &all);
+    let anchor_stubs_removed = trim_anchor_stubs(board, &all, snap.max(1));
     let widened = crate::widen::widen_narrowed(board, &all);
     OptimizeReport {
         corners_mitred,
@@ -1134,6 +1418,7 @@ pub fn optimize_on(
         branches_rerouted,
         widened,
         overlaps_removed,
+        anchor_stubs_removed,
     }
 }
 
@@ -1700,5 +1985,71 @@ mod tests {
             && t.seg.b.y == mm(0.0, 5.0).y
             && t.seg.a.x.min(t.seg.b.x) < mm(3.3, 0.0).x
             && t.seg.a.x.max(t.seg.b.x) > mm(3.3, 0.0).x));
+    }
+
+    /// A diagonal approach ending one grid step short of a via's centre, finished by a
+    /// 0.2 mm step inside the via's copper: the step is taken first instead, at the far
+    /// end of the diagonal, so the via is entered by one track end on that layer, still at
+    /// its centre, with the length unchanged; locked copper is left alone.
+    #[test]
+    fn steps_inside_a_via_are_trimmed() {
+        let build = |fixed: FixedState| {
+            let rules = Rules::new(NetClass::new("default", LayerRule::new(150 * UM, 150 * UM)));
+            let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, mm(20.0, 20.0)));
+            let mut b = Board::new("t", Stackup::kicad_signal(2), rules, outline);
+            let n = b.add_net("S", None).unwrap();
+            pad(&mut b, "A", mm(2.0, 2.2), LayerId(0), n);
+            pad(&mut b, "B", mm(10.0, 10.0), LayerId(1), n);
+            let all = b.stackup().all();
+            let via = b.add_padstack(Padstack::through("v", all, Shape::circle(Point::ORIGIN, 225 * UM), 200 * UM));
+            b.add_via(n, mm(6.0, 6.0), via, None, FixedState::Unfixed).unwrap();
+            b.add_track(n, LayerId(0), mm(2.0, 2.2), mm(5.8, 6.0), 150 * UM, FixedState::Unfixed).unwrap();
+            b.add_track(n, LayerId(0), mm(5.8, 6.0), mm(6.0, 6.0), 150 * UM, fixed).unwrap();
+            b.add_track(n, LayerId(1), mm(6.0, 6.0), mm(10.0, 10.0), 150 * UM, FixedState::Unfixed).unwrap();
+            (b, n)
+        };
+        let (mut b, n) = build(FixedState::Unfixed);
+        assert_eq!(router_core::drc::layout::net_strict_tees(&b, n).len(), 1, "three ends at the via");
+        let len = |b: &Board| b.tracks().map(|(_, t)| t.seg.length()).sum::<f64>();
+        let before = len(&b);
+        assert_eq!(trim_anchor_stubs(&mut b, &[n], 1000), 1);
+        assert!(router_core::drc::layout::net_strict_tees(&b, n).is_empty());
+        assert_eq!(b.tracks().count(), 3);
+        assert!((len(&b) - before).abs() < 1.0, "a parallelogram keeps the length");
+        let via = b.vias().next().unwrap().1.clone();
+        assert_eq!(b.via_layers_used(&via).iter().count(), 2, "both layers still end at the centre");
+        assert!(b.tracks().any(|(_, t)| t.seg.a == mm(2.0, 2.2) && t.seg.b == mm(2.2, 2.2)));
+        assert_eq!((islands_of(&b, n), copper_islands_of(&b, n)), (1, 1));
+        assert_eq!(ratsnest(&b).incomplete_nets, 0);
+        let (mut b, n) = build(FixedState::UserFixed);
+        assert_eq!(trim_anchor_stubs(&mut b, &[n], 1000), 0, "locked copper stays");
+        assert_eq!(b.tracks().count(), 3);
+    }
+
+    /// A stub across a pad (a track lying wholly in the pad's copper, after the track
+    /// that entered it) goes: the pad is entered once; on a measured net it stays.
+    #[test]
+    fn stubs_across_a_pad_are_trimmed() {
+        let rules = Rules::new(NetClass::new("default", LayerRule::new(150 * UM, 150 * UM)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, mm(20.0, 20.0)));
+        let mut b = Board::new("t", Stackup::kicad_signal(2), rules, outline);
+        let n = b.add_net("S", None).unwrap();
+        let ps = b.add_padstack(Padstack::smd("big", LayerId(0), Shape::circle(Point::ORIGIN, 400 * UM)));
+        let fp = b.add_footprint(Footprint {
+            name: "A".into(),
+            pins: vec![FootprintPin { name: "1".into(), padstack: ps, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+            courtyard: None,
+        });
+        let c = b.place_component("A", fp, Placement::front(mm(2.0, 2.0), 0)).unwrap();
+        let pa = b.component(c).pads[0];
+        b.connect_pad(pa, n).unwrap();
+        pad(&mut b, "B", mm(8.0, 2.2), LayerId(0), n);
+        b.add_track(n, LayerId(0), mm(8.0, 2.2), mm(2.2, 2.2), 150 * UM, FixedState::Unfixed).unwrap();
+        b.add_track(n, LayerId(0), mm(2.2, 2.2), mm(2.0, 2.0), 150 * UM, FixedState::Unfixed).unwrap();
+        assert_eq!(router_core::drc::layout::net_strict_tees(&b, n).len(), 1, "three ends on A");
+        assert_eq!(trim_anchor_stubs(&mut b, &[n], 1000), 1);
+        assert!(router_core::drc::layout::net_strict_tees(&b, n).is_empty());
+        assert_eq!(b.tracks().count(), 1);
+        assert_eq!(ratsnest(&b).incomplete_nets, 0);
     }
 }
