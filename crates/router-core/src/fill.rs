@@ -210,8 +210,8 @@ impl FillMask {
             }
         }
         let mut groups: std::collections::BTreeMap<usize, PartGroup> = std::collections::BTreeMap::new();
-        for c in 0..cuts.len() {
-            if cuts[c].is_empty() {
+        for (c, cut) in cuts.iter().enumerate() {
+            if cut.is_empty() {
                 continue;
             }
             let r = find(&mut parent, c);
@@ -458,8 +458,8 @@ impl Fill {
             if n > 1 {
                 // A cell the erosion took with surviving cells of two parts around it.
                 let reach = ri + 2;
-                'cells: for k in 0..self.piece.len() {
-                    if self.piece[k] as usize != id || keep[k] {
+                'cells: for (k, (&pc, &kept)) in self.piece.iter().zip(&keep).enumerate() {
+                    if pc as usize != id || kept {
                         continue;
                     }
                     let (i, j) = (k as i64 % nx, k as i64 / nx);
