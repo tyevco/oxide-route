@@ -499,6 +499,52 @@ impl Fill {
         Some(self.piece[(j * self.nx + i) as usize]).filter(|&k| k != 0)
     }
 
+    /// The piece of a copper cell whose centre lies within `r` of `p` (the nearest such
+    /// cell), if any. The raster keeps a cell only where a pour of the minimum width fits
+    /// around it, so the pour's copper reaches half that width past the cells: `r` = that
+    /// half asks whether `p` is on the pour as the EDA tool fills it.
+    pub fn piece_near(&self, p: Point, r: Coord) -> Option<u32> {
+        if let Some(k) = self.piece_at(p) {
+            return Some(k);
+        }
+        let reach = r / CELL + 1;
+        let (ci, cj) = ((p.x - self.origin.x).div_euclid(CELL), (p.y - self.origin.y).div_euclid(CELL));
+        let mut best: Option<(i128, u32)> = None;
+        for j in (cj - reach).max(0)..=(cj + reach).min(self.ny - 1) {
+            for i in (ci - reach).max(0)..=(ci + reach).min(self.nx - 1) {
+                let k = self.piece[(j * self.nx + i) as usize];
+                if k == 0 {
+                    continue;
+                }
+                let c = Point::new(self.origin.x + i * CELL + CELL / 2, self.origin.y + j * CELL + CELL / 2);
+                let d = ((c.x - p.x) as i128).pow(2) + ((c.y - p.y) as i128).pow(2);
+                if d <= (r as i128).pow(2) && best.is_none_or(|(bd, _)| d < bd) {
+                    best = Some((d, k));
+                }
+            }
+        }
+        best.map(|(_, k)| k)
+    }
+
+    /// `true` if a copper cell of a piece `keep` accepts has its centre within `r` of `p`.
+    pub fn any_near(&self, p: Point, r: Coord, keep: &dyn Fn(u32) -> bool) -> bool {
+        let reach = r / CELL + 1;
+        let (ci, cj) = ((p.x - self.origin.x).div_euclid(CELL), (p.y - self.origin.y).div_euclid(CELL));
+        for j in (cj - reach).max(0)..=(cj + reach).min(self.ny - 1) {
+            for i in (ci - reach).max(0)..=(ci + reach).min(self.nx - 1) {
+                let k = self.piece[(j * self.nx + i) as usize];
+                if k == 0 || !keep(k) {
+                    continue;
+                }
+                let c = Point::new(self.origin.x + i * CELL + CELL / 2, self.origin.y + j * CELL + CELL / 2);
+                if ((c.x - p.x) as i128).pow(2) + ((c.y - p.y) as i128).pow(2) <= (r as i128).pow(2) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Pieces whose copper reaches `shape` (same-net copper: the pour flows onto it).
     pub fn pieces_touching(&self, shape: &Shape) -> Vec<u32> {
         // A cell counts when its centre is within three quarters of a cell of the shape,

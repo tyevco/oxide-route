@@ -1975,14 +1975,20 @@ impl Board {
             .map(|r| r.clearance)
     }
 
-    /// The clearance a pour of `zone_net` on `layer` keeps from `item` of another net: the
-    /// nets' clearance, unless a pour rule (`Rules::pour_clearances`, the last that
-    /// matches) says otherwise.
-    /// The void `area` leaves around `item` of another net: the pour clearance, or the
-    /// zone's own clearance when larger (KiCad: the largest clearance wins). Fill and the
-    /// antipad checks share it.
+    /// The void `area` leaves around `item` of another net: the nets' clearance or the
+    /// zone's own clearance, the larger winning, unless a pour rule
+    /// (`Rules::pour_clearances`) matches: KiCad takes a zone's clearance as an implicit
+    /// rule that custom rules override, so a matching rule replaces it (its fill keeps a
+    /// rule's 0.09 mm from a track under a 0.25 mm zone clearance). A padstack's declared
+    /// antipad is the floor either way. Fill and the antipad checks share it.
     pub fn plane_void(&self, area: &CopperArea, item: ItemRef) -> Coord {
-        self.pour_clearance(area.layer, area.net, item).max(self.area_clearance(area)).max(self.item_antipad(item))
+        let clearance = match self.pour_rule(area.layer, area.net, item) {
+            Some(rule) => rule,
+            None => {
+                self.required_clearance(area.layer, Some(area.net), self.item_net(item)).max(self.area_clearance(area))
+            }
+        };
+        clearance.max(self.item_antipad(item))
     }
 
     /// The antipad an item's padstack declares (`Padstack::plane_clearance`; 0: none).
@@ -2005,7 +2011,17 @@ impl Board {
         area.zone.and_then(|z| self.zones[z].clearance).unwrap_or(0)
     }
 
+    /// The clearance a pour of `zone_net` on `layer` keeps from `item` of another net: the
+    /// nets' clearance, unless a pour rule (`Rules::pour_clearances`, the last that
+    /// matches) says otherwise.
     pub fn pour_clearance(&self, layer: LayerId, zone_net: NetId, item: ItemRef) -> Coord {
+        self.pour_rule(layer, zone_net, item)
+            .unwrap_or_else(|| self.required_clearance(layer, Some(zone_net), self.item_net(item)))
+    }
+
+    /// The clearance the last pour rule (`Rules::pour_clearances`) matching a pour of
+    /// `zone_net` on `layer` and `item` asks (at least the fab minimum), if one does.
+    pub fn pour_rule(&self, layer: LayerId, zone_net: NetId, item: ItemRef) -> Option<Coord> {
         let comp = match item {
             ItemRef::Pad(p) => Some(self.pads[p].component),
             _ => None,
@@ -2021,10 +2037,7 @@ impl Board {
                     view.is_some_and(|v| alts.iter().any(|cs| cs.iter().all(|c| self.item_cond_holds(c, &v))))
                 })
         });
-        match rule {
-            Some(r) => r.clearance.max(self.rules.limits.min_clearance),
-            None => self.required_clearance(layer, Some(zone_net), self.item_net(item)),
-        }
+        rule.map(|r| r.clearance.max(self.rules.limits.min_clearance))
     }
 
     /// Copper of nets other than `net` on `layer` closer than `limits.min_hole_clearance`
