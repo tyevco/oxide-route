@@ -40,6 +40,9 @@ pub struct OptimizeReport {
     /// Branches the simple routes could not move, joined pad to pad by a lattice search
     /// instead ([`optimize_on`] with a lattice; `branches::reroute_branches`).
     pub branches_rerouted: usize,
+    /// Tracks routed at their class's narrow width widened again as far as their run has
+    /// room, up to the class width (`widen::widen_narrowed`).
+    pub widened: usize,
 }
 
 /// Where segment `b` crosses segment `a` at a single point inside both, when that point
@@ -1107,6 +1110,7 @@ pub fn optimize_on(
     let dejogged = dejog(board, &all, snap.max(1));
     let (corners_mitred, corners_kept) = mitre(board, &all, snap.max(1));
     let dangling_removed = remove_dangling(board, &all);
+    let widened = crate::widen::widen_narrowed(board, &all);
     OptimizeReport {
         corners_mitred,
         corners_kept,
@@ -1119,6 +1123,7 @@ pub fn optimize_on(
         dejogged,
         rejoined,
         branches_rerouted,
+        widened,
     }
 }
 

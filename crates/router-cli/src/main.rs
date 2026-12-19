@@ -768,6 +768,7 @@ impl Observer for StageLog {
                     corners_kept = s.corners_kept,
                     vias_removed = s.vias_removed,
                     acute_fixed = s.acute_fixed,
+                    widened = s.widened,
                     elapsed_ms = s.elapsed_ms,
                     "post-route optimisation complete"
                 );
