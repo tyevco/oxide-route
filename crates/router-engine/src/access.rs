@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use std::sync::Arc;
 
-use router_core::board::ProbeKind;
+use router_core::board::{CopperArea, ProbeKind};
 use router_core::connectivity::{Island, net_islands, planning_islands};
 use router_core::ids::{ItemRef, NetId};
 use router_core::units::Coord;
@@ -337,27 +337,12 @@ pub(crate) fn net_connections(
     decap_drops: bool,
     bare_areas: bool,
 ) -> Vec<Conn> {
-    let mut groups = if trust_pours { net_islands(board, items) } else { planning_islands(board, items) };
-    // Pieces of copper area that hold no item need no connection when they are not asked
-    // for (a pour's loose pieces: the EDA tool drops them on refill).
-    if !bare_areas {
-        groups.retain(|g| !g.items.is_empty());
-    }
-    if groups.len() < 2 {
+    let Some((mut groups, pours)) = planned_islands(board, net, items, trust_pours, decap_drops, bare_areas) else {
         return Vec::new();
-    }
-    // Decoupling on a board of pours only: a capacitor pad over a pour of its net on the
-    // other side drops to it by its own via rather than joining its neighbours' tracks
-    // (one via per capacitor; a shared one adds their inductance). Planning leaves pours on
-    // routable layers out, so such a pour is put back as a node only capacitors reach at
-    // their distance; other islands reach it at `POUR_JOIN_PENALTY` more, so one drop ties
-    // it into the tree and ordinary pads still join pad to pad. The result is judged on
-    // the pours as poured (`net_islands`) and the pour repair reconnects what routes cut.
+    };
     let is_cap: Vec<bool> = groups.iter().map(|g| !decap_pads(board, net, g).is_empty()).collect();
     let pour_start = groups.len();
-    if !trust_pours && decap_drops {
-        groups.extend(decap_pours(board, net, &groups));
-    }
+    groups.extend(pours);
     let access: Vec<Vec<Access>> = groups.iter().map(|g| access_of(board, g)).collect();
     let n = access.len();
     let dist = |i: usize, j: usize| {
@@ -425,13 +410,65 @@ pub(crate) fn net_connections(
 /// What a non-capacitor island pays (nm) to reach a pour put back for decoupling drops.
 const POUR_JOIN_PENALTY: f64 = 5_000_000.0;
 
-/// `true` if planning `net` would put a pour back for decoupling drops.
-pub(crate) fn plans_decap_drops(board: &Board, net: NetId, items: &[ItemRef]) -> bool {
+/// Islands `net_connections` joins, and the pours it adds for decoupling drops (`None`
+/// when there is nothing to join).
+///
+/// Decoupling on a board of pours: a capacitor pad over a pour of its net on the other
+/// side drops to it by its own via rather than joining its neighbours' tracks (one via
+/// per capacitor; a shared one adds their inductance). Such a pour is a node only
+/// capacitors reach at their distance; other islands reach it at `POUR_JOIN_PENALTY`
+/// more, so one drop ties it into the tree and ordinary pads still join pad to pad.
+/// Planning that leaves pours on routable layers out puts the pour back for this
+/// (`decap_pours`); planning on the pours as poured without their loose pieces
+/// (`!bare_areas`, a pour-fed supply net) keeps the loose pieces capacitors sit over
+/// (`decap_pieces`): a piece that already holds an item is an island like any other,
+/// which capacitors over it reach at their distance anyway. The result is judged on the
+/// pours as poured (`net_islands`) and the pour repair reconnects what routes cut.
+fn planned_islands(
+    board: &Board,
+    net: NetId,
+    items: &[ItemRef],
+    trust_pours: bool,
+    decap_drops: bool,
+    bare_areas: bool,
+) -> Option<(Vec<Island>, Vec<Island>)> {
+    let mut groups = if trust_pours { net_islands(board, items) } else { planning_islands(board, items) };
+    // Pieces of copper area that hold no item need no connection when they are not asked
+    // for (a pour's loose pieces: the EDA tool drops them on refill).
+    let mut loose = Vec::new();
+    if !bare_areas {
+        let (held, bare): (Vec<Island>, Vec<Island>) = groups.into_iter().partition(|g| !g.items.is_empty());
+        groups = held;
+        loose = bare;
+    }
+    if groups.len() < 2 {
+        return None;
+    }
+    let pours = if !decap_drops {
+        Vec::new()
+    } else if !trust_pours {
+        decap_pours(board, net, &groups)
+    } else if !bare_areas {
+        decap_pieces(board, net, &groups, loose.into_iter().flat_map(|g| g.areas).collect())
+    } else {
+        Vec::new()
+    };
+    Some((groups, pours))
+}
+
+/// `true` if planning `net` would put a pour back for decoupling drops (planned as
+/// `net_connections` with `trust_pours` and `bare_areas` plans it).
+pub(crate) fn plans_decap_drops(
+    board: &Board,
+    net: NetId,
+    items: &[ItemRef],
+    trust_pours: bool,
+    bare_areas: bool,
+) -> bool {
     if items.is_empty() || board.areas_of(net).is_empty() {
         return false;
     }
-    let groups = planning_islands(board, items);
-    groups.len() >= 2 && !decap_pours(board, net, &groups).is_empty()
+    planned_islands(board, net, items, trust_pours, true, bare_areas).is_some_and(|(_, pours)| !pours.is_empty())
 }
 
 /// Capacitor pads of `net` in `island` (two-pad `C…` parts).
@@ -454,13 +491,20 @@ fn decap_pads(board: &Board, net: NetId, island: &Island) -> Vec<router_core::id
 /// over from another layer, as islands of their own, for a net whose areas are all zones
 /// (a net with a plane layer drops to the plane already).
 fn decap_pours(board: &Board, net: NetId, groups: &[Island]) -> Vec<Island> {
+    decap_pieces(board, net, groups, board.areas_of(net))
+}
+
+/// Of `candidates` (copper areas of `net`: whole zones, or loose pieces of their pours),
+/// those on routable layers that a capacitor pad of an island without areas sits over
+/// from another layer, as islands of their own; none when the net has a plane layer.
+fn decap_pieces(board: &Board, net: NetId, groups: &[Island], candidates: Vec<CopperArea>) -> Vec<Island> {
     let areas = board.areas_of(net);
     if areas.is_empty() || areas.iter().any(|a| a.zone.is_none()) {
         return Vec::new();
     }
     let routable = board.stackup().routable();
     let pads: Vec<_> = groups.iter().filter(|g| g.areas.is_empty()).flat_map(|g| decap_pads(board, net, g)).collect();
-    areas
+    candidates
         .into_iter()
         .filter(|a| routable.contains(a.layer))
         .filter(|a| {

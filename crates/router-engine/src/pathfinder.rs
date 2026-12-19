@@ -1007,7 +1007,10 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
             Some(n) => n.clone(),
             None => board.nets().map(|(id, _)| id).collect(),
         };
-        nets.iter().any(|&n| crate::access::plans_decap_drops(board, n, by_net.get(n).map_or(&[][..], |v| &v[..])))
+        nets.iter().any(|&n| {
+            let fed = opts.plan_on_supply_pours && pour_fed(board, n);
+            crate::access::plans_decap_drops(board, n, by_net.get(n).map_or(&[][..], |v| &v[..]), fed, !fed)
+        })
     };
     // Nets with copper areas this run does not route (held): the routes must not cut their
     // pours apart (`spare_held_pours`).

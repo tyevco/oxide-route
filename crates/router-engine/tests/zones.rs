@@ -291,6 +291,17 @@ fn pads_reach_a_pour_on_a_routing_layer() {
 /// each drops its ground pad to the pour by its own via instead of sharing one.
 #[test]
 fn decoupling_capacitors_over_a_pour_drop_by_their_own_vias() {
+    decap_drops(RouteOptions::default());
+}
+
+/// The same with supply nets planned on their pours as poured: the capacitors still drop
+/// to the pour by vias of their own.
+#[test]
+fn decoupling_drops_with_pour_fed_planning() {
+    decap_drops(RouteOptions { plan_on_supply_pours: true, ..RouteOptions::default() });
+}
+
+fn decap_drops(opts: RouteOptions) {
     let mut rules = Rules::new(NetClass::new("default", LayerRule::new(150 * UM, 150 * UM)));
     let st = Stackup::new(vec![Layer::signal("F.Cu"), Layer::signal("B.Cu")]);
     let rect = |a: Point, c: Point| Polygon::from_rect(&Rect::new(a, c));
@@ -342,7 +353,7 @@ fn decoupling_capacitors_over_a_pour_drop_by_their_own_vias() {
         remove_islands: None,
     })
     .unwrap();
-    let rep = route_board(&mut b, &RouteOptions::default());
+    let rep = route_board(&mut b, &opts);
     assert!(rep.failed.is_empty(), "{:?}", rep.failed);
     assert_eq!(ratsnest(&b).incomplete_nets, 0);
     let report = drc::check(&b);
