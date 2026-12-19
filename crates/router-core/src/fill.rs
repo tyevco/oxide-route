@@ -72,12 +72,7 @@ impl FillMask {
     }
 
     /// [`FillMask::without`] over the box `bb` only (its cells on the raster from `bb.min`).
-    fn without_in(
-        board: &Board,
-        area: &CopperArea,
-        skip: &dyn Fn(ItemRef) -> bool,
-        bb: crate::geom::Rect,
-    ) -> FillMask {
+    fn without_in(board: &Board, area: &CopperArea, skip: &dyn Fn(ItemRef) -> bool, bb: crate::geom::Rect) -> FillMask {
         let origin = bb.min;
         let nx = (bb.width() / CELL + 1).max(1);
         let ny = (bb.height() / CELL + 1).max(1);
