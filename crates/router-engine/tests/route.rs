@@ -661,6 +661,49 @@ fn the_optimiser_straightens_jogs() {
     assert_clean_and_connected(&b);
 }
 
+/// The straightening never cuts another net's pour: a jog that goes round a strip of
+/// pour joining two pads stays a jog rather than split the strip in two.
+#[test]
+fn the_optimiser_does_not_straighten_across_a_pour() {
+    use router_core::board::Zone;
+    let mut b = board(2, false);
+    let a = b.add_net("A", None).unwrap();
+    let g = b.add_net("G", None).unwrap();
+    let (l, w, u) = (LayerId(0), 150 * UM, FixedState::Unfixed);
+    tp(&mut b, "A1", mm(2.0, 5.0), 300 * UM, a);
+    tp(&mut b, "A2", mm(10.0, 5.0), 300 * UM, a);
+    // Two pads of G the strip joins, one on each side of the straight line.
+    tp(&mut b, "G1", mm(6.0, 4.3), 100 * UM, g);
+    tp(&mut b, "G2", mm(6.0, 5.6), 100 * UM, g);
+    for (p, q) in [
+        ((2.0, 5.0), (4.0, 5.0)),
+        ((4.0, 5.0), (5.0, 6.0)),
+        ((5.0, 6.0), (7.0, 6.0)),
+        ((7.0, 6.0), (8.0, 5.0)),
+        ((8.0, 5.0), (10.0, 5.0)),
+    ] {
+        b.add_track(a, l, mm(p.0, p.1), mm(q.0, q.1), w, u).unwrap();
+    }
+    b.add_zone(Zone {
+        name: None,
+        net: g,
+        layer: l,
+        outline: Polygon::from_rect(&Rect::new(mm(5.0, 4.0), mm(7.0, 5.8))),
+        priority: 0,
+        holes: Vec::new(),
+        thermal: None,
+        hatched: false,
+        clearance: None,
+        min_thickness: None,
+        remove_islands: None,
+    })
+    .unwrap();
+    let r = router_engine::optimize(&mut b, None, 10 * UM);
+    assert_eq!(r.straightened, 0, "{r:?}");
+    assert!(b.tracks().all(|(_, t)| t.seg.a.y.min(t.seg.b.y) >= 5 * MM), "nothing runs through the strip");
+    assert_eq!(ratsnest(&b).incomplete_nets, 0);
+}
+
 /// The tidy never splits or merges user-locked copper, even where its own net tees onto it.
 #[test]
 fn the_tidy_leaves_locked_tracks_whole() {

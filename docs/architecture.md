@@ -389,10 +389,15 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        cleanup's terms and only where no other net's pour (held or not) is cut into more
        pieces and no thermal pad is starved (`pours_whole`). It moves nothing else, so
        its gain is what one net can do alone: on two real-board runs ViaBudget 46 → 40
-       and 43 → 41 with no connection, pair or pour lost and no warning kind up. An
-       earlier default-on cleanup that applied budgets inside the first cleanup (before
-       the sparing) moved the sparing's outcome and left a held pour cut, so the pass
-       runs last.
+       and 43 → 41 (synthetic BGA 6 → 1, 9 fewer vias) with no connection, pair or pour
+       lost; the partial run keeps one more jog on a rerouted net and one more bent chain
+       the straightening may no longer take (below). An earlier default-on cleanup that
+       applied budgets inside the first cleanup (before the sparing) moved the sparing's
+       outcome and left a held pour cut, so the pass runs last. The straightening
+       (`optimize::straighten`) now also refuses a chain that cuts another net's pour
+       apart or starves a thermal pad nearby: on the partial run it had taken a spoke
+       of a ground pad beside a rerouted net, and an optimiser move had cut a held
+       ground pour the sparing had kept whole.
        Branches the simple routes leave are then
        searched pad to pad on the routing lattice (`branches::reroute_branches`, in the
        optimise stage after `rejoin_branches`: one layer, no via, ending only at pads of

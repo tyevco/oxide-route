@@ -114,6 +114,9 @@ pub fn thermal_vias(board: &Board) -> Vec<Violation> {
     out
 }
 
+/// How far beyond a [`starved_thermals_in`] window its pours are filled.
+pub const STARVED_WINDOW_MARGIN: crate::units::Coord = 3_000_000;
+
 /// Spokes a thermal relief needs to reach its pour (KiCad's `min_resolved_spokes` default).
 pub const MIN_RESOLVED_SPOKES: usize = 2;
 
@@ -128,6 +131,13 @@ pub const MIN_RESOLVED_SPOKES: usize = 2;
 /// its tracks) that the pour reaches counts as a spoke each, and a pad no spoke reaches is
 /// left to the connectivity check. One warning per pad and layer.
 pub fn starved_thermals(board: &Board) -> Vec<Violation> {
+    starved_thermals_in(board, None)
+}
+
+/// [`starved_thermals`] of the pads whose centres lie in `window` (all pads: `None`), for
+/// judging a local change: the pours are filled only within [`STARVED_WINDOW_MARGIN`] of
+/// the window, so compare its counts before and after, never with the board's.
+pub fn starved_thermals_in(board: &Board, window: Option<crate::geom::Rect>) -> Vec<Violation> {
     use crate::board::{ProbeKind, ZoneConnection};
     use crate::geom::Core;
     let st = board.stackup();
@@ -142,6 +152,7 @@ pub fn starved_thermals(board: &Board) -> Vec<Violation> {
             .filter(|&p| {
                 let pad = board.pad(p);
                 pad.layers.contains(area.layer)
+                    && window.is_none_or(|w| w.contains(pad.position))
                     && area.contains(pad.position)
                     && match pad.thermal.connection.unwrap_or(t.connection) {
                         ZoneConnection::Thermal => true,
@@ -153,7 +164,12 @@ pub fn starved_thermals(board: &Board) -> Vec<Violation> {
         if pads.is_empty() {
             continue;
         }
-        let fill = crate::fill::Fill::of(board, &area);
+        // A window pours only round itself (pieces cut at its edge, which spokes and
+        // joined copper near the pads do not reach): for comparing a local change.
+        let fill = match window {
+            Some(w) => crate::fill::Fill::of_window(board, &area, w.inflate(STARVED_WINDOW_MARGIN)),
+            None => crate::fill::Fill::of(board, &area),
+        };
         for pid in pads {
             let pad = board.pad(pid);
             let Some(shape) = pad.shape_on(area.layer) else { continue };
