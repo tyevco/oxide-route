@@ -470,6 +470,59 @@ fn a_via_budget_never_costs_a_connection() {
 }
 
 #[test]
+fn a_via_budget_never_runs_over_a_held_pour() {
+    // The bays of `a_signal_keeps_its_net_via_budget_across_connections` (short walls),
+    // with a held ground pour on F.Cu over the walls' tops: the way round a wall runs
+    // across it. Keeping the budget there would buy a via with a pour crossing, so both
+    // connections hop their wall under it, as without the budget; the pour stays whole.
+    use router_core::board::Zone;
+    let run = |budgets: bool| {
+        let mut b = board(2, true);
+        let a = b.add_net("A", None).unwrap();
+        let gnd = b.add_net("GND", None).unwrap();
+        b.set_net_kind(gnd, router_core::board::NetKind::Ground);
+        tp(&mut b, "T1", mm(2.0, 3.0), 300 * UM, a);
+        tp(&mut b, "T2", mm(10.0, 3.0), 300 * UM, a);
+        tp(&mut b, "T3", mm(18.0, 3.0), 300 * UM, a);
+        tp(&mut b, "G1", mm(3.0, 10.0), 300 * UM, gnd);
+        tp(&mut b, "G2", mm(17.0, 10.0), 300 * UM, gnd);
+        for x in [6.0, 13.0] {
+            b.add_keepout(Keepout {
+                name: None,
+                shape: Shape::rect(Rect::new(mm(x, 0.0), mm(x + 1.0, 5.0))),
+                layers: LayerSet::single(LayerId(0)),
+                kind: KeepoutKind::All,
+                holes: Vec::new(),
+                net: None,
+            })
+            .unwrap();
+        }
+        b.add_zone(Zone {
+            name: None,
+            net: gnd,
+            layer: LayerId(0),
+            outline: Polygon::from_rect(&Rect::new(mm(0.5, 4.2), mm(19.5, 12.0))),
+            priority: 0,
+            holes: Vec::new(),
+            thermal: None,
+            hatched: false,
+            clearance: None,
+            min_thickness: None,
+            remove_islands: None,
+        })
+        .unwrap();
+        // No pour repairs: the search alone keeps off the pour.
+        let opts = RouteOptions { nets: Some(vec![a]), pour_repairs: 0, via_budgets: budgets, ..RouteOptions::default() };
+        let rep = route_board(&mut b, &opts);
+        assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
+        let over = b.tracks().any(|(_, t)| t.net == a && t.layer == LayerId(0) && t.seg.a.y.max(t.seg.b.y) > 4 * MM);
+        (b.vias().count(), over, ratsnest(&b).incomplete_nets)
+    };
+    assert_eq!(run(false), (4, false, 0), "without the budget both connections hop");
+    assert_eq!(run(true), (4, false, 0), "the budget is not kept across the held pour");
+}
+
+#[test]
 fn a_class_stub_limit_hops_on_a_layer_that_uses_the_whole_barrel() {
     // A wall on F.Cu only; through vias. Hopping on an inner layer leaves the barrel below it
     // as a stub; hopping on B.Cu uses all of it.

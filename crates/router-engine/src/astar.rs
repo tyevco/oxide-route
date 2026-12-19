@@ -22,7 +22,7 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-use router_core::board::ProbeKind;
+use router_core::board::{ProbeKind, Zone};
 use router_core::ids::{NetId, PadstackId};
 use router_core::units::Coord;
 use router_core::{Board, LayerId, LayerSet, NetKind, Point, Rect, Shape};
@@ -1447,22 +1447,29 @@ pub(crate) fn route_search(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Acc
     };
     // The net's via budget is soft: a path over it is searched again with vias priced
     // `BUDGET_VIA_SCALE` times higher, kept if it has fewer; with `via_budget_cap`, one
-    // still over it is searched again within it (and the class limit). The first path is
-    // kept when nothing better is found, or (cleanup) when the other runs further over
-    // other nets' pours (`over_pours`).
+    // still over it is searched again within it (and the class limit). Vias are never
+    // saved by running across other nets' pours instead (a supply's pour cut in two is
+    // worse than a via): the dearer search prices moves over them by the same scale
+    // (`Preferences::budget_pours`), and a path that runs further over them than the
+    // first (`over_pours`, past one sample of slack) is refused. The first path is kept
+    // when nothing better is found.
     let Some(b) = env.via_budget.map(|b| b.min(u8::MAX as u32) as u8) else { return found };
     let over = |r: &Result<(Path, f64), NoRoute>| r.as_ref().is_ok_and(|(p, _)| p.vias.len() > b as usize);
     if !over(&found) {
         return found;
     }
-    // In the cleanup reroute (`via_budget_cap`), vias are not saved by running across
-    // other nets' pours instead (a supply's pour cut in two is worse than a via).
-    let pours = |r: &Result<(Path, f64), NoRoute>| {
-        if env.via_budget_cap { r.as_ref().map_or(f64::INFINITY, |(p, _)| over_pours(env.board, net, p)) } else { 0.0 }
-    };
+    let pours = |r: &Result<(Path, f64), NoRoute>| r.as_ref().map_or(f64::INFINITY, |(p, _)| over_pours(env.board, net, p));
     let limit = pours(&found) + BUDGET_POUR_SLACK;
     let mut steep = env.with_extra(env.extra.clone());
     steep.tune.via_cost *= BUDGET_VIA_SCALE;
+    let zones: Vec<Vec<&Zone>> = steep
+        .layers
+        .iter()
+        .map(|&l| env.board.zones().map(|(_, z)| z).filter(|z| z.net != net && z.layer == l).collect())
+        .collect();
+    if zones.iter().any(|z| !z.is_empty()) {
+        steep.prefs.budget_pours = Some((zones, BUDGET_VIA_SCALE));
+    }
     let mut best = found;
     let vias = |r: &Result<(Path, f64), NoRoute>| r.as_ref().map_or(usize::MAX, |(p, _)| p.vias.len());
     let cheaper = search(&steep, net, src, dst, room);
@@ -1470,7 +1477,7 @@ pub(crate) fn route_search(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Acc
         best = cheaper;
     }
     if env.via_budget_cap && over(&best) {
-        let capped = search(env, net, src, dst, Some(room.map_or(b, |m| m.min(b))));
+        let capped = search(&steep, net, src, dst, Some(room.map_or(b, |m| m.min(b))));
         if capped.is_ok() && pours(&capped) <= limit {
             best = capped;
         }
@@ -1492,31 +1499,40 @@ pub(crate) fn over_pours_of(board: &Board, net: NetId, segs: impl Iterator<Item 
     }
     let mut over = 0.0;
     for (layer, a, b) in segs {
-        let s = Seg { layer, a, b, width: 0 };
-        let d = s.b - s.a;
-        let len = ((d.x as f64).powi(2) + (d.y as f64).powi(2)).sqrt();
-        let n = ((len / POUR_SAMPLE as f64).ceil() as i64).max(1);
-        let step = len / n as f64;
-        for k in 0..n {
-            let t = (k as f64 + 0.5) / n as f64;
-            let p = Point::new(s.a.x + (d.x as f64 * t) as Coord, s.a.y + (d.y as f64 * t) as Coord);
-            if zones.iter().any(|z| {
-                z.layer == s.layer
-                    && z.outline.bbox().contains(p)
-                    && z.outline.contains(p)
-                    && !z.holes.iter().any(|h| h.contains(p))
-            }) {
-                over += step;
-            }
+        let on: Vec<&Zone> = zones.iter().copied().filter(|z| z.layer == layer).collect();
+        if !on.is_empty() {
+            over += over_zones(&on, a, b).0;
         }
     }
     over
 }
 
+/// Length (nm) of the segment `a → b` lying inside one of `zones` (outline, not a
+/// cut-out), sampled every [`POUR_SAMPLE`], and the segment's length.
+pub(crate) fn over_zones(zones: &[&Zone], a: Point, b: Point) -> (f64, f64) {
+    let d = b - a;
+    let len = ((d.x as f64).powi(2) + (d.y as f64).powi(2)).sqrt();
+    let n = ((len / POUR_SAMPLE as f64).ceil() as i64).max(1);
+    let step = len / n as f64;
+    let mut over = 0.0;
+    for k in 0..n {
+        let t = (k as f64 + 0.5) / n as f64;
+        let p = Point::new(a.x + (d.x as f64 * t) as Coord, a.y + (d.y as f64 * t) as Coord);
+        if zones
+            .iter()
+            .any(|z| z.outline.bbox().contains(p) && z.outline.contains(p) && !z.holes.iter().any(|h| h.contains(p)))
+        {
+            over += step;
+        }
+    }
+    (over, len)
+}
+
 /// Sampling step of [`over_pours`].
 const POUR_SAMPLE: Coord = 250_000;
-/// Extra length over other nets' pours a path may take to keep its net's via budget.
-const BUDGET_POUR_SLACK: f64 = 1_000_000.0;
+/// Extra length over other nets' pours a path may take to keep its net's via budget:
+/// one sample, so sampling a path laid differently over the same pours does not refuse it.
+const BUDGET_POUR_SLACK: f64 = POUR_SAMPLE as f64;
 
 /// How much more a via costs where a connection's path would exceed its net's via
 /// budget (`Env::via_budget`).
