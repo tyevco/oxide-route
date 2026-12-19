@@ -1019,7 +1019,9 @@ pub fn hairpins(pts: &[Point], exempt: impl Fn(usize) -> bool) -> Vec<HairpinSpa
 /// `Hairpin` and `ExtraBends`.
 fn chain_rules(board: &Board, nets: &NetTracks, extra_bends: bool) -> Vec<Violation> {
     let mut out = Vec::new();
-    let spokes = extra_bends.then(|| super::SpokeGuard::new(board)).filter(|g| !g.is_empty());
+    // Thermal spokes pads cannot spare, taken only once a chain is up for a simpler route
+    // (a whole-board pass over every pour).
+    let spokes: std::cell::OnceCell<Option<super::SpokeGuard>> = std::cell::OnceCell::new();
     for c in chains(board, nets) {
         let pts = &c.pts;
         if pts.len() < 2 {
@@ -1052,7 +1054,12 @@ fn chain_rules(board: &Board, nets: &NetTracks, extra_bends: bool) -> Vec<Violat
         let extra = len - octile;
         let chain = PlainChain { net: c.net, layer: c.layer, pts: c.pts.clone(), tracks: c.tracks.clone() };
         if (bends > least + 1 || extra > EXTRA_LENGTH * octile + 1_000.0)
-            && let Some(r) = simpler_route(board, &chain, 1, spokes.as_ref())
+            && let Some(r) = simpler_route(
+                board,
+                &chain,
+                1,
+                spokes.get_or_init(|| Some(super::SpokeGuard::new(board)).filter(|g| !g.is_empty())).as_ref(),
+            )
         {
             let rb = super::layout::bends(&r).0;
             out.push(warn(
