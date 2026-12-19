@@ -258,7 +258,15 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   intra-pair skew is pin-to-pin (escapes included). The exception is a `.kicad_dru` mm
   `skew` group (`MatchGroup::by_length`): it is matched in KiCad's length model (copper
   plus barrels) by tuning on `Stackup::uniform` at the fastest layer's velocity; a sidecar
-  `[[match_groups]]` of the same name replaces it and is matched in delay.
+  `[[match_groups]]` of the same name replaces it and is matched in delay. Likewise a
+  pair whose class has a `.kicad_dru` mm `skew (within_diff_pairs)`
+  (`NetClass::intra_pair_skew_nm`) is phase-matched in that length model
+  (`drc::kicad_lengths`), not in delay; a sidecar `intra_pair_skew_tolerance_ps` for
+  the class replaces it and is matched in delay. DRC `SkewOutOfRange` (`drc::skew_out_of_range`)
+  mirrors KiCad's `skew_out_of_range` over `Board::skew_rules`: each net is checked
+  against its last matching `skew` rule only (KiCad's precedence: a later lane-group rule
+  takes the pair rule's nets), lengths are copper plus the via barrels used, and runs
+  into pads are not clipped (KiCad passes designed boards that clipping would fail).
 - Push-and-shove only moves `Unfixed` single-ended tracks (never diff-pair legs, pads, vias
   or locked copper), stays octilinear, and runs on a board clone (transactional).
 - Meanders keep ≥ `meander_gap_multiplier` widths between parallel legs, never enter

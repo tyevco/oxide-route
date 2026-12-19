@@ -25,6 +25,7 @@ mod flex;
 mod planes;
 mod power;
 mod signal;
+mod skew;
 #[cfg(test)]
 mod tests;
 
@@ -34,6 +35,7 @@ pub use flex::*;
 pub use planes::*;
 pub use power::*;
 pub use signal::*;
+pub use skew::*;
 
 /// Category of a rule violation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -162,6 +164,10 @@ pub enum ViolationKind {
     /// A pair's legs differ in delay on one layer by more than its skew allowance (the
     /// difference is made up, if at all, somewhere else).
     LayerSkew,
+    /// A net of a KiCad `skew` rule (or a pair leg, `within_diff_pairs`) shorter than the
+    /// rule's longest net by more than its `max`, in KiCad's length model (KiCad
+    /// `skew_out_of_range`; `drc::skew_out_of_range`).
+    SkewOutOfRange,
     /// A track not at 0 / 45 / 90 / 135° (`drc::layout`).
     AngleGrid,
     /// A track within 10° of an axis or diagonal but not on it (left tilted).
@@ -307,6 +313,7 @@ pub const CHECKS: &[Check] = &[
     Check { name: "pair_breakout_lengths", run: pair_breakout_lengths },
     Check { name: "pair_breakout_asymmetry", run: pair_breakout_asymmetry },
     Check { name: "layer_skews", run: layer_skews },
+    Check { name: "skew_out_of_range", run: skew_out_of_range },
     Check { name: "layout_rules", run: layout::layout_rules },
     Check { name: "pour_edge_angles", run: layout::pour_edge_angles },
     Check { name: "self_overlaps", run: layout::self_overlaps },

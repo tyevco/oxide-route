@@ -322,8 +322,11 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
    is the leg-to-leg clearance of the pair (`NetClass::diff_pair_clearance`). A
    `track_width` `opt` is the width and its `min` the narrow fallback; a min-only rule is
    not a fallback. Diff-pair *width* (separate from track width in
-   KiCad) is not used. Intra-pair skew is matched as delay; a cross-net mm `skew` group
-   is matched in KiCad's length model (copper plus barrels).
+   KiCad) is not used. An mm intra-pair `skew (within_diff_pairs)` is phase-matched in
+   KiCad's length model (copper plus the via barrels used, `drc::kicad_lengths`), and a
+   cross-net mm `skew` group is matched in it by `--tune`; DRC `SkewOutOfRange` checks
+   every skew rule as KiCad does (a net's last matching rule only), so a run that leaves
+   a lane group unmatched (no `--tune`) says so instead of reporting its pairs met.
 8. **Return paths on imported boards.** KiCad has no stitching-via requirement per net
    class, so none are added by default; `--stitch-radius-mm` gives pairs and impedance
    classes one. Stitching fences or via shields are not generated.

@@ -222,6 +222,9 @@ pub struct PairReport {
     pub skew_ps_before: f64,
     /// Skew after phase matching (ps).
     pub skew_ps: f64,
+    /// Skew after phase matching in KiCad's length model (mm, P − N), where the class's
+    /// limit is a length (`NetClass::intra_pair_skew_nm`).
+    pub skew_mm: Option<f64>,
     /// Phase-matching bumps inserted (serpentine cycles for a pair routed uncoupled).
     pub bumps: usize,
     /// Router vias on the P and N legs (unequal counts convert modes).
@@ -1997,6 +2000,7 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
             max_uncoupled_mm: None,
             skew_ps_before: skew,
             skew_ps: skew,
+            skew_mm: None,
             bumps: 0,
             leg_vias: [0, 0],
             note: Some(why),

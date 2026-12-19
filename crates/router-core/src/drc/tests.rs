@@ -2045,3 +2045,54 @@ fn breakouts_start_where_the_locked_escape_ends() {
     assert!(pair_breakout_lengths(&locked).is_empty(), "{:#?}", pair_breakout_lengths(&locked));
     assert!(pair_breakout_asymmetry(&locked).is_empty(), "{:#?}", pair_breakout_asymmetry(&locked));
 }
+
+#[test]
+fn kicad_skew_counts_tracks_and_used_barrels_and_reports_the_shorter_leg() {
+    use crate::board::SkewRule;
+    let mut b = board();
+    let (p, n) = (b.add_net("D_P", None).unwrap(), b.add_net("D_N", None).unwrap());
+    let pt = |x: f64, y: f64| Point::new((x * MM as f64) as Coord, (y * MM as f64) as Coord);
+    let smd =
+        b.add_padstack(Padstack::smd("P", LayerId(0), Shape::rect(Rect::from_center(Point::ORIGIN, MM / 2, MM / 2))));
+    let fp = b.add_footprint(Footprint {
+        name: "P".into(),
+        pins: vec![FootprintPin { name: "1".into(), padstack: smd, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+        courtyard: None,
+    });
+    for (refdes, at, net) in [("U1", pt(2.0, 5.0), p), ("U2", pt(2.0, 7.0), n)] {
+        b.place_component(refdes, fp, Placement::front(at, 0)).unwrap();
+        let pad = b.pad_by_pin(refdes, "1").unwrap();
+        b.connect_pad(pad, net).unwrap();
+    }
+    let (w, f) = (100 * UM, FixedState::Unfixed);
+    // P leaves its pad's anchor in two steps: all of it counts, the part inside the pad
+    // too (KiCad does not clip it). N starts on the pad's edge and changes layer through a
+    // via whose barrel (F.Cu to B.Cu) counts.
+    b.add_track(p, LayerId(0), pt(2.0, 5.0), pt(2.2, 5.0), w, f).unwrap();
+    b.add_track(p, LayerId(0), pt(2.2, 5.0), pt(12.0, 5.0), w, f).unwrap();
+    b.add_track(n, LayerId(0), pt(2.5, 7.0), pt(6.0, 7.0), w, f).unwrap();
+    b.add_track(n, LayerId(1), pt(6.0, 7.0), pt(11.5, 7.0), w, f).unwrap();
+    let all = b.stackup().all();
+    let ps = b.add_padstack(Padstack::through("V", all, Shape::circle(Point::ORIGIN, 150 * UM), 150 * UM));
+    b.add_via(n, pt(6.0, 7.0), ps, None, f).unwrap();
+    let barrel = (b.stackup().layer_z(LayerId(1)) - b.stackup().layer_z(LayerId(0))).abs() as f64;
+    let l = kicad_lengths(&b, &[p, n]);
+    assert!((l[&p] - 10.0 * MM as f64).abs() < 2.0, "{}", l[&p]);
+    assert!((l[&n] - (9.0 * MM as f64 + barrel)).abs() < 2.0, "{}", l[&n]);
+    // Within pairs: the shorter leg is reported when the difference exceeds the rule.
+    b.add_diff_pair("D", p, n, None).unwrap();
+    let diff = (l[&p] - l[&n]).abs();
+    let rule = |max: f64| SkewRule {
+        name: "pairs".into(),
+        nets: vec![p, n],
+        max: (max * MM as f64) as Coord,
+        within_diff_pairs: true,
+    };
+    b.skew_rules = vec![rule(diff / MM as f64 + 0.01)];
+    assert!(skew_out_of_range(&b).is_empty());
+    b.skew_rules = vec![rule(diff / MM as f64 - 0.01)];
+    let v = skew_out_of_range(&b);
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].kind, ViolationKind::SkewOutOfRange);
+    assert!(v[0].message.contains(if l[&p] < l[&n] { "D_P" } else { "D_N" }), "{}", v[0].message);
+}
