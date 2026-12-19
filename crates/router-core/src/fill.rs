@@ -921,4 +921,98 @@ mod tests {
         assert_eq!(f.anchors(&ids), one);
         assert!(f.pieces() >= 2);
     }
+
+    /// Many random edits (tracks of several widths and vias, of the zone's net and of
+    /// others, added and removed in batches) patched into a whole raster and a windowed
+    /// one: each stays the raster a fresh pour of the same box builds.
+    #[test]
+    fn patched_pours_follow_random_edits() {
+        let rules = Rules::new(NetClass::new("default", LayerRule::new(150 * UM, 150 * UM)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, mm(20.0, 14.0)));
+        let mut b = Board::new("t", Stackup::kicad_signal(2), rules, outline);
+        let gnd = b.add_net("GND", None).unwrap();
+        let nets = [gnd, b.add_net("A", None).unwrap(), b.add_net("B", None).unwrap()];
+        let zone = b
+            .add_zone(Zone {
+                name: None,
+                net: gnd,
+                layer: LayerId(0),
+                outline: Polygon::new(vec![mm(1.0, 1.0), mm(19.0, 1.0), mm(19.0, 13.0), mm(6.0, 13.0), mm(1.0, 8.0)]),
+                priority: 0,
+                holes: vec![Polygon::from_rect(&Rect::new(mm(12.0, 5.0), mm(15.0, 8.0)))],
+                thermal: None,
+                hatched: false,
+                clearance: None,
+                min_thickness: None,
+                remove_islands: None,
+            })
+            .unwrap();
+        let area = b.copper_areas().into_iter().find(|a| a.zone == Some(zone)).unwrap();
+        let ps = b.add_padstack(crate::board::Padstack::through(
+            "V",
+            crate::layer::LayerSet::span(LayerId(0), LayerId(1)),
+            Shape::circle(Point::ORIGIN, 300 * UM),
+            300 * UM,
+        ));
+        let window = Rect::new(mm(4.3, 2.7), mm(13.1, 9.9));
+        let mut whole = FillMask::of(&b, &area);
+        let mut win = FillMask::of_window(&b, &area, window).unwrap();
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut rnd = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let mut placed: Vec<ItemRef> = Vec::new();
+        let mut changed = 0;
+        for step in 0..60 {
+            let before = b.clone();
+            let (mut removed, mut added) = (Vec::new(), Vec::new());
+            for _ in 0..rnd(3) {
+                if placed.is_empty() {
+                    break;
+                }
+                let it = placed.swap_remove(rnd(placed.len() as u64) as usize);
+                match it {
+                    ItemRef::Track(t) => {
+                        b.remove_track(t);
+                    }
+                    ItemRef::Via(v) => {
+                        b.remove_via(v);
+                    }
+                    _ => unreachable!(),
+                }
+                removed.push(it);
+            }
+            for _ in 0..rnd(3) + 1 {
+                let net = nets[rnd(3) as usize];
+                let p = |r: &mut dyn FnMut(u64) -> u64| {
+                    Point::new(r(21_000) as i64 * 1000 - 500_000, r(15_000) as i64 * 1000 - 500_000)
+                };
+                let it = if rnd(4) == 0 {
+                    let at = p(&mut rnd);
+                    match b.add_via(net, at, ps, None, FixedState::Unfixed) {
+                        Ok(v) => ItemRef::Via(v),
+                        Err(_) => continue,
+                    }
+                } else {
+                    let (a, c) = (p(&mut rnd), p(&mut rnd));
+                    let w = (100 + rnd(500) as i64) * UM;
+                    let layer = LayerId(rnd(2) as u8);
+                    match b.add_track(net, layer, a, c, w, FixedState::Unfixed) {
+                        Ok(t) => ItemRef::Track(t),
+                        Err(_) => continue,
+                    }
+                };
+                placed.push(it);
+                added.push(it);
+            }
+            let was = whole.cells.clone();
+            whole = whole.patched(&before, &b, &area, &removed, &added);
+            changed += usize::from(whole.cells != was);
+            win = win.patched(&before, &b, &area, &removed, &added);
+            assert_eq!(whole.cells, FillMask::of(&b, &area).cells, "whole, step {step}");
+            assert_eq!(win.cells, FillMask::of_window(&b, &area, window).unwrap().cells, "window, step {step}");
+        }
+        assert!(changed >= 30, "the edits change the pour ({changed} of 60)");
+    }
 }

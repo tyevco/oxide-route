@@ -150,10 +150,11 @@ whole board's layout rules. Four changes left every output byte for byte the sam
   counts are the same);
 * `router_core::memo::with_memo` (around `optimize_on`) remembers each zone's pour and
   its pour warnings while everything they read compares equal in full (tracks and vias by
-  id and value); a net's own copper never cuts its pour, so its islands are judged
-  without pouring at all;
+  id and value); a net's own copper never cuts its pour, so a change to that net's
+  copper reuses the pour when its islands are judged again;
 * `FillMask::patched` re-pours a raster only in the cells a change's voids reach,
-  against every item near them, which is the whole re-pour cell for cell:
+  against every item near them, which is the whole re-pour cell for cell (unit tests
+  compare it after hand-picked and random edits):
   `pours::PourCache` keeps each zone's raster for the board as it stands through the
   trim, and `dejog` re-pours its windows that way;
 * `glob_match` (KiCad rule conditions, matched per item per raster) no longer allocates.
