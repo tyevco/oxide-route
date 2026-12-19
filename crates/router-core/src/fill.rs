@@ -40,7 +40,24 @@ pub struct Fill {
 impl Fill {
     /// Pours `area` on `board` as it stands.
     pub fn of(board: &Board, area: &CopperArea) -> Fill {
+        Self::of_in(board, area, area.outline.bbox())
+    }
+
+    /// [`Fill::of`] for the part of the pour inside `window` only (cells on the same
+    /// raster as the whole pour's). Pieces are cut at the window's edge, so it is for
+    /// comparing one window of a pour before and after a local change, never for
+    /// judging the pour.
+    pub fn of_window(board: &Board, area: &CopperArea, window: crate::geom::Rect) -> Fill {
         let bb = area.outline.bbox();
+        let Some(w) = bb.intersection(&window) else {
+            return Fill { origin: bb.min, nx: 1, ny: 1, piece: vec![0], sizes: vec![0] };
+        };
+        let snap = |v: Coord, o: Coord| o + (v - o).div_euclid(CELL) * CELL;
+        let min = Point::new(snap(w.min.x, bb.min.x), snap(w.min.y, bb.min.y));
+        Self::of_in(board, area, crate::geom::Rect::new(min, w.max))
+    }
+
+    fn of_in(board: &Board, area: &CopperArea, bb: crate::geom::Rect) -> Fill {
         let origin = bb.min;
         let nx = (bb.width() / CELL + 1).max(1);
         let ny = (bb.height() / CELL + 1).max(1);
@@ -406,5 +423,15 @@ mod tests {
         assert_eq!(both, want);
         // Nothing in the cut-out.
         assert!(f.pieces_touching(&Shape::circle(mm(22.0, 10.0), 250 * UM)).is_empty());
+
+        // A window over the cross track sees its two sides, on the whole pour's raster;
+        // one left of it sees one piece; one off the zone sees none.
+        let w = Fill::of_window(&b, &area, Rect::new(mm(12.03, 2.0), mm(18.0, 6.0)));
+        assert_eq!(w.pieces(), 2);
+        for p in [mm(13.0, 4.0), mm(15.25, 4.0), mm(15.45, 4.0), mm(17.0, 5.0)] {
+            assert_eq!(w.piece_at(p).is_some(), f.piece_at(p).is_some(), "{p:?}");
+        }
+        assert_eq!(Fill::of_window(&b, &area, Rect::new(mm(2.0, 2.0), mm(5.0, 6.0))).pieces(), 1);
+        assert_eq!(Fill::of_window(&b, &area, Rect::new(mm(40.0, 2.0), mm(45.0, 6.0))).pieces(), 0);
     }
 }
