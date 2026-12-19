@@ -185,6 +185,9 @@ pub enum ViolationKind {
     PowerBranch,
     /// A zero-length track, or overlapping collinear tracks of one net.
     DuplicateSegment,
+    /// Tracks of one net on a layer overlapping other than at a join: doubled, folded
+    /// back, or a copy / branch lying on another (`layout::self_overlaps`).
+    SelfOverlap,
     /// A low-speed connection uses more than two vias per pad-to-pad connection.
     ViaBudget,
     /// A track end or via connects to nothing more.
@@ -301,6 +304,7 @@ pub const CHECKS: &[Check] = &[
     Check { name: "layer_skews", run: layer_skews },
     Check { name: "layout_rules", run: layout::layout_rules },
     Check { name: "pour_edge_angles", run: layout::pour_edge_angles },
+    Check { name: "self_overlaps", run: layout::self_overlaps },
 ];
 
 /// Which warning checks run, and which count as errors. The default runs every check

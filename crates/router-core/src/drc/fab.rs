@@ -637,9 +637,14 @@ pub fn sequential_laminations(board: &Board) -> Vec<Violation> {
 /// Time* v1 p 224). Exact integer test: the two directions away from the junction have a
 /// positive dot product and are not parallel.
 pub fn acute_angles(board: &Board) -> Vec<Violation> {
+    acute_angles_of(board, None)
+}
+
+/// [`acute_angles`] of one net's tracks only (`None`: every net's).
+pub fn acute_angles_of(board: &Board, only: Option<crate::ids::NetId>) -> Vec<Violation> {
     let mut out = Vec::new();
     let mut seen: std::collections::HashSet<(ItemRef, ItemRef)> = std::collections::HashSet::new();
-    for (_, t) in board.tracks() {
+    for (_, t) in board.tracks().filter(|(_, t)| only.is_none_or(|n| n == t.net)) {
         for p in [t.seg.a, t.seg.b] {
             // Under a pad or via of the net the copper fills the wedge.
             let covered = board.query_rect(t.layer, Rect::from_center(p, 1, 1)).any(|it| {

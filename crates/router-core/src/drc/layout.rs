@@ -25,6 +25,12 @@
 //! - `PowerBranch`: a supply net branches at a free point, or two of its tracks leave a pad
 //!   or via less than 45° apart.
 //! - `DuplicateSegment`: a zero-length track, or two collinear tracks of a net that overlap.
+//! - `SelfOverlap`: a net's tracks on a layer overlap other than at a join: drawn twice,
+//!   a zero-length piece, a fold-back under 30° at a shared end, or copper touching where
+//!   the on-layer route between the two tracks is over max(4 × touch, 0.6 mm) or missing
+//!   (a second copy alongside, a branch lying on another); touches inside the net's pads
+//!   and vias do not count. Its own check (`self_overlaps`, the board checker's
+//!   `TRACK_SELF_OVERLAP`), outside [`layout_rules`].
 //! - `ViaBudget`: a signal net without delay or impedance to keep uses more than two vias
 //!   per pad-to-pad connection.
 //! - `Dangling`: a track end or via that connects to nothing more.
@@ -117,6 +123,22 @@ pub fn net_topology_rules(board: &Board, net: NetId) -> Vec<Violation> {
     out.extend(duplicates(board, &nets));
     out.extend(tees(board, &nets));
     out.extend(dangling(board, &nets));
+    out
+}
+
+/// The layout rules a reshaped net is judged by, over its copper only: the topology rules
+/// ([`net_topology_rules`]), the junction rules, `Hairpin`, `Jogs` and `ViaBudget` (no
+/// `ExtraBends` route search, no pours).
+pub fn net_review_rules(board: &Board, net: NetId) -> Vec<Violation> {
+    let nets = NetTracks::of(board, Some(net));
+    let mut out = self_crossings(board, &nets);
+    out.extend(duplicates(board, &nets));
+    out.extend(tees(board, &nets));
+    out.extend(dangling(board, &nets));
+    out.extend(junctions(board, &nets));
+    out.extend(chain_rules(board, &nets, false));
+    out.extend(jogs(board, &nets));
+    out.extend(via_budgets(board, &nets));
     out
 }
 
@@ -1044,7 +1066,7 @@ fn via_budgets(board: &Board, nets: &NetTracks) -> Vec<Violation> {
     for (&(net, _), ids) in &nets.groups {
         by_net.entry(net).or_default().0.extend(ids);
     }
-    for (vid, v) in board.vias() {
+    for (vid, v) in board.vias().filter(|(_, v)| nets.only.is_none_or(|n| n == v.net)) {
         by_net.entry(v.net).or_default().1.push(vid);
     }
     let mut out = Vec::new();
@@ -1432,6 +1454,268 @@ fn off_grid_edges(pts: &[Point]) -> Vec<(Point, Point)> {
     (0..n).filter(|&i| !exempt[i] && off_grid_deg(dir(i)) > ANGLE_TOLERANCE_DEG).map(edge).collect()
 }
 
+/// Track ends closer than this are one node of a net's track graph (the board checker's
+/// 1 µm rounding).
+const NODE_GRID: Coord = 1_000;
+/// An end within this of another track's inside splits it there (a tee is a join).
+const TEE_SNAP: f64 = 10_000.0;
+/// Copper touches when the centre lines are closer than the half widths by this much.
+const TOUCH_SLACK: f64 = 100.0;
+/// Two tracks leaving a shared end less than this apart fold back over each other (deg).
+pub const FOLD_BACK_DEG: f64 = 30.0;
+/// Touching copper whose on-layer route is longer than this (or [`MERGE_TOUCHES`]
+/// touch distances) is a second copy, not a join.
+pub const MERGE_MIN_PATH: Coord = 600_000;
+/// Multiple of the touch distance an on-layer route between touching tracks may take.
+pub const MERGE_TOUCHES: f64 = 4.0;
+/// Step at which touching copper is sampled along a track.
+const TOUCH_STEP: f64 = 50_000.0;
+
+/// How a net's copper overlaps itself (`SelfOverlap`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum OverlapKind {
+    /// Two tracks with the same two ends.
+    Duplicate,
+    /// A track with both ends on one point.
+    ZeroLength,
+    /// Two tracks leaving one shared end less than [`FOLD_BACK_DEG`] apart.
+    FoldBack,
+    /// Two tracks whose copper touches where the on-layer route between them is long or
+    /// missing: a second copy of a run, a branch lying on another.
+    Merge,
+}
+
+impl OverlapKind {
+    /// The board checker's name.
+    pub fn name(self) -> &'static str {
+        match self {
+            OverlapKind::Duplicate => "duplicate",
+            OverlapKind::ZeroLength => "zero-length",
+            OverlapKind::FoldBack => "fold-back",
+            OverlapKind::Merge => "merge",
+        }
+    }
+}
+
+/// One place a net's tracks on a layer overlap each other other than at a join.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelfOverlap {
+    pub kind: OverlapKind,
+    pub at: Point,
+    pub a: TrackId,
+    /// The other track (`a` again for a zero-length track).
+    pub b: TrackId,
+}
+
+/// A node of a net's track graph: a point on the [`NODE_GRID`].
+type Node = (Coord, Coord);
+
+fn node_key(p: Point) -> Node {
+    let r = |v: Coord| (v as f64 / NODE_GRID as f64).round() as Coord;
+    (r(p.x), r(p.y))
+}
+
+/// Closest points between two segments (approximate).
+fn closest_points(s: &crate::geom::Segment, t: &crate::geom::Segment) -> (Point, Point) {
+    let rp = |(x, y): (f64, f64)| Point::new(x.round() as Coord, y.round() as Coord);
+    if s.intersects(t) && s.vector().cross(t.vector()) != 0 {
+        let (u, v) = (s.vector(), t.vector());
+        let k = (t.a - s.a).cross(v) as f64 / u.cross(v) as f64;
+        let p = rp((s.a.x as f64 + u.x as f64 * k, s.a.y as f64 + u.y as f64 * k));
+        return (p, p);
+    }
+    let cands = [
+        (t.a, rp(s.closest_point_f64(t.a))),
+        (t.b, rp(s.closest_point_f64(t.b))),
+        (rp(t.closest_point_f64(s.a)), s.a),
+        (rp(t.closest_point_f64(s.b)), s.b),
+    ];
+    let (q, p) = cands.into_iter().min_by(|x, y| x.0.dist(x.1).total_cmp(&y.0.dist(y.1))).unwrap();
+    (p, q)
+}
+
+/// Places where the tracks `ids` (one net, one layer) overlap each other other than at
+/// an ordinary join: the board checker's `TRACK_SELF_OVERLAP` (`self_overlaps`). Tracks
+/// are split at tees first (a tee is a join); touches inside a pad or via of the net
+/// are its copper, not the tracks'.
+pub fn self_overlaps_of(board: &Board, net: NetId, layer: LayerId, ids: &[TrackId]) -> Vec<SelfOverlap> {
+    use crate::geom::Segment;
+    let segs: Vec<(Segment, Coord)> = ids.iter().map(|&t| (board.track(t).seg, board.track(t).width)).collect();
+    let short = |s: &Segment| s.length() <= NODE_GRID as f64;
+    let ends: Vec<Point> = segs.iter().flat_map(|(s, _)| [s.a, s.b]).collect();
+    // Each track's nodes in order along it, split where an end lies on its inside.
+    let nodes: Vec<Vec<Node>> = segs
+        .iter()
+        .map(|(s, _)| {
+            let mut pts = vec![(0.0, s.a)];
+            if !short(s) {
+                let (len2, v) = (s.len2() as f64, s.vector());
+                let bb = s.bbox().inflate(TEE_SNAP as Coord + 1);
+                for &p in ends.iter().filter(|&&p| bb.contains(p)) {
+                    let u = (p - s.a).dot(v) as f64 / len2;
+                    if u > 1e-3 && u < 1.0 - 1e-3 && s.dist_to_point(p) < TEE_SNAP {
+                        pts.push((u, p));
+                    }
+                }
+            }
+            pts.push((1.0, s.b));
+            pts.sort_by(|x, y| x.0.total_cmp(&y.0));
+            pts.into_iter().map(|(_, p)| node_key(p)).collect()
+        })
+        .collect();
+    let mut adj: HashMap<Node, Vec<(Node, f64)>> = HashMap::new();
+    for ks in &nodes {
+        for w in ks.windows(2) {
+            let l = (((w[0].0 - w[1].0) as f64).hypot((w[0].1 - w[1].1) as f64)) * NODE_GRID as f64;
+            adj.entry(w[0]).or_default().push((w[1], l));
+            adj.entry(w[1]).or_default().push((w[0], l));
+        }
+    }
+    // Shortest on-layer route from any node of `src` to any of `dst`, if within `cap`.
+    let path_within = |src: &[Node], dst: &HashSet<Node>, cap: f64| -> bool {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+        let mut best: HashMap<Node, f64> = HashMap::new();
+        let mut heap = BinaryHeap::new();
+        for &s in src {
+            best.insert(s, 0.0);
+            heap.push((Reverse(0u64), s));
+        }
+        while let Some((Reverse(d), u)) = heap.pop() {
+            let d = f64::from_bits(d);
+            if dst.contains(&u) {
+                return d <= cap;
+            }
+            if d > cap || best.get(&u).is_some_and(|&b| b < d) {
+                continue;
+            }
+            for &(v, l) in adj.get(&u).map(Vec::as_slice).unwrap_or(&[]) {
+                let nd = d + l;
+                if nd < best.get(&v).copied().unwrap_or(f64::INFINITY) {
+                    best.insert(v, nd);
+                    // Non-negative floats order like their bits.
+                    heap.push((Reverse(nd.to_bits()), v));
+                }
+            }
+        }
+        false
+    };
+    let anchored = |p: Point| {
+        board.query_rect(layer, Rect::from_center(p, 2 * NODE_GRID, 2 * NODE_GRID)).any(|it| {
+            matches!(it, ItemRef::Pad(_) | ItemRef::Via(_))
+                && board.item_net(it) == Some(net)
+                && board.item_shape(it, layer).is_some_and(|sh| sh.intersects(&Shape::circle(p, NODE_GRID)))
+        })
+    };
+    let mut out = Vec::new();
+    for (i, (s, _)) in segs.iter().enumerate() {
+        if short(s) {
+            out.push(SelfOverlap { kind: OverlapKind::ZeroLength, at: s.a, a: ids[i], b: ids[i] });
+        }
+    }
+    for i in 0..segs.len() {
+        let (s, ws) = segs[i];
+        if short(&s) {
+            continue;
+        }
+        for j in i + 1..segs.len() {
+            let (t, wt) = segs[j];
+            if short(&t) {
+                continue;
+            }
+            let touch = (ws + wt) as f64 / 2.0;
+            if !s.bbox().inflate(touch as Coord + 1).intersects(&t.bbox()) {
+                continue;
+            }
+            if s.dist_to_segment(&t) >= touch - TOUCH_SLACK {
+                continue;
+            }
+            let (ka, kb) = ([node_key(s.a), node_key(s.b)], [node_key(t.a), node_key(t.b)]);
+            let ea: HashSet<_> = ka.into_iter().collect();
+            let eb: HashSet<_> = kb.into_iter().collect();
+            if ea == eb {
+                let at = s.a.midpoint(s.b);
+                out.push(SelfOverlap { kind: OverlapKind::Duplicate, at, a: ids[i], b: ids[j] });
+                continue;
+            }
+            if let Some(&c) = ea.intersection(&eb).next() {
+                let far = |x: &Segment| if node_key(x.a) == c { (x.a, x.b) } else { (x.b, x.a) };
+                let ((cs, u), (_, v)) = (far(&s), far(&t));
+                if angle_deg(u - cs, v - cs) < FOLD_BACK_DEG {
+                    out.push(SelfOverlap { kind: OverlapKind::FoldBack, at: cs, a: ids[i], b: ids[j] });
+                }
+                continue;
+            }
+            let ni: HashSet<_> = nodes[i].iter().copied().collect();
+            let nj: HashSet<_> = nodes[j].iter().copied().collect();
+            if !ni.is_disjoint(&nj) {
+                continue;
+            }
+            // Where the copper touches, sampled along both tracks; off the net's pads
+            // and vias.
+            let (p, q) = closest_points(&s, &t);
+            let mut pts = vec![p, q];
+            for (x, o) in [(&s, &t), (&t, &s)] {
+                let n = ((x.length() / TOUCH_STEP).ceil() as usize).max(2);
+                let v = x.vector();
+                for k in 0..=n {
+                    let f = k as f64 / n as f64;
+                    let sp = Point::new(
+                        x.a.x + (v.x as f64 * f).round() as Coord,
+                        x.a.y + (v.y as f64 * f).round() as Coord,
+                    );
+                    if o.dist_to_point(sp) < touch - TOUCH_SLACK {
+                        pts.push(sp);
+                    }
+                }
+            }
+            pts.retain(|&x| !anchored(x));
+            if pts.is_empty() {
+                continue;
+            }
+            let at = pts[pts.len() / 2];
+            let cap = (MERGE_TOUCHES * touch).max(MERGE_MIN_PATH as f64);
+            if !path_within(&nodes[i], &nj, cap) {
+                out.push(SelfOverlap { kind: OverlapKind::Merge, at, a: ids[i], b: ids[j] });
+            }
+        }
+    }
+    out
+}
+
+/// `SelfOverlap`: a net's tracks on one layer overlapping each other other than at a
+/// join (the board checker's `TRACK_SELF_OVERLAP`, an error there): duplicates,
+/// zero-length tracks, fold-backs and merges ([`self_overlaps_of`]); one warning each.
+pub fn self_overlaps(board: &Board) -> Vec<Violation> {
+    let nets = NetTracks::new(board);
+    self_overlap_warnings(board, &nets)
+}
+
+fn self_overlap_warnings(board: &Board, nets: &NetTracks) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for (&(net, layer), ids) in &nets.groups {
+        for o in self_overlaps_of(board, net, layer, ids) {
+            out.push(warn(
+                board,
+                ViolationKind::SelfOverlap,
+                Some(layer),
+                ItemRef::Track(o.a),
+                (o.a != o.b).then_some(ItemRef::Track(o.b)),
+                o.at,
+                0.0,
+                format!(
+                    "tracks of {} overlap ({}, {:.3} / {:.3} mm wide)",
+                    net_name(board, net),
+                    o.kind.name(),
+                    board.track(o.a).width as f64 / 1e6,
+                    board.track(o.b).width as f64 / 1e6
+                ),
+            ));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1672,5 +1956,63 @@ mod tests {
         // A cut-out with one slanted edge.
         let hole: &[(f64, f64)] = &[(3.0, 3.0), (6.0, 3.0), (5.0, 6.0), (3.0, 6.0)];
         assert_eq!(pour_edge_angle_count(square, &[hole]), 1, "a slanted cut-out edge");
+    }
+
+    /// `SelfOverlap` kinds for a net drawn as the given (polyline, width mm) on layer 0,
+    /// with through vias of the net at `vias`.
+    fn overlap_kinds(lines: &[(&[(f64, f64)], f64)], vias: &[(f64, f64)]) -> Vec<OverlapKind> {
+        let (mut b, n) = board();
+        for (line, w) in lines {
+            for s in line.windows(2) {
+                let width = (w * MM as f64) as Coord;
+                b.add_track(n, LayerId(0), pt(s[0].0, s[0].1), pt(s[1].0, s[1].1), width, FixedState::Unfixed).unwrap();
+            }
+        }
+        if !vias.is_empty() {
+            use crate::board::Padstack;
+            let all = b.stackup().all();
+            let ps = b.add_padstack(Padstack::through("V", all, Shape::circle(Point::ORIGIN, 300 * UM), 150 * UM));
+            for &(x, y) in vias {
+                b.add_via(n, pt(x, y), ps, None, FixedState::Unfixed).unwrap();
+            }
+        }
+        let ids: Vec<TrackId> = b.tracks().map(|(id, _)| id).collect();
+        let mut k: Vec<OverlapKind> = self_overlaps_of(&b, n, LayerId(0), &ids).into_iter().map(|o| o.kind).collect();
+        assert_eq!(self_overlaps(&b).len(), k.len());
+        k.sort();
+        k
+    }
+
+    #[test]
+    fn self_overlaps_follow_the_checker() {
+        use OverlapKind::*;
+        // A second copy beside a run, 0.2 mm off with 0.3 mm tracks, joined only far away.
+        let copy: &[(&[(f64, f64)], f64)] =
+            &[(&[(1.0, 1.0), (9.0, 1.0)], 0.3), (&[(1.0, 1.0), (1.0, 3.0), (3.0, 3.0), (3.0, 1.2), (8.0, 1.2)], 0.3)];
+        assert_eq!(overlap_kinds(copy, &[]), vec![Merge, Merge]);
+        // A plain polyline, a tee and a 90° corner are joins.
+        let plain: &[(&[(f64, f64)], f64)] =
+            &[(&[(1.0, 1.0), (5.0, 1.0), (5.0, 5.0)], 0.3), (&[(3.0, 1.0), (3.0, 4.0)], 0.3)];
+        assert_eq!(overlap_kinds(plain, &[]), vec![]);
+        // Drawn twice, a zero-length piece and a fold-back under 30°.
+        let twice: &[(&[(f64, f64)], f64)] = &[(&[(1.0, 1.0), (5.0, 1.0)], 0.3), (&[(5.0, 1.0), (1.0, 1.0)], 0.3)];
+        assert_eq!(overlap_kinds(twice, &[]), vec![Duplicate]);
+        let dot: &[(&[(f64, f64)], f64)] = &[(&[(1.0, 1.0), (1.0, 1.0)], 0.3)];
+        assert_eq!(overlap_kinds(dot, &[]), vec![ZeroLength]);
+        let fold: &[(&[(f64, f64)], f64)] = &[(&[(1.0, 1.0), (5.0, 1.0)], 0.3), (&[(1.0, 1.0), (5.0, 2.0)], 0.3)];
+        assert_eq!(overlap_kinds(fold, &[]), vec![FoldBack]);
+        // Two tracks that touch only inside a via of the net are its copper.
+        let at_via: &[(&[(f64, f64)], f64)] = &[(&[(1.0, 1.0), (5.0, 1.0)], 0.3), (&[(5.0, 1.0), (9.0, 1.1)], 0.3)];
+        assert_eq!(overlap_kinds(at_via, &[]), vec![]);
+        let near: &[(&[(f64, f64)], f64)] =
+            &[(&[(1.0, 1.0), (5.0, 1.0)], 0.3), (&[(5.2, 1.0), (5.2, 4.0), (9.0, 4.0)], 0.3)];
+        assert_eq!(overlap_kinds(near, &[]), vec![Merge], "ends 0.2 mm apart, not joined");
+        assert_eq!(overlap_kinds(near, &[(5.1, 1.0)]), vec![], "a via of the net covers the touch");
+        // Touching close to a join along the tracks is the join's copper.
+        let u_turn: &[(&[(f64, f64)], f64)] = &[(&[(1.0, 1.0), (5.0, 1.0), (5.0, 1.2), (1.5, 1.2)], 0.3)];
+        assert_eq!(overlap_kinds(u_turn, &[]), vec![], "0.2 mm round the turn");
+        let back: &[(&[(f64, f64)], f64)] =
+            &[(&[(1.0, 1.0), (5.0, 1.0), (6.0, 2.0), (6.0, 4.0), (4.0, 4.0), (4.0, 1.2), (2.0, 1.2)], 0.3)];
+        assert_eq!(overlap_kinds(back, &[]), vec![Merge, Merge], "a loop run back beside itself");
     }
 }

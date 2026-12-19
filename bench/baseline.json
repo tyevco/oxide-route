@@ -158,7 +158,7 @@
       "Corner90": 2,
       "Dangling": 190,
       "DrillToCopper": 5,
-      "Hairpin": 2,
+      "Hairpin": 1,
       "LayerSkew": 2,
       "PairBreakoutAsymmetry": 1,
       "PairBreakoutLength": 1,
