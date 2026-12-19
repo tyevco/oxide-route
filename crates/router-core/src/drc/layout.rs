@@ -31,8 +31,9 @@
 //!   (a second copy alongside, a branch lying on another); touches inside the net's pads
 //!   and vias do not count. Its own check (`self_overlaps`, the board checker's
 //!   `TRACK_SELF_OVERLAP`), outside [`layout_rules`].
-//! - `ViaBudget`: a signal net without delay or impedance to keep uses more than two vias
-//!   per pad-to-pad connection.
+//! - `ViaBudget`: a signal net without delay, impedance or pair to keep has more vias than
+//!   two plus one per pad past the second ([`via_budget`], the board checker's
+//!   `SIGNAL_VIA_BUDGET`).
 //! - `Dangling`: a track end or via that connects to nothing more.
 //! - `PourEdgeWrap`: a supply zone's outline (or a cut-out) passes within a via's radius plus 0.45 mm
 //!   of another net's via (the outline wraps around it).
@@ -68,7 +69,7 @@ pub const HAIRPIN_WINDOW: Coord = 4_000_000;
 pub const HAIRPIN_TURN_DEG: f64 = 150.0;
 /// Length over the octilinear distance a chain may take (fraction).
 pub const EXTRA_LENGTH: f64 = 0.03;
-/// Vias a pad-to-pad connection of a low-speed signal may use.
+/// Vias a low-speed signal's first pad-to-pad link may use ([`via_budget`]).
 pub const VIA_BUDGET: usize = 2;
 /// Margin beyond a via's radius within which a pour's edge wraps around it.
 pub const POUR_EDGE_MARGIN: Coord = 450_000;
@@ -95,8 +96,24 @@ pub const ARC_TURN_MAX_DEG: f64 = 20.0;
 /// Fewest consecutive arc-like edges that make an arc run (exempt from `PourEdgeAngle`).
 pub const ARC_RUN_MIN: usize = 3;
 
-/// All layout-quality warnings.
+/// All layout-quality warnings (`ViaBudget` as the board checker counts it,
+/// [`via_budget`]).
 pub fn layout_rules(board: &Board) -> Vec<Violation> {
+    layout_rules_with(board, false)
+}
+
+/// [`layout_rules`] as the router judges a change by: `ViaBudget` per piece of copper
+/// (`link_via_budgets`), like [`route_shape_rules`] and [`net_review_rules`].
+pub fn router_layout_rules(board: &Board) -> Vec<Violation> {
+    layout_rules_with(board, true)
+}
+
+/// Every via budget warning as the board checker counts it ([`via_budget`]).
+pub fn via_budget_rules(board: &Board) -> Vec<Violation> {
+    via_budgets(board, &NetTracks::new(board))
+}
+
+fn layout_rules_with(board: &Board, links: bool) -> Vec<Violation> {
     let nets = NetTracks::new(board);
     let mut out = Vec::new();
     out.extend(angles(board));
@@ -106,20 +123,20 @@ pub fn layout_rules(board: &Board) -> Vec<Violation> {
     out.extend(junctions(board, &nets));
     out.extend(chain_rules(board, &nets, true));
     out.extend(jogs(board, &nets));
-    out.extend(via_budgets(board, &nets));
+    out.extend(if links { link_via_budgets(board, &nets) } else { via_budgets(board, &nets) });
     out.extend(dangling(board, &nets));
     out.extend(pours(board));
     out
 }
 
 /// The cheap routing-shape rules only (`Corner90`, `BranchOffPad`, `PowerBranch`,
-/// `Hairpin`, `ViaBudget`): no pours and no `ExtraBends` route search, for passes that
-/// judge many candidate routes.
+/// `Hairpin`, `ViaBudget` per piece of copper: `link_via_budgets`): no pours and no
+/// `ExtraBends` route search, for passes that judge many candidate routes.
 pub fn route_shape_rules(board: &Board) -> Vec<Violation> {
     let nets = NetTracks::new(board);
     let mut out = junctions(board, &nets);
     out.extend(chain_rules(board, &nets, false));
-    out.extend(via_budgets(board, &nets));
+    out.extend(link_via_budgets(board, &nets));
     out
 }
 
@@ -136,8 +153,8 @@ pub fn net_topology_rules(board: &Board, net: NetId) -> Vec<Violation> {
 }
 
 /// The layout rules a reshaped net is judged by, over its copper only: the topology rules
-/// ([`net_topology_rules`]), the junction rules, `Hairpin`, `Jogs` and `ViaBudget` (no
-/// `ExtraBends` route search, no pours).
+/// ([`net_topology_rules`]), the junction rules, `Hairpin`, `Jogs` and `ViaBudget` per
+/// piece of copper (`link_via_budgets`; no `ExtraBends` route search, no pours).
 pub fn net_review_rules(board: &Board, net: NetId) -> Vec<Violation> {
     let nets = NetTracks::of(board, Some(net));
     let mut out = self_crossings(board, &nets);
@@ -147,7 +164,7 @@ pub fn net_review_rules(board: &Board, net: NetId) -> Vec<Violation> {
     out.extend(junctions(board, &nets));
     out.extend(chain_rules(board, &nets, false));
     out.extend(jogs(board, &nets));
-    out.extend(via_budgets(board, &nets));
+    out.extend(link_via_budgets(board, &nets));
     out
 }
 
@@ -1049,6 +1066,42 @@ fn chain_rules(board: &Board, nets: &NetTracks, extra_bends: bool) -> Vec<Violat
     out
 }
 
+/// The via budget of a low-speed signal net (the board checker's `SIGNAL_VIA_BUDGET`):
+/// [`VIA_BUDGET`] vias for its first pad-to-pad link (down and back up) and one more per
+/// pad past the second, counted over all the net's vias. `None` for nets the rule
+/// exempts: supplies (by kind, or named or classed as rails: [`rail_named`]),
+/// differential pairs and nets with a delay, impedance or length to keep ([`high_speed`]).
+pub fn via_budget(board: &Board, net: NetId) -> Option<usize> {
+    if board.net(net).kind.is_supply()
+        || rail_named(board, net)
+        || high_speed(board, net)
+        || board.diff_pair_of(net).is_some()
+    {
+        return None;
+    }
+    let pads = board.net(net).pads.iter().filter(|&&p| !board.pad(p).shapes.is_empty()).count();
+    Some(VIA_BUDGET + pads.saturating_sub(2))
+}
+
+/// A net whose name or class reads as a rail although [`crate::board::NetKind::classify`]
+/// takes it as a signal (a hierarchical `/sheet/VCC5V0_BUCK`, `VIN_JACK`): the via
+/// budget's power exemption, as the board checker words it (in the whole name or its last
+/// path element: `*VCC*`, `*VDD*`, `*VBUS*`,
+/// `*VIN*`, `*VSYS*`, `V[0-9]*`, `+*`; classes `*POWER*`, `*PWR*`).
+fn rail_named(board: &Board, net: NetId) -> bool {
+    let full = board.net(net).name.to_ascii_uppercase();
+    let leaf = full.rsplit('/').next().unwrap_or(&full).to_string();
+    let class = board.rules.class(board.net(net).class).name.to_ascii_uppercase();
+    // The checker globs the whole name and its last path element alike.
+    let rail = |n: &str| {
+        let b = n.as_bytes();
+        ["VCC", "VDD", "VBUS", "VIN", "VSYS"].iter().any(|p| n.contains(p))
+            || n.starts_with('+')
+            || (b.first() == Some(&b'V') && b.get(1).is_some_and(u8::is_ascii_digit))
+    };
+    rail(&full) || rail(&leaf) || class.contains("POWER") || class.contains("PWR")
+}
+
 /// Disjoint sets over item indices.
 struct Dsu(Vec<usize>);
 
@@ -1068,9 +1121,12 @@ impl Dsu {
     }
 }
 
-/// `ViaBudget`: per piece of a net's copper (tracks and vias, pads not joining), the vias
-/// against the pads it joins.
-fn via_budgets(board: &Board, nets: &NetTracks) -> Vec<Violation> {
+/// The router's own `ViaBudget` judge (`route_shape_rules`, `net_review_rules`,
+/// [`router_layout_rules`]): per piece of a net's copper (tracks and vias, pads not
+/// joining), the vias against [`VIA_BUDGET`] per pad-to-pad link of the pads it joins.
+/// Finer than the board checker's [`via_budget`] (a reroute of one link moves it) and
+/// kept so that routing decides as it did before the report followed the checker.
+fn link_via_budgets(board: &Board, nets: &NetTracks) -> Vec<Violation> {
     let mut by_net: BTreeMap<NetId, (Vec<TrackId>, Vec<crate::ids::ViaId>)> = BTreeMap::new();
     for (&(net, _), ids) in &nets.groups {
         by_net.entry(net).or_default().0.extend(ids);
@@ -1172,6 +1228,38 @@ fn via_budgets(board: &Board, nets: &NetTracks) -> Vec<Violation> {
                 ),
             ));
         }
+    }
+    out
+}
+
+/// `ViaBudget`: a low-speed signal net with more vias than [`via_budget`] allows.
+fn via_budgets(board: &Board, nets: &NetTracks) -> Vec<Violation> {
+    let mut by_net: BTreeMap<NetId, Vec<crate::ids::ViaId>> = BTreeMap::new();
+    for (vid, v) in board.vias().filter(|(_, v)| nets.only.is_none_or(|n| n == v.net)) {
+        by_net.entry(v.net).or_default().push(vid);
+    }
+    let mut out = Vec::new();
+    for (net, vias) in by_net {
+        let Some(budget) = via_budget(board, net) else { continue };
+        if vias.len() <= budget {
+            continue;
+        }
+        let at = board.via(vias[0]).position;
+        out.push(warn(
+            board,
+            ViolationKind::ViaBudget,
+            None,
+            ItemRef::Via(vias[0]),
+            None,
+            at,
+            vias.len() as f64,
+            format!(
+                "{} uses {} vias for {} pads ({budget} allowed)",
+                net_name(board, net),
+                vias.len(),
+                board.net(net).pads.len()
+            ),
+        ));
     }
     out
 }
@@ -1953,6 +2041,50 @@ mod tests {
             assert_eq!(count(straight, k), 0, "{k:?}");
         }
         assert_eq!(count(straight, Dangling), 2, "both ends lead nowhere");
+    }
+
+    /// `ViaBudget` follows the board checker's `SIGNAL_VIA_BUDGET`: all the net's vias
+    /// against two plus one per pad past the second; supplies are exempt.
+    #[test]
+    fn via_budget_is_two_plus_one_per_pad_past_the_second() {
+        use crate::board::{Footprint, FootprintPin, NetKind, Padstack, Placement};
+        let warned = |pads: usize, vias: usize, kind: NetKind| {
+            let (mut b, n) = board();
+            b.set_net_kind(n, kind);
+            let smd = b.add_padstack(Padstack::smd("P", LayerId(0), Shape::circle(Point::ORIGIN, 200 * UM)));
+            let fp = b.add_footprint(Footprint {
+                name: "P".into(),
+                pins: vec![FootprintPin { name: "1".into(), padstack: smd, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+                courtyard: None,
+            });
+            for k in 0..pads {
+                let r = format!("J{k}");
+                b.place_component(&r, fp, Placement::front(pt(2.0 + 2.0 * k as f64, 2.0), 0)).unwrap();
+                let pad = b.pad_by_pin(&r, "1").unwrap();
+                b.connect_pad(pad, n).unwrap();
+            }
+            let all = b.stackup().all();
+            let ps = b.add_padstack(Padstack::through("V", all, Shape::circle(Point::ORIGIN, 150 * UM), 150 * UM));
+            for k in 0..vias {
+                b.add_via(n, pt(2.0 + 2.0 * k as f64, 10.0), ps, None, FixedState::Unfixed).unwrap();
+            }
+            assert_eq!(via_budget(&b, n), (!kind.is_supply()).then_some(pads.max(2)));
+            layout_rules(&b).iter().filter(|v| v.kind == ViolationKind::ViaBudget).count()
+        };
+        assert_eq!(warned(2, 2, NetKind::Signal), 0);
+        assert_eq!(warned(2, 3, NetKind::Signal), 1);
+        assert_eq!(warned(3, 3, NetKind::Signal), 0);
+        assert_eq!(warned(3, 4, NetKind::Signal), 1, "the old per-link rule allowed 4");
+        assert_eq!(warned(6, 7, NetKind::Signal), 1);
+        assert_eq!(warned(1, 3, NetKind::Signal), 1);
+        assert_eq!(warned(3, 12, NetKind::Power), 0);
+        // Rail names the net kind does not catch are exempt too, as in the checker.
+        let (mut b, sig) = board();
+        for name in ["/power/VIN_JACK", "/power_5v/VCC5V0_BUCK", "+5V_USB", "V1P8_X", "/vdd_cpu/EN"] {
+            let v = b.add_net(name, None).unwrap();
+            assert_eq!(via_budget(&b, v), None, "{name}");
+        }
+        assert_eq!(via_budget(&b, sig), Some(2));
     }
 
     #[test]

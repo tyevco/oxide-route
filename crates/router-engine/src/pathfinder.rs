@@ -108,6 +108,17 @@ pub struct RouteOptions {
     /// than their budget are routed again alone on the finished board
     /// ([`cleanup_reroute`]), each kept only if it is better.
     pub cleanup: bool,
+    /// Single-ended connections of low-speed signal nets price vias higher where their
+    /// net would exceed its via budget (`router_core::drc::layout::via_budget`, the vias
+    /// shared by the net's connections; soft: `Env::via_budget`), and [`cleanup_reroute`]
+    /// also searches within it (`via_budget_cap`). Opt-in (`--via-budgets`): the changed
+    /// congestion moves pairs, delay tuning and supply pours (in partial runs the held
+    /// pours too) unpredictably; off, nothing of it runs.
+    pub via_budgets: bool,
+    /// With `via_budgets`, a path still over the budget is searched again within it and
+    /// kept if one exists (`Env::via_budget_cap`). Set by [`cleanup_reroute`] for the nets
+    /// it routes again when `via_budgets` is on.
+    pub via_budget_cap: bool,
     /// Cells of pours of nets the run holds that routed copper must not take again
     /// (`crate::held`): moves over them cost more. Set by `route_board` itself when a
     /// partial route cuts a held pour; `None` prices nothing.
@@ -143,6 +154,8 @@ impl Default for RouteOptions {
             trust_pours: false,
             decap_drops: true,
             cleanup: true,
+            via_budgets: false,
+            via_budget_cap: false,
             pour_guard: None,
         }
     }
@@ -422,6 +435,31 @@ pub(crate) struct Negotiation<'b> {
     pub pour_guard: Option<std::sync::Arc<crate::held::PourGuard>>,
 }
 
+/// Fills each single-ended job's share of its net's via budget (the board checker's
+/// `SIGNAL_VIA_BUDGET`, `drc::layout::via_budget`): the budget less the vias the net
+/// already has on the board (held or escape copper), shared by the net's jobs.
+fn set_via_budgets(facts: &mut [JobFacts], board: &Board, jobs: &[Job]) {
+    let mut by_net: BTreeMap<NetId, Vec<usize>> = BTreeMap::new();
+    for (k, j) in jobs.iter().enumerate() {
+        if let Job::Single(c) = j {
+            by_net.entry(c.net).or_default().push(k);
+        }
+    }
+    let mut on_board: BTreeMap<NetId, usize> = BTreeMap::new();
+    for (_, v) in board.vias() {
+        if by_net.contains_key(&v.net) {
+            *on_board.entry(v.net).or_default() += 1;
+        }
+    }
+    for (net, ks) in by_net {
+        let Some(budget) = router_core::drc::layout::via_budget(board, net) else { continue };
+        let left = budget.saturating_sub(on_board.get(&net).copied().unwrap_or(0)) as u32;
+        for &k in &ks {
+            facts[k].via_budget = Some((left, ks.iter().copied().filter(|&o| o != k).collect()));
+        }
+    }
+}
+
 /// The negotiation state of one job. Adding per-job state means adding a field here and
 /// deciding, in [`Checkpoint`], whether a rolled-back stage restores it.
 #[derive(Clone)]
@@ -487,6 +525,10 @@ struct JobFacts {
     /// Pair jobs: ribbon ends whose breakouts failed in earlier searches. A cache of
     /// outcomes congestion cannot change, so it survives rollbacks.
     breakouts: crate::pair::BreakoutCache,
+    /// Single-ended jobs of a net with a via budget (`drc::layout::via_budget`): the vias
+    /// its connections may share (the budget less the net's vias already on the board),
+    /// and the other jobs of the net.
+    via_budget: Option<(u32, Vec<usize>)>,
 }
 
 /// What a transactional stage (second chance, length repair, recouple) restores when it
@@ -667,6 +709,19 @@ impl Negotiation<'_> {
         }
     }
 
+    /// Vias job `k` may use under its net's via budget: the net's share less what the
+    /// net's other jobs hold now (`None`: no budget).
+    fn via_room(&self, k: usize) -> Option<u32> {
+        let (left, others) = self.facts[k].via_budget.as_ref()?;
+        let held: usize = others
+            .iter()
+            .filter_map(|&o| self.state[o].route.as_ref())
+            .flat_map(|r| r.paths())
+            .map(|(_, p)| p.vias.len())
+            .sum();
+        Some(left.saturating_sub(held as u32))
+    }
+
     /// Up to `passes` negotiation passes starting with the jobs in `todo`. Returns whether
     /// it converged (no conflicts, every job routed or out of retries).
     fn run(&mut self, mut todo: Vec<usize>, passes: usize, opts: &RouteOptions, report: &mut RouteReport) -> bool {
@@ -724,6 +779,8 @@ impl Negotiation<'_> {
                         if let Job::Single(c) = &self.jobs[k] {
                             let ends: Vec<&crate::access::Access> = c.src.iter().chain(&c.dst).collect();
                             env.pin_necks = crate::access::pin_necks(board, c.net, &ends);
+                            env.via_budget = self.via_room(k);
+                            env.via_budget_cap = opts.via_budget_cap;
                         }
                         // A pair that already fell back to uncoupled routing does not retry the
                         // ribbon search every pass.
@@ -1171,6 +1228,8 @@ fn spare_held_pours(
                 pour_repairs: 0,
                 cleanup: false,
                 pour_guard: guarded.clone(),
+                // A held pour comes before a via budget: under it is the way round.
+                via_budgets: false,
                 ..opts.clone()
             };
             let _ = route_board_unsealed(&mut trial, &o);
@@ -1283,11 +1342,17 @@ fn pour_fed(board: &Board, net: NetId) -> bool {
 /// warnings of the net go down (no other net's go up), the board's `FabEdgeClearance` and
 /// `AntipadWeb` counts do not grow, and it has no more vias and at most 10 % (plus 1 mm)
 /// more copper. Everything else is hard, so what it commits is as clean as the router's own.
+/// With `RouteOptions::via_budgets` (opt-in) each reroute keeps its net's via budget, and
+/// searches within it where a path does (`via_budget_cap`).
 pub fn cleanup_reroute(board: &mut Board, opts: &RouteOptions) -> usize {
     use router_core::drc::{ViolationKind as K, layout};
     let per_net = |b: &Board| {
         let mut m: BTreeMap<NetId, usize> = BTreeMap::new();
-        for v in layout::route_shape_rules(b) {
+        // The router judges via budgets per piece of copper; with `via_budgets` (opt-in)
+        // as the board checker counts them (`layout::via_budget`), which it then keeps.
+        let shapes = layout::route_shape_rules(b).into_iter().filter(|v| !opts.via_budgets || v.kind != K::ViaBudget);
+        let budgets = if opts.via_budgets { layout::via_budget_rules(b) } else { Vec::new() };
+        for v in shapes.chain(budgets) {
             if matches!(v.kind, K::Hairpin | K::BranchOffPad | K::PowerBranch | K::ViaBudget)
                 && let Some(n) = b.item_net(v.a)
             {
@@ -1353,6 +1418,9 @@ pub fn cleanup_reroute(board: &mut Board, opts: &RouteOptions) -> usize {
             pour_repairs: 0,
             decap_drops: false,
             cleanup: false,
+            // With `--via-budgets`, the net's via budget, searched within where a path
+            // keeps it; off by default.
+            via_budget_cap: opts.via_budgets,
             ..opts.clone()
         };
         let rep = route_board_unsealed(&mut scratch, &sub);
@@ -1467,6 +1535,7 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
                 },
                 needs_ref: needs_reference(board, j),
                 breakouts: Default::default(),
+                via_budget: None,
             })
             .collect(),
         pair_jobs: jobs.iter().map(|j| matches!(j, Job::Pair(_))).collect(),
@@ -1477,6 +1546,9 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         refmap: router_core::reference::ReferenceMap::new(board),
         pour_guard: opts.pour_guard.clone(),
     };
+    if opts.via_budgets {
+        set_via_budgets(&mut neg.facts, board, &jobs);
+    }
     report.converged = neg.run((0..jobs.len()).collect(), opts.max_iterations.max(1), opts, &mut report);
     // Second chance for jobs given up before the board settled.
     if report.converged {

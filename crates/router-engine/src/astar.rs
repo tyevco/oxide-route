@@ -321,6 +321,14 @@ pub(crate) struct Env<'a> {
     pub vias_spent: u32,
     /// Ignore the class's `max_vias` (a connection that cannot be routed within it).
     pub via_limit_off: bool,
+    /// Vias this connection may still use under its net's via budget
+    /// (`router_core::drc::layout::via_budget`, less the vias the net's other copper
+    /// holds). Soft: a path over it is searched again with dearer vias (see
+    /// [`route_search`]).
+    pub via_budget: Option<u32>,
+    /// A path still over `via_budget` at the steeper via price is searched again within
+    /// it (the cleanup reroute's stricter budget).
+    pub via_budget_cap: bool,
     /// Multiplier of the ribbon search budget (the coupling recovery pass searches longer).
     pub ribbon_boost: usize,
     /// Connections at least this long (straight line) use a guide heuristic when `masks`
@@ -403,6 +411,8 @@ impl<'a> Env<'a> {
             narrow: false,
             vias_spent: 0,
             via_limit_off: false,
+            via_budget: None,
+            via_budget_cap: false,
             ribbon_boost: 1,
             guide_span: GUIDE_MIN_SPAN,
             refmap: None,
@@ -441,6 +451,8 @@ impl<'a> Env<'a> {
             narrow: self.narrow,
             vias_spent: self.vias_spent,
             via_limit_off: self.via_limit_off,
+            via_budget: self.via_budget,
+            via_budget_cap: self.via_budget_cap,
             ribbon_boost: self.ribbon_boost,
             guide_span: self.guide_span,
             refmap: self.refmap,
@@ -1418,7 +1430,8 @@ pub(crate) enum NoRoute {
 ///
 /// A class's `max_vias` is a hard limit. Counting vias multiplies the search states, so the
 /// search runs without counting first and counts only when the path it found has too many
-/// vias: wherever the limit does not bind, the result is the unlimited search's.
+/// vias: wherever the limit does not bind, the result is the unlimited search's. The
+/// net's via budget (`Env::via_budget`) is searched for the same way but is soft.
 pub(crate) fn route_search(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Access]) -> Result<(Path, f64), NoRoute> {
     let room = env
         .board
@@ -1428,11 +1441,86 @@ pub(crate) fn route_search(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Acc
         .filter(|_| !env.via_limit_off)
         .map(|m| m.saturating_sub(env.vias_spent).min(u8::MAX as u32) as u8);
     let first = search(env, net, src, dst, None);
-    match (room, &first) {
+    let found = match (room, &first) {
         (Some(m), Ok((p, _))) if p.vias.len() > m as usize => search(env, net, src, dst, Some(m)),
         _ => first,
+    };
+    // The net's via budget is soft: a path over it is searched again with vias priced
+    // `BUDGET_VIA_SCALE` times higher, kept if it has fewer; with `via_budget_cap`, one
+    // still over it is searched again within it (and the class limit). The first path is
+    // kept when nothing better is found, or (cleanup) when the other runs further over
+    // other nets' pours (`over_pours`).
+    let Some(b) = env.via_budget.map(|b| b.min(u8::MAX as u32) as u8) else { return found };
+    let over = |r: &Result<(Path, f64), NoRoute>| r.as_ref().is_ok_and(|(p, _)| p.vias.len() > b as usize);
+    if !over(&found) {
+        return found;
     }
+    // In the cleanup reroute (`via_budget_cap`), vias are not saved by running across
+    // other nets' pours instead (a supply's pour cut in two is worse than a via).
+    let pours = |r: &Result<(Path, f64), NoRoute>| {
+        if env.via_budget_cap { r.as_ref().map_or(f64::INFINITY, |(p, _)| over_pours(env.board, net, p)) } else { 0.0 }
+    };
+    let limit = pours(&found) + BUDGET_POUR_SLACK;
+    let mut steep = env.with_extra(env.extra.clone());
+    steep.tune.via_cost *= BUDGET_VIA_SCALE;
+    let mut best = found;
+    let vias = |r: &Result<(Path, f64), NoRoute>| r.as_ref().map_or(usize::MAX, |(p, _)| p.vias.len());
+    let cheaper = search(&steep, net, src, dst, room);
+    if vias(&cheaper) < vias(&best) && pours(&cheaper) <= limit {
+        best = cheaper;
+    }
+    if env.via_budget_cap && over(&best) {
+        let capped = search(env, net, src, dst, Some(room.map_or(b, |m| m.min(b))));
+        if capped.is_ok() && pours(&capped) <= limit {
+            best = capped;
+        }
+    }
+    best
 }
+
+/// Length (nm) of `path` lying over zones of other nets, sampled every
+/// [`POUR_SAMPLE`] along each segment.
+fn over_pours(board: &Board, net: NetId, path: &Path) -> f64 {
+    over_pours_of(board, net, path.segs.iter().map(|s| (s.layer, s.a, s.b)))
+}
+
+/// [`over_pours`] of segments (layer, a, b) of `net`.
+pub(crate) fn over_pours_of(board: &Board, net: NetId, segs: impl Iterator<Item = (LayerId, Point, Point)>) -> f64 {
+    let zones: Vec<_> = board.zones().map(|(_, z)| z).filter(|z| z.net != net).collect();
+    if zones.is_empty() {
+        return 0.0;
+    }
+    let mut over = 0.0;
+    for (layer, a, b) in segs {
+        let s = Seg { layer, a, b, width: 0 };
+        let d = s.b - s.a;
+        let len = ((d.x as f64).powi(2) + (d.y as f64).powi(2)).sqrt();
+        let n = ((len / POUR_SAMPLE as f64).ceil() as i64).max(1);
+        let step = len / n as f64;
+        for k in 0..n {
+            let t = (k as f64 + 0.5) / n as f64;
+            let p = Point::new(s.a.x + (d.x as f64 * t) as Coord, s.a.y + (d.y as f64 * t) as Coord);
+            if zones.iter().any(|z| {
+                z.layer == s.layer
+                    && z.outline.bbox().contains(p)
+                    && z.outline.contains(p)
+                    && !z.holes.iter().any(|h| h.contains(p))
+            }) {
+                over += step;
+            }
+        }
+    }
+    over
+}
+
+/// Sampling step of [`over_pours`].
+const POUR_SAMPLE: Coord = 250_000;
+/// Extra length over other nets' pours a path may take to keep its net's via budget.
+const BUDGET_POUR_SLACK: f64 = 1_000_000.0;
+
+/// How much more a via costs where a connection's path would exceed its net's via
+/// budget (`Env::via_budget`).
+pub(crate) const BUDGET_VIA_SCALE: f64 = 8.0;
 
 /// One A* search; `via_room`: vias it may still place (`None`: unlimited, not counted).
 fn search(
