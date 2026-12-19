@@ -1595,6 +1595,7 @@ pub fn straighten(board: &mut Board, nets: &[NetId], snap: Coord) -> usize {
     }
     let areas = board.copper_areas();
     let mut done = 0;
+    let mut spokes: Option<Option<router_core::drc::SpokeGuard>> = None;
     for chain in router_core::drc::layout::plain_chains(board) {
         let net = chain.net;
         if !nets.contains(&net) || chain.pts.len() < 3 {
@@ -1610,7 +1611,14 @@ pub fn straighten(board: &mut Board, nets: &[NetId], snap: Coord) -> usize {
         {
             continue;
         }
-        let Some(route) = router_core::drc::layout::simpler_route(board, &chain, snap) else { continue };
+        // Thermal spokes pads cannot spare: a detour round one stays (taken once, lazily).
+        let guard = spokes.get_or_insert_with(|| {
+            let g = router_core::drc::SpokeGuard::new(board);
+            (!g.is_empty()).then_some(g)
+        });
+        let Some(route) = router_core::drc::layout::simpler_route(board, &chain, snap, guard.as_ref()) else {
+            continue;
+        };
         if router_core::drc::layout::bends(&route).0 >= bends {
             continue;
         }

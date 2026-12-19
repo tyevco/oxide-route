@@ -1784,6 +1784,18 @@ fn search(
             {
                 cost += env.tune.via_cost * crate::held::POUR_CUT_FACTOR;
             }
+            // A via pad across a thermal spoke a pad cannot spare (`crate::thermals`).
+            if let Some(g) = env.prefs.spokes {
+                let own = env.prefs.own.as_ref().map_or(&[][..], |n| &n[..]);
+                let stack = env.board.padstack(ps);
+                let class = env.board.rules.class(env.board.rules.default_class());
+                if span.iter().any(|l| {
+                    let r = stack.shape_on(l).map_or(0, |sh| sh.bbox().width() / 2);
+                    g.hits(l, here, here, r - class.rule(l).trace_width / 2, own)
+                }) {
+                    cost += env.tune.via_cost * crate::thermals::SPOKE_FACTOR;
+                }
+            }
             for (lj, &layer) in env.layers.iter().enumerate() {
                 if lj == li || !span.contains(layer) || !stub_ok(ps, env.layers[li], layer) {
                     continue;

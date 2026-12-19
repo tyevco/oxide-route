@@ -140,6 +140,19 @@ pub struct RouteOptions {
     /// spanning tree (`access::net_connections`). Set by [`chain_reroute`] for the net it
     /// routes again.
     pub plan_daisy: bool,
+    /// After routing, nets whose routed copper starves a thermal pad of its spokes are
+    /// routed again alone with those spokes kept clear
+    /// ([`crate::relieve_starved_thermals`]), each kept only if fewer pads are starved and
+    /// nothing else gets worse. Off by default: on a real board's full re-route one kept
+    /// reroute ended, after the optimiser, with more bends than a simpler route needed
+    /// (an `ExtraBends` the judge before the optimiser cannot foresee).
+    pub thermal_relief: bool,
+    /// Price moves that would take a thermal spoke a pad cannot spare
+    /// ([`router_core::drc::SpokeGuard`], taken on the board as `route_board` starts).
+    pub price_spokes: bool,
+    /// The spokes priced (`price_spokes`): set by `route_board` itself; `None` prices
+    /// nothing.
+    pub spoke_guard: Option<std::sync::Arc<router_core::drc::SpokeGuard>>,
 }
 
 impl Default for RouteOptions {
@@ -177,6 +190,9 @@ impl Default for RouteOptions {
             pour_guard: None,
             daisy_chains: true,
             plan_daisy: false,
+            thermal_relief: false,
+            price_spokes: false,
+            spoke_guard: None,
         }
     }
 }
@@ -456,6 +472,8 @@ pub(crate) struct Negotiation<'b> {
     pub refmap: router_core::reference::ReferenceMap,
     /// Held pours' cells routed copper must not take again (`RouteOptions::pour_guard`).
     pub pour_guard: Option<std::sync::Arc<crate::held::PourGuard>>,
+    /// Thermal spokes routed copper must not take (`RouteOptions::spoke_guard`).
+    pub spoke_guard: Option<std::sync::Arc<router_core::drc::SpokeGuard>>,
 }
 
 /// Fills each single-ended job's share of its net's via budget (the board checker's
@@ -639,6 +657,7 @@ impl Negotiation<'_> {
             env.refmap = self.facts[k].needs_ref.then_some(&self.refmap);
             env.prefs.for_job(board, &self.jobs[k]);
             env.prefs.pour_guard = self.pour_guard.as_deref();
+            env.prefs.spokes = self.spoke_guard.as_deref();
             env.breakouts = Some(&self.facts[k].breakouts);
             env.ribbon_boost = 3;
             let fresh = crate::pair::route_pair(&env, pj)
@@ -812,6 +831,7 @@ impl Negotiation<'_> {
                         env.refmap = self.facts[k].needs_ref.then_some(&self.refmap);
                         env.prefs.for_job(board, &self.jobs[k]);
                         env.prefs.pour_guard = self.pour_guard.as_deref();
+                        env.prefs.spokes = self.spoke_guard.as_deref();
                         // A job that failed twice (from both ends) is guided whatever its length.
                         if self.state[k].boost >= 4 {
                             env.guide_span = 0;
@@ -1094,6 +1114,16 @@ fn shed_conflicts(board: &Board, soft: &mut SoftIndex, jobs: &[Job]) -> Vec<(usi
 /// differential pairs, then stitching vias and phase matching.
 pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     let before: std::collections::HashSet<_> = board.vias().map(|(id, _)| id).collect();
+    // Thermal spokes pads cannot spare, on the board as it is before routing.
+    let priced;
+    let opts = if opts.price_spokes && opts.spoke_guard.is_none() && !opts.trust_pours {
+        let g = router_core::drc::SpokeGuard::new(board);
+        tracing::debug!(phase = "route", spokes = g.len(), "thermal spokes priced");
+        priced = RouteOptions { spoke_guard: (!g.is_empty()).then(|| std::sync::Arc::new(g)), ..opts.clone() };
+        &priced
+    } else {
+        opts
+    };
     // Nets with copper areas this run does not route (held): the routes must not cut their
     // pours apart (`spare_held_pours`).
     let watch = match &opts.nets {
@@ -1128,6 +1158,10 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     if opts.cleanup && opts.cleanup_via_budgets && !opts.via_budgets && !opts.trust_pours {
         let n = budget_reroute(board, opts);
         tracing::info!(phase = "route", rerouted = n, "via budget reroute");
+    }
+    if opts.thermal_relief && !opts.trust_pours {
+        let n = crate::thermals::relieve_starved_thermals(board, opts);
+        tracing::info!(phase = "route", rerouted = n, "thermal relief");
     }
     // Vias the router drilled into soldered pads (plane drops at decoupling capacitors)
     // are specified filled and capped.
@@ -1731,7 +1765,7 @@ pub fn chain_reroute(board: &mut Board, opts: &RouteOptions, watch: Option<&crat
     done
 }
 
-fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
+pub(crate) fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     let mut report = RouteReport::default();
     let nets: Vec<NetId> = match &opts.nets {
         Some(n) => n.clone(),
@@ -1816,6 +1850,7 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         masks: crate::guide::Masks::new(board),
         refmap: router_core::reference::ReferenceMap::new(board),
         pour_guard: opts.pour_guard.clone(),
+        spoke_guard: opts.spoke_guard.clone(),
     };
     if opts.via_budgets {
         set_via_budgets(&mut neg.facts, board, &jobs);

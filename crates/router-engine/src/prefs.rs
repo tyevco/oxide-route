@@ -44,7 +44,8 @@ pub(crate) const BEND_SQUARE: f64 = std::f64::consts::PI / 180.0;
 type Term = fn(&Env<'_>, usize, Point, Point) -> Option<f64>;
 
 /// Every preference, in the order its multiplier is applied.
-const TERMS: &[Term] = &[edge, section, flex_stagger, decap, flex_bend, crosstalk, weave, held_pour, budget_pour];
+const TERMS: &[Term] =
+    &[edge, section, flex_stagger, decap, flex_bend, crosstalk, weave, held_pour, budget_pour, thermal_spoke];
 
 /// A flat price added to a planar move `a → b` of length `len` (nm) on routable layer
 /// index `li` (0 where the preference does not apply).
@@ -101,6 +102,11 @@ pub(crate) struct Preferences<'a> {
     /// via price's own `BUDGET_VIA_SCALE`), so a via the budget saves is never bought with
     /// a pour crossing priced as it was before vias got dearer.
     pub budget_pours: Option<(Vec<Vec<&'a router_core::board::Zone>>, f64)>,
+    /// Thermal spokes pads cannot spare ([`router_core::drc::SpokeGuard`]): a move of
+    /// another net than the job's that would take one costs `SPOKE_FACTOR` times its length.
+    pub spokes: Option<&'a router_core::drc::SpokeGuard>,
+    /// The job's nets (both the same for a single-ended job).
+    pub own: Option<[NetId; 2]>,
 }
 
 /// A job's nets and, per routable layer, the layers a move there couples to with their
@@ -162,6 +168,7 @@ impl<'a> Preferences<'a> {
         self.weave = weave_bound(board, job);
         self.decap = decap_drop(board, job);
         self.stagger = (!board.bend_areas.is_empty()).then(|| job_nets(job));
+        self.own = Some(job_nets(job));
     }
 }
 
@@ -266,6 +273,14 @@ fn budget_pour(env: &Env<'_>, li: usize, a: Point, b: Point) -> Option<f64> {
     let zones = zones.get(li).filter(|z| !z.is_empty())?;
     let (over, len) = crate::astar::over_zones(zones, a, b);
     (over > 0.0).then(|| 1.0 + (scale - 1.0) * over / len.max(1.0))
+}
+
+/// Across a thermal spoke a pad cannot spare, or into the room its end needs on the pour
+/// (`router_core::drc::SpokeGuard`): priced per length like a held pour's cut.
+fn thermal_spoke(env: &Env<'_>, li: usize, a: Point, b: Point) -> Option<f64> {
+    let g = env.prefs.spokes?;
+    let own = env.prefs.own.as_ref().map_or(&[][..], |n| &n[..]);
+    g.hits(env.layers[li], a, b, 0, own).then_some(crate::thermals::SPOKE_FACTOR)
 }
 
 /// Between sections of a split ground off its bridge: a flat price, so the crossing moves
