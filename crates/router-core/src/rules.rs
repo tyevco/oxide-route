@@ -107,6 +107,11 @@ pub struct NetClass {
     pub parallel_gap: Option<Coord>,
     /// Allowed intra-pair skew (ps).
     pub intra_pair_skew_tolerance_ps: Option<f64>,
+    /// Allowed intra-pair skew as a length (nm; KiCad `skew (within_diff_pairs)` in mm):
+    /// phase matching then matches the legs in KiCad's length model
+    /// (`drc::kicad_lengths`) rather than in delay.
+    #[serde(default)]
+    pub intra_pair_skew_nm: Option<Coord>,
     /// A layer change must have a GND stitching via within this radius (nm).
     pub require_stitching_via_radius: Option<Coord>,
     /// Clearance between the two legs of a pair of this class where they are not running
@@ -175,6 +180,7 @@ impl NetClass {
             rise_time_ps: None,
             parallel_gap: None,
             intra_pair_skew_tolerance_ps: None,
+            intra_pair_skew_nm: None,
             require_stitching_via_radius: None,
             diff_pair_clearance: None,
             impedance: None,

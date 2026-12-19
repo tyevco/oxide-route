@@ -486,6 +486,15 @@ fn analyze_and_render(
     for v in report.violations.iter().take(20) {
         warn!(phase = "drc", kind = ?v.kind, "{}", v.message);
     }
+    // KiCad's skew rules are a pass / fail of their own: say so when any is not met.
+    let skew = report.warnings.iter().filter(|v| v.kind == drc::ViolationKind::SkewOutOfRange).count();
+    if skew > 0 {
+        warn!(
+            phase = "drc",
+            nets = skew,
+            "nets outside their KiCad skew rule (SkewOutOfRange); lane groups are matched only with --tune"
+        );
+    }
     if let Some(path) = &args.drc_out {
         let mut text = String::new();
         for (sev, list) in [("error", &report.violations), ("warning", &report.warnings)] {
@@ -866,6 +875,7 @@ fn log_route(report: &router_engine::RouteReport, ms: f64) {
             pair = %p.name,
             coupled = p.coupled,
             skew_ps = p.skew_ps,
+            skew_mm = p.skew_mm,
             bumps = p.bumps,
             "differential pair"
         );

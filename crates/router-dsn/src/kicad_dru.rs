@@ -47,7 +47,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use router_core::Board;
-use router_core::board::{Keepout, KeepoutKind, LengthWindow, MatchGroup, NeckRegion};
+use router_core::board::{Keepout, KeepoutKind, LengthWindow, MatchGroup, NeckRegion, SkewRule};
 use router_core::ids::{DiffPairId, NetClassId, NetId, PadId};
 use router_core::layer::LayerKind;
 use router_core::rules::NetClass;
@@ -1459,6 +1459,16 @@ fn net_constraint(
             f(acc.pair(p));
         }
     };
+    // What KiCad's DRC checks: a net's last matching skew rule, nothing earlier.
+    if let Constraint::Skew { max, within_diff_pairs } = *c {
+        for r in &mut board.skew_rules {
+            r.nets.retain(|n| !hit.contains(n));
+        }
+        board.skew_rules.retain(|r| !r.nets.is_empty());
+        if !hit.is_empty() {
+            board.skew_rules.push(SkewRule { name: rule.name.clone(), nets: hit.to_vec(), max, within_diff_pairs });
+        }
+    }
     match *c {
         Constraint::DiffPairGap(r) => on_pairs(&|l| {
             for &k in keys {
@@ -1717,6 +1727,9 @@ fn pair_class(class: &mut NetClass, lim: &PairLimits, env: &Facts) {
         class.max_uncoupled_length = Some(class.max_uncoupled_length.map_or(u / 2, |m| m.min(u / 2)));
     }
     // A length on the fastest layer is the tightest reading of it as a delay.
+    if let Some(s) = lim.skew {
+        class.intra_pair_skew_nm = Some(class.intra_pair_skew_nm.map_or(s, |t| t.min(s)));
+    }
     if let Some(s) = lim.skew.filter(|_| env.fastest.is_finite()) {
         let ps = s as f64 / 1e6 * env.fastest;
         class.intra_pair_skew_tolerance_ps = Some(class.intra_pair_skew_tolerance_ps.map_or(ps, |t| t.min(ps)));
@@ -2172,6 +2185,37 @@ mod tests {
         let loud: Vec<_> = warnings.iter().filter(|w| w.message.starts_with("UNENFORCED CLEARANCE")).collect();
         assert_eq!(loud.len(), 1, "{warnings:?}");
         assert!(loud[0].message.contains("`iso`"));
+    }
+
+    #[test]
+    fn a_nets_last_skew_rule_is_the_one_kicad_checks() {
+        // KiCad's DRC checks a net against its last matching skew rule only: the group
+        // rule takes CK_P / CK_N from the pair rule before it, so their pair limit is not
+        // checked (it still phase-matches the pair, in mm).
+        let src = r#"(version 1)
+(rule "pairs" (condition "A.inDiffPair('*')") (constraint skew (max 0.1mm) (within_diff_pairs)))
+(rule "lanes" (condition "A.NetName == 'CK_*' || A.NetName == 'D0'") (constraint skew (max 0.5mm)))
+"#;
+        let (mut b, _, [p, n, d0, _]) = hs_board();
+        apply_custom_rules(&mut b, &parse_custom_rules(src));
+        assert_eq!(b.skew_rules.len(), 1, "{:?}", b.skew_rules);
+        let r = &b.skew_rules[0];
+        assert_eq!(
+            (r.name.as_str(), r.nets.as_slice(), r.max, r.within_diff_pairs),
+            ("lanes", &[p, n, d0][..], 500 * UM, false)
+        );
+        let pair = b.diff_pair(b.diff_pair_of(p).expect("pair"));
+        assert_eq!(b.rules.class(pair.class.expect("derived")).intra_pair_skew_nm, Some(100 * UM));
+        // The other way round both rules keep their nets.
+        let src = r#"(version 1)
+(rule "lanes" (condition "A.NetName == 'D0'") (constraint skew (max 0.5mm)))
+(rule "pairs" (condition "A.inDiffPair('*')") (constraint skew (max 0.1mm) (within_diff_pairs)))
+"#;
+        let (mut b, _, _) = hs_board();
+        apply_custom_rules(&mut b, &parse_custom_rules(src));
+        let got: Vec<(&str, usize, bool)> =
+            b.skew_rules.iter().map(|r| (r.name.as_str(), r.nets.len(), r.within_diff_pairs)).collect();
+        assert_eq!(got, [("lanes", 1, false), ("pairs", 2, true)]);
     }
 
     #[test]

@@ -744,6 +744,22 @@ pub struct LengthWindow {
     pub max: Option<Coord>,
 }
 
+/// A KiCad `skew` rule as KiCad's DRC applies it: over the nets whose last matching
+/// `skew` rule this is (a later rule takes a net from an earlier one), measured in KiCad's
+/// length model (`drc::kicad_lengths`). With `within_diff_pairs` each pair's two legs are
+/// compared, else every net with the longest.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SkewRule {
+    /// Rule name.
+    pub name: String,
+    /// Nets it applies to.
+    pub nets: Vec<NetId>,
+    /// Largest allowed difference from the longest net (nm).
+    pub max: Coord,
+    /// Compare the two legs of each differential pair only.
+    pub within_diff_pairs: bool,
+}
+
 /// What kind of new copper a clearance probe represents (keepouts apply selectively).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeKind {
@@ -798,6 +814,9 @@ pub struct Board {
     pub match_groups: Vec<MatchGroup>,
     /// Absolute length windows.
     pub length_windows: Vec<LengthWindow>,
+    /// KiCad `skew` rules in mm, each over the nets whose winning skew rule it is (DRC
+    /// `SkewOutOfRange`).
+    pub skew_rules: Vec<SkewRule>,
     /// Flex bend areas.
     pub bend_areas: Vec<BendArea>,
     /// Mixed-signal sections.
@@ -857,6 +876,7 @@ impl Board {
             rules,
             match_groups: Vec::new(),
             length_windows: Vec::new(),
+            skew_rules: Vec::new(),
             bend_areas: Vec::new(),
             rule_areas: Vec::new(),
             plain_holes: Vec::new(),

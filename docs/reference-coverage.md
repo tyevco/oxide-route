@@ -173,7 +173,10 @@ centre-to-centre).** — **Done.**
 
 **Intra-pair skew budget (5 mil to 20 % of t_r or UI; books differ).** — **Done.**
 - Sources: TI pp 16–18; SC 10 p 42; Bogatin SI/PI p 623; EMA PCIe p 13.
-- Implementation: pin-to-pin skew in ps, `intra_pair_skew_tolerance_ps`.
+- Implementation: pin-to-pin skew in ps, `intra_pair_skew_tolerance_ps`; a KiCad mm
+  `skew (within_diff_pairs)` is matched as KiCad measures it, in length
+  (`intra_pair_skew_nm`, `drc::kicad_lengths`), and DRC `SkewOutOfRange` checks every
+  KiCad skew rule (pairs and lane groups) as KiCad's `skew_out_of_range` does.
 
 **Pair vias: both legs, same padstack, symmetric.** — **Done.**
 - Sources: TI p 12; SC 20 pp 54–55.
