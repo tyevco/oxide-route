@@ -515,16 +515,26 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   `layout_rules` report it so. The router's own judges (`route_shape_rules`,
   `net_review_rules`, `router_layout_rules`: cleanup reroute, branch rejoin / reroute,
   overlap repair) keep the older per-piece count (`link_via_budgets`: per piece of
-  copper, two vias per pad-to-pad link), so default routing is unchanged. The search
-  honours the budget only on request (`RouteOptions::via_budgets`, `--via-budgets`, off by
-  default; off, no routing decision changes): each single-ended connection gets the
-  net's budget less its board vias and its other connections' vias (`Env::via_budget`);
-  a path over it is searched again with vias `BUDGET_VIA_SCALE` dearer and kept if it
-  has fewer; the cleanup reroute then picks and judges nets by the checker's count and
-  (`via_budget_cap`) searches one still over it again within it, unless that runs
-  further over other nets' pours. Never a hard limit, so no
-  connection is lost to it; held-pour sparing runs without it. Opt-in because on a real
-  board it cut nets over budget but cut a held supply pour the sparing could not mend.
+  copper, two vias per pad-to-pad link) while negotiating and in the first cleanup. Once
+  routing is settled (after the held-pour sparing), `budget_reroute`
+  (`RouteOptions::cleanup_via_budgets`, on by default, `--no-cleanup-via-budgets`) routes
+  each plain net over the checker's budget again alone within it (`via_budget_cap`), kept
+  on the cleanup reroute's terms with the checker's count (≤ 10 % + 1 mm more copper,
+  plus `BUDGET_VIA_LENGTH` per via saved) and only where no other net's pour, held or
+  not, is cut into more pieces (`pours_whole`, `connectivity::net_islands`) and no more
+  thermal pads are starved; negotiation, the first cleanup and the sparing are untouched,
+  so nothing else moves. The search also honours the budget while negotiating on
+  request (`RouteOptions::via_budgets`, `--via-budgets`, off by default): each
+  single-ended connection gets the net's budget less its board vias and its other
+  connections' vias (`Env::via_budget`); a path over it is searched again with vias
+  `BUDGET_VIA_SCALE` dearer and moves over other nets' pours dearer by the same scale
+  (`Preferences::budget_pours`), kept if it has fewer vias and runs no further over other
+  nets' pours (`over_pours`, one sample of slack); the cleanup reroute then picks and
+  judges nets by the checker's count, searches one still over it again within it, and
+  keeps pours whole as `budget_reroute` does. Never a hard limit, so no connection is
+  lost to it; held-pour sparing runs without it. Negotiation stays opt-in: on a real
+  board it still moved pairs' neighbours, supply pours and the optimiser's work enough
+  to leave a connection open.
 - The optimiser leaves no acute junction (`drc::acute_angles`, DRC warnings) it can
   reshape: corners of two movable tracks with nothing else at the point, and T-joins or
   locked-leg corners whose stub is movable; diff-pair nets are never reshaped. Coupled

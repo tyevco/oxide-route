@@ -427,10 +427,15 @@ fn a_signal_keeps_its_net_via_budget_across_connections() {
     // A short wall: a via is cheaper than the 5 mm round it, until the budget is spent.
     let (free, budget, _) = run(power, 5.0, RouteOptions::default());
     assert_eq!((free, budget), (4, None), "both connections hop their wall");
-    // Budgets are opt-in: by default the signal hops both walls as the supply does.
-    let (free, budget, warned) = run(None, 5.0, RouteOptions::default());
-    assert_eq!((free, budget, warned), (4, Some(3), 1), "default routing ignores the budget");
-    let budgets = RouteOptions { via_budgets: true, ..RouteOptions::default() };
+    // Without budgets the signal hops both walls as the supply does.
+    let off = RouteOptions { cleanup_via_budgets: false, ..RouteOptions::default() };
+    let (free, budget, warned) = run(None, 5.0, off.clone());
+    assert_eq!((free, budget, warned), (4, Some(3), 1), "routing without budgets ignores them");
+    // By default the cleanup reroute routes the net again within its budget.
+    let (vias, budget, warned) = run(None, 5.0, RouteOptions::default());
+    assert_eq!(budget, Some(3));
+    assert!(vias <= 3 && warned == 0, "{vias} vias");
+    let budgets = RouteOptions { via_budgets: true, ..off };
     let (vias, budget, warned) = run(None, 5.0, budgets.clone());
     assert_eq!(budget, Some(3));
     assert!(vias <= 3 && warned == 0, "{vias} vias");
@@ -512,7 +517,8 @@ fn a_via_budget_never_runs_over_a_held_pour() {
         })
         .unwrap();
         // No pour repairs: the search alone keeps off the pour.
-        let opts = RouteOptions { nets: Some(vec![a]), pour_repairs: 0, via_budgets: budgets, ..RouteOptions::default() };
+        let opts =
+            RouteOptions { nets: Some(vec![a]), pour_repairs: 0, via_budgets: budgets, ..RouteOptions::default() };
         let rep = route_board(&mut b, &opts);
         assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
         let over = b.tracks().any(|(_, t)| t.net == a && t.layer == LayerId(0) && t.seg.a.y.max(t.seg.b.y) > 4 * MM);

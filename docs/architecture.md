@@ -378,10 +378,21 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        `BUDGET_VIA_SCALE` times higher (`Env::via_budget`), and in the cleanup reroute
        capped where a path within it exists. On a real board it cut the nets over budget
        by about a third but the changed routes cut a held supply pour the sparing could
-       not mend, and on the synthetic BGA it moved delay tuning; making it the default
-       needs budgets that also keep off held pours. A default-on cleanup that applied
-       budgets, refused more and ran twice gave no gain there and grew other warnings,
-       so it was not taken.
+       not mend, and on the synthetic BGA it moved delay tuning. The dearer-via search
+       now prices moves over other nets' pours by the same scale and refuses a path that
+       runs further over them (`Preferences::budget_pours`, `over_pours`), which kept
+       the held pours whole on that board, but the changed negotiation still left a
+       supply connection open on the full re-route (and the optimiser cut a held ground
+       pour on the partial one), so it stays opt-in. What is on by default is
+       `budget_reroute`: once routing is settled, after the held-pour sparing, each plain
+       net over the checker's budget is routed again alone within it, kept on the
+       cleanup's terms and only where no other net's pour (held or not) is cut into more
+       pieces and no thermal pad is starved (`pours_whole`). It moves nothing else, so
+       its gain is what one net can do alone: on two real-board runs ViaBudget 46 → 40
+       and 43 → 41 with no connection, pair or pour lost and no warning kind up. An
+       earlier default-on cleanup that applied budgets inside the first cleanup (before
+       the sparing) moved the sparing's outcome and left a held pour cut, so the pass
+       runs last.
        Branches the simple routes leave are then
        searched pad to pad on the routing lattice (`branches::reroute_branches`, in the
        optimise stage after `rejoin_branches`: one layer, no via, ending only at pads of

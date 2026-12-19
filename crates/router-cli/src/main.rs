@@ -215,11 +215,17 @@ struct RouteArgs {
     #[arg(long)]
     no_pair_vias: bool,
     /// Keep low-speed signals within their via budget (two vias plus one per pad past
-    /// the second): vias over the budget cost more while negotiating, and the cleanup
-    /// reroute searches within it. Off by default: it moves the rest of the routing (and
-    /// a partial run's held pours) unpredictably.
+    /// the second) while negotiating too: vias over the budget cost more (and so do other
+    /// nets' pours, so no via is bought with a pour crossing). Off by default: it moves
+    /// the rest of the routing unpredictably. Nets left over it are routed again once
+    /// routing is settled either way (see `--no-cleanup-via-budgets`).
     #[arg(long)]
     via_budgets: bool,
+    /// Leave nets over their via budget as routed: by default, once routing is settled,
+    /// each is routed again alone within it where that loses nothing, cuts no other
+    /// net's pour and starves no thermal pad.
+    #[arg(long)]
+    no_cleanup_via_budgets: bool,
     /// GND stitching via within this radius (mm) of every router via of a differential
     /// pair or impedance-controlled class that declares no `require_stitching_via_radius`.
     #[arg(long)]
@@ -620,6 +626,7 @@ fn build_pipeline(
                 delay_detours: !args.no_detours,
                 pair_vias: !args.no_pair_vias,
                 via_budgets: args.via_budgets,
+                cleanup_via_budgets: !args.no_cleanup_via_budgets,
                 // `--stitch-all` alone stitches pairs and impedance classes within 1 mm.
                 stitch_radius: args
                     .stitch_radius_mm

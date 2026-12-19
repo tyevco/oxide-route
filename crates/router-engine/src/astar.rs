@@ -1458,7 +1458,8 @@ pub(crate) fn route_search(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Acc
     if !over(&found) {
         return found;
     }
-    let pours = |r: &Result<(Path, f64), NoRoute>| r.as_ref().map_or(f64::INFINITY, |(p, _)| over_pours(env.board, net, p));
+    let pours =
+        |r: &Result<(Path, f64), NoRoute>| r.as_ref().map_or(f64::INFINITY, |(p, _)| over_pours(env.board, net, p));
     let limit = pours(&found) + BUDGET_POUR_SLACK;
     let mut steep = env.with_extra(env.extra.clone());
     steep.tune.via_cost *= BUDGET_VIA_SCALE;
