@@ -534,7 +534,7 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   `net_review_rules`, `router_layout_rules`: cleanup reroute, branch rejoin / reroute,
   overlap repair) keep the older per-piece count (`link_via_budgets`: per piece of
   copper, two vias per pad-to-pad link) while negotiating and in the first cleanup. Once
-  routing is settled (after the held-pour sparing), `budget_reroute`
+  routing is settled (after the held-pour sparing and the daisy chains), `budget_reroute`
   (`RouteOptions::cleanup_via_budgets`, on by default, `--no-cleanup-via-budgets`) routes
   each plain net over the checker's budget again alone within it (`via_budget_cap`), kept
   on the cleanup reroute's terms with the checker's count (≤ 10 % + 1 mm more copper,

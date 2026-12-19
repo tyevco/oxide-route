@@ -414,7 +414,7 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        the held pours whole on that board, but the changed negotiation still left a
        supply connection open on the full re-route (and the optimiser cut a held ground
        pour on the partial one), so it stays opt-in. What is on by default is
-       `budget_reroute`: once routing is settled, after the held-pour sparing, each plain
+       `budget_reroute`: once routing is settled, after the held-pour sparing and the daisy chains, each plain
        net over the checker's budget is routed again alone within it, kept on the
        cleanup's terms and only where no other net's pour (held or not) is cut into more
        pieces and no thermal pad is starved (`pours_whole`). It moves nothing else, so
