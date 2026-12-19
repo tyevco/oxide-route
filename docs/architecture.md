@@ -369,7 +369,20 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        boards, none on the caliper slider). After negotiation, `cleanup_reroute` routes
        nets with a hairpin, a branch off a pad or too many vias again alone on the
        finished board and keeps the better result (caliper slider: branches 12 → 8,
-       hairpins 12 → 10, via budget 31 → 26). Branches the simple routes leave are then
+       hairpins 12 → 10, via budget 31 → 26). `ViaBudget` now counts as the board
+       checker's `SIGNAL_VIA_BUDGET` does (all of a signal net's vias against 2 + 1 per
+       pad past the second; rail-named nets exempt); the router's own judges keep the
+       older per-piece count (`link_via_budgets`), so default routing is unchanged. The
+       search can honour the budget softly, opt-in only (`--via-budgets`,
+       `RouteOptions::via_budgets`): vias over the net's budget priced
+       `BUDGET_VIA_SCALE` times higher (`Env::via_budget`), and in the cleanup reroute
+       capped where a path within it exists. On a real board it cut the nets over budget
+       by about a third but the changed routes cut a held supply pour the sparing could
+       not mend, and on the synthetic BGA it moved delay tuning; making it the default
+       needs budgets that also keep off held pours. A default-on cleanup that applied
+       budgets, refused more and ran twice gave no gain there and grew other warnings,
+       so it was not taken.
+       Branches the simple routes leave are then
        searched pad to pad on the routing lattice (`branches::reroute_branches`, in the
        optimise stage after `rejoin_branches`: one layer, no via, ending only at pads of
        the other piece, the net's own copper kept at clearance; plain nets without copper

@@ -214,6 +214,12 @@ struct RouteArgs {
     /// before.
     #[arg(long)]
     no_pair_vias: bool,
+    /// Keep low-speed signals within their via budget (two vias plus one per pad past
+    /// the second): vias over the budget cost more while negotiating, and the cleanup
+    /// reroute searches within it. Off by default: it moves the rest of the routing (and
+    /// a partial run's held pours) unpredictably.
+    #[arg(long)]
+    via_budgets: bool,
     /// GND stitching via within this radius (mm) of every router via of a differential
     /// pair or impedance-controlled class that declares no `require_stitching_via_radius`.
     #[arg(long)]
@@ -613,6 +619,7 @@ fn build_pipeline(
                 max_iterations: args.max_iterations,
                 delay_detours: !args.no_detours,
                 pair_vias: !args.no_pair_vias,
+                via_budgets: args.via_budgets,
                 // `--stitch-all` alone stitches pairs and impedance classes within 1 mm.
                 stitch_radius: args
                     .stitch_radius_mm
