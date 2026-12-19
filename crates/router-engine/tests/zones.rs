@@ -357,3 +357,48 @@ fn decoupling_capacitors_over_a_pour_drop_by_their_own_vias() {
     assert!(drops.iter().all(|d| !d.is_empty()), "{drops:?}");
     assert_ne!(drops[0][0].0, drops[1][0].0);
 }
+
+/// A run that routes only the signal holds the ground net, whose pour joins its two pads:
+/// the signal's straight way across the pour would cut it in two, and nothing may add
+/// copper to a held net. The run is routed again with the pour's cut cells priced, and
+/// the signal goes under the pour on another layer, so ground stays joined.
+#[test]
+fn a_partial_route_spares_a_held_pour() {
+    let build = || {
+        let mut b = board();
+        let (gnd, sig) = (b.add_net("GND", None).unwrap(), b.add_net("S", None).unwrap());
+        smd(&mut b, "A", mm(5.0, 10.0), LayerId(0), gnd);
+        smd(&mut b, "B", mm(25.0, 10.0), LayerId(0), gnd);
+        smd(&mut b, "S1", mm(15.0, 1.3), LayerId(0), sig);
+        smd(&mut b, "S2", mm(15.0, 18.7), LayerId(0), sig);
+        b.add_zone(Zone {
+            name: Some("GND_TOP".into()),
+            net: gnd,
+            layer: LayerId(0),
+            outline: Polygon::from_rect(&Rect::new(mm(1.0, 1.0), mm(29.0, 19.0))),
+            priority: 0,
+            holes: Vec::new(),
+            thermal: None,
+            hatched: false,
+            clearance: None,
+            min_thickness: None,
+            remove_islands: None,
+        })
+        .unwrap();
+        (b, gnd, sig)
+    };
+    // Without the check (no pour repairs), the signal cuts the held pour.
+    let (mut b, gnd, sig) = build();
+    let rep = route_board(&mut b, &RouteOptions { nets: Some(vec![sig]), pour_repairs: 0, ..RouteOptions::default() });
+    assert!(rep.failed.is_empty(), "{rep:#?}");
+    assert!(ratsnest(&b).airwires.iter().any(|a| a.net == gnd), "the straight track cuts the pour");
+
+    let (mut b, gnd, sig) = build();
+    let rep = route_board(&mut b, &RouteOptions { nets: Some(vec![sig]), ..RouteOptions::default() });
+    assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
+    assert_eq!(ratsnest(&b).incomplete_nets, 0, "{:?}", ratsnest(&b).airwires);
+    assert!(drc::check(&b).is_clean());
+    // Ground is joined by its pour alone, as before: the held net got no copper.
+    assert!(!b.tracks().any(|(_, t)| t.net == gnd) && !b.vias().any(|(_, v)| v.net == gnd));
+    assert!(b.vias().any(|(_, v)| v.net == sig), "the signal crosses under the pour");
+}
