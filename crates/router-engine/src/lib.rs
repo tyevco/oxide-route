@@ -40,7 +40,8 @@ pub use elongate::DetourReport;
 pub use optimize::{OptimizeReport, optimize, optimize_on};
 pub use overlaps::merge_overlaps;
 pub use pathfinder::{
-    ConnReport, IterationReport, PairReport, RouteOptions, RouteReport, budget_reroute, cleanup_reroute, route_board,
+    ConnReport, IterationReport, PairReport, RouteOptions, RouteReport, budget_reroute, chain_reroute, cleanup_reroute,
+    route_board,
 };
 
 /// Unlocked copper of the nets a run does not route, locked for the run

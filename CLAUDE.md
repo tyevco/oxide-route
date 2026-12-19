@@ -462,6 +462,14 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   signal nets) rebuilds a chain end whose last turn sits inside a via's copper by a simple
   route turning outside it and drops stubs lying wholly in a pad, per step kept only if
   nothing else of the net (nor nearby pours) gets worse; via joins stay at the centre.
+  Before that, `pathfinder::chain_reroute` (end of `route_board`,
+  `RouteOptions::daisy_chains`, default on, `--no-daisy-chains`) routes each plain signal net
+  (`access::daisy_chainable`: not a strict-tee supply, no areas, pair, match group,
+  length window or rise time) with a `StrictTee` again alone as one open chain of its
+  islands (`access::chain_order`, `RouteOptions::plan_daisy`), kept only with its tees
+  down, connectivity and open connections kept, no net's shape warning (per kind), its
+  topology rules, edge / antipad advice or held-pour cuts up, ≤ 50 % + 2 mm more copper,
+  and no more vias unless one per tee removed within `layout::via_budget`.
   `PourEdgeAngle` (own check `pour_edge_angles`) flags outline / cut-out edges off
   0/45/90° by over 0.5°, runs of gently turning chords within an arc sagitta (flattened arcs) exempt.
   `drc::starved_thermals` (`StarvedThermal`, KiCad `starved_thermal`) casts a thermal

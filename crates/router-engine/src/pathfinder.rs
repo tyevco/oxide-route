@@ -132,6 +132,14 @@ pub struct RouteOptions {
     /// (`crate::held`): moves over them cost more. Set by `route_board` itself when a
     /// partial route cuts a held pour; `None` prices nothing.
     pub pour_guard: Option<std::sync::Arc<crate::held::PourGuard>>,
+    /// After routing, plain signal nets (`access::daisy_chainable`) left with a strict tee
+    /// (a pad or via with a third track end, a branch off a track) are routed again alone
+    /// as a daisy chain, pad to pad ([`chain_reroute`]), each kept only if it is better.
+    pub daisy_chains: bool,
+    /// Plan daisy-chainable nets as one open chain of their islands rather than a
+    /// spanning tree (`access::net_connections`). Set by [`chain_reroute`] for the net it
+    /// routes again.
+    pub plan_daisy: bool,
 }
 
 impl Default for RouteOptions {
@@ -167,6 +175,8 @@ impl Default for RouteOptions {
             cleanup_via_budgets: true,
             via_budget_cap: false,
             pour_guard: None,
+            daisy_chains: true,
+            plan_daisy: false,
         }
     }
 }
@@ -1105,6 +1115,16 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         let n = budget_reroute(board, opts);
         tracing::info!(phase = "route", rerouted = n, "via budget reroute");
     }
+    if opts.daisy_chains && opts.cleanup {
+        let t0 = std::time::Instant::now();
+        let n = chain_reroute(board, opts, watch.as_ref());
+        tracing::info!(
+            phase = "route",
+            rerouted = n,
+            elapsed_ms = t0.elapsed().as_secs_f64() * 1e3,
+            "daisy-chain reroute"
+        );
+    }
     // Vias the router drilled into soldered pads (plane drops at decoupling capacitors)
     // are specified filled and capped.
     router_core::drc::seal_vias_in_pads(board, |id, _| !before.contains(&id));
@@ -1543,6 +1563,170 @@ fn pours_whole(before: &Board, after: &Board, net: NetId) -> bool {
     nets.into_iter().all(|z| crate::optimize::islands_of(after, z) <= crate::optimize::islands_of(before, z))
 }
 
+/// Copper a chain may add over the tree it replaces: this fraction of the net's routed
+/// length, plus [`CHAIN_EXTRA_NM`].
+const CHAIN_EXTRA_FRAC: f64 = 0.5;
+/// See [`CHAIN_EXTRA_FRAC`].
+const CHAIN_EXTRA_NM: f64 = 2_000_000.0;
+
+/// The board checker's strict tee rule (`drc::layout::strict_tees`): a plain signal net is
+/// a daisy chain, each pad and via entered and left once. Negotiation joins a net's
+/// islands by a spanning tree, so a pad (or a via two connections share) can end up with
+/// three track ends. After routing, each daisy-chainable net (`access::daisy_chainable`,
+/// three pads or more, in the run) with a `StrictTee` warning is routed again alone on the
+/// finished board, everything else fixed, its islands joined as one open chain
+/// (`access::chain_order`). Kept only if the net's `StrictTee` warnings go down (counted
+/// on the routes as laid: judging them after a trial `trim_anchor_stubs` was ten times
+/// slower and kept no more chains on a real board), no shape warning of
+/// any net goes up (`route_shape_rules` per net and kind, the net's topology rules), the
+/// board's `FabEdgeClearance` / `AntipadWeb` counts and held pours' cuts do not grow,
+/// the net is as connected (with pours and on copper alone) and the board has no more
+/// open connections, with at most [`CHAIN_EXTRA_FRAC`] (plus [`CHAIN_EXTRA_NM`]) more
+/// copper (a chain is longer than the tree it replaces) and no more vias, unless one
+/// more per tee removed and the net within the checker's via budget
+/// (`layout::via_budget`). Where the chain does not route, or is not better, the tree
+/// stays.
+pub fn chain_reroute(board: &mut Board, opts: &RouteOptions, watch: Option<&crate::held::HeldPours>) -> usize {
+    use router_core::drc::{ViolationKind as K, layout};
+    let candidates: Vec<NetId> = board
+        .nets()
+        .filter(|(id, n)| {
+            n.pads.len() >= 3
+                && opts.nets.as_ref().is_none_or(|s| s.contains(id))
+                && crate::access::daisy_chainable(board, *id)
+                && board.tracks().any(|(_, t)| t.net == *id && t.fixed == FixedState::Unfixed)
+        })
+        .map(|(id, _)| id)
+        .collect();
+    if candidates.is_empty() {
+        return 0;
+    }
+    let mut warned: Vec<(NetId, usize)> =
+        candidates.into_iter().map(|n| (n, layout::net_strict_tees(board, n).len())).filter(|&(_, k)| k > 0).collect();
+    if warned.is_empty() {
+        return 0;
+    }
+    warned.sort_by_key(|&(n, k)| (std::cmp::Reverse(k), board.net(n).name.clone()));
+    let shapes = |b: &Board| {
+        let mut m: BTreeMap<(NetId, K), usize> = BTreeMap::new();
+        for v in layout::route_shape_rules(b) {
+            if let Some(n) = b.item_net(v.a) {
+                *m.entry((n, v.kind)).or_default() += 1;
+            }
+        }
+        m
+    };
+    let copper = |b: &Board, net: NetId| {
+        let len: f64 = b
+            .tracks()
+            .filter(|(_, t)| t.net == net && t.fixed == FixedState::Unfixed)
+            .map(|(_, t)| t.seg.length())
+            .sum();
+        let vias = b.vias().filter(|(_, v)| v.net == net && v.fixed == FixedState::Unfixed).count();
+        (len, vias)
+    };
+    let guard = |b: &Board| (router_core::drc::fab_edge_clearances(b).len(), router_core::drc::antipad_webs(b).len());
+    let mut cur = shapes(board);
+    let mut cur_guard = guard(board);
+    let mut cur_cuts: Option<usize> = watch.map(|w| w.cuts(board).iter().sum());
+    let mut cur_open: Option<usize> = None;
+    let mut done = 0;
+    for (net, before) in warned {
+        let islands = (crate::optimize::islands_of(board, net), crate::optimize::copper_islands_of(board, net));
+        let topo = layout::net_topology_rules(board, net).len();
+        let (len, vias) = copper(board, net);
+        let mut scratch = board.clone();
+        let sub = RouteOptions {
+            nets: Some(vec![net]),
+            remove_existing: true,
+            delay_detours: false,
+            pour_repairs: 0,
+            decap_drops: false,
+            cleanup: false,
+            daisy_chains: false,
+            plan_daisy: true,
+            via_budget_cap: opts.via_budgets,
+            ..opts.clone()
+        };
+        let rep = route_board_unsealed(&mut scratch, &sub);
+        let after = layout::net_strict_tees(&scratch, net).len();
+        let (nlen, nvias) = copper(&scratch, net);
+        // A via more per strict tee removed, while the net keeps the board checker's via
+        // budget (`layout::via_budget`, over all its vias).
+        let all_vias = |b: &Board| b.vias().filter(|(_, v)| v.net == net).count();
+        let vias_ok = nvias <= vias
+            || (nvias - vias <= before - after.min(before)
+                && layout::via_budget(&scratch, net).is_some_and(|k| all_vias(&scratch) <= k));
+        let why = if !rep.failed.is_empty() {
+            "chain did not route"
+        } else if after >= before {
+            "no fewer strict tees"
+        } else if !vias_ok {
+            "more vias"
+        } else if nlen > (1.0 + CHAIN_EXTRA_FRAC) * len + CHAIN_EXTRA_NM {
+            "too much copper"
+        } else if (crate::optimize::islands_of(&scratch, net), crate::optimize::copper_islands_of(&scratch, net))
+            > islands
+        {
+            "less connected"
+        } else if layout::net_topology_rules(&scratch, net).len() > topo {
+            "topology warnings up"
+        } else {
+            ""
+        };
+        let mut next = None;
+        let mut next_guard = None;
+        let mut next_cuts = None;
+        let mut next_open = None;
+        let why = if !why.is_empty() {
+            why
+        } else {
+            let m = shapes(&scratch);
+            let g = guard(&scratch);
+            if m.iter().any(|(k, &v)| v > cur.get(k).copied().unwrap_or(0)) {
+                "shape warnings up"
+            } else if g.0 > cur_guard.0 || g.1 > cur_guard.1 {
+                "edge or antipad advice up"
+            } else {
+                next = Some(m);
+                next_guard = Some(g);
+                let cuts = watch.map(|w| w.cuts(&scratch).iter().sum::<usize>());
+                if cuts > cur_cuts {
+                    "cuts a held pour"
+                } else {
+                    next_cuts = cuts;
+                    let before_open =
+                        *cur_open.get_or_insert_with(|| router_core::connectivity::ratsnest(board).airwires.len());
+                    let open = router_core::connectivity::ratsnest(&scratch).airwires.len();
+                    next_open = Some(open);
+                    if open > before_open { "board more open" } else { "" }
+                }
+            }
+        };
+        tracing::debug!(
+            net = %board.net(net).name,
+            tees_before = before,
+            tees_after = after,
+            len_mm = len / 1e6,
+            new_len_mm = nlen / 1e6,
+            vias,
+            new_vias = nvias,
+            kept = why.is_empty(),
+            why,
+            "daisy chain"
+        );
+        if why.is_empty() {
+            *board = scratch;
+            cur = next.expect("judged");
+            cur_guard = next_guard.expect("judged");
+            cur_cuts = next_cuts;
+            cur_open = next_open;
+            done += 1;
+        }
+    }
+    done
+}
+
 fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     let mut report = RouteReport::default();
     let nets: Vec<NetId> = match &opts.nets {
@@ -1577,7 +1761,8 @@ fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
         let items = by_net.get(n).map_or(&[][..], |v| &v[..]);
         // A pour-fed supply net plans on its pours; their loose pieces need nothing.
         let fed = opts.plan_on_supply_pours && !opts.trust_pours && pour_fed(board, n);
-        conns.extend(net_connections(board, n, items, opts.trust_pours || fed, opts.decap_drops, !fed));
+        let daisy = opts.plan_daisy && crate::access::daisy_chainable(board, n);
+        conns.extend(net_connections(board, n, items, opts.trust_pours || fed, opts.decap_drops, !fed, daisy));
     }
     let (pairs, singles, skipped_pairs): (Vec<PairJob>, Vec<Conn>, Vec<(DiffPairId, String)>) =
         if opts.diff_pairs { pair_jobs(board, conns) } else { (Vec::new(), conns, Vec::new()) };
