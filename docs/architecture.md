@@ -438,7 +438,13 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
   did not fit, KiCad's `min` discarded, and no notion of current → declared minimum widths
   (KiCad `min`, sidecar `min_trace_width_nm`) enforced by DRC, an IPC-2221 width floor from
   a class's `current_a`, and a per-connection narrow fallback in the negotiation
-  (`docs/algorithms.md` §I).
+  (`docs/algorithms.md` §I). The fallback narrowed a whole connection for one tight
+  place; the optimiser now widens each narrowed track of a plain net back on its own
+  centre line as far as it fits (`widen::widen_narrowed`), up to the class width, and on
+  layers a scoped `opt` > `min` width rule does not name (a rail's outer width for its
+  current) up to that width on rails (supply nets, nets with copper areas; never signal
+  nets, where it may be an impedance width), never joining copper of its net it did not
+  touch.
 
 * Dk_eff guessed in closed form (outer microstrip about 7 % fast, no solder mask, no way to
   check a class's width or gap against an impedance) → a 2D field solver
