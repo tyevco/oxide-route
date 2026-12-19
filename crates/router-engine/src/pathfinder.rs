@@ -1112,12 +1112,6 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     if let (Some(watch), Some(start)) = (&watch, &start) {
         report = spare_held_pours(board, start, opts, watch, report);
     }
-    // Nets over their via budget, routed again within it on the settled board (unless
-    // negotiation and the cleanup already kept budgets, `via_budgets`).
-    if opts.cleanup && opts.cleanup_via_budgets && !opts.via_budgets && !opts.trust_pours {
-        let n = budget_reroute(board, opts);
-        tracing::info!(phase = "route", rerouted = n, "via budget reroute");
-    }
     if opts.daisy_chains && opts.cleanup {
         let t0 = std::time::Instant::now();
         let n = chain_reroute(board, opts, watch.as_ref());
@@ -1127,6 +1121,13 @@ pub fn route_board(board: &mut Board, opts: &RouteOptions) -> RouteReport {
             elapsed_ms = t0.elapsed().as_secs_f64() * 1e3,
             "daisy-chain reroute"
         );
+    }
+    // Nets over their via budget, routed again within it on the settled board (unless
+    // negotiation and the cleanup already kept budgets, `via_budgets`). After the daisy
+    // chains: the other way round left more jogs and bends on a real board.
+    if opts.cleanup && opts.cleanup_via_budgets && !opts.via_budgets && !opts.trust_pours {
+        let n = budget_reroute(board, opts);
+        tracing::info!(phase = "route", rerouted = n, "via budget reroute");
     }
     // Vias the router drilled into soldered pads (plane drops at decoupling capacitors)
     // are specified filled and capped.
