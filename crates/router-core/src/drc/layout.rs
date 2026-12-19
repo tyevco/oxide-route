@@ -1079,8 +1079,12 @@ pub fn via_budget(board: &Board, net: NetId) -> Option<usize> {
     {
         return None;
     }
-    let pads = board.net(net).pads.iter().filter(|&&p| !board.pad(p).shapes.is_empty()).count();
-    Some(VIA_BUDGET + pads.saturating_sub(2))
+    Some(VIA_BUDGET + copper_pads(board, net).saturating_sub(2))
+}
+
+/// The pads of `net` with copper (what [`via_budget`] counts).
+fn copper_pads(board: &Board, net: NetId) -> usize {
+    board.net(net).pads.iter().filter(|&&p| !board.pad(p).shapes.is_empty()).count()
 }
 
 /// A net whose name or class reads as a rail although [`crate::board::NetKind::classify`]
@@ -1257,7 +1261,7 @@ fn via_budgets(board: &Board, nets: &NetTracks) -> Vec<Violation> {
                 "{} uses {} vias for {} pads ({budget} allowed)",
                 net_name(board, net),
                 vias.len(),
-                board.net(net).pads.len()
+                copper_pads(board, net)
             ),
         ));
     }
