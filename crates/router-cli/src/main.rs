@@ -214,6 +214,12 @@ struct RouteArgs {
     /// before.
     #[arg(long)]
     no_pair_vias: bool,
+    /// Keep low-speed signals within their via budget (two vias plus one per pad past
+    /// the second): vias over the budget cost more while negotiating, and the cleanup
+    /// reroute searches within it. Off by default: it moves the rest of the routing (and
+    /// a partial run's held pours) unpredictably.
+    #[arg(long)]
+    via_budgets: bool,
     /// GND stitching via within this radius (mm) of every router via of a differential
     /// pair or impedance-controlled class that declares no `require_stitching_via_radius`.
     #[arg(long)]
@@ -222,6 +228,12 @@ struct RouteArgs {
     /// (with no `--stitch-radius-mm`, within 1 mm).
     #[arg(long)]
     stitch_all: bool,
+    /// Plan rails (nets other than ground that have a pour on a routable layer and no
+    /// plane) on their pours: only pads the pours do not reach get tracks (rails carried
+    /// by pours rather than a tree of narrow tracks). Routes may cut the pours; the pour
+    /// repair must then reconnect them, which can leave connections open.
+    #[arg(long)]
+    plan_on_supply_pours: bool,
     /// Do not detour match-group members that are short of their group's target delay
     /// (by default they are re-routed through bumps that land just under it).
     #[arg(long)]
@@ -607,12 +619,14 @@ fn build_pipeline(
                 max_iterations: args.max_iterations,
                 delay_detours: !args.no_detours,
                 pair_vias: !args.no_pair_vias,
+                via_budgets: args.via_budgets,
                 // `--stitch-all` alone stitches pairs and impedance classes within 1 mm.
                 stitch_radius: args
                     .stitch_radius_mm
                     .or(args.stitch_all.then_some(DEFAULT_STITCH_RADIUS_MM))
                     .map(|mm| (mm * 1e6).round() as i64),
                 stitch_all: args.stitch_all,
+                plan_on_supply_pours: args.plan_on_supply_pours,
                 remove_existing: !keep_existing,
                 ..router_engine::RouteOptions::default()
             },
@@ -762,6 +776,7 @@ impl Observer for StageLog {
                     corners_kept = s.corners_kept,
                     vias_removed = s.vias_removed,
                     acute_fixed = s.acute_fixed,
+                    widened = s.widened,
                     elapsed_ms = s.elapsed_ms,
                     "post-route optimisation complete"
                 );

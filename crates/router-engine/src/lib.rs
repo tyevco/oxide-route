@@ -21,7 +21,9 @@ mod elongate;
 mod fx;
 mod grid;
 mod guide;
+mod held;
 mod optimize;
+mod overlaps;
 mod pair;
 mod pathfinder;
 mod prefs;
@@ -30,10 +32,12 @@ mod soft;
 mod stitch;
 mod tune;
 mod via_array;
+mod widen;
 
 pub use delay::{NetDelay, WindowNet, WindowReport, length_windows, net_delay, net_delays};
 pub use elongate::DetourReport;
 pub use optimize::{OptimizeReport, optimize, optimize_on};
+pub use overlaps::merge_overlaps;
 pub use pathfinder::{
     ConnReport, IterationReport, PairReport, RouteOptions, RouteReport, cleanup_reroute, route_board,
 };

@@ -391,6 +391,85 @@ fn a_class_via_limit_is_kept_even_when_vias_would_be_cheaper() {
 }
 
 #[test]
+fn a_signal_keeps_its_net_via_budget_across_connections() {
+    // Three pads in three bays of F.Cu walled off from each other up to `wall` mm: each
+    // connection can hop its wall by two vias, or go round over the top. A signal may
+    // use 2 + 1 vias for 3 pads (`drc::layout::via_budget`), so one connection hops and
+    // the other goes round; a supply net has no budget.
+    let run = |kind: Option<router_core::board::NetKind>, wall: f64, opts: RouteOptions| {
+        let mut b = board(2, true);
+        let a = b.add_net("A", None).unwrap();
+        if let Some(k) = kind {
+            b.set_net_kind(a, k);
+        }
+        tp(&mut b, "T1", mm(2.0, 3.0), 300 * UM, a);
+        tp(&mut b, "T2", mm(10.0, 3.0), 300 * UM, a);
+        tp(&mut b, "T3", mm(18.0, 3.0), 300 * UM, a);
+        for x in [6.0, 13.0] {
+            b.add_keepout(Keepout {
+                name: None,
+                shape: Shape::rect(Rect::new(mm(x, 0.0), mm(x + 1.0, wall))),
+                layers: LayerSet::single(LayerId(0)),
+                kind: KeepoutKind::All,
+                holes: Vec::new(),
+                net: None,
+            })
+            .unwrap();
+        }
+        let rep = route_board(&mut b, &opts);
+        assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
+        assert_clean_and_connected(&b);
+        let budget = drc::layout::via_budget(&b, a);
+        let warned = drc::layout::layout_rules(&b).iter().filter(|v| v.kind == drc::ViolationKind::ViaBudget).count();
+        (b.vias().count(), budget, warned)
+    };
+    let power = Some(router_core::board::NetKind::Power);
+    // A short wall: a via is cheaper than the 5 mm round it, until the budget is spent.
+    let (free, budget, _) = run(power, 5.0, RouteOptions::default());
+    assert_eq!((free, budget), (4, None), "both connections hop their wall");
+    // Budgets are opt-in: by default the signal hops both walls as the supply does.
+    let (free, budget, warned) = run(None, 5.0, RouteOptions::default());
+    assert_eq!((free, budget, warned), (4, Some(3), 1), "default routing ignores the budget");
+    let budgets = RouteOptions { via_budgets: true, ..RouteOptions::default() };
+    let (vias, budget, warned) = run(None, 5.0, budgets.clone());
+    assert_eq!(budget, Some(3));
+    assert!(vias <= 3 && warned == 0, "{vias} vias");
+    // A tall wall: only the hard budget (the cleanup reroute's) sends one connection round.
+    let (free, _, _) = run(power, 17.0, RouteOptions::default());
+    assert_eq!(free, 4);
+    let (vias, _, warned) = run(None, 17.0, RouteOptions { via_budget_cap: true, ..budgets });
+    assert!(vias <= 3 && warned == 0, "{vias} vias");
+}
+
+#[test]
+fn a_via_budget_never_costs_a_connection() {
+    // The wall reaches the far edge: the only way across hops it. The net's held vias
+    // (budget spent) do not stop it being routed.
+    let mut b = board(2, true);
+    let a = b.add_net("A", None).unwrap();
+    tp(&mut b, "T1", mm(2.0, 3.0), 300 * UM, a);
+    tp(&mut b, "T2", mm(18.0, 3.0), 300 * UM, a);
+    let via = b.rules.class(b.rules.default_class()).via_padstack.unwrap();
+    for (y0, y) in [(3.0, 8.0), (8.0, 12.0)] {
+        b.add_track(a, LayerId(0), mm(2.0, y0), mm(2.0, y), 150 * UM, FixedState::UserFixed).unwrap();
+        b.add_via(a, mm(2.0, y), via, None, FixedState::UserFixed).unwrap();
+    }
+    b.add_keepout(Keepout {
+        name: None,
+        shape: Shape::rect(Rect::new(mm(9.0, 0.0), mm(11.0, 20.0))),
+        layers: LayerSet::single(LayerId(0)),
+        kind: KeepoutKind::All,
+        holes: Vec::new(),
+        net: None,
+    })
+    .unwrap();
+    let rep = route_board(&mut b, &RouteOptions { via_budgets: true, via_budget_cap: true, ..RouteOptions::default() });
+    assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
+    let rn = ratsnest(&b);
+    assert_eq!(rn.incomplete_nets, 0, "{:?}", rn.airwires);
+}
+
+#[test]
 fn a_class_stub_limit_hops_on_a_layer_that_uses_the_whole_barrel() {
     // A wall on F.Cu only; through vias. Hopping on an inner layer leaves the barrel below it
     // as a stub; hopping on B.Cu uses all of it.
@@ -577,6 +656,31 @@ fn held_nets_keep_their_copper_exactly() {
     router_engine::optimize(&mut b, None, 10 * UM);
     held.release(&mut b);
     assert_eq!(snapshot(&b), before);
+    assert_clean_and_connected(&b);
+}
+
+/// A held fan-out escape (pad, stub, via: the design's copper on a loaded board) is
+/// continued from its via, so the via joins two layers instead of being left dangling by
+/// a route that reaches the pad another way; the escape itself stays exactly as it was.
+#[test]
+fn a_held_escape_is_continued_from_its_via() {
+    let mut b = board(2, true);
+    let a = b.add_net("A", None).unwrap();
+    tp(&mut b, "A1", mm(2.0, 5.0), 300 * UM, a);
+    tp(&mut b, "A2", mm(12.0, 5.0), 300 * UM, a);
+    let via = b.rules.class(b.rules.default_class()).via_padstack.unwrap();
+    let (l0, w, u) = (LayerId(0), 150 * UM, FixedState::UserFixed);
+    b.add_track(a, l0, mm(2.0, 5.0), mm(3.0, 6.0), w, u).unwrap();
+    // Written a nanometre off the stub's end, as other tools do.
+    b.add_via(a, mm(3.0, 6.0) + Point::new(-1, 0), via, None, u).unwrap();
+    let dangling = |b: &Board| drc::check(b).warnings.iter().filter(|w| w.kind == drc::ViolationKind::Dangling).count();
+    assert_eq!(dangling(&b), 1);
+    let rep = route_board(&mut b, &RouteOptions { nets: Some(vec![a]), ..RouteOptions::default() });
+    assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+    router_engine::optimize(&mut b, None, 10 * UM);
+    assert_eq!(dangling(&b), 0);
+    assert_eq!(b.tracks().filter(|(_, t)| t.fixed == u).count(), 1);
+    assert_eq!(b.vias().filter(|(_, v)| v.fixed == u).count(), 1);
     assert_clean_and_connected(&b);
 }
 

@@ -304,7 +304,12 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
    segments) and leaves zone fills stale. Refill in KiCad after opening.
 10. **Pours cut by routing.** Router tracks still cut pours: the pour repair reconnects
     islands of zoned nets afterwards, but routes are not priced for splitting a pour or
-    starving a thermal below `min_resolved_spokes` while they are searched.
+    starving a thermal below `min_resolved_spokes` while they are searched. A partial
+    route (`RouteOptions::nets`) may not repair the nets it holds, so there the cuts are
+    found after routing (`router_engine::held`: held zones rastered once without the
+    routed copper, culprits by halving) and the cells they took are priced
+    (`PourGuard`, `POUR_CUT_FACTOR`) in a reroute of the culprits, then of the whole run,
+    kept only if nothing is lost; necks a route has no other way past stay cut.
 11. **Branched pairs.** A pair whose nets branch differently (unequal connection counts,
     or branches that do not run side by side) is routed single-ended and reported so.
 12. **Hole clearance in relaxed regions.** Where a neck-down clearance is far below
@@ -364,7 +369,20 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        boards, none on the caliper slider). After negotiation, `cleanup_reroute` routes
        nets with a hairpin, a branch off a pad or too many vias again alone on the
        finished board and keeps the better result (caliper slider: branches 12 → 8,
-       hairpins 12 → 10, via budget 31 → 26). Branches the simple routes leave are then
+       hairpins 12 → 10, via budget 31 → 26). `ViaBudget` now counts as the board
+       checker's `SIGNAL_VIA_BUDGET` does (all of a signal net's vias against 2 + 1 per
+       pad past the second; rail-named nets exempt); the router's own judges keep the
+       older per-piece count (`link_via_budgets`), so default routing is unchanged. The
+       search can honour the budget softly, opt-in only (`--via-budgets`,
+       `RouteOptions::via_budgets`): vias over the net's budget priced
+       `BUDGET_VIA_SCALE` times higher (`Env::via_budget`), and in the cleanup reroute
+       capped where a path within it exists. On a real board it cut the nets over budget
+       by about a third but the changed routes cut a held supply pour the sparing could
+       not mend, and on the synthetic BGA it moved delay tuning; making it the default
+       needs budgets that also keep off held pours. A default-on cleanup that applied
+       budgets, refused more and ran twice gave no gain there and grew other warnings,
+       so it was not taken.
+       Branches the simple routes leave are then
        searched pad to pad on the routing lattice (`branches::reroute_branches`, in the
        optimise stage after `rejoin_branches`: one layer, no via, ending only at pads of
        the other piece, the net's own copper kept at clearance; plain nets without copper
@@ -373,6 +391,20 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        candidate (synthetic BGA, `VDD_CORE`) would trade its `PowerBranch` for a jog on
        locked escape copper and is refused; the external boards are the real test. What
        is left needs another net to move.
+    *  Strict tees (`StrictTee`, `drc::layout::strict_tees`): the board checker's strict
+       `TRACK_T_JUNCTION` (no tee off a pad or via on any net, no signal net with three
+       or more track ends on one pad or via, no split under 45°), one warning per spot.
+       Most of what the router itself leaves are not branches but its last grid step into
+       a via or pad: a diagonal ending 0.2 mm short of a via's centre (inside its copper)
+       and a step into the centre count three ends. `optimize::trim_anchor_stubs` (last
+       in the optimise stage) rebuilds such a chain end by a simple route whose last turn
+       is outside the via (no longer, no more bends, legal), and drops stubs lying wholly
+       in a pad; per step, kept only if the net's other warnings and nearby pours do not
+       get worse. Via joins stay at the centre (`Board::via_layers_used` and the delay
+       model find them only there). Not done: pair nets (their pair-via fans and pad exits
+       are most of a full re-route's count), supply nets (they may branch at pads), steps
+       whose rebuilt route is blocked, and real branches (two connections meeting at a
+       pad or via).
     *  Hairpins are judged on every net; only the tuner's and phase matching's own
        meanders (`Board::meander_tracks`) are exempt. That shows the router's hairpins on
        pair and delay nets (kvm boards 7–18, mostly pair legs) and the delay detours' bumps
@@ -391,6 +423,15 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        `StarvedThermal` checks thermal spokes as KiCad's `starved_thermal` does (0 on
        every bench board as designed, matching KiCad's reports, and after routing); the
        router does not yet price blocking another pad's spokes.
+    *  Same-net overlaps (`SelfOverlap`, the board checker's `TRACK_SELF_OVERLAP`):
+       duplicates, sliver tracks, fold-backs and copper of one net touching where the
+       on-layer route between the two tracks is long or missing. The router still lays
+       them (two connections of a supply net run side by side, or end beside each other
+       in one pad); the optimiser's `overlaps::merge_overlaps` takes them out afterwards
+       by dropping redundant runs, joining the runs inside the pad or by a short
+       connector where they touch, and collapsing slivers (a real 6-layer board's full
+       reroute: 260 to 2, the two left a 3.6 mm trunk beside 0.4 mm pad entries). Pair
+       nets get only the sliver collapse; overlaps in held or locked copper stay.
 
 ## Closed
 
@@ -438,7 +479,13 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
   did not fit, KiCad's `min` discarded, and no notion of current → declared minimum widths
   (KiCad `min`, sidecar `min_trace_width_nm`) enforced by DRC, an IPC-2221 width floor from
   a class's `current_a`, and a per-connection narrow fallback in the negotiation
-  (`docs/algorithms.md` §I).
+  (`docs/algorithms.md` §I). The fallback narrowed a whole connection for one tight
+  place; the optimiser now widens each narrowed track of a plain net back on its own
+  centre line as far as it fits (`widen::widen_narrowed`), up to the class width, and on
+  layers a scoped `opt` > `min` width rule does not name (a rail's outer width for its
+  current) up to that width on rails (supply nets, nets with copper areas; never signal
+  nets, where it may be an impedance width), never joining copper of its net it did not
+  touch.
 
 * Dk_eff guessed in closed form (outer microstrip about 7 % fast, no solder mask, no way to
   check a class's width or gap against an impedance) → a 2D field solver
@@ -537,6 +584,11 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
   field (no route, so no conflict, so nothing moved for them) → a job that has failed from
   both ends is routed at a capped present factor, crosses what blocks it, and the conflict
   is negotiated. KVM boards with planes inferred: 157/161 and 160/161 → 161/161 on both.
+* Partial runs on a loaded board (existing copper held) leaving the design's kept fan-out
+  escapes (pad, stub, via) dangling: the route reached the pad another way and the held
+  via joined one layer only → such a via is the island's access, on its other layers
+  (`access::open_held_vias`). A trial board with 86 escapes kept: dangling vias of the
+  routed nets 27 → 0, nothing lost.
 * The router laying a segment exactly on a track the net already had (a breakout running
   back along its own escape; doubled copper in the output and in length totals) → skipped
   at commit.

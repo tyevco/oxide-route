@@ -161,12 +161,16 @@ fn a_pour_cut_by_a_route_is_repaired() {
     assert!(b.tracks().any(|(_, t)| t.net == gnd) || b.vias().any(|(_, v)| v.net == gnd));
 
     // By default the pour is not counted on in the first place: ground gets its own
-    // connection in the main negotiation, where everything can still move.
-    let (mut b, _) = build();
-    let rep = route_board(&mut b, &RouteOptions { pour_repairs: 0, ..RouteOptions::default() });
-    assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
-    assert_eq!(ratsnest(&b).incomplete_nets, 0);
-    assert!(drc::check(&b).is_clean());
+    // connection in the main negotiation, where everything can still move. So it does
+    // with rails planned on their pours (`plan_on_supply_pours`): ground is no rail.
+    for fed in [false, true] {
+        let (mut b, _) = build();
+        let opts = RouteOptions { pour_repairs: 0, plan_on_supply_pours: fed, ..RouteOptions::default() };
+        let rep = route_board(&mut b, &opts);
+        assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
+        assert_eq!(ratsnest(&b).incomplete_nets, 0, "fed: {fed}");
+        assert!(drc::check(&b).is_clean());
+    }
 }
 
 #[test]
@@ -291,6 +295,19 @@ fn pads_reach_a_pour_on_a_routing_layer() {
 /// each drops its ground pad to the pour by its own via instead of sharing one.
 #[test]
 fn decoupling_capacitors_over_a_pour_drop_by_their_own_vias() {
+    decap_drops(RouteOptions::default(), false);
+}
+
+/// The same with the pour a power rail's and rails planned on their pours as poured
+/// (`plan_on_supply_pours`): the capacitors still drop to it by vias of their own.
+#[test]
+fn decoupling_drops_with_pour_fed_planning() {
+    decap_drops(RouteOptions { plan_on_supply_pours: true, ..RouteOptions::default() }, true);
+    decap_drops(RouteOptions { plan_on_supply_pours: true, ..RouteOptions::default() }, false);
+}
+
+/// Two capacitors over a pour on B.Cu: of ground, or of the rail (`power_pour`).
+fn decap_drops(opts: RouteOptions, power_pour: bool) {
     let mut rules = Rules::new(NetClass::new("default", LayerRule::new(150 * UM, 150 * UM)));
     let st = Stackup::new(vec![Layer::signal("F.Cu"), Layer::signal("B.Cu")]);
     let rect = |a: Point, c: Point| Polygon::from_rect(&Rect::new(a, c));
@@ -329,8 +346,8 @@ fn decoupling_capacitors_over_a_pour_drop_by_their_own_vias() {
     smd(&mut b, "U1", mm(5.0, 11.0), LayerId(0), vcc);
     smd(&mut b, "U2", mm(25.0, 5.0), LayerId(0), gnd);
     b.add_zone(Zone {
-        name: Some("GND_BOTTOM".into()),
-        net: gnd,
+        name: Some("BOTTOM".into()),
+        net: if power_pour { vcc } else { gnd },
         layer: LayerId(1),
         outline: rect(mm(1.0, 1.0), mm(29.0, 19.0)),
         priority: 0,
@@ -342,18 +359,63 @@ fn decoupling_capacitors_over_a_pour_drop_by_their_own_vias() {
         remove_islands: None,
     })
     .unwrap();
-    let rep = route_board(&mut b, &RouteOptions::default());
+    let rep = route_board(&mut b, &opts);
     assert!(rep.failed.is_empty(), "{:?}", rep.failed);
     assert_eq!(ratsnest(&b).incomplete_nets, 0);
     let report = drc::check(&b);
     assert!(report.is_clean(), "{report:?}");
     assert!(drc::shared_decoupling_vias(&b).is_empty(), "{:?}", drc::shared_decoupling_vias(&b));
-    // Each capacitor's ground pad reaches a via of its own.
+    // Each capacitor's pad on the pour's net reaches a via of its own.
     let drops: Vec<_> = b
         .components()
         .filter(|(c, _)| drc::is_capacitor(&b, *c))
-        .map(|(_, comp)| drc::pad_drop_vias(&b, comp.pads[1]))
+        .map(|(_, comp)| drc::pad_drop_vias(&b, comp.pads[if power_pour { 0 } else { 1 }]))
         .collect();
     assert!(drops.iter().all(|d| !d.is_empty()), "{drops:?}");
     assert_ne!(drops[0][0].0, drops[1][0].0);
+}
+
+/// A run that routes only the signal holds the ground net, whose pour joins its two pads:
+/// the signal's straight way across the pour would cut it in two, and nothing may add
+/// copper to a held net. The run is routed again with the pour's cut cells priced, and
+/// the signal goes under the pour on another layer, so ground stays joined.
+#[test]
+fn a_partial_route_spares_a_held_pour() {
+    let build = || {
+        let mut b = board();
+        let (gnd, sig) = (b.add_net("GND", None).unwrap(), b.add_net("S", None).unwrap());
+        smd(&mut b, "A", mm(5.0, 10.0), LayerId(0), gnd);
+        smd(&mut b, "B", mm(25.0, 10.0), LayerId(0), gnd);
+        smd(&mut b, "S1", mm(15.0, 1.3), LayerId(0), sig);
+        smd(&mut b, "S2", mm(15.0, 18.7), LayerId(0), sig);
+        b.add_zone(Zone {
+            name: Some("GND_TOP".into()),
+            net: gnd,
+            layer: LayerId(0),
+            outline: Polygon::from_rect(&Rect::new(mm(1.0, 1.0), mm(29.0, 19.0))),
+            priority: 0,
+            holes: Vec::new(),
+            thermal: None,
+            hatched: false,
+            clearance: None,
+            min_thickness: None,
+            remove_islands: None,
+        })
+        .unwrap();
+        (b, gnd, sig)
+    };
+    // Without the check (no pour repairs), the signal cuts the held pour.
+    let (mut b, gnd, sig) = build();
+    let rep = route_board(&mut b, &RouteOptions { nets: Some(vec![sig]), pour_repairs: 0, ..RouteOptions::default() });
+    assert!(rep.failed.is_empty(), "{rep:#?}");
+    assert!(ratsnest(&b).airwires.iter().any(|a| a.net == gnd), "the straight track cuts the pour");
+
+    let (mut b, gnd, sig) = build();
+    let rep = route_board(&mut b, &RouteOptions { nets: Some(vec![sig]), ..RouteOptions::default() });
+    assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
+    assert_eq!(ratsnest(&b).incomplete_nets, 0, "{:?}", ratsnest(&b).airwires);
+    assert!(drc::check(&b).is_clean());
+    // Ground is joined by its pour alone, as before: the held net got no copper.
+    assert!(!b.tracks().any(|(_, t)| t.net == gnd) && !b.vias().any(|(_, v)| v.net == gnd));
+    assert!(b.vias().any(|(_, v)| v.net == sig), "the signal crosses under the pour");
 }

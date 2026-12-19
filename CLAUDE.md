@@ -145,6 +145,11 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   (`router_engine::hold_other_nets`, released before output), and a loaded board not
   `--strip-routing`ed holds all its existing copper and routes only what is open: that
   copper is the design's to keep, and no stage may move, reshape, re-angle or delete it.
+  A held via that its island's copper joins on one layer only (a kept fan-out escape:
+  pad, stub, via) is where that island is routed from, on the via's other layers
+  (`access::open_held_vias`; loose track ends of the island stay accessible too), so
+  routes continue the escape instead of reaching the pad another way and leaving it
+  dangling.
   `write_kicad` keeps every source `segment` / `arc` / `via` whose copper the board still
   has exactly (net, layers, geometry, size, lock) byte for byte, UUID included, and writes
   only the rest, so an unchanged board writes its source back.
@@ -451,6 +456,12 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   as the EDA tool refills them: `PourSliver` skips pieces under `Zone::min_thickness`
   and, when `Zone::remove_islands` (KiCad `island_removal_mode` 0 / absent: yes; 1: no),
   islands; `PourEdgeWrap` measures to the zone outline and cut-outs, not the fill;
+  `StrictTee` (own check `strict_tees`) mirrors the board checker's strict tee rule
+  (tees off pads / vias on any net, a signal net with ≥ 3 track ends on one pad or via,
+  splits under 45°); the optimiser's last pass (`optimize::trim_anchor_stubs`, plain
+  signal nets) rebuilds a chain end whose last turn sits inside a via's copper by a simple
+  route turning outside it and drops stubs lying wholly in a pad, per step kept only if
+  nothing else of the net (nor nearby pours) gets worse; via joins stay at the centre.
   `PourEdgeAngle` (own check `pour_edge_angles`) flags outline / cut-out edges off
   0/45/90° by over 0.5°, runs of gently turning chords within an arc sagitta (flattened arcs) exempt.
   `drc::starved_thermals` (`StarvedThermal`, KiCad `starved_thermal`) casts a thermal
@@ -496,6 +507,24 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   axes, `radius_mm` default 0.5, `reason` required) move matching items to
   `DrcReport::waived` (`Board::waivers`, applied in `drc::check`); `--fail-on KINDS`
   makes a run exit non-zero when an unwaived item of those kinds is left (opt-in).
+- `ViaBudget` is the board checker's `SIGNAL_VIA_BUDGET` (`drc::layout::via_budget`): all
+  of a low-speed signal net's vias against 2 + 1 per pad past the second; supplies (by
+  kind, or named / classed as rails, globbed on the whole name and its last path
+  element: `*VCC*`, `*VDD*`, `*VBUS*`, `*VIN*`, `*VSYS*`, `V[0-9]*`, `+*`; classes
+  `*POWER*` / `*PWR*`), pairs and delay / impedance / length nets are exempt; DRC and
+  `layout_rules` report it so. The router's own judges (`route_shape_rules`,
+  `net_review_rules`, `router_layout_rules`: cleanup reroute, branch rejoin / reroute,
+  overlap repair) keep the older per-piece count (`link_via_budgets`: per piece of
+  copper, two vias per pad-to-pad link), so default routing is unchanged. The search
+  honours the budget only on request (`RouteOptions::via_budgets`, `--via-budgets`, off by
+  default; off, no routing decision changes): each single-ended connection gets the
+  net's budget less its board vias and its other connections' vias (`Env::via_budget`);
+  a path over it is searched again with vias `BUDGET_VIA_SCALE` dearer and kept if it
+  has fewer; the cleanup reroute then picks and judges nets by the checker's count and
+  (`via_budget_cap`) searches one still over it again within it, unless that runs
+  further over other nets' pours. Never a hard limit, so no
+  connection is lost to it; held-pour sparing runs without it. Opt-in because on a real
+  board it cut nets over budget but cut a held supply pour the sparing could not mend.
 - The optimiser leaves no acute junction (`drc::acute_angles`, DRC warnings) it can
   reshape: corners of two movable tracks with nothing else at the point, and T-joins or
   locked-leg corners whose stub is movable; diff-pair nets are never reshaped. Coupled

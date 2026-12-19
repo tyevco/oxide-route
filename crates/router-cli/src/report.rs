@@ -578,6 +578,8 @@ pub struct OptimizeSummary {
     pub loop_tracks_removed: usize,
     /// Dangling router tracks and vias removed.
     pub dangling_removed: usize,
+    /// Narrowed tracks widened again towards their class width.
+    pub widened: usize,
     /// Wall time (ms).
     pub elapsed_ms: f64,
 }
@@ -592,6 +594,7 @@ impl OptimizeSummary {
             acute_fixed: r.acute_fixed,
             loop_tracks_removed: r.loop_tracks_removed,
             dangling_removed: r.dangling_removed,
+            widened: r.widened,
             elapsed_ms,
         }
     }
