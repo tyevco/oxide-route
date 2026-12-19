@@ -145,6 +145,11 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   (`router_engine::hold_other_nets`, released before output), and a loaded board not
   `--strip-routing`ed holds all its existing copper and routes only what is open: that
   copper is the design's to keep, and no stage may move, reshape, re-angle or delete it.
+  A held via that its island's copper joins on one layer only (a kept fan-out escape:
+  pad, stub, via) is where that island is routed from, on the via's other layers
+  (`access::open_held_vias`; loose track ends of the island stay accessible too), so
+  routes continue the escape instead of reaching the pad another way and leaving it
+  dangling.
   `write_kicad` keeps every source `segment` / `arc` / `via` whose copper the board still
   has exactly (net, layers, geometry, size, lock) byte for byte, UUID included, and writes
   only the rest, so an unchanged board writes its source back.

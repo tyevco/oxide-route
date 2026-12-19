@@ -537,6 +537,11 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
   field (no route, so no conflict, so nothing moved for them) → a job that has failed from
   both ends is routed at a capped present factor, crosses what blocks it, and the conflict
   is negotiated. KVM boards with planes inferred: 157/161 and 160/161 → 161/161 on both.
+* Partial runs on a loaded board (existing copper held) leaving the design's kept fan-out
+  escapes (pad, stub, via) dangling: the route reached the pad another way and the held
+  via joined one layer only → such a via is the island's access, on its other layers
+  (`access::open_held_vias`). A trial board with 86 escapes kept: dangling vias of the
+  routed nets 27 → 0, nothing lost.
 * The router laying a segment exactly on a track the net already had (a breakout running
   back along its own escape; doubled copper in the output and in length totals) → skipped
   at commit.

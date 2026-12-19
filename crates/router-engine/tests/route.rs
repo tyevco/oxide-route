@@ -580,6 +580,31 @@ fn held_nets_keep_their_copper_exactly() {
     assert_clean_and_connected(&b);
 }
 
+/// A held fan-out escape (pad, stub, via: the design's copper on a loaded board) is
+/// continued from its via, so the via joins two layers instead of being left dangling by
+/// a route that reaches the pad another way; the escape itself stays exactly as it was.
+#[test]
+fn a_held_escape_is_continued_from_its_via() {
+    let mut b = board(2, true);
+    let a = b.add_net("A", None).unwrap();
+    tp(&mut b, "A1", mm(2.0, 5.0), 300 * UM, a);
+    tp(&mut b, "A2", mm(12.0, 5.0), 300 * UM, a);
+    let via = b.rules.class(b.rules.default_class()).via_padstack.unwrap();
+    let (l0, w, u) = (LayerId(0), 150 * UM, FixedState::UserFixed);
+    b.add_track(a, l0, mm(2.0, 5.0), mm(3.0, 6.0), w, u).unwrap();
+    // Written a nanometre off the stub's end, as other tools do.
+    b.add_via(a, mm(3.0, 6.0) + Point::new(-1, 0), via, None, u).unwrap();
+    let dangling = |b: &Board| drc::check(b).warnings.iter().filter(|w| w.kind == drc::ViolationKind::Dangling).count();
+    assert_eq!(dangling(&b), 1);
+    let rep = route_board(&mut b, &RouteOptions { nets: Some(vec![a]), ..RouteOptions::default() });
+    assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+    router_engine::optimize(&mut b, None, 10 * UM);
+    assert_eq!(dangling(&b), 0);
+    assert_eq!(b.tracks().filter(|(_, t)| t.fixed == u).count(), 1);
+    assert_eq!(b.vias().filter(|(_, v)| v.fixed == u).count(), 1);
+    assert_clean_and_connected(&b);
+}
+
 /// Rules 6 / 11 / 13 after negotiation: a plain net left with a hairpin is routed again
 /// alone on the finished board and keeps the cleaner route.
 #[test]

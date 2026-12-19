@@ -3,8 +3,10 @@
 //!
 //! An island that contains a BGA escape (an `EscapeLocked` track with a free end) is only
 //! accessible at that free end — the escape terminal — so routes start where the fanout
-//! left off instead of cutting back into the BGA. Other islands are accessible at pad
-//! centres, vias and free track ends.
+//! left off instead of cutting back into the BGA. Likewise an island with a held via its
+//! copper joins on one layer only (a kept fan-out escape on a loaded board) is accessible
+//! only at that via, on its other layers. Other islands are accessible at pad centres,
+//! vias and free track ends.
 
 use std::collections::HashMap;
 
@@ -303,6 +305,21 @@ fn island_distance(a: &[Access], b: &[Access]) -> f64 {
 /// copper area it includes.
 fn access_of(board: &Board, island: &Island) -> Vec<Access> {
     let mut out = if island.items.is_empty() { Vec::new() } else { island_access(board, &island.items) };
+    // Held copper left open at a via (a kept fan-out escape: pad, stub, via) is continued
+    // from that via, like a BGA escape from its terminal: a route reaching the pad another
+    // way would leave the via and its stub dangling, and held copper may not be removed.
+    // Loose track ends of the island stay accessible (they are open too), but not those
+    // another of its tracks or vias covers (two stub pieces written a fraction of a micron
+    // apart, a stub ending a few nanometres off the via's centre).
+    if island.areas.is_empty() && !out.iter().any(|a| a.escape) {
+        let open = open_held_vias(board, &island.items);
+        if !open.is_empty() {
+            let loose: Vec<Access> =
+                out.into_iter().filter(|a| a.pad_width.is_none() && loose_end(board, &island.items, a)).collect();
+            out = open;
+            out.extend(loose);
+        }
+    }
     let routable = board.stackup().routable();
     for a in &island.areas {
         // Where a route that starts from the area starts: on the copper. For a piece of a
@@ -322,6 +339,69 @@ fn access_of(board: &Board, island: &Island) -> Vec<Access> {
                 via_drop: !routable.contains(a.layer),
             })),
         });
+    }
+    out
+}
+
+/// `true` if the point access `a` (a track end) is loose: no via and at most one track
+/// of `items` (its own) covers it on its layer.
+fn loose_end(board: &Board, items: &[ItemRef], a: &Access) -> bool {
+    let Some(l) = a.layers.first() else { return false };
+    let mut tracks = 0;
+    for &it in items {
+        let covers = board.item_shape(it, l).is_some_and(|s| s.contains_point(a.point));
+        match it {
+            ItemRef::Via(_) | ItemRef::Pad(_) if covers => return false,
+            ItemRef::Track(_) if covers => tracks += 1,
+            _ => {}
+        }
+    }
+    tracks <= 1
+}
+
+/// Held vias (`UserFixed`: the design's copper on a loaded board) of an island that its
+/// copper joins on exactly one layer, as the access points the island is continued from,
+/// on the via's other routable layers. A layer counts as joined, as DRC's `Dangling`
+/// judges it, where a track end of the island touches the via's pad, a pad or another
+/// via of the island overlaps it, or a copper area of the net covers it.
+fn open_held_vias(board: &Board, items: &[ItemRef]) -> Vec<Access> {
+    let routable = board.stackup().routable();
+    let mut out = Vec::new();
+    for &it in items {
+        let ItemRef::Via(vid) = it else { continue };
+        let v = board.via(vid);
+        if v.fixed != FixedState::UserFixed {
+            continue;
+        }
+        let mut areas: Option<Vec<router_core::board::CopperArea>> = None;
+        let mut used = LayerSet::default();
+        for l in v.layers.iter() {
+            let Some(sh) = board.item_shape(it, l) else { continue };
+            let joined = items.iter().any(|&o| match o {
+                ItemRef::Track(t) => {
+                    let t = board.track(t);
+                    t.layer == l && (sh.contains_point(t.seg.a) || sh.contains_point(t.seg.b))
+                }
+                ItemRef::Pad(_) | ItemRef::Via(_) if o != it => {
+                    board.item_shape(o, l).is_some_and(|os| os.intersects(&sh))
+                }
+                _ => false,
+            }) || areas
+                .get_or_insert_with(|| board.areas_of(v.net))
+                .iter()
+                .any(|a| a.layer == l && a.contains(v.position));
+            if joined {
+                used.insert(l);
+            }
+        }
+        if used.count() != 1 {
+            continue;
+        }
+        let mut free = v.layers.intersection(routable);
+        free.remove(used.first().expect("one layer"));
+        if !free.is_empty() {
+            out.push(Access::at(v.position, free, false));
+        }
     }
     out
 }
