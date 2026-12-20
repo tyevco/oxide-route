@@ -1258,6 +1258,144 @@ fn thermal_spokes_need_room_for_the_minimum_width_and_lose_to_higher_priority_zo
     assert_eq!(thermal_pads(&b2).iter().find(|t| t.net != vsys).unwrap().fill_spokes(), 1);
 }
 
+/// Another net's tracks 0.8 mm off `c` across the given sides (`thermal_board`'s pad).
+fn block_sides(b: &mut Board, sig: crate::ids::NetId, c: Point, sides: &[(i64, i64)]) {
+    for &(dx, dy) in sides {
+        let mid = c + Point::new(dx * 800 * UM, dy * 800 * UM);
+        let along = Point::new(dy * 2 * MM, dx * 2 * MM);
+        b.add_track(sig, LayerId(0), mid - along, mid + along, 150 * UM, FixedState::Unfixed).unwrap();
+    }
+}
+
+/// A second 0.35 mm GND pad (part `C2`) at `at` on `thermal_board`'s board.
+fn second_pad(b: &mut Board, gnd: crate::ids::NetId, at: Point) -> crate::ids::PadId {
+    let smd = b.add_padstack(Padstack::smd(
+        "P2",
+        LayerId(0),
+        Shape::rect(Rect::from_center(Point::ORIGIN, 350 * UM, 350 * UM)),
+    ));
+    let fp = b.add_footprint(Footprint {
+        name: "C2".into(),
+        pins: vec![FootprintPin { name: "1".into(), padstack: smd, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+        courtyard: None,
+    });
+    b.place_component("C2", fp, Placement::front(at, 0)).unwrap();
+    let pad = b.pad_by_pin("C2", "1").unwrap();
+    b.connect_pad(pad, gnd).unwrap();
+    pad
+}
+
+/// KiCad's spoke is a square-ended strip from the pad's centre: a via of the net off the
+/// centre counts only on the strip of a kept spoke, not behind the centre.
+#[test]
+fn a_via_counts_as_a_spoke_only_on_a_kept_spoke() {
+    let c = Point::new(10 * MM, 10 * MM);
+    let vs = |b: &mut Board| {
+        b.add_padstack(Padstack::through("V", LayerSet::all(2), Shape::circle(Point::ORIGIN, 150 * UM), 150 * UM))
+    };
+    // Three sides blocked: the spoke towards -y is the one kept.
+    let (mut b, _, gnd, sig) = thermal_board(None);
+    block_sides(&mut b, sig, c, &[(1, 0), (-1, 0), (0, 1)]);
+    let v = vs(&mut b);
+    b.add_via(gnd, c + Point::new(0, 100 * UM), v, None, FixedState::Unfixed).unwrap();
+    assert_eq!(starved_thermals(&b).len(), 1, "a via behind the centre is off the kept spoke");
+    let (mut b, _, gnd, sig) = thermal_board(None);
+    block_sides(&mut b, sig, c, &[(1, 0), (-1, 0), (0, 1)]);
+    let v = vs(&mut b);
+    b.add_via(gnd, c - Point::new(0, 100 * UM), v, None, FixedState::Unfixed).unwrap();
+    assert!(starved_thermals(&b).is_empty(), "a via on the kept spoke counts");
+}
+
+/// A pad of the pour's own net that the zone does not connect (zone connection "none")
+/// is knocked out of the pour at the zone's clearance, so it can take a spoke's end; a
+/// solidly connected one cannot.
+#[test]
+fn an_unconnected_pad_of_the_pours_net_voids_the_pour() {
+    use crate::board::{PadThermal, ZoneConnection};
+    let c = Point::new(10 * MM, 10 * MM);
+    let build = |conn| {
+        let (mut b, _, gnd, sig) = thermal_board(Some(250 * UM));
+        block_sides(&mut b, sig, c, &[(1, 0), (-1, 0)]);
+        let p2 = second_pad(&mut b, gnd, c + Point::new(0, MM));
+        b.set_pad_thermal(p2, PadThermal { connection: Some(conn), spoke_width: None });
+        starved_thermals(&b).len()
+    };
+    assert_eq!(build(ZoneConnection::Solid), 0, "the pour flows over a solid pad");
+    assert_eq!(build(ZoneConnection::None), 1, "an unconnected pad's void takes the +y spoke");
+}
+
+/// Two pads' spokes hold each other only when each one's end lies on the other's strip:
+/// coincident pads (stacked pins) or pads whose spokes stop at each other's centre do
+/// not, and a spoke between two pads under another net's zone is cut by it.
+#[test]
+fn spokes_between_pads_hold_only_inside_each_other() {
+    let c = Point::new(10 * MM, 10 * MM);
+    // Coincident pads boxed in by another net on all sides: no spoke reaches the pour.
+    let (mut b, _, gnd, sig) = thermal_board(None);
+    block_sides(&mut b, sig, c, &[(1, 0), (-1, 0), (0, 1), (0, -1)]);
+    second_pad(&mut b, gnd, c);
+    let tp = thermal_pads(&b);
+    assert!(tp.iter().all(|t| t.fill_spokes() == 0), "{tp:#?}");
+    // Two pads 1.2 mm apart along x, boxed in, hold each other across the gap.
+    let pair = |under: bool| {
+        let (mut b, _, gnd, sig) = thermal_board(None);
+        let d = Point::new(1200 * UM, 0);
+        for y in [-800 * UM, 800 * UM] {
+            b.add_track(
+                sig,
+                LayerId(0),
+                c + Point::new(-2 * MM, y),
+                c + Point::new(4 * MM, y),
+                150 * UM,
+                FixedState::Unfixed,
+            )
+            .unwrap();
+        }
+        for x in [-800 * UM, 2000 * UM] {
+            b.add_track(
+                sig,
+                LayerId(0),
+                c + Point::new(x, -2 * MM),
+                c + Point::new(x, 2 * MM),
+                150 * UM,
+                FixedState::Unfixed,
+            )
+            .unwrap();
+        }
+        second_pad(&mut b, gnd, c + d);
+        if under {
+            let vsys = b.add_net("VSYS", None).unwrap();
+            let mut z = b.zone(b.zones().next().unwrap().0).clone();
+            z.net = vsys;
+            z.priority = 10;
+            z.thermal = None;
+            z.outline = Polygon::from_rect(&Rect::new(Point::new(8 * MM, 8 * MM), Point::new(12 * MM, 12 * MM)));
+            b.add_zone(z).unwrap();
+        }
+        thermal_pads(&b).iter().map(|t| t.fill_spokes()).sum::<usize>()
+    };
+    assert_eq!(pair(false), 2, "each pad's spoke towards the other");
+    assert_eq!(pair(true), 0, "another net's zone over them cuts the spokes between");
+}
+
+/// KiCad tests spoke ends against higher-priority zones of other nets as they fill,
+/// before their islands are removed: a zone with no copper of its net still takes them.
+#[test]
+fn higher_priority_islands_still_take_spokes() {
+    let c = Point::new(10 * MM, 10 * MM);
+    let (mut b, _, _, sig) = thermal_board(None);
+    block_sides(&mut b, sig, c, &[(1, 0), (-1, 0), (0, -1)]);
+    let vsys = b.add_net("VSYS", None).unwrap();
+    let mut z = b.zone(b.zones().next().unwrap().0).clone();
+    z.net = vsys;
+    z.priority = 10;
+    z.thermal = None;
+    z.outline = Polygon::from_rect(&Rect::new(Point::new(8 * MM, c.y + 600 * UM), Point::new(12 * MM, 13 * MM)));
+    b.add_zone(z).unwrap();
+    let tp = thermal_pads(&b);
+    assert_eq!(tp.iter().find(|t| t.net != vsys).unwrap().fill_spokes(), 0, "{tp:#?}");
+}
+
 /// A zone rule (`Rules::pour_clearances`) replaces the zone's own clearance as the void
 /// around the items it matches (KiCad: custom rules override a zone's clearance); items
 /// it does not match keep the larger of the zone's and the nets' clearance.
