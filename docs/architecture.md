@@ -436,6 +436,33 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        apart or starves a thermal pad nearby: on the partial run it had taken a spoke
        of a ground pad beside a rerouted net, and an optimiser move had cut a held
        ground pour the sparing had kept whole.
+       Why nets stay over budget (the pass logs each outcome, target `via_budget`): on
+       the partial real-board run all 38 were the router's own nets and most failed
+       because the search within the budget ran out of expansions (`NoRoute::Budget`:
+       counting vias multiplies the states), not because no path existed; those that
+       did route within it were refused for cutting a pour, edge or antipad advice, or
+       left still over budget. The capped search now gets `CAPPED_BUDGET_SCALE` (8×)
+       the expansions, and the pass runs twice: first keeping only routes within the
+       budget (what the checker counts), then any with fewer vias (less layer hopping).
+       Both refuse a route that leaves more pour warnings near its changed copper
+       (`more_pour_warnings`) or more jogs / extra bends on it or on the plain nets
+       beside its changed copper once the optimiser's shape passes have run on them
+       (`more_bends`; a net brought within its budget may trade its `ViaBudget`
+       warning for one of them, which the old pass did on the synthetic BGA); without
+       that a reroute let the optimiser leave a jog or an extra bend on a neighbour. A rip-up of the nets walling a net in
+       (`budget_ripup`, opt-in `--budget-ripup`: the net routed within budget on a
+       board without any other plain net's router copper, the nets it then clashes with
+       routed again round it) kept nothing on either real-board run: about a third of
+       the nets are still over budget with every movable net cleared (held high-speed
+       and supply copper), the rest cross more nets than it may move (over 4), and
+       where it may, the moved nets end further over their own budgets.
+       On the partial real-board run ViaBudget 38 → 36 (vias past the budgets
+       141 → 126, 17 vias fewer), on the full re-route 39 → 35 (94 → 77, 17 fewer),
+       every other warning kind equal or down and no connection or pair lost; the
+       fixtures are unchanged. The rest is what one net cannot do alone on that board:
+       still over budget with every movable net cleared, or behind more nets than a
+       transactional move may touch. The pass now takes minutes on that board (the
+       larger searches and the shape judges), not seconds.
        Branches the simple routes leave are then
        searched pad to pad on the routing lattice (`branches::reroute_branches`, in the
        optimise stage after `rejoin_branches`: one layer, no via, ending only at pads of

@@ -124,6 +124,13 @@ pub struct RouteOptions {
     /// off): negotiation, the first cleanup and the sparing are untouched, so it moves
     /// nothing else. Needs `cleanup`.
     pub cleanup_via_budgets: bool,
+    /// With `cleanup_via_budgets`, a net still over its via budget whose within-budget
+    /// route is walled in by a few other plain signal nets' routes is routed within it and
+    /// those nets again round it (`budget_ripup`), kept only where nothing gets worse.
+    /// Opt-in (`--budget-ripup`): on a real board's partial and full runs it kept nothing
+    /// (a within-budget route crossed more nets than it may move, or the moved nets ended
+    /// further over their own budgets) and cost minutes.
+    pub budget_ripup: bool,
     /// With `via_budgets`, a path still over the budget is searched again within it and
     /// kept if one exists (`Env::via_budget_cap`). Set by [`cleanup_reroute`] for the nets
     /// it routes again when `via_budgets` is on.
@@ -186,6 +193,7 @@ impl Default for RouteOptions {
             cleanup: true,
             via_budgets: false,
             cleanup_via_budgets: true,
+            budget_ripup: false,
             via_budget_cap: false,
             pour_guard: None,
             daisy_chains: true,
@@ -1425,7 +1433,7 @@ fn pour_fed(board: &Board, net: NetId) -> bool {
 /// (`via_budget_cap`), and a reroute is never kept where it cuts another net's pour into
 /// more pieces ([`pours_whole`]) or starves more thermal pads.
 pub fn cleanup_reroute(board: &mut Board, opts: &RouteOptions) -> usize {
-    cleanup_pass(board, opts, opts.via_budgets, false)
+    cleanup_pass(board, opts, opts.via_budgets, Pass::Cleanup)
 }
 
 /// The via budget's own cleanup pass (`RouteOptions::cleanup_via_budgets`, default), run
@@ -1433,16 +1441,337 @@ pub fn cleanup_reroute(board: &mut Board, opts: &RouteOptions) -> usize {
 /// checker's via budget (`drc::layout::via_budget`) is routed again alone within it, kept
 /// on [`cleanup_reroute`]'s terms with the checker's count, and never where it cuts
 /// another net's pour, held or not, into more pieces ([`pours_whole`]) or leaves more
-/// thermal pads starved of spokes (`drc::starved_thermals`). Negotiation, the
-/// first cleanup and the sparing are untouched, so nothing else moves.
+/// thermal pads starved of spokes (`drc::starved_thermals`), more pour warnings near it
+/// ([`more_pour_warnings`]) or more jogs and extra bends on it or its neighbours
+/// ([`more_bends`]). Two rounds: routes within the budget first, then any with fewer
+/// vias. Negotiation, the first cleanup and the sparing are untouched, so nothing else
+/// moves. With `RouteOptions::budget_ripup`, [`budget_ripup`] follows.
 pub fn budget_reroute(board: &mut Board, opts: &RouteOptions) -> usize {
-    cleanup_pass(board, opts, true, true)
+    let mut n = 0;
+    // First only routes within the budget (what the checker counts), then any with fewer
+    // vias: a net kept still over its budget takes room a later net could have used to
+    // get within its own.
+    for partial in [false, true] {
+        let t0 = Instant::now();
+        let k = cleanup_pass(board, opts, true, if partial { Pass::BudgetFewer } else { Pass::BudgetWithin });
+        tracing::debug!(target: "via_budget", partial, kept = k, ms = t0.elapsed().as_secs_f64() * 1e3, "via budget round");
+        n += k;
+    }
+    n + if opts.budget_ripup { budget_ripup(board, opts) } else { 0 }
+}
+
+/// Which nets [`cleanup_pass`] routes again, and what it keeps.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    /// Nets with a warning it fixes, kept with fewer warnings.
+    Cleanup,
+    /// Nets over their via budget, kept only within it.
+    BudgetWithin,
+    /// Nets over their via budget, kept with fewer vias (within it or not).
+    BudgetFewer,
+}
+
+/// Most other nets [`budget_ripup`] may route again to make room for one net.
+const RIPUP_MAX_BLOCKERS: usize = 4;
+
+/// A net [`budget_ripup`] may move: a plain low-speed signal of the run (it has a via
+/// budget: no supply, rail, pair or delay / impedance / length goal), no copper areas, no
+/// match group or length window, with router copper of its own.
+fn ripup_movable(board: &Board, opts: &RouteOptions, net: NetId) -> bool {
+    opts.nets.as_ref().is_none_or(|s| s.contains(&net))
+        && router_core::drc::layout::via_budget(board, net).is_some()
+        && board.areas_of(net).is_empty()
+        && !board.match_groups.iter().any(|g| g.nets.contains(&net) || g.reference == Some(net))
+        && !board.length_windows.iter().any(|w| w.nets.contains(&net))
+        && board.tracks().any(|(_, t)| t.net == net && t.fixed == FixedState::Unfixed)
+}
+
+/// Removes the router (`Unfixed`) copper of `nets`.
+fn strip_unfixed(board: &mut Board, nets: &BTreeSet<NetId>) {
+    let tracks: Vec<_> = board
+        .tracks()
+        .filter(|(_, t)| t.fixed == FixedState::Unfixed && nets.contains(&t.net))
+        .map(|(id, _)| id)
+        .collect();
+    let vias: Vec<_> = board
+        .vias()
+        .filter(|(_, v)| v.fixed == FixedState::Unfixed && nets.contains(&v.net))
+        .map(|(id, _)| id)
+        .collect();
+    for id in tracks {
+        board.remove_track(id);
+    }
+    for id in vias {
+        board.remove_via(id);
+    }
+}
+
+/// The nets whose copper on `board` the router copper of `net` on `other` would clash
+/// with (clearance, hole clearance, hole to hole), `net`'s own copper on `board` left out.
+fn clashing_nets(board: &Board, other: &Board, net: NetId) -> BTreeSet<NetId> {
+    use router_core::board::ProbeKind;
+    let mut out = BTreeSet::new();
+    let mut add = |b: &Board, items: Vec<ItemRef>| {
+        out.extend(items.into_iter().filter_map(|it| b.item_net(it)).filter(|&n| n != net));
+    };
+    for (_, t) in other.tracks().filter(|(_, t)| t.net == net && t.fixed == FixedState::Unfixed) {
+        add(board, board.clearance_conflicts(&t.shape(), t.layer, Some(net), ProbeKind::Track));
+    }
+    for (_, v) in other.vias().filter(|(_, v)| v.net == net && v.fixed == FixedState::Unfixed) {
+        for (l, sh) in &v.shapes {
+            add(board, board.clearance_conflicts(sh, *l, Some(net), ProbeKind::Via));
+        }
+        if let Some(d) = v.drill {
+            for l in v.layers.iter() {
+                add(board, board.hole_copper_conflicts(v.position, d, l, Some(net)));
+            }
+            add(board, board.hole_conflicts(v.position, d, v.layers, None));
+        }
+    }
+    out
+}
+
+/// Nets still over the board checker's via budget after [`budget_reroute`]'s own pass
+/// are usually walled in by other nets' routes, not by fixed copper. Each such net
+/// ([`ripup_movable`]) is routed alone, within its budget, on a copy of the board without
+/// any movable net's router copper; the movable nets that route then clashes with (at
+/// most [`RIPUP_MAX_BLOCKERS`]) are the blockers. Two tries, on copies of the board
+/// without the net's and the blockers' router copper: the net within its budget first
+/// and the blockers round it (negotiating together, each within its own budget where a
+/// path keeps it, chained where daisy-chainable); else all of them negotiated together.
+/// The first try that passes [`RipupJudge::why`] is kept. Each outcome is logged (target
+/// `via_budget`).
+fn budget_ripup(board: &mut Board, opts: &RouteOptions) -> usize {
+    use router_core::drc::layout;
+    let mut targets: Vec<(NetId, usize)> = layout::via_budget_rules(board)
+        .iter()
+        .filter_map(|v| board.item_net(v.a))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter(|&n| ripup_movable(board, opts, n))
+        .map(|n| (n, via_overrun(board, n)))
+        .collect();
+    targets.sort_by_key(|&(n, k)| (k, board.net(n).name.clone()));
+    if targets.is_empty() {
+        return 0;
+    }
+    let sub = |nets: Vec<NetId>| RouteOptions {
+        nets: Some(nets),
+        remove_existing: true,
+        delay_detours: false,
+        pour_repairs: 0,
+        decap_drops: false,
+        cleanup: false,
+        daisy_chains: false,
+        plan_daisy: true,
+        via_budgets: true,
+        via_budget_cap: true,
+        ..opts.clone()
+    };
+    let mut judge = RipupJudge::new(board);
+    let mut done = 0;
+    for (net, _) in targets {
+        let before_over = via_overrun(board, net);
+        if before_over == 0 || !ripup_movable(board, opts, net) {
+            continue;
+        }
+        let t0 = Instant::now();
+        let movable: BTreeSet<NetId> =
+            board.nets().map(|(id, _)| id).filter(|&n| n != net && ripup_movable(board, opts, n)).collect();
+        // The net alone, every movable net's router copper gone.
+        let mut free = board.clone();
+        strip_unfixed(&mut free, &movable);
+        let rep = route_board_unsealed(&mut free, &sub(vec![net]));
+        let mut blockers: BTreeSet<NetId> = BTreeSet::new();
+        let mut kept: Option<(Board, &str)> = None;
+        let mut whys: Vec<String> = Vec::new();
+        if !rep.failed.is_empty() {
+            whys.push("does not route with movable nets cleared".into());
+        } else if via_overrun(&free, net) >= before_over {
+            whys.push("over budget with movable nets cleared".into());
+        } else {
+            let mut base = board.clone();
+            strip_unfixed(&mut base, &BTreeSet::from([net]));
+            blockers = clashing_nets(&base, &free, net);
+            if blockers.is_empty() {
+                whys.push("no blockers".into());
+            } else if blockers.iter().any(|n| !movable.contains(n)) {
+                whys.push("blocked by fixed copper".into());
+            } else if blockers.len() > RIPUP_MAX_BLOCKERS {
+                whys.push("too many blockers".into());
+            } else {
+                let mut touched = blockers.clone();
+                touched.insert(net);
+                let mut cleared = board.clone();
+                strip_unfixed(&mut cleared, &touched);
+                for how in ["net first", "together"] {
+                    let mut t = cleared.clone();
+                    let routed = if how == "net first" {
+                        let r1 = route_board_unsealed(&mut t, &sub(vec![net]));
+                        if !r1.failed.is_empty() || via_overrun(&t, net) >= before_over {
+                            Err("net not within budget with blockers cleared")
+                        } else if !route_board_unsealed(&mut t, &sub(blockers.iter().copied().collect()))
+                            .failed
+                            .is_empty()
+                        {
+                            Err("blockers did not route again")
+                        } else {
+                            Ok(())
+                        }
+                    } else if !route_board_unsealed(&mut t, &sub(touched.iter().copied().collect())).failed.is_empty() {
+                        Err("did not route")
+                    } else {
+                        Ok(())
+                    };
+                    let why = match routed {
+                        Err(w) => w,
+                        Ok(()) => judge.why(board, &t, &touched, opts),
+                    };
+                    if why.is_empty() {
+                        kept = Some((t, how));
+                        break;
+                    }
+                    whys.push(format!("{how}: {why}"));
+                }
+            }
+        }
+        let names: Vec<&str> = blockers.iter().map(|&n| board.net(n).name.as_str()).collect();
+        tracing::debug!(
+            target: "via_budget",
+            net = %board.net(net).name,
+            over = before_over,
+            over_after = kept.as_ref().map_or(before_over, |(t, _)| via_overrun(t, net)),
+            blockers = %names.join(" "),
+            ms = t0.elapsed().as_secs_f64() * 1e3,
+            kept = kept.as_ref().map_or("", |k| k.1),
+            why = %whys.join("; "),
+            "via budget rip-up"
+        );
+        if let Some((t, _)) = kept {
+            judge = RipupJudge::new(&t);
+            *board = t;
+            done += 1;
+        }
+    }
+    done
+}
+
+/// Vias of `net` past its via budget (`drc::layout::via_budget`; 0 without one).
+fn via_overrun(board: &Board, net: NetId) -> usize {
+    router_core::drc::layout::via_budget(board, net)
+        .map_or(0, |k| board.vias().filter(|(_, v)| v.net == net).count().saturating_sub(k))
+}
+
+/// What [`budget_ripup`] may not make worse, taken on the board as kept.
+struct RipupJudge {
+    shapes: BTreeMap<(NetId, router_core::drc::ViolationKind), usize>,
+    guard: (usize, usize),
+    open: usize,
+    starved: usize,
+}
+
+impl RipupJudge {
+    fn new(board: &Board) -> Self {
+        Self {
+            shapes: Self::shapes(board),
+            guard: Self::guard(board),
+            open: router_core::connectivity::ratsnest(board).airwires.len(),
+            starved: router_core::drc::starved_thermals(board).len(),
+        }
+    }
+
+    /// Shape warnings per (net, kind) (`route_shape_rules`), via budgets left out.
+    fn shapes(b: &Board) -> BTreeMap<(NetId, router_core::drc::ViolationKind), usize> {
+        let mut m = BTreeMap::new();
+        for v in router_core::drc::layout::route_shape_rules(b) {
+            if v.kind != router_core::drc::ViolationKind::ViaBudget
+                && let Some(n) = b.item_net(v.a)
+            {
+                *m.entry((n, v.kind)).or_default() += 1;
+            }
+        }
+        m
+    }
+
+    /// Board-wide advice the shape rules do not see: copper nearer the edge than fabs
+    /// like, and plane webs between antipads.
+    fn guard(b: &Board) -> (usize, usize) {
+        (router_core::drc::fab_edge_clearances(b).len(), router_core::drc::antipad_webs(b).len())
+    }
+
+    /// `true` if `b` has more `FabEdgeClearance` or `AntipadWeb` advice.
+    fn guard_up(&self, b: &Board) -> bool {
+        let g = Self::guard(b);
+        g.0 > self.guard.0 || g.1 > self.guard.1
+    }
+
+    /// Why `trial` (`touched` nets routed again on `board`) is not kept; empty if it is.
+    /// Kept only if the touched nets are over their via budgets by fewer vias in all and
+    /// none by more, have fewer vias and at most the budget pass's copper allowance (10 %
+    /// plus 1 mm, plus [`BUDGET_VIA_LENGTH`] per via saved), each is as connected (with
+    /// pours and on copper alone) with no more strict tees or topology warnings, no net's
+    /// shape warning (`route_shape_rules`, per kind) goes up, the board's
+    /// `FabEdgeClearance` / `AntipadWeb` counts, open connections and starved thermal pads
+    /// do not grow, no other net's pour is cut into more pieces ([`pours_whole`]) nor
+    /// gets more pour warnings near the changed copper ([`more_pour_warnings`]), and the
+    /// touched nets and their neighbours have no more jogs or extra bends ([`more_bends`]).
+    fn why(&self, board: &Board, trial: &Board, touched: &BTreeSet<NetId>, opts: &RouteOptions) -> &'static str {
+        use router_core::drc::layout;
+        let copper = |b: &Board| {
+            let len: f64 = b
+                .tracks()
+                .filter(|(_, t)| touched.contains(&t.net) && t.fixed == FixedState::Unfixed)
+                .map(|(_, t)| t.seg.length())
+                .sum();
+            let vias = b.vias().filter(|(_, v)| touched.contains(&v.net) && v.fixed == FixedState::Unfixed).count();
+            (len, vias)
+        };
+        let over_before: usize = touched.iter().map(|&n| via_overrun(board, n)).sum();
+        let over_after: usize = touched.iter().map(|&n| via_overrun(trial, n)).sum();
+        let (len, vias) = copper(board);
+        let (nlen, nvias) = copper(trial);
+        let islands =
+            |b: &Board, n: NetId| (crate::optimize::islands_of(b, n), crate::optimize::copper_islands_of(b, n));
+        if over_after >= over_before || touched.iter().any(|&n| via_overrun(trial, n) > via_overrun(board, n)) {
+            "not fewer vias over budget"
+        } else if nvias >= vias {
+            "no fewer vias"
+        } else if nlen > 1.1 * len + 1e6 + BUDGET_VIA_LENGTH * (vias - nvias) as f64 {
+            "too much copper"
+        } else if touched.iter().any(|&n| islands(trial, n) > islands(board, n)) {
+            "less connected"
+        } else if touched.iter().any(|&n| {
+            layout::net_strict_tees(trial, n).len() > layout::net_strict_tees(board, n).len()
+                || layout::net_topology_rules(trial, n).len() > layout::net_topology_rules(board, n).len()
+        }) {
+            "strict tees or topology warnings up"
+        } else if Self::shapes(trial).iter().any(|(k, &v)| v > self.shapes.get(k).copied().unwrap_or(0)) {
+            "shape warnings up"
+        } else if self.guard_up(trial) {
+            "edge or antipad advice up"
+        } else if touched.iter().any(|&n| !pours_whole(board, trial, n)) {
+            "cuts a pour"
+        } else if router_core::connectivity::ratsnest(trial).airwires.len() > self.open {
+            "board more open"
+        } else if router_core::drc::starved_thermals(trial).len() > self.starved {
+            "starves a thermal"
+        } else if more_pour_warnings(board, trial, touched) {
+            "pour warnings up"
+        } else if more_bends(board, trial, touched, opts, 0) {
+            "more jogs or extra bends"
+        } else {
+            ""
+        }
+    }
 }
 
 /// [`cleanup_reroute`] judging via budgets as the board checker does (`checker`, which
 /// also searches within them and keeps every pour whole), on the nets over their via
-/// budget only (`only_budget`) or on every net with a warning it fixes.
-fn cleanup_pass(board: &mut Board, opts: &RouteOptions, checker: bool, only_budget: bool) -> usize {
+/// budget only (`Pass::BudgetWithin` / `BudgetFewer`, which also refuse a route leaving
+/// more pour warnings near it, [`more_pour_warnings`], or more jogs or extra bends on it
+/// or its neighbours, [`more_bends`]) or on every net with a warning it fixes.
+fn cleanup_pass(board: &mut Board, opts: &RouteOptions, checker: bool, pass: Pass) -> usize {
+    let only_budget = pass != Pass::Cleanup;
     use router_core::drc::{ViolationKind as K, layout};
     let per_net = |b: &Board| {
         let mut m: BTreeMap<NetId, usize> = BTreeMap::new();
@@ -1529,46 +1858,87 @@ fn cleanup_pass(board: &mut Board, opts: &RouteOptions, checker: bool, only_budg
             ..opts.clone()
         };
         let rep = route_board_unsealed(&mut scratch, &sub);
-        if !rep.failed.is_empty() {
-            continue;
-        }
         let (nlen, nvias) = copper(&scratch, net);
         let next = per_net(&scratch);
         let after = next.get(&net).copied().unwrap_or(0);
-        let others_ok = next.iter().all(|(n, &k)| *n == net || k <= cur.get(n).copied().unwrap_or(0));
-        if !(after < before && others_ok) {
-            continue;
-        }
         let next_guard = guard(&scratch);
         let member = has_groups && board.match_groups.iter().any(|g| g.nets.contains(&net) || g.reference == Some(net));
-        if next_guard.0 <= cur_guard.0
-            && next_guard.1 <= cur_guard.1
-            && nvias <= vias
-            // The budget pass may spend some length on each via it saves.
-            && (member || nlen <= 1.1 * len + 1e6 + if only_budget { BUDGET_VIA_LENGTH * (vias - nvias) as f64 } else { 0.0 })
-            && (crate::optimize::islands_of(&scratch, net), crate::optimize::copper_islands_of(&scratch, net))
-                <= islands
-            && (!member || {
-                let before = *cur_outside.get_or_insert_with(|| tuned_outside_now(board));
-                let after = tuned_outside_now(&scratch);
-                let ok = after <= before + 1e-6;
-                if ok {
-                    cur_outside = Some(after);
-                }
-                ok
-            })
-            && (!checker || pours_whole(board, &scratch, net))
-            // Nor starves a thermal pad of the spokes its pour reaches it by.
-            && (!checker || {
-                let before = *cur_starved.get_or_insert_with(|| router_core::drc::starved_thermals(board).len());
-                let after = router_core::drc::starved_thermals(&scratch).len();
-                let ok = after <= before;
-                if ok {
-                    cur_starved = Some(after);
-                }
-                ok
-            })
+        // The budget pass may spend some length on each via it saves.
+        let allowance =
+            1.1 * len + 1e6 + if only_budget { BUDGET_VIA_LENGTH * vias.saturating_sub(nvias) as f64 } else { 0.0 };
+        let why = if !rep.failed.is_empty() {
+            "did not route"
+        } else if only_budget && nvias >= vias {
+            "no path with fewer vias"
+        } else if after > before || (after == before && pass != Pass::BudgetFewer) {
+            // The budget pass's second round also keeps a route with fewer vias that is
+            // still over the budget: less layer hopping.
+            "warnings not down"
+        } else if pass == Pass::BudgetWithin && via_overrun(&scratch, net) > 0 {
+            // The first round keeps only routes within the budget: fewer of the net's
+            // other warnings (a hairpin gone) do not make one still over it count.
+            "still over budget"
+        } else if !next.iter().all(|(n, &k)| *n == net || k <= cur.get(n).copied().unwrap_or(0)) {
+            "another net's warnings up"
+        } else if next_guard.0 > cur_guard.0 || next_guard.1 > cur_guard.1 {
+            "edge or antipad advice up"
+        } else if nvias > vias {
+            "more vias"
+        } else if !member && nlen > allowance {
+            "too much copper"
+        } else if (crate::optimize::islands_of(&scratch, net), crate::optimize::copper_islands_of(&scratch, net))
+            > islands
         {
+            "less connected"
+        } else if member && {
+            let before = *cur_outside.get_or_insert_with(|| tuned_outside_now(board));
+            let after = tuned_outside_now(&scratch);
+            let ok = after <= before + 1e-6;
+            if ok {
+                cur_outside = Some(after);
+            }
+            !ok
+        } {
+            "delay further outside tolerance"
+        } else if checker && !pours_whole(board, &scratch, net) {
+            "cuts a pour"
+        } else if checker && {
+            // Nor starves a thermal pad of the spokes its pour reaches it by.
+            let before = *cur_starved.get_or_insert_with(|| router_core::drc::starved_thermals(board).len());
+            let after = router_core::drc::starved_thermals(&scratch).len();
+            let ok = after <= before;
+            if ok {
+                cur_starved = Some(after);
+            }
+            !ok
+        } {
+            "starves a thermal"
+        } else if only_budget && more_pour_warnings(board, &scratch, &BTreeSet::from([net])) {
+            "pour warnings up"
+        } else if only_budget
+            && more_bends(board, &scratch, &BTreeSet::from([net]), opts, usize::from(pass == Pass::BudgetWithin))
+        {
+            // A detour saving vias must not leave bends the optimiser cannot take out,
+            // on the net or on the nets beside its changed copper; a net brought within
+            // its budget may trade its `ViaBudget` warning for one of them.
+            "more jogs or extra bends"
+        } else {
+            ""
+        };
+        if only_budget {
+            tracing::debug!(
+                target: "via_budget",
+                net = %board.net(net).name,
+                vias,
+                new_vias = nvias,
+                len_mm = len / 1e6,
+                new_len_mm = nlen / 1e6,
+                kept = why.is_empty(),
+                why,
+                "via budget reroute"
+            );
+        }
+        if why.is_empty() {
             *board = scratch;
             cur = next;
             cur_guard = next_guard;
@@ -1576,6 +1946,100 @@ fn cleanup_pass(board: &mut Board, opts: &RouteOptions, checker: bool, only_budg
         }
     }
     done
+}
+
+/// How far from a rerouted net's changed copper another net counts as its neighbour in
+/// [`more_bends`].
+const BENDS_REACH: Coord = 300 * UM;
+
+/// Router copper of `nets` on one board and not on the other, both ways: (layer, box
+/// grown by `grow` and the track's width) per track or via pad.
+fn changed_copper(before: &Board, after: &Board, nets: &BTreeSet<NetId>, grow: Coord) -> Vec<(LayerId, Rect)> {
+    type Key = (LayerId, Point, Point, Coord);
+    let tracks = |b: &Board| -> BTreeSet<Key> {
+        b.tracks()
+            .filter(|(_, t)| nets.contains(&t.net) && t.fixed == FixedState::Unfixed)
+            .map(|(_, t)| (t.layer, t.seg.a, t.seg.b, t.width))
+            .collect()
+    };
+    let vias = |b: &Board| -> BTreeSet<(Point, Vec<LayerId>)> {
+        b.vias()
+            .filter(|(_, v)| nets.contains(&v.net) && v.fixed == FixedState::Unfixed)
+            .map(|(_, v)| (v.position, v.layers.iter().collect()))
+            .collect()
+    };
+    let (t0, t1) = (tracks(before), tracks(after));
+    let (v0, v1) = (vias(before), vias(after));
+    let mut out: Vec<(LayerId, Rect)> =
+        t0.symmetric_difference(&t1).map(|&(l, a, b, w)| (l, Rect::new(a, b).inflate(w + grow))).collect();
+    for (p, layers) in v0.symmetric_difference(&v1) {
+        out.extend(layers.iter().map(|&l| (l, Rect::from_center(*p, grow + MM / 2, grow + MM / 2))));
+    }
+    out
+}
+
+/// `true` if `after` (the `nets` routed again on `before`) leaves more `Jogs` and
+/// `ExtraBends` warnings ([`bends_of`]) on those nets (past `allow`), or any more on
+/// the plain nets of the run with router copper within [`BENDS_REACH`] of their changed
+/// copper: the optimiser reshapes a neighbour by the room it is left, and a reroute that
+/// saves vias must not leave a jog or bend the optimiser makes beside it.
+fn more_bends(before: &Board, after: &Board, nets: &BTreeSet<NetId>, opts: &RouteOptions, allow: usize) -> bool {
+    let near = changed_copper(before, after, nets, BENDS_REACH);
+    let mut judged = nets.clone();
+    for b in [before, after] {
+        for (_, t) in b.tracks() {
+            if t.fixed == FixedState::Unfixed
+                && !judged.contains(&t.net)
+                && opts.nets.as_ref().is_none_or(|s| s.contains(&t.net))
+                && near.iter().any(|(l, r)| *l == t.layer && Rect::new(t.seg.a, t.seg.b).intersects(r))
+            {
+                judged.insert(t.net);
+            }
+        }
+    }
+    let judged: Vec<NetId> = judged.into_iter().collect();
+    let split = |b: &Board| {
+        let per = bends_of(b, &judged, opts.snap);
+        let own: usize = judged.iter().zip(&per).filter(|(n, _)| nets.contains(n)).map(|(_, k)| k).sum();
+        (own, per.iter().sum::<usize>() - own)
+    };
+    let (own0, near0) = split(before);
+    let (own1, near1) = split(after);
+    own1 > own0 + allow || near1 > near0
+}
+
+/// `true` if `after` (the `nets` routed again on `before`) has more pour warnings
+/// (`PourEdgeWrap`, `PourSliver`: `drc::layout::pours_near`) on the zones whose outline
+/// meets their changed copper ([`changed_copper`]).
+fn more_pour_warnings(before: &Board, after: &Board, nets: &BTreeSet<NetId>) -> bool {
+    let mut by_layer: BTreeMap<LayerId, Rect> = BTreeMap::new();
+    for (l, r) in changed_copper(before, after, nets, 0) {
+        by_layer.entry(l).and_modify(|u| *u = u.union(&r)).or_insert(r);
+    }
+    let count = |b: &Board| -> usize {
+        by_layer.iter().map(|(&l, &r)| router_core::drc::layout::pours_near(b, l, r).len()).sum()
+    };
+    !by_layer.is_empty() && count(after) > count(before)
+}
+
+/// `Jogs` and `ExtraBends` warnings of each of `nets` once the optimiser's shape passes
+/// have run on them (tidy, `optimize::straighten`, dejog, mitre, dejog), on a copy of
+/// `board`: what DRC will finally report of their bends.
+fn bends_of(board: &Board, nets: &[NetId], snap: Coord) -> Vec<usize> {
+    use router_core::drc::{ViolationKind as K, layout};
+    let mut b = board.clone();
+    let snap = snap.max(1);
+    crate::optimize::tidy(&mut b, nets);
+    crate::optimize::straighten(&mut b, nets, snap);
+    crate::optimize::dejog(&mut b, nets, snap);
+    crate::optimize::mitre(&mut b, nets, snap);
+    crate::optimize::dejog(&mut b, nets, snap);
+    nets.iter()
+        .map(|&n| {
+            layout::net_review_rules(&b, n).iter().filter(|v| v.kind == K::Jogs).count()
+                + layout::net_chain_rules(&b, n).iter().filter(|v| v.kind == K::ExtraBends).count()
+        })
+        .collect()
 }
 
 /// `true` if `net`'s router copper on `after` leaves every other net whose zones it

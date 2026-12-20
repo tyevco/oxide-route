@@ -575,7 +575,17 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   plus `BUDGET_VIA_LENGTH` per via saved) and only where no other net's pour, held or
   not, is cut into more pieces (`pours_whole`, `connectivity::net_islands`) and no more
   thermal pads are starved; negotiation, the first cleanup and the sparing are untouched,
-  so nothing else moves. The search also honours the budget while negotiating on
+  so nothing else moves. It runs twice: first keeping only routes within the budget,
+  then any with fewer vias; both also refuse a route that leaves more pour warnings
+  near its changed copper (`more_pour_warnings`) or more `Jogs` / `ExtraBends` on it or
+  on the plain nets beside its changed copper once the optimiser's shape passes ran on
+  them (`more_bends`; in the first round one more, the `ViaBudget` warning it removes
+  traded for it). Its search within the budget gets `CAPPED_BUDGET_SCALE` times
+  the expansions (counting vias multiplies the states). `budget_ripup`
+  (`RouteOptions::budget_ripup`, opt-in `--budget-ripup`) then routes a net still over
+  budget within it on a board without the other plain nets' router copper and the few
+  (≤ `RIPUP_MAX_BLOCKERS`) it clashes with again round it, transactionally
+  (`RipupJudge`). Outcomes are logged at target `via_budget`. The search also honours the budget while negotiating on
   request (`RouteOptions::via_budgets`, `--via-budgets`, off by default): each
   single-ended connection gets the net's budget less its board vias and its other
   connections' vias (`Env::via_budget`); a path over it is searched again with vias
