@@ -176,7 +176,7 @@ pub fn pours(
     let bb = area.outline.bbox().inflate(near);
     let vias: Vec<(ViaId, Via)> = board
         .vias()
-        .filter(|(_, v)| v.net != area.net && v.layers.contains(area.layer) && bb.contains(v.position))
+        .filter(|(_, v)| v.net != area.net && bb.contains(v.position))
         .map(|(id, v)| (id, v.clone()))
         .collect();
     let key =

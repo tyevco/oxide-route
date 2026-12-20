@@ -759,6 +759,95 @@ impl Fill {
         }
         out
     }
+
+    /// For each point `(p, r)` of `points`, the pieces `keep` accepts whose outer outline
+    /// passes within `r` of `p` or encloses it (the piece's copper and every hole it
+    /// surrounds, as a closed outline's distance is 0 inside it): pairs of (piece, index
+    /// into `points`), by piece then index. A piece's enclosed region is the cells of its
+    /// box that the outside cannot reach (8-connected) without crossing the piece.
+    pub fn outer_near(&self, points: &[(Point, Coord)], keep: &dyn Fn(u32) -> bool) -> Vec<(u32, usize)> {
+        let pieces = self.sizes.len();
+        // Cell box per piece: (i0, j0, i1, j1).
+        let mut boxes = vec![(i64::MAX, i64::MAX, i64::MIN, i64::MIN); pieces];
+        for (k, &id) in self.piece.iter().enumerate() {
+            if id == 0 {
+                continue;
+            }
+            let (i, j) = (k as i64 % self.nx, k as i64 / self.nx);
+            let b = &mut boxes[id as usize];
+            *b = (b.0.min(i), b.1.min(j), b.2.max(i), b.3.max(j));
+        }
+        let cell = |p: Point| ((p.x - self.origin.x).div_euclid(CELL), (p.y - self.origin.y).div_euclid(CELL));
+        let mut out = Vec::new();
+        for (id, &(i0, j0, i1, j1)) in boxes.iter().enumerate().skip(1) {
+            let id = id as u32;
+            if i0 > i1 || !keep(id) {
+                continue;
+            }
+            let near: Vec<usize> = (0..points.len())
+                .filter(|&n| {
+                    let (p, r) = points[n];
+                    let reach = r / CELL + 1;
+                    let (ci, cj) = cell(p);
+                    ci + reach >= i0 && ci - reach <= i1 && cj + reach >= j0 && cj - reach <= j1
+                })
+                .collect();
+            if near.is_empty() {
+                continue;
+            }
+            // The piece's box grown by one cell: the frame is outside by construction.
+            let (w, h) = (i1 - i0 + 3, j1 - j0 + 3);
+            let at = |i: i64, j: i64| ((j - j0 + 1) * w + (i - i0 + 1)) as usize;
+            let mut outside = vec![false; (w * h) as usize];
+            let mut stack = vec![0usize];
+            outside[0] = true;
+            while let Some(k) = stack.pop() {
+                let (li, lj) = (k as i64 % w, k as i64 / w);
+                for dj in -1..=1 {
+                    for di in -1..=1 {
+                        let (ni, nj) = (li + di, lj + dj);
+                        if ni < 0 || nj < 0 || ni >= w || nj >= h {
+                            continue;
+                        }
+                        let nk = (nj * w + ni) as usize;
+                        if outside[nk] {
+                            continue;
+                        }
+                        let (gi, gj) = (ni + i0 - 1, nj + j0 - 1);
+                        let mine = gi >= 0
+                            && gj >= 0
+                            && gi < self.nx
+                            && gj < self.ny
+                            && self.piece[(gj * self.nx + gi) as usize] == id;
+                        if !mine {
+                            outside[nk] = true;
+                            stack.push(nk);
+                        }
+                    }
+                }
+            }
+            for n in near {
+                let (p, r) = points[n];
+                let reach = r / CELL + 1;
+                let (ci, cj) = cell(p);
+                let r2 = (r as i128).pow(2);
+                let hit = (cj - reach).max(j0)..=(cj + reach).min(j1);
+                let hit = hit.into_iter().any(|j| {
+                    ((ci - reach).max(i0)..=(ci + reach).min(i1)).any(|i| {
+                        if outside[at(i, j)] {
+                            return false;
+                        }
+                        let c = Point::new(self.origin.x + i * CELL + CELL / 2, self.origin.y + j * CELL + CELL / 2);
+                        ((c.x - p.x) as i128).pow(2) + ((c.y - p.y) as i128).pow(2) <= r2
+                    })
+                });
+                if hit {
+                    out.push((id, n));
+                }
+            }
+        }
+        out
+    }
 }
 
 /// A fill eroded ([`Fill::eroded`]): the erosion's reach in cells, the cells that

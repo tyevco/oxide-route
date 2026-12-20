@@ -49,6 +49,9 @@ pub struct OptimizeReport {
     /// Tracks lying wholly inside a pad or via of their net removed (their ends counted
     /// as a branch there; [`trim_anchor_stubs`]).
     pub anchor_stubs_removed: usize,
+    /// Router ground drops moved out of other nets' zones and their wrap margin
+    /// (`PourEdgeWrap`, [`crate::wrap::slide_wrapped_drops`]).
+    pub drops_slid: usize,
 }
 
 /// Where segment `b` crosses segment `a` at a single point inside both, when that point
@@ -1407,6 +1410,8 @@ fn optimize_passes(
     // Last, once nothing reshapes the joins: steps lying inside a pad or via.
     let dangling_removed = remove_dangling(board, &all);
     let anchor_stubs_removed = trim_anchor_stubs(board, &all, snap.max(1));
+    // Once every chain is final: ground drops a supply pour's edge would wrap round.
+    let drops_slid = crate::wrap::slide_wrapped_drops(board, &all, snap.max(1));
     let widened = crate::widen::widen_narrowed(board, &all);
     OptimizeReport {
         corners_mitred,
@@ -1423,6 +1428,7 @@ fn optimize_passes(
         widened,
         overlaps_removed,
         anchor_stubs_removed,
+        drops_slid,
     }
 }
 

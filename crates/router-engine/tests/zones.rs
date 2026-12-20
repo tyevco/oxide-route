@@ -519,3 +519,61 @@ fn routed_copper_does_not_starve_a_thermal_pad() {
     assert_eq!(net_islands(&b, &net_items(&b, sig)).len(), 1, "S stays connected");
     assert!(drc::check(&b).is_clean());
 }
+
+/// A ground pad near the edge of a supply zone (on another layer) drops to its plane
+/// outside the zone and its wrap margin, where there is room, so the supply pour's edge
+/// does not wrap round the via (`PourEdgeWrap`): priced in the search on request
+/// (`RouteOptions::wrap_vias`), and slid there by the optimiser otherwise. Without either
+/// the via sits by the pad.
+#[test]
+fn ground_drops_keep_off_supply_pour_edges() {
+    let run = |wrap_vias: bool, optimise: bool| {
+        let mut b = board();
+        let gnd = b.add_net("GND", None).unwrap();
+        let vcc = b.add_net("VCC", None).unwrap();
+        smd(&mut b, "G1", mm(6.0, 10.0), LayerId(0), gnd);
+        smd(&mut b, "G2", mm(25.0, 10.0), LayerId(0), gnd);
+        smd(&mut b, "V1", mm(2.0, 10.0), LayerId(0), vcc);
+        let zone = |net, layer, r: Rect| Zone {
+            name: None,
+            net,
+            layer: LayerId(layer),
+            outline: Polygon::from_rect(&r),
+            priority: 0,
+            holes: Vec::new(),
+            thermal: None,
+            hatched: false,
+            clearance: None,
+            min_thickness: None,
+            remove_islands: Some(false),
+        };
+        b.add_zone(zone(gnd, 1, Rect::new(mm(0.5, 0.5), mm(29.5, 19.5)))).unwrap();
+        b.add_zone(zone(vcc, 2, Rect::new(mm(0.5, 0.5), mm(6.8, 19.5)))).unwrap();
+        let rep = route_board(&mut b, &RouteOptions { wrap_vias, ..RouteOptions::default() });
+        assert!(rep.converged && rep.failed.is_empty(), "{:#?}", rep.failed);
+        if optimise {
+            let o = router_engine::optimize(&mut b, None, 100);
+            assert_eq!(o.drops_slid, 1, "{o:?}");
+        }
+        assert!(drc::check(&b).is_clean());
+        assert_eq!(ratsnest(&b).incomplete_nets, 0);
+        // G1's drop: the GND via nearest it.
+        let x = b
+            .vias()
+            .filter(|(_, v)| v.net == gnd)
+            .map(|(_, v)| v.position)
+            .min_by_key(|p| (*p - mm(6.0, 10.0)).norm2())
+            .expect("a GND via")
+            .x;
+        let wraps = drc::check(&b).warnings.iter().filter(|w| w.kind == drc::ViolationKind::PourEdgeWrap).count();
+        (x, wraps)
+    };
+    for (priced, optimise) in [(true, false), (false, true)] {
+        let (x, wraps) = run(priced, optimise);
+        assert!(x >= mm(7.55, 0.0).x, "GND via at x = {x}");
+        assert_eq!(wraps, 0);
+    }
+    let (x, wraps) = run(false, false);
+    assert!(x < mm(7.55, 0.0).x, "unpriced GND via at x = {x}");
+    assert_eq!(wraps, 1);
+}

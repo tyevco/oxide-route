@@ -153,6 +153,14 @@ pub struct RouteOptions {
     /// The spokes priced (`price_spokes`): set by `route_board` itself; `None` prices
     /// nothing.
     pub spoke_guard: Option<std::sync::Arc<router_core::drc::SpokeGuard>>,
+    /// Price ground vias whose site lies inside, or within its radius plus
+    /// `drc::POUR_EDGE_MARGIN` of, another net's zone outline on any layer (the board
+    /// checker's `POUR_EDGE_WRAP`: a supply pour's edge bending round a ground via), so
+    /// the drop lands outside where there is room (`Env::wraps_pour`). Off by default:
+    /// on a real board's full re-route it reshuffled the negotiation enough to grow
+    /// other warning kinds (antipad webs, strict tees); the optimiser's
+    /// `wrap::slide_wrapped_drops` moves drops locally instead.
+    pub wrap_vias: bool,
 }
 
 impl Default for RouteOptions {
@@ -193,6 +201,7 @@ impl Default for RouteOptions {
             thermal_relief: false,
             price_spokes: false,
             spoke_guard: None,
+            wrap_vias: false,
         }
     }
 }
@@ -340,6 +349,7 @@ pub(crate) fn tune(opts: &RouteOptions) -> Tune {
         snap: opts.snap.max(1),
         pf_scale: 1.0,
         antipad_price: true,
+        wrap_vias: opts.wrap_vias,
     }
 }
 

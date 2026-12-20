@@ -484,7 +484,17 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        phase matching (`optimize::tidy_pair_escapes`): the fixtures' three pair-leg
        hairpins are gone. Curls through a pair via (the kvm ones) would need both legs
        folded together (a turning pair via), not built.
-    *  `PourEdgeWrap` measures other nets' vias to the zone outline and cut-outs as drawn;
+    *  `PourEdgeWrap` mirrors the board checker's `POUR_EDGE_WRAP`: ground vias (any span)
+       inside, or within their radius plus 0.45 mm of, the outer outline of a kept fill piece
+       of a non-ground zone, on the fill raster (`Fill::outer_near`; a via standing in the
+       pour counts, as the checker's closed-outline distance is 0 there). The optimiser
+       slides router ground drops out of non-ground zone outlines and their margin
+       (`wrap::slide_wrapped_drops`, judged by whole-board DRC); pricing such sites in the
+       search is opt-in (`--wrap-vias`: it reshuffles a full re-route). Held designs' own
+       stitching vias stay where they are (a partial run cannot move them), and a drop
+       whose pad sits deep in a supply pour has no site to go to: on a real board's full
+       re-route the slide took 140 wraps to 124 (the search price to 82, with other kinds
+       up), and most of what is left are drops from pads inside supply pours;
        `PourEdgeAngle` checks the outline's own edges are at 0/45/90° (flattened arcs,
        runs of chords turning under 20° within a 60 µm sagitta, exempt; report-only). `PourSliver`
        works on the 0.1 mm fill raster, judged as KiCad's refill leaves it (pieces under
