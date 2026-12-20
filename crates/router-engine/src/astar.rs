@@ -1478,7 +1478,21 @@ pub(crate) fn route_search(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Acc
         best = cheaper;
     }
     if env.via_budget_cap && over(&best) {
-        let capped = search(&steep, net, src, dst, Some(room.map_or(b, |m| m.min(b))));
+        // Counting vias multiplies the states and the dearer vias weaken the heuristic:
+        // the capped search gets a larger expansion budget, or it mostly runs out
+        // (`NoRoute::Budget`) before it finds the way within the budget.
+        let mut capped_env = steep.with_extra(steep.extra.clone());
+        capped_env.tune.budget = capped_env.tune.budget.saturating_mul(CAPPED_BUDGET_SCALE);
+        let capped = search(&capped_env, net, src, dst, Some(room.map_or(b, |m| m.min(b))));
+        tracing::trace!(
+            target: "via_budget",
+            net = %env.board.net(net).name,
+            budget = b,
+            found = vias(&best),
+            capped = ?capped.as_ref().map(|(p, _)| p.vias.len()),
+            pours_ok = pours(&capped) <= limit,
+            "capped search"
+        );
         if capped.is_ok() && pours(&capped) <= limit {
             best = capped;
         }
@@ -1534,6 +1548,10 @@ const POUR_SAMPLE: Coord = 250_000;
 /// Extra length over other nets' pours a path may take to keep its net's via budget:
 /// one sample, so sampling a path laid differently over the same pours does not refuse it.
 const BUDGET_POUR_SLACK: f64 = POUR_SAMPLE as f64;
+
+/// Expansion budget of the search within a net's via budget (`Env::via_budget_cap`),
+/// as a multiple of the connection's own (`Tune::budget`).
+pub(crate) const CAPPED_BUDGET_SCALE: usize = 8;
 
 /// How much more a via costs where a connection's path would exceed its net's via
 /// budget (`Env::via_budget`).

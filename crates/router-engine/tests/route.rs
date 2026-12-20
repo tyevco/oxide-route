@@ -447,6 +447,65 @@ fn a_signal_keeps_its_net_via_budget_across_connections() {
 }
 
 #[test]
+fn a_net_over_its_via_budget_moves_the_net_walling_it_in() {
+    // Two walls on F.Cu cross the board, so A (F.Cu pads either side) crosses both on
+    // B.Cu: two vias, its budget. X already runs down the middle on B.Cu (router copper,
+    // from pad to pad by two vias), so A alone hops up between the walls and down again:
+    // four. Routed alone again, A cannot do better; the rip-up (opt-in) routes A within
+    // its budget with X's copper gone and X again round it, on F.Cu between the walls.
+    let run = |opts: RouteOptions| {
+        let mut b = board(2, true);
+        let a = b.add_net("A", None).unwrap();
+        let x = b.add_net("X", None).unwrap();
+        tp(&mut b, "A1", mm(2.0, 10.0), 300 * UM, a);
+        tp(&mut b, "A2", mm(18.0, 10.0), 300 * UM, a);
+        tp(&mut b, "X1", mm(10.0, 1.0), 300 * UM, x);
+        tp(&mut b, "X2", mm(10.0, 19.0), 300 * UM, x);
+        for x0 in [6.0, 13.0] {
+            b.add_keepout(Keepout {
+                name: None,
+                shape: Shape::rect(Rect::new(mm(x0, 0.0), mm(x0 + 1.0, 20.0))),
+                layers: LayerSet::single(LayerId(0)),
+                kind: KeepoutKind::All,
+                holes: Vec::new(),
+                net: None,
+            })
+            .unwrap();
+        }
+        // B.Cu past X's vias is closed, so X's copper there is a wall too.
+        for (y0, y1) in [(0.0, 1.7), (18.3, 20.0)] {
+            b.add_keepout(Keepout {
+                name: None,
+                shape: Shape::rect(Rect::new(mm(9.6, y0), mm(10.4, y1))),
+                layers: LayerSet::single(LayerId(1)),
+                kind: KeepoutKind::All,
+                holes: Vec::new(),
+                net: None,
+            })
+            .unwrap();
+        }
+        let via = b.rules.class(b.rules.default_class()).via_padstack.unwrap();
+        let w = 150 * UM;
+        b.add_track(x, LayerId(0), mm(10.0, 1.0), mm(10.0, 2.0), w, FixedState::Unfixed).unwrap();
+        b.add_via(x, mm(10.0, 2.0), via, None, FixedState::Unfixed).unwrap();
+        b.add_track(x, LayerId(1), mm(10.0, 2.0), mm(10.0, 18.0), w, FixedState::Unfixed).unwrap();
+        b.add_via(x, mm(10.0, 18.0), via, None, FixedState::Unfixed).unwrap();
+        b.add_track(x, LayerId(0), mm(10.0, 18.0), mm(10.0, 19.0), w, FixedState::Unfixed).unwrap();
+        let rep = route_board(&mut b, &opts);
+        assert!(rep.failed.is_empty(), "{rep:#?}");
+        assert_clean_and_connected(&b);
+        let vias = |n| b.vias().filter(|(_, v)| v.net == n).count();
+        (vias(a), vias(x))
+    };
+    // X's copper stays as laid; only A is open.
+    let keep = RouteOptions { remove_existing: false, ..RouteOptions::default() };
+    let (a, x) = run(keep.clone());
+    assert_eq!((a, x), (4, 2), "alone, A hops round X");
+    let (a, x) = run(RouteOptions { budget_ripup: true, ..keep });
+    assert!(a <= 2 && x <= 2, "A {a} vias, X {x} vias");
+}
+
+#[test]
 fn a_via_budget_never_costs_a_connection() {
     // The wall reaches the far edge: the only way across hops it. The net's held vias
     // (budget spent) do not stop it being routed.

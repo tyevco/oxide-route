@@ -226,6 +226,12 @@ struct RouteArgs {
     /// net's pour and starves no thermal pad.
     #[arg(long)]
     no_cleanup_via_budgets: bool,
+    /// After the via budget pass, route a few other plain signal nets again to make room
+    /// for a net still over its via budget: each such net whose within-budget route a few
+    /// other nets' routes wall in is routed within it and those nets again round it, kept
+    /// only where nothing gets worse (slow; on dense boards it rarely finds a move).
+    #[arg(long)]
+    budget_ripup: bool,
     /// Leave multi-pad signal nets as the router's spanning trees: no daisy-chain
     /// reroute of nets with a strict tee (a pad or via with a third track end).
     #[arg(long)]
@@ -650,6 +656,7 @@ fn build_pipeline(
                 pair_vias: !args.no_pair_vias,
                 via_budgets: args.via_budgets,
                 cleanup_via_budgets: !args.no_cleanup_via_budgets,
+                budget_ripup: args.budget_ripup,
                 daisy_chains: !args.no_daisy_chains,
                 thermal_relief: args.thermal_relief,
                 price_spokes: args.price_spokes,
