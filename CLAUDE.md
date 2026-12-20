@@ -272,11 +272,12 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   group compares its legs too; per-layer phase bumps may not take a length-held pair
   past its limit. The design's skew rules are met by default after optimise and tune
   (`router_pipeline::SkewRules`, `router_engine::match_skew_rules`, `--no-skew-rules`;
-  the CLI adds it whenever it routes, optimises or tunes a board with skew rules): only
-  where a rule still fails, pairs outside a `within_diff_pairs` rule get serpentines on
-  their shorter leg and failing lane groups are tuned, each on a clone kept only if its
-  rule's excess shrinks, no rule's grows and no pair within its uncoupled limit goes
-  past it; held copper is never lengthened, and a board whose rules pass is untouched.
+  the CLI adds it whenever it routes, optimises or tunes a board with skew rules, and
+  `bench` on such boards): only where a rule still fails, pairs outside a
+  `within_diff_pairs` rule get serpentines on their shorter leg and failing lane groups
+  are tuned, each on a clone kept only if its rule's excess shrinks (a lane group's by
+  over 0.5 µm), no rule's grows and no pair within its uncoupled limit goes past it;
+  held copper is never lengthened, and a board whose rules pass is untouched.
   A pair is re-phased by phase bumps beside its partner first (`pair::phase_bumps`, at
   most twice the gap high), serpentines on its shorter leg only for what they leave.
   When per-layer bumps leave a length-held pair outside its length limit at route time,

@@ -202,7 +202,12 @@ pub fn match_skew_rules(board: &mut Board, opts: &TuneOptions, groups: bool) -> 
             let o = TuneOptions { groups: Some(vec![rule.name.clone()]), ..opts.clone() };
             let tuned = tune_match_groups(&mut trial, &o);
             let after = excesses(&trial);
-            if after[ri] < before[ri] && none_worse(&before, &after) && none_uncoupled(&unc, &uncoupled_over(&trial)) {
+            // A real gain only (beyond the 0.5 µm slack `none_worse` grants): a tuner
+            // pass that merely re-splits tracks changes copper for nothing.
+            if after[ri] < before[ri] - 500.0
+                && none_worse(&before, &after)
+                && none_uncoupled(&unc, &uncoupled_over(&trial))
+            {
                 *board = trial;
                 report.groups.extend(tuned.groups);
             }
