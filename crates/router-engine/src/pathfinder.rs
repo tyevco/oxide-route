@@ -1874,6 +1874,10 @@ fn cleanup_pass(board: &mut Board, opts: &RouteOptions, checker: bool, pass: Pas
             // The budget pass's second round also keeps a route with fewer vias that is
             // still over the budget: less layer hopping.
             "warnings not down"
+        } else if pass == Pass::BudgetWithin && via_overrun(&scratch, net) > 0 {
+            // The first round keeps only routes within the budget: fewer of the net's
+            // other warnings (a hairpin gone) do not make one still over it count.
+            "still over budget"
         } else if !next.iter().all(|(n, &k)| *n == net || k <= cur.get(n).copied().unwrap_or(0)) {
             "another net's warnings up"
         } else if next_guard.0 > cur_guard.0 || next_guard.1 > cur_guard.1 {
