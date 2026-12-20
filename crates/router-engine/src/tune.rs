@@ -774,11 +774,17 @@ fn split_to_partner(board: &mut Board, class: router_core::ids::NetClassId, a: N
         }
         let pt = |s: Coord| Point::new(t.seg.a.x + ux * s, t.seg.a.y + uy * s);
         board.remove_track(tid);
+        // Pieces of a tagged meander (phase bumps, earlier accordions) stay tagged.
+        let tagged = board.meander_tracks.remove(&tid);
         let mut prev = t.seg.a;
         for s in cuts.into_iter().chain(std::iter::once(total)) {
             let q = if s == total { t.seg.b } else { pt(s) };
             if q != prev {
-                let _ = board.add_track(a, t.layer, prev, q, t.width, FixedState::Unfixed);
+                if let Ok(id) = board.add_track(a, t.layer, prev, q, t.width, FixedState::Unfixed)
+                    && tagged
+                {
+                    board.meander_tracks.insert(id);
+                }
                 prev = q;
             }
         }
@@ -796,6 +802,16 @@ fn tune_pair(board: &mut Board, cx: &Ctx<'_>, p: NetId, n: NetId, mut need_ps: f
     // where both legs run straight is a coupled section of matching segments.
     split_to_partner(board, class, p, n, cx.snap);
     split_to_partner(board, class, n, p, cx.snap);
+    // Every bump's turns cost coupled length (the inner leg's corners are shorter): a bump
+    // that would take a pair within its uncoupled limit (KiCad's `diff_pair_uncoupled`,
+    // DRC `PairUncoupled`) past it is taken back. A pair already past it fails that rule
+    // whatever its bumps cost, so it is tuned as before.
+    let unc_limit = board
+        .rules
+        .class(class)
+        .max_uncoupled_length
+        .map(|m| (2 * m) as f64 + 500.0)
+        .filter(|&lim| router_core::drc::uncoupled_length(board, p, n).0 <= lim);
     loop {
         if need_ps <= 0.02 {
             break;
@@ -805,24 +821,56 @@ fn tune_pair(board: &mut Board, cx: &Ctx<'_>, p: NetId, n: NetId, mut need_ps: f
         tried.push((pt.seg.a, pt.seg.b));
         let w = pt.width;
         let ps_per_nm = board.stackup().layer(pt.layer).ps_per_mm() / MM as f64;
-        let placed = pair_bump(board, cx, p, n, pid, nid, need_ps, tol);
-        if let Some((lp, ln, k)) = placed {
+        // The whole need first; where that bump would take the pair past its uncoupled
+        // limit, the least that brings it within tolerance (a lower bump on fewer turns).
+        let mut tries = vec![need_ps];
+        let least = need_ps - 0.9 * tol;
+        if unc_limit.is_some() && least > 0.02 && least < need_ps {
+            tries.push(least);
+        }
+        let (mut pid, mut nid) = (pid, nid);
+        for want in tries {
+            let Some((lp, ln, k)) = pair_bump(board, cx, p, n, pid, nid, want, tol) else { continue };
             board.remove_track(pid);
             board.remove_track(nid);
+            let (p_tagged, n_tagged) = (board.meander_tracks.remove(&pid), board.meander_tracks.remove(&nid));
+            let mut added_ids = Vec::new();
             for seg in lp.windows(2).filter(|s| s[0] != s[1]) {
                 if let Ok(id) = board.add_track(p, pt.layer, seg[0], seg[1], w, FixedState::Unfixed) {
                     board.meander_tracks.insert(id);
+                    added_ids.push(id);
                 }
             }
             for seg in ln.windows(2).filter(|s| s[0] != s[1]) {
                 if let Ok(id) = board.add_track(n, pt.layer, seg[0], seg[1], nt.width, FixedState::Unfixed) {
                     board.meander_tracks.insert(id);
+                    added_ids.push(id);
                 }
+            }
+            if unc_limit.is_some_and(|lim| router_core::drc::uncoupled_length(board, p, n).0 > lim) {
+                for id in added_ids {
+                    board.meander_tracks.remove(&id);
+                    board.remove_track(id);
+                }
+                let (Ok(a), Ok(b)) = (
+                    board.add_track(p, pt.layer, pt.seg.a, pt.seg.b, w, FixedState::Unfixed),
+                    board.add_track(n, nt.layer, nt.seg.a, nt.seg.b, nt.width, FixedState::Unfixed),
+                ) else {
+                    break;
+                };
+                for (id, was) in [(a, p_tagged), (b, n_tagged)] {
+                    if was {
+                        board.meander_tracks.insert(id);
+                    }
+                }
+                (pid, nid) = (a, b);
+                continue;
             }
             let ps = (poly_len(&lp) - (pt.seg.b - pt.seg.a).length()) * ps_per_nm;
             added += ps;
             need_ps -= ps;
             cycles += k;
+            break;
         }
     }
     (added, cycles)
@@ -1320,5 +1368,45 @@ mod tests {
         // Parallel legs (the vertical runs) are `s` apart.
         let xs: Vec<i64> = pts.windows(2).filter(|w| w[0].x == w[1].x).map(|w| w[0].x).collect();
         assert_eq!(xs, [1_000, 1_800, 2_600, 3_400]);
+    }
+
+    /// A coupled bump costs coupled length at its turns: a pair within its uncoupled limit
+    /// is not tuned past it; without a limit the same pair is tuned.
+    #[test]
+    fn pair_bumps_keep_a_pair_within_its_uncoupled_limit() {
+        use router_core::board::MatchGroup;
+        use router_core::rules::{LayerRule, NetClass, Rules};
+        use router_core::{Polygon, Rect, Stackup};
+        let run = |per_end: Option<Coord>| {
+            let mut class = NetClass::new("default", LayerRule::diff(100_000, 200_000, 100_000));
+            class.max_uncoupled_length = per_end;
+            let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(40 * MM, 40 * MM)));
+            let mut b = Board::new("t", Stackup::kicad_signal(2), Rules::new(class), outline);
+            let (a, p, n) =
+                (b.add_net("A", None).unwrap(), b.add_net("D_P", None).unwrap(), b.add_net("D_N", None).unwrap());
+            b.add_diff_pair("D", p, n, None).unwrap();
+            let mut track = |net, y, x1| {
+                b.add_track(net, LayerId(0), Point::new(5 * MM, y), Point::new(x1, y), 100_000, FixedState::Unfixed)
+                    .unwrap();
+            };
+            track(a, 4 * MM, 37 * MM);
+            track(p, 20 * MM, 33 * MM);
+            track(n, 20 * MM + 300_000, 33 * MM);
+            b.match_groups.push(MatchGroup {
+                name: "g".into(),
+                reference: None,
+                nets: vec![a, p, n],
+                tolerance_ps: 1.0,
+                meander_gap_multiplier: 3.0,
+                by_length: false,
+            });
+            let r = tune_match_groups(&mut b, &TuneOptions { snap: 1000, ..TuneOptions::default() });
+            let pair = r.groups[0].nets.iter().find(|t| t.pair).expect("pair").clone();
+            (pair.meanders, router_core::drc::uncoupled_length(&b, p, n).0)
+        };
+        let (free, unc_free) = run(None);
+        assert!(free > 0 && unc_free > 600_000.0, "{free} cycles, {unc_free} nm uncoupled");
+        let (held, unc) = run(Some(300_000));
+        assert!(held == 0 && unc <= 600_000.0, "{held} cycles, {unc} nm uncoupled");
     }
 }

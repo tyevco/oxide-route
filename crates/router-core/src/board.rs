@@ -1704,6 +1704,13 @@ impl Board {
         self.diff_pairs.iter()
     }
 
+    /// The KiCad `skew` rule a net is checked against: its last matching one (a later
+    /// rule takes a net from an earlier one; [`Board::skew_rules`] keeps each net in that
+    /// one only).
+    pub fn skew_rule_of(&self, net: NetId) -> Option<&SkewRule> {
+        self.skew_rules.iter().find(|r| r.nets.contains(&net))
+    }
+
     /// The pair a net belongs to.
     pub fn diff_pair_of(&self, net: NetId) -> Option<DiffPairId> {
         self.pair_of_net.get(&net).copied()

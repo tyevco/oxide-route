@@ -267,6 +267,23 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   against its last matching `skew` rule only (KiCad's precedence: a later lane-group rule
   takes the pair rule's nets), lengths are copper plus the via barrels used, and runs
   into pads are not clipped (KiCad passes designed boards that clipping would fail).
+  A pair whose nets a later lane-group rule takes is phase matched in that length model
+  to a quarter of the group's limit (or its class's pair limit if tighter), since the
+  group compares its legs too; per-layer phase bumps may not take a length-held pair
+  past its limit. The design's skew rules are met by default after optimise and tune
+  (`router_pipeline::SkewRules`, `router_engine::match_skew_rules`, `--no-skew-rules`;
+  the CLI adds it whenever it routes, optimises or tunes a board with skew rules): only
+  where a rule still fails, pairs outside a `within_diff_pairs` rule get serpentines on
+  their shorter leg and failing lane groups are tuned, each on a clone kept only if its
+  rule's excess shrinks, no rule's grows and no pair within its uncoupled limit goes
+  past it; held copper is never lengthened, and a board whose rules pass is untouched.
+  A pair is re-phased by phase bumps beside its partner first (`pair::phase_bumps`, at
+  most twice the gap high), serpentines on its shorter leg only for what they leave.
+  When per-layer bumps leave a length-held pair outside its length limit at route time,
+  its length matching is tried again without them and the closer result is kept.
+  The tuner takes back a coupled bump that takes a pair within its uncoupled limit past
+  it (every bump's turns cost about 3.3 pair pitches of coupled length), then tries the
+  least that brings the pair within tolerance; a pair already past it is tuned as before.
 - Push-and-shove only moves `Unfixed` single-ended tracks (never diff-pair legs, pads, vias
   or locked copper), stays octilinear, and runs on a board clone (transactional).
 - Meanders keep ≥ `meander_gap_multiplier` widths between parallel legs, never enter
