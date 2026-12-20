@@ -78,7 +78,15 @@ pub(crate) fn slide_wrapped_drops(board: &mut Board, nets: &[NetId], snap: i64) 
     let still = |b: &Board, d: &Drop| {
         b.contains_item(ItemRef::Via(d.via)) && d.tracks.iter().all(|&t| b.contains_item(ItemRef::Track(t)))
     };
+    // Connectivity of the ground nets (pours included, and without them): a move never
+    // splits one (DRC does not count islands).
+    let islands = |b: &Board| -> Vec<(usize, usize)> {
+        ground.iter().map(|&n| (crate::optimize::islands_of(b, n), crate::optimize::copper_islands_of(b, n))).collect()
+    };
+    let kept =
+        |after: &[(usize, usize)], now: &[(usize, usize)]| after.iter().zip(now).all(|(a, n)| a.0 <= n.0 && a.1 <= n.1);
     let mut current = kinds(board);
+    let mut joined = islands(board);
     // Every move the local judges pass, made one after another, judged whole: one DRC
     // when they are all good.
     let mut batch = board.clone();
@@ -96,7 +104,7 @@ pub(crate) fn slide_wrapped_drops(board: &mut Board, nets: &[NetId], snap: i64) 
     if batched > 0 {
         judged += 1;
         let after = kinds(&batch);
-        if better(&after, &current) {
+        if better(&after, &current) && kept(&islands(&batch), &joined) {
             *board = batch;
             moved = batched;
         } else {
@@ -111,9 +119,14 @@ pub(crate) fn slide_wrapped_drops(board: &mut Board, nets: &[NetId], snap: i64) 
                 let Some(copy) = candidate(board, d, &outline_refs, snap) else { continue };
                 judged += 1;
                 let after = kinds(&copy);
-                if better(&after, &current) {
+                if !better(&after, &current) {
+                    continue;
+                }
+                let split = islands(&copy);
+                if kept(&split, &joined) {
                     *board = copy;
                     current = after;
+                    joined = split;
                     moved += 1;
                 }
             }
@@ -150,6 +163,11 @@ fn drop_of(board: &Board, via: ViaId) -> Option<Drop> {
             Some(Drop { via, layer: l, anchor: v.position, tracks: Vec::new(), width })
         }
         [(l, first)] => {
+            // A via standing in a pad of its net with a track leaving it is that pad's
+            // link to the track too: moving it (and the track) would cut the pad off.
+            if v.layers.iter().any(|k| own_pad_at(board, net, k, v.position)) {
+                return None;
+            }
             // Walk the chain to a pad: each joint a plain two-track point.
             let mut tracks = vec![first];
             let mut at = v.position;
