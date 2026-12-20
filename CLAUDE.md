@@ -466,7 +466,22 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   stay `AcuteAngle`), each with net, layer and a source-axis position. Pours are judged
   as the EDA tool refills them: `PourSliver` skips pieces under `Zone::min_thickness`
   and, when `Zone::remove_islands` (KiCad `island_removal_mode` 0 / absent: yes; 1: no),
-  islands; `PourEdgeWrap` measures to the zone outline and cut-outs, not the fill;
+  islands; `PourEdgeWrap` is the board checker's `POUR_EDGE_WRAP`: per kept fill piece
+  (≥ 0.05 mm²) of a zone whose net is not ground, each ground via of any span whose centre
+  lies inside the piece's outer outline (holes included: a closed outline is at distance 0
+  inside) or within its radius plus `POUR_EDGE_MARGIN` of it (`Fill::outer_near`); the
+  optimiser's last move (`wrap::slide_wrapped_drops`) slides each `Unfixed` ground drop
+  (a via joined on one layer only, by a plain stub from a pad of its net, or in the pad
+  with no track; a via in a pad that a track leaves links that pad and stays)
+  that sits inside or within that margin of a non-ground zone outline (any layer) along a
+  straight octilinear stub from the pad to the nearest legal site clear of them (same
+  padstack and span, the net's areas still reached, no other net's pour cut into more
+  pieces), kept only if the whole board's DRC has fewer `PourEdgeWrap` and no kind more
+  and no ground net has more islands, with pours or without (all moves judged together,
+  else one by one, at most `MAX_JUDGED` DRC runs); the search can also price such sites (`Env::wraps_pour`, `POUR_WRAP_COST` vias; a plane
+  drop so priced is kept only once no cheaper state is left), opt-in
+  (`RouteOptions::wrap_vias`, `--wrap-vias`: on a real board's full re-route it cut more
+  wraps but moved the negotiation enough to grow antipad webs and strict tees);
   `StrictTee` (own check `strict_tees`) mirrors the board checker's strict tee rule
   (tees off pads / vias on any net, a signal net with ≥ 3 track ends on one pad or via,
   splits under 45°); the optimiser's last pass (`optimize::trim_anchor_stubs`, plain

@@ -470,6 +470,16 @@ or 10H (Russ).** — **Done.**
   longer run of the perimeter is reported. At 1 GHz the KVM bridge (planes kept) has 5
   such runs, the caliper slider 7. The router does not place fences.
 
+**Ground stitching vias off supply pour edges (a pour's edge does not scallop round
+them).** — **Done (board review rule).**
+- Source: the board checker's `POUR_EDGE_WRAP` (layout review), no cited reference.
+- Implementation: DRC warning `PourEdgeWrap` mirrors it: each ground via (any span)
+  inside, or within its radius plus 0.45 mm of, the outer outline of a kept fill piece of
+  a non-ground zone, once per piece (`Fill::outer_near`). The optimiser slides router
+  ground drops off non-ground zone outlines where a legal site is near and DRC is no
+  worse (`wrap::slide_wrapped_drops`); pricing such via sites in the search is opt-in
+  (`--wrap-vias`). Vias of held copper are the design's.
+
 **Clocks and fast nets away from the board edge and I/O.** — **Done.**
 - Sources: Ott p 679; Russ p 167; SC 10 p 80.
 - Implementation: sidecar `edge_margin_nm` per class. The router prices moves ending inside

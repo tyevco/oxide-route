@@ -75,6 +75,8 @@ pub const VIA_BUDGET: usize = 2;
 pub const POUR_EDGE_MARGIN: Coord = 450_000;
 /// Narrowest pour piece or neck.
 pub const POUR_MIN_WIDTH: Coord = 400_000;
+/// Smallest pour piece `PourEdgeWrap` judges (nm², the board checker's 0.05 mm²).
+pub const POUR_WRAP_MIN_AREA: i128 = 50_000_000_000;
 
 /// Off-grid angle a track may have (degrees).
 pub const ANGLE_TOLERANCE_DEG: f64 = 0.5;
@@ -1458,9 +1460,6 @@ fn pours_scan(
     }
     // Islands: pieces nothing of the net touches (unless the refill removes them).
     let mut reached: HashSet<u32> = HashSet::new();
-    if zone.remove_islands == Some(true) {
-        reached.extend(1..=fill.pieces() as u32);
-    }
     for it in board.query_rect(area.layer, area.outline.bbox()) {
         if board.item_net(it) != Some(area.net) {
             continue;
@@ -1469,7 +1468,14 @@ fn pours_scan(
             reached.extend(fill.pieces_touching(&sh));
         }
     }
-    let islands: Vec<u32> = (1..=fill.pieces() as u32).filter(|id| !reached.contains(id)).collect();
+    // Islands the refill removes are gone (neither reported nor judged below).
+    let removed: HashSet<u32> = if zone.remove_islands == Some(true) {
+        (1..=fill.pieces() as u32).filter(|id| !reached.contains(id)).collect()
+    } else {
+        HashSet::new()
+    };
+    let islands: Vec<u32> =
+        (1..=fill.pieces() as u32).filter(|id| !reached.contains(id) && !removed.contains(id)).collect();
     match out.as_deref_mut() {
         Some(out) => {
             for at in fill.anchors(&islands).into_iter().flatten() {
@@ -1489,42 +1495,88 @@ fn pours_scan(
         // Every piece has cells, so an anchor.
         None => count += islands.len(),
     }
-    if !board.net(area.net).kind.is_supply() {
+    // The board checker's `POUR_EDGE_WRAP`: on every zone but ground's, each refilled
+    // piece's outer outline (a closed outline: a point inside it, holes included, is at
+    // distance 0) passing within a ground via's radius plus `POUR_EDGE_MARGIN` of its
+    // centre, whatever layers the via spans; one per piece and via.
+    if board.net(area.net).kind == NetKind::Ground {
         return count;
     }
-    // The outline the designer drew (and its cut-outs), not the fill's boundary: the
-    // fill is voided round every other net's track, so its edge passes near any via.
-    let edges: Vec<crate::geom::Segment> = std::iter::once(&zone.outline)
-        .chain(zone.holes.iter())
-        .flat_map(|poly| {
-            let v = poly.points();
-            (0..v.len()).map(move |i| crate::geom::Segment::new(v[i], v[(i + 1) % v.len()]))
-        })
-        .collect();
     let bb = area.outline.bbox().inflate(POUR_EDGE_MARGIN * 4);
-    for (vid, v) in board.vias() {
-        if v.net == area.net || !v.layers.contains(area.layer) || !bb.contains(v.position) {
-            continue;
-        }
-        let Some(sh) = board.item_shape(ItemRef::Via(vid), area.layer) else { continue };
-        let r = sh.bbox().width() / 2 + POUR_EDGE_MARGIN;
-        if edges.iter().any(|e| e.dist_to_point(v.position) < r as f64) {
-            count += 1;
-            if let Some(out) = out.as_deref_mut() {
-                out.push(warn(
-                    board,
-                    ViolationKind::PourEdgeWrap,
-                    Some(area.layer),
-                    ItemRef::Via(vid),
-                    Some(item),
-                    v.position,
-                    0.0,
-                    format!("{name}'s pour edge wraps around a via of {}", net_name(board, v.net)),
-                ));
-            }
+    let half = board.rules.limits.min_trace_width / 2;
+    let vias: Vec<(crate::ids::ViaId, Point, Coord)> = board
+        .vias()
+        .filter(|(_, v)| v.net != area.net && board.net(v.net).kind == NetKind::Ground && bb.contains(v.position))
+        .map(|(vid, v)| (vid, v.position, via_radius(board, vid)))
+        .collect();
+    if vias.is_empty() {
+        return count;
+    }
+    // Pieces the refill keeps (as the checker reads the saved fills) of at least its
+    // 0.05 mm²; the raster's copper reaches half the minimum width past its cells.
+    let keep = |id: u32| {
+        fill.size(id) as i128 * (crate::fill::CELL as i128).pow(2) >= POUR_WRAP_MIN_AREA
+            && !vanish.contains(&id)
+            && !removed.contains(&id)
+    };
+    let points: Vec<(Point, Coord)> = vias.iter().map(|&(_, p, r)| (p, r + POUR_EDGE_MARGIN + half)).collect();
+    for (_, n) in fill.outer_near(&points, &keep) {
+        count += 1;
+        if let Some(out) = out.as_deref_mut() {
+            let (vid, at, _) = vias[n];
+            out.push(warn(
+                board,
+                ViolationKind::PourEdgeWrap,
+                Some(area.layer),
+                ItemRef::Via(vid),
+                Some(item),
+                at,
+                0.0,
+                format!("{name}'s pour edge wraps around a via of {}", net_name(board, board.via(vid).net)),
+            ));
         }
     }
     count
+}
+
+/// The outlines of zones of nets other than ground, on any layer (one per distinct
+/// outline), with their boxes: where a ground via makes a supply pour's edge wrap round
+/// it (`PourEdgeWrap`), as [`wraps_outline`] tests a site against them.
+pub fn wrap_outlines(board: &Board) -> Vec<(&crate::geom::Polygon, Rect)> {
+    let mut out: Vec<(&crate::geom::Polygon, Rect)> = Vec::new();
+    for (_, z) in board.zones() {
+        if board.net(z.net).kind != NetKind::Ground && !out.iter().any(|(o, _)| *o == &z.outline) {
+            out.push((&z.outline, z.outline.bbox()));
+        }
+    }
+    out
+}
+
+/// `true` when a ground via of pad radius `r` at `p` lies inside one of `outlines`
+/// ([`wrap_outlines`]) or within `r` plus [`POUR_EDGE_MARGIN`] of one: a pour drawn there
+/// wraps round it, or stands round it (the board checker counts both).
+pub fn wraps_outline(outlines: &[(&crate::geom::Polygon, Rect)], p: Point, r: Coord) -> bool {
+    let reach = r + POUR_EDGE_MARGIN;
+    outlines.iter().any(|(o, bb)| {
+        bb.inflate(reach).contains(p) && (o.contains(p) || o.edges().any(|e| e.dist_to_point(p) < reach as f64))
+    })
+}
+
+/// A padstack's pad radius as [`wraps_outline`] takes it (its widest pad).
+pub fn padstack_radius(board: &Board, ps: crate::ids::PadstackId) -> Coord {
+    board.padstack(ps).shapes.iter().map(|(_, s)| s.bbox().width().max(s.bbox().height()) / 2).max().unwrap_or(0)
+}
+
+/// A via's pad radius as the board checker reads it (its widest pad; the drill's radius
+/// where it has none).
+fn via_radius(board: &Board, vid: crate::ids::ViaId) -> Coord {
+    let v = board.via(vid);
+    v.shapes
+        .iter()
+        .map(|(_, s)| s.bbox().width().max(s.bbox().height()) / 2)
+        .max()
+        .or(v.drill.map(|d| d / 2))
+        .unwrap_or(0)
 }
 
 /// `PourEdgeAngle`: zone outline and cut-out edges off the octilinear directions. Edges
@@ -2282,26 +2334,15 @@ mod tests {
         }
     }
 
-    /// `PourEdgeWrap` measures to the zone outline the designer drew, not to the fill's
-    /// voids: a via beside the outline counts, one deep inside the pour does not.
+    /// `PourEdgeWrap` mirrors the board checker: a ground via within its radius plus
+    /// 0.45 mm of a supply pour piece's outer outline, or inside it (a closed outline is at
+    /// distance 0 there, holes included), counts once per piece; signal vias, vias far
+    /// outside and ground zones do not.
     #[test]
-    fn pour_edge_wrap_follows_the_zone_outline() {
+    fn pour_edge_wrap_counts_ground_vias_by_the_pieces_outer_outline() {
         let (mut b, sig) = board();
+        let vcc = b.add_net("VCC", None).unwrap();
         let gnd = b.add_net("GND", None).unwrap();
-        b.add_zone(crate::board::Zone {
-            name: None,
-            net: gnd,
-            layer: LayerId(0),
-            outline: Polygon::new(vec![pt(1.0, 1.0), pt(9.0, 1.0), pt(9.0, 9.0), pt(1.0, 9.0)]),
-            priority: 0,
-            holes: vec![],
-            thermal: None,
-            hatched: false,
-            clearance: None,
-            min_thickness: None,
-            remove_islands: Some(true),
-        })
-        .unwrap();
         use crate::board::{Footprint, FootprintPin, Padstack, Placement};
         let smd = b.add_padstack(Padstack::smd("P", LayerId(0), Shape::circle(Point::ORIGIN, 200 * UM)));
         let fp = b.add_footprint(Footprint {
@@ -2309,17 +2350,40 @@ mod tests {
             pins: vec![FootprintPin { name: "1".into(), padstack: smd, offset: Point::ORIGIN, rotation_mdeg: 0 }],
             courtyard: None,
         });
-        b.place_component("J1", fp, Placement::front(pt(5.0, 3.0), 0)).unwrap();
-        let pad = b.pad_by_pin("J1", "1").unwrap();
-        b.connect_pad(pad, gnd).unwrap();
+        for (r, at, net) in [("J1", pt(5.0, 3.0), vcc), ("J2", pt(15.0, 3.0), gnd)] {
+            b.place_component(r, fp, Placement::front(at, 0)).unwrap();
+            let pad = b.pad_by_pin(r, "1").unwrap();
+            b.connect_pad(pad, net).unwrap();
+        }
+        let zone = |net, x0: f64, x1: f64| crate::board::Zone {
+            name: None,
+            net,
+            layer: LayerId(0),
+            outline: Polygon::new(vec![pt(x0, 1.0), pt(x1, 1.0), pt(x1, 9.0), pt(x0, 9.0)]),
+            priority: 0,
+            holes: vec![],
+            thermal: None,
+            hatched: false,
+            clearance: None,
+            min_thickness: None,
+            remove_islands: Some(true),
+        };
+        b.add_zone(zone(vcc, 1.0, 9.0)).unwrap();
+        b.add_zone(zone(gnd, 11.0, 19.0)).unwrap();
         let all = b.stackup().all();
         let ps = b.add_padstack(Padstack::through("V", all, Shape::circle(Point::ORIGIN, 150 * UM), 150 * UM));
-        b.add_via(sig, pt(8.6, 5.0), ps, None, FixedState::Unfixed).unwrap();
-        b.add_via(sig, pt(5.0, 6.0), ps, None, FixedState::Unfixed).unwrap();
-        let wraps: Vec<_> = pours(&b).into_iter().filter(|v| v.kind == ViolationKind::PourEdgeWrap).collect();
-        assert_eq!(wraps.len(), 1, "{wraps:?}");
+        // Beside the outline (outside it), deep inside the pour, far outside it.
+        b.add_via(gnd, pt(9.4, 5.0), ps, None, FixedState::Unfixed).unwrap();
+        b.add_via(gnd, pt(5.0, 6.0), ps, None, FixedState::Unfixed).unwrap();
+        b.add_via(gnd, pt(10.3, 7.0), ps, None, FixedState::Unfixed).unwrap();
+        // A signal via (reported by the checker, never gated) and one in the ground pour.
+        b.add_via(sig, pt(8.6, 3.0), ps, None, FixedState::Unfixed).unwrap();
+        b.add_via(sig, pt(11.2, 5.0), ps, None, FixedState::Unfixed).unwrap();
+        let mut wraps: Vec<_> =
+            pours(&b).into_iter().filter(|v| v.kind == ViolationKind::PourEdgeWrap).map(|v| v.location).collect();
+        wraps.sort_by_key(|p| (p.x, p.y));
+        assert_eq!(wraps, vec![pt(5.0, 6.0), pt(9.4, 5.0)]);
         counted_as_reported(&b);
-        assert_eq!(wraps[0].location, pt(8.6, 5.0));
     }
     /// `PourEdgeAngle` over a zone with `outline` and `holes` (mm), on a net with a pad.
     fn pour_edge_angle_count(outline: &[(f64, f64)], holes: &[&[(f64, f64)]]) -> usize {

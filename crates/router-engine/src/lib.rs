@@ -35,6 +35,7 @@ mod thermals;
 mod tune;
 mod via_array;
 mod widen;
+mod wrap;
 
 pub use delay::{NetDelay, WindowNet, WindowReport, length_windows, net_delay, net_delays};
 pub use elongate::DetourReport;

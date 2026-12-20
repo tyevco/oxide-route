@@ -246,6 +246,8 @@ pub(crate) struct Tune {
     /// Vias pay for plane voids they merge with (`Env::antipad_crowding`, where the board
     /// allows it); off for the second chance of connections given up.
     pub antipad_price: bool,
+    /// Ground vias pay for sites a supply pour's edge would wrap (`Env::wraps_pour`).
+    pub wrap_vias: bool,
 }
 
 /// Price of each other-net hole a via's plane void would merge with, in vias.
@@ -254,6 +256,9 @@ pub(crate) struct Tune {
 const HOLE_NECK_COST: f64 = 2.0;
 
 const ANTIPAD_COST: f64 = 1.0;
+/// Extra cost (× `via_cost`) of a ground via inside, or within its radius plus
+/// `drc::POUR_EDGE_MARGIN` of, another net's zone outline (`Env::wraps_pour`).
+pub(crate) const POUR_WRAP_COST: f64 = 3.0;
 /// Largest pad half-width looked for around a via (nm) by the antipad price.
 const MAX_ANTIPAD_PAD: Coord = 1_500_000;
 
@@ -343,6 +348,10 @@ pub(crate) struct Env<'a> {
     /// Plane layers (`Plane` / `Mixed`) and their nets, for the antipad price of vias;
     /// empty on boards with match groups or length windows.
     planes: Vec<(LayerId, Option<NetId>, Coord)>,
+    /// Outlines of the zones of nets other than ground, on any layer (one per distinct
+    /// outline), with their boxes: where a ground via's site makes a supply pour's edge
+    /// wrap round it (`Env::wraps_pour`); empty unless `Tune::wrap_vias`.
+    wrap_zones: std::sync::Arc<Vec<(&'a router_core::Polygon, Rect)>>,
 }
 
 impl<'a> Env<'a> {
@@ -383,6 +392,7 @@ impl<'a> Env<'a> {
                 (l, st.layer(l).plane_net.as_deref().and_then(|n| board.net_by_name(n)), zone.unwrap_or(0))
             })
             .collect();
+        let wrap_zones = if tune.wrap_vias { router_core::drc::layout::wrap_outlines(board) } else { Vec::new() };
         Env {
             board,
             grid,
@@ -418,6 +428,7 @@ impl<'a> Env<'a> {
             refmap: None,
             prefs,
             planes,
+            wrap_zones: std::sync::Arc::new(wrap_zones),
         }
     }
 
@@ -458,7 +469,19 @@ impl<'a> Env<'a> {
             refmap: self.refmap,
             prefs: self.prefs.clone(),
             planes: self.planes.clone(),
+            wrap_zones: self.wrap_zones.clone(),
         }
+    }
+
+    /// `true` when a via of padstack `ps` at `p` of ground net `net` sits inside another
+    /// net's zone outline (any layer: the board checker reads every via against every
+    /// layer's pours) or within its pad radius plus `drc::POUR_EDGE_MARGIN` of one: the
+    /// supply pour's edge would wrap round it (`drc` `PourEdgeWrap`).
+    pub(crate) fn wraps_pour(&self, net: NetId, ps: PadstackId, p: Point) -> bool {
+        use router_core::drc::layout;
+        !self.wrap_zones.is_empty()
+            && self.board.net(net).kind == NetKind::Ground
+            && layout::wraps_outline(&self.wrap_zones, p, layout::padstack_radius(self.board, ps))
     }
 
     /// `true` if `shape` on `layer` keeps the avoid gap from the avoided same-net copper.
@@ -1690,8 +1713,16 @@ fn search(
     let mut expanded = 0usize;
     let mut cache: EdgeCache = FxMap::default();
     let mut via_cache: FxMap<(i64, i64), Option<(usize, usize)>> = FxMap::default();
+    // A plane drop priced above a plain via (`Env::wraps_pour`): kept while cheaper ones
+    // may still be found, returned once every state left costs at least as much.
+    let mut pending: Option<(Path, f64)> = None;
+    // `Env::wraps_pour` per node (the search's one via padstack).
+    let mut wrap_cache: FxMap<(i64, i64), bool> = FxMap::default();
     while let Some(Reverse((_, _, st))) = heap.pop() {
         let gc = g[&st];
+        if pending.as_ref().is_some_and(|(_, c)| *c <= gc) {
+            return Ok(pending.take().expect("pending drop"));
+        }
         let (i, j, li, dir, nv) = st;
         // A state reached as cheaply with fewer vias was expanded already.
         if (0..nv).any(|k| g.get(&(i, j, li, dir, k)).is_some_and(|&o| o <= gc)) {
@@ -1708,10 +1739,17 @@ fn search(
             if a.via_drop && via_room.is_none_or(|m| nv < m) {
                 // A via here reaches the plane layer; it must clear everything else.
                 if let Some(ps) = via_ps.filter(|&ps| stub_ok(ps, env.layers[li], a.layer)) {
-                    if env.via_eval(net, ps, here).is_some_and(|ov| ov == 0) {
+                    let wraps = *wrap_cache.entry((i, j)).or_insert_with(|| env.wraps_pour(net, ps, here));
+                    let c = gc + env.tune.via_cost * if wraps { 1.0 + POUR_WRAP_COST } else { 1.0 };
+                    if pending.as_ref().is_none_or(|(_, pc)| c < *pc)
+                        && env.via_eval(net, ps, here).is_some_and(|ov| ov == 0)
+                    {
                         let mut path = build(env, net, st, &parent, vec![here]);
                         path.vias.push(ViaAt { at: here, padstack: ps });
-                        return Ok((path, gc + env.tune.via_cost));
+                        if !wraps {
+                            return Ok((path, c));
+                        }
+                        pending = Some((path, c));
                     }
                 }
             }
@@ -1736,7 +1774,7 @@ fn search(
         }
         expanded += 1;
         if expanded > env.tune.budget {
-            return Err(NoRoute::Budget);
+            return pending.ok_or(NoRoute::Budget);
         }
         // Planar moves.
         for (d, &(di, dj)) in DIRS.iter().enumerate() {
@@ -1790,6 +1828,11 @@ fn search(
             if env.hole_binds(ps, here) {
                 cost += env.tune.via_cost * HOLE_NECK_COST;
             }
+            // A ground via a supply pour's edge would wrap round (or that stands in the
+            // pour): dropped outside the supply's zones where there is room.
+            if *wrap_cache.entry((i, j)).or_insert_with(|| env.wraps_pour(net, ps, here)) {
+                cost += env.tune.via_cost * POUR_WRAP_COST;
+            }
             // Every change is priced as if it changed return plane, also one that keeps a
             // plane (which needs no stitching via, and gets none: see `stitch`): pricing
             // only plane changes made layer hops cheap and the delay stage worse.
@@ -1829,7 +1872,7 @@ fn search(
             }
         }
     }
-    Err(NoRoute::Exhausted)
+    pending.ok_or(NoRoute::Exhausted)
 }
 
 /// Reconstructs the path ending in state `last` followed by the landing `tail`.

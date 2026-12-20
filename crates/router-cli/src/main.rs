@@ -246,6 +246,11 @@ struct RouteArgs {
     /// negotiation moves and other warnings can grow.
     #[arg(long)]
     price_spokes: bool,
+    /// Price ground vias placed inside, or within their radius plus 0.45 mm of, another
+    /// net's zone (where a supply pour's edge would wrap round them). Opt-in: on a full
+    /// re-route it moves the negotiation enough to grow other warnings.
+    #[arg(long)]
+    wrap_vias: bool,
     /// GND stitching via within this radius (mm) of every router via of a differential
     /// pair or impedance-controlled class that declares no `require_stitching_via_radius`.
     #[arg(long)]
@@ -660,6 +665,7 @@ fn build_pipeline(
                 daisy_chains: !args.no_daisy_chains,
                 thermal_relief: args.thermal_relief,
                 price_spokes: args.price_spokes,
+                wrap_vias: args.wrap_vias,
                 // `--stitch-all` alone stitches pairs and impedance classes within 1 mm.
                 stitch_radius: args
                     .stitch_radius_mm
