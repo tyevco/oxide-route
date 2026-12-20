@@ -2033,15 +2033,23 @@ fn more_bends(before: &Board, after: &Board, nets: &BTreeSet<NetId>, opts: &Rout
 }
 
 /// `true` if `after` (the `nets` routed again on `before`) has more pour warnings
-/// (`PourEdgeWrap`, `PourSliver`: `drc::layout::pours_near`) on the zones whose outline
-/// meets their changed copper ([`changed_copper`]).
+/// (`PourSliver`, and `PourEdgeWrap` at vias of `nets`: `drc::layout::pours_near`) on the
+/// zones whose outline meets their changed copper ([`changed_copper`]). A `PourEdgeWrap`
+/// at another net's via (a ground via a supply pour stands round) is that via's: the
+/// routes change it only by where the pour is poured, and a reroute that stops cutting
+/// a pour lets a piece the refill removed stand round the ground vias in it again.
 fn more_pour_warnings(before: &Board, after: &Board, nets: &BTreeSet<NetId>) -> bool {
+    use router_core::drc::ViolationKind as K;
     let mut by_layer: BTreeMap<LayerId, Rect> = BTreeMap::new();
     for (l, r) in changed_copper(before, after, nets, 0) {
         by_layer.entry(l).and_modify(|u| *u = u.union(&r)).or_insert(r);
     }
     let count = |b: &Board| -> usize {
-        by_layer.iter().map(|(&l, &r)| router_core::drc::layout::pours_near(b, l, r).len()).sum()
+        by_layer
+            .iter()
+            .flat_map(|(&l, &r)| router_core::drc::layout::pours_near(b, l, r))
+            .filter(|v| v.kind != K::PourEdgeWrap || b.item_net(v.a).is_some_and(|n| nets.contains(&n)))
+            .count()
     };
     !by_layer.is_empty() && count(after) > count(before)
 }
@@ -2895,5 +2903,67 @@ mod tests {
         assert!(pours_whole(&b, &with(LayerId(1), mm(10.0, 5.0), mm(10.0, 15.0)), sig), "under it");
         assert!(pours_whole(&b, &with(LayerId(0), mm(1.0, 5.0), mm(19.0, 5.0)), sig), "beside it");
         assert!(pours_whole(&b, &with(LayerId(0), mm(10.0, 5.0), mm(10.0, 10.0)), sig), "into it");
+    }
+
+    /// A signal track cutting a supply pour off its pad leaves the far piece an island
+    /// the refill removes; routed elsewhere, the piece stands again and its edge wraps
+    /// round the ground via in it. That `PourEdgeWrap` is the ground via's, not the
+    /// reroute's: the reroute is not refused for it. A neck the reroute leaves is.
+    #[test]
+    fn pour_warnings_of_a_reroute_leave_out_other_nets_vias() {
+        use router_core::drc::{ViolationKind as K, layout};
+        let rules = Rules::new(NetClass::new("default", LayerRule::new(150 * UM, 150 * UM)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, mm(20.0, 20.0)));
+        let mut b = Board::new("t", Stackup::kicad_signal(2), rules, outline);
+        let vcc = b.add_net("VCC", None).unwrap();
+        let gnd = b.add_net("GND", None).unwrap();
+        let sig = b.add_net("S", None).unwrap();
+        let ps = b.add_padstack(Padstack::smd("tp", LayerId(0), Shape::circle(Point::ORIGIN, 300 * UM)));
+        let fp = b.add_footprint(Footprint {
+            name: "P".into(),
+            pins: vec![FootprintPin { name: "1".into(), padstack: ps, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+            courtyard: None,
+        });
+        let c = b.place_component("P1", fp, Placement::front(mm(4.0, 10.0), 0)).unwrap();
+        let pad = b.component(c).pads[0];
+        b.connect_pad(pad, vcc).unwrap();
+        b.add_zone(Zone {
+            name: None,
+            net: vcc,
+            layer: LayerId(0),
+            outline: Polygon::from_rect(&Rect::new(mm(2.0, 4.0), mm(18.0, 16.0))),
+            priority: 0,
+            holes: Vec::new(),
+            thermal: None,
+            hatched: false,
+            clearance: None,
+            min_thickness: None,
+            remove_islands: Some(true),
+        })
+        .unwrap();
+        let all = b.stackup().all();
+        let vps = b.add_padstack(Padstack::through("v", all, Shape::circle(Point::ORIGIN, 300 * UM), 300 * UM));
+        b.add_via(gnd, mm(14.0, 10.0), vps, None, FixedState::UserFixed).unwrap();
+        let wraps = |b: &Board| {
+            let near = layout::pours_near(b, LayerId(0), Rect::new(mm(0.0, 0.0), mm(20.0, 20.0)));
+            near.into_iter().filter(|v| v.kind == K::PourEdgeWrap).count()
+        };
+        // Cut across the pour: the piece holding the ground via is an island, removed.
+        let mut cut = b.clone();
+        cut.add_track(sig, LayerId(0), mm(10.0, 2.0), mm(10.0, 18.0), 150 * UM, FixedState::Unfixed).unwrap();
+        // Routed again round the pour's end instead.
+        let mut round = b.clone();
+        for (a, z) in
+            [(mm(10.0, 2.0), mm(19.0, 2.0)), (mm(19.0, 2.0), mm(19.0, 18.0)), (mm(19.0, 18.0), mm(10.0, 18.0))]
+        {
+            round.add_track(sig, LayerId(0), a, z, 150 * UM, FixedState::Unfixed).unwrap();
+        }
+        assert_eq!((wraps(&cut), wraps(&round)), (0, 1), "the piece stands round the ground via again");
+        let nets = BTreeSet::from([sig]);
+        assert!(!more_pour_warnings(&cut, &round, &nets), "the wrap is the ground via's");
+        // A reroute leaving the pour a neck under its minimum width is still refused.
+        let mut neck = b.clone();
+        neck.add_track(sig, LayerId(0), mm(10.0, 2.0), mm(10.0, 15.5), 150 * UM, FixedState::Unfixed).unwrap();
+        assert!(more_pour_warnings(&round, &neck, &nets), "a neck beside the track's end");
     }
 }

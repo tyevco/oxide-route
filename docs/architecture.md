@@ -469,7 +469,10 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        the expansions, and the pass runs twice: first keeping only routes within the
        budget (what the checker counts), then any with fewer vias (less layer hopping).
        Both refuse a route that leaves more pour warnings near its changed copper
-       (`more_pour_warnings`) or more jogs / extra bends on it or on the plain nets
+       (`more_pour_warnings`; a `PourEdgeWrap` counts only at the net's own vias: one
+       round a ground via is the via's, and counting it refused a reroute that stopped
+       cutting a supply pour, whose removed island then stood round ground vias again)
+       or more jogs / extra bends on it or on the plain nets
        beside its changed copper once the optimiser's shape passes have run on them
        (`more_bends`; a net brought within its budget may trade its `ViaBudget`
        warning for one of them, which the old pass did on the synthetic BGA); without

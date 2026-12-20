@@ -630,7 +630,8 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   so nothing else moves. It runs twice: first keeping only routes within the budget,
   then any with fewer vias (and no more `Hairpin` / `BranchOffPad` / `PowerBranch` on
   the net: the second round never trades the `ViaBudget` warning for one); both also refuse a route that leaves more pour warnings
-  near its changed copper (`more_pour_warnings`) or more `Jogs` / `ExtraBends` on it or
+  near its changed copper (`more_pour_warnings`: `PourSliver`, and `PourEdgeWrap` only at
+  its own vias, a wrap round a ground via being the via's) or more `Jogs` / `ExtraBends` on it or
   on the plain nets beside its changed copper once the optimiser's shape passes ran on
   them (`more_bends`; in the first round one more, the `ViaBudget` warning it removes
   traded for it). Its search within the budget gets `CAPPED_BUDGET_SCALE` times
