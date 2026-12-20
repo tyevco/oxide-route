@@ -867,8 +867,11 @@ pub fn simpler_route(
 /// every piece clears everything but `own` (`Board::clearance_conflicts`), keeps the edge
 /// clearance along its length, and crosses no other copper of the net; and at each end it
 /// meets the copper there at 90° or more (45° for anything leaving the same pad or via).
+/// On a signal net (not [`strict_power`]) a route ending on a via's centre does not turn
+/// inside that via's pad: the short piece's far end would be a third track end on the via
+/// (`StrictTee`, an anchor branch), so that route is not a simpler one.
 pub fn route_legal(board: &Board, net: NetId, layer: LayerId, width: Coord, own: &[TrackId], route: &[Point]) -> bool {
-    if route.len() < 2 {
+    if route.len() < 2 || turns_in_via(board, net, layer, route) {
         return false;
     }
     let ids = own;
@@ -940,6 +943,24 @@ pub fn route_legal(board: &Board, net: NetId, layer: LayerId, width: Coord, own:
         })
     };
     legal(route)
+}
+
+/// Whether `route` (on `layer`, for a signal net) turns inside the pad of a via of `net`
+/// sitting on one of its ends: its second or last-but-one vertex lies in that via's pad.
+pub fn turns_in_via(board: &Board, net: NetId, layer: LayerId, route: &[Point]) -> bool {
+    if route.len() < 3 || strict_power(board, net) {
+        return false;
+    }
+    let n = route.len();
+    [(route[0], route[1]), (route[n - 1], route[n - 2])].iter().any(|&(e, next)| {
+        board.query_rect(layer, Rect::from_center(e, 1, 1)).any(|it| match it {
+            ItemRef::Via(v) => {
+                let v = board.via(v);
+                v.net == net && v.position == e && v.shape_on(layer).is_some_and(|sh| sh.contains_point(next))
+            }
+            _ => false,
+        })
+    })
 }
 
 /// Bends of a polyline (turns and reversals at inner vertices), and the fewest an
@@ -2083,6 +2104,27 @@ mod tests {
             }
         }
         layout_rules(&b).iter().filter(|v| v.kind == kind).count()
+    }
+
+    /// A route ending on a via's centre may not turn inside the via's pad on a signal net
+    /// (its short piece would put a third track end on the via); a supply net may.
+    #[test]
+    fn routes_do_not_turn_inside_a_via() {
+        let (mut b, n) = board();
+        let all = b.stackup().all();
+        let ps =
+            b.add_padstack(crate::board::Padstack::through("v", all, Shape::circle(Point::ORIGIN, 225 * UM), 200 * UM));
+        b.add_via(n, pt(6.0, 6.0), ps, None, FixedState::Unfixed).unwrap();
+        let into = [pt(2.0, 2.2), pt(5.8, 6.0), pt(6.0, 6.0)];
+        let outside = [pt(2.0, 2.2), pt(2.2, 2.2), pt(6.0, 6.0)];
+        assert!(turns_in_via(&b, n, LayerId(0), &into));
+        assert!(!route_legal(&b, n, LayerId(0), 100 * UM, &[], &into));
+        assert!(!turns_in_via(&b, n, LayerId(0), &outside));
+        assert!(route_legal(&b, n, LayerId(0), 100 * UM, &[], &outside));
+        let vcc = b.add_net("VCC", None).unwrap();
+        b.add_via(vcc, pt(12.0, 6.0), ps, None, FixedState::Unfixed).unwrap();
+        let into_vcc = [pt(8.0, 2.2), pt(11.8, 6.0), pt(12.0, 6.0)];
+        assert!(!turns_in_via(&b, vcc, LayerId(0), &into_vcc), "a supply may branch at its vias");
     }
 
     #[test]

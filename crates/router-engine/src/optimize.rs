@@ -500,13 +500,16 @@ fn remove_dangling(board: &mut Board, nets: &[NetId]) -> usize {
 ///   whose last turn is outside the via's copper, no longer and with no more bends
 ///   ([`via_step_routes`]; first of all the parallelogram: the step taken first, at the
 ///   diagonal's far end, then the diagonal straight into the centre, the same length);
+///   where none is legal (or kept) and the net's length or delay is not measured, the via
+///   moves onto the step's inner end instead ([`shift_via`]);
 /// - unfixed tracks lying wholly inside a pad of the net with no end on a via's centre
 ///   go (the pad's copper joins what met them; a via's joins stay at its centre, where
 ///   `Board::via_layers_used` and the delay model find them), on nets whose length or
-///   delay is not measured.
+///   delay is not measured; so do dead-end steps from a via's centre inside its pad
+///   ([`drop_via_stubs`]).
 ///
-/// Each via step (its candidate routes in turn), then the net's pad stubs together, on a
-/// copy: kept only if the net's islands (with pours and without) do not grow, its
+/// Each via step (its candidate routes in turn, then the move), then the net's pad stubs
+/// together and its via stubs together, on a copy: kept only if the net's islands (with pours and without) do not grow, its
 /// `StrictTee` count goes down, and none of its other layout warnings
 /// (`drc::layout::net_review_rules`, `ExtraBends`, acute junctions, `SelfOverlap`) grows.
 pub(crate) fn trim_anchor_stubs(board: &mut Board, nets: &[NetId], snap: Coord) -> usize {
@@ -528,9 +531,10 @@ pub(crate) fn trim_anchor_stubs(board: &mut Board, nets: &[NetId], snap: Coord) 
         }
         // Each step on its own: the first candidate route that the judge keeps.
         for (vid, l, ts) in via_steps(board, net) {
-            if board.get_track(ts).is_none() {
+            if board.get_track(ts).is_none() || board.get_via(vid).is_none() {
                 continue;
             }
+            let mut kept = false;
             for (own, route) in via_step_routes(board, net, vid, l, ts, snap) {
                 let mut copy = board.clone();
                 for &t in &own {
@@ -551,26 +555,48 @@ pub(crate) fn trim_anchor_stubs(board: &mut Board, nets: &[NetId], snap: Coord) 
                     *board = copy;
                     state = next;
                     done += 1;
+                    kept = true;
                     break;
                 }
             }
-        }
-        if !measured.contains(&net) {
-            let mut copy = board.clone();
-            let gone = drop_pad_stubs(&mut copy, net);
-            if !gone.is_empty()
+            // No route takes the step elsewhere: the via moves onto the step's end instead,
+            // its other joins rebuilt to the new centre (nets whose delay is not measured).
+            if !kept
+                && !measured.contains(&net)
+                && let Some((copy, changed)) = shift_via(board, net, vid, ts, snap)
                 && let Some(next) = state.improved_by(&copy, net)
-                && next.tees < state.tees
-                && let (true, judged) = pours.kept(board, &copy, net, &gone)
+                && let (true, judged) = pours.kept(board, &copy, net, &changed)
             {
                 pours.accept(board, &copy, judged);
                 *board = copy;
+                state = next;
                 done += 1;
+            }
+        }
+        if !measured.contains(&net) {
+            // Pad stubs, then via stubs, each judged on its own.
+            let drops: [StubDrop; 2] = [drop_pad_stubs, drop_via_stubs];
+            for drop in drops {
+                let mut copy = board.clone();
+                let gone = drop(&mut copy, net);
+                if !gone.is_empty()
+                    && let Some(next) = state.improved_by(&copy, net)
+                    && next.tees < state.tees
+                    && let (true, judged) = pours.kept(board, &copy, net, &gone)
+                {
+                    pours.accept(board, &copy, judged);
+                    *board = copy;
+                    state = next;
+                    done += 1;
+                }
             }
         }
     }
     done
 }
+
+/// A [`trim_anchor_stubs`] pass taking stubs of a net off (their layers and boxes).
+type StubDrop = fn(&mut Board, NetId) -> Vec<(LayerId, Rect)>;
 
 /// What [`trim_anchor_stubs`] judges a net by: its `StrictTee` warnings, its other layout
 /// warnings by kind, and its islands with and without pours.
@@ -728,6 +754,140 @@ fn via_step_routes(
     out
 }
 
+/// [`trim_anchor_stubs`] at a via step `ts` no route can take elsewhere: the via moves
+/// to the step's inner end `x` (the step goes, so the chain that ran into `x` now ends on
+/// the centre), and every other join of the net at the old centre (on any of the via's
+/// layers) is rebuilt to `x` by a simple route ([`via_step_routes`]'s kind: the chain's
+/// last pieces back to a vertex, legal, no longer than they were plus the step and with
+/// no more bends, last turn outside the via). The via must fit at `x` as the router's
+/// probes require (edge, hole to hole, hole clearance, its pads' clearances). Returns the
+/// board with the move and the layers and boxes it changed, or `None` if it does not fit.
+fn shift_via(board: &Board, net: NetId, vid: ViaId, ts: TrackId, snap: Coord) -> Option<(Board, Vec<(LayerId, Rect)>)> {
+    let via = board.via(vid).clone();
+    let c = via.position;
+    let step = board.track(ts).clone();
+    let x = if step.seg.a == c { step.seg.b } else { step.seg.a };
+    if via.fixed != FixedState::Unfixed
+        || step.fixed != FixedState::Unfixed
+        || x == c
+        || !via.shape_on(step.layer).is_some_and(|sh| sh.contains_point(x))
+    {
+        return None;
+    }
+    let ps = board.padstack(via.padstack);
+    let drill = via.drill.unwrap_or(0);
+    let pad_r = ps.shapes.iter().map(|(_, sh)| sh.bbox().width() / 2).max().unwrap_or(0);
+    let fits = board.edge_ok(x, board.edge_clearance_over(via.layers) + pad_r)
+        && board.hole_conflicts(x, drill, via.layers, Some(ItemRef::Via(vid))).is_empty()
+        && board.hole_clear(x, drill, via.layers, Some(net))
+        && via.shapes.iter().all(|(vl, sh)| !board.has_conflict(&sh.translated(x - c), *vl, Some(net), ProbeKind::Via));
+    if !fits {
+        return None;
+    }
+    // Every track of the net ending on the old centre but the step: rebuilt to `x`.
+    let joins: Vec<TrackId> = board
+        .tracks()
+        .filter(|&(id, t)| id != ts && t.net == net && via.layers.contains(t.layer) && (t.seg.a == c || t.seg.b == c))
+        .map(|(id, _)| id)
+        .collect();
+    if joins.iter().any(|&t| board.track(t).fixed != FixedState::Unfixed) {
+        return None;
+    }
+    let mut copy = board.clone();
+    copy.remove_track(ts);
+    copy.remove_via(vid);
+    let span = (via.layers.iter().next()?, via.layers.iter().last()?);
+    let nv = copy.add_via(net, x, via.padstack, Some(span), FixedState::Unfixed).ok()?;
+    copy.set_via_finish(nv, via.finish);
+    let mut changed: Vec<(LayerId, Rect)> =
+        via.layers.iter().map(|vl| (vl, Rect::from_points([c, x]).expect("two points"))).collect();
+    for t in joins {
+        if copy.get_track(t).is_none() {
+            continue; // taken with an earlier join's chain
+        }
+        let tr = copy.track(t).clone();
+        let (own, route) = rejoin_to(&copy, net, t, c, x, snap)?;
+        let mut rect = Rect::from_points(route.iter().copied()).expect("a route");
+        for &o in &own {
+            rect = rect.union(&copy.track(o).seg.bbox());
+            copy.remove_track(o);
+        }
+        for w in route.windows(2) {
+            copy.add_track(net, tr.layer, w[0], w[1], tr.width, FixedState::Unfixed).ok()?;
+        }
+        changed.push((tr.layer, rect));
+    }
+    merge_straight(&mut copy, net);
+    // The moved via keeps its layers in use.
+    (copy.via_layers_used(copy.via(nv)) == board.via_layers_used(&via)).then_some((copy, changed))
+}
+
+/// [`shift_via`]'s rebuild of one join `t` that ended on the old centre `c`: the chain back
+/// from `c` (up to [`VIA_STEP_REACH`] vertices through plain joins of unfixed tracks of
+/// `t`'s width) and the first simple route from one of its vertices to the new centre `x`
+/// that is legal on `board` (which already has the via at `x`), turns outside the via, is
+/// no longer than the pieces it replaces plus `|x - c|` and has no more bends.
+fn rejoin_to(
+    board: &Board,
+    net: NetId,
+    t: TrackId,
+    c: Point,
+    x: Point,
+    snap: Coord,
+) -> Option<(Vec<TrackId>, Vec<Point>)> {
+    use router_core::drc::layout;
+    let first = board.track(t);
+    let (l, width) = (first.layer, first.width);
+    let at = |p: Point| -> Vec<TrackId> {
+        board
+            .query_rect(l, Rect::from_center(p, 1, 1))
+            .filter_map(|it| match it {
+                ItemRef::Track(t) => Some(t),
+                _ => None,
+            })
+            .filter(|&o| {
+                let tr = board.track(o);
+                tr.net == net && tr.layer == l && (tr.seg.a == p || tr.seg.b == p)
+            })
+            .collect()
+    };
+    let (mut pts, mut own) = (vec![c, if first.seg.a == c { first.seg.b } else { first.seg.a }], vec![t]);
+    while pts.len() < VIA_STEP_REACH + 1 {
+        let here = *pts.last().expect("chain");
+        let anchored = board.query_rect(l, Rect::from_center(here, 1, 1)).any(|it| {
+            matches!(it, ItemRef::Pad(_) | ItemRef::Via(_))
+                && board.item_net(it) == Some(net)
+                && board.item_shape(it, l).is_some_and(|sh| sh.intersects(&Shape::circle(here, 0)))
+        });
+        let next: Vec<TrackId> = at(here).into_iter().filter(|o| !own.contains(o)).collect();
+        if anchored || next.len() != 1 {
+            break;
+        }
+        let tr = board.track(next[0]);
+        if tr.fixed != FixedState::Unfixed || tr.width != width {
+            break;
+        }
+        own.push(next[0]);
+        pts.push(if tr.seg.a == here { tr.seg.b } else { tr.seg.a });
+    }
+    let slack = x.dist(c);
+    for k in 1..pts.len() {
+        let old: Vec<Point> = pts[..=k].iter().rev().copied().collect();
+        let (old_len, old_bends) = (poly_len(&old), layout::bends(&old).0);
+        for r in layout::simple_routes(pts[k], x, snap, width) {
+            if r.len() >= 2
+                && poly_len(&r) <= old_len + slack + 1.0
+                && layout::bends(&r).0 <= old_bends
+                && !layout::turns_in_via(board, net, l, &r)
+                && layout::route_legal(board, net, l, width, &own[..k], &r)
+            {
+                return Some((own[..k].to_vec(), r));
+            }
+        }
+    }
+    None
+}
+
 /// Candidate routes [`trim_anchor_stubs`] judges per via step.
 const VIA_STEP_TRIES: usize = 6;
 
@@ -757,6 +917,38 @@ fn drop_pad_stubs(board: &mut Board, net: NetId) -> Vec<(LayerId, Rect)> {
         })
         .map(|(id, _)| id)
         .collect();
+    stubs.into_iter().filter_map(|id| board.remove_track(id)).map(|t| (t.layer, t.seg.bbox())).collect()
+}
+
+/// [`trim_anchor_stubs`] at the vias of `net`: unfixed tracks from a via's centre to a
+/// point inside the via's pad on their layer where nothing else of the net's tracks ends
+/// (a dead end within the via's copper, e.g. the last step of a route into a pad that the
+/// via's pad already overlaps), removed (their layers and boxes). The judge keeps them
+/// where the net would come apart.
+fn drop_via_stubs(board: &mut Board, net: NetId) -> Vec<(LayerId, Rect)> {
+    let mut stubs: Vec<TrackId> = Vec::new();
+    for (_, via) in board.vias().filter(|(_, v)| v.net == net) {
+        let c = via.position;
+        for (id, t) in board.tracks().filter(|(_, t)| t.net == net && t.fixed == FixedState::Unfixed) {
+            let y = if t.seg.a == c {
+                t.seg.b
+            } else if t.seg.b == c {
+                t.seg.a
+            } else {
+                continue;
+            };
+            let Some(sh) = via.shape_on(t.layer) else { continue };
+            if y == c || !sh.contains_point(y) {
+                continue;
+            }
+            let ends_there = board
+                .tracks()
+                .any(|(o, u)| o != id && u.net == net && u.layer == t.layer && (u.seg.a == y || u.seg.b == y));
+            if !ends_there && !stubs.contains(&id) {
+                stubs.push(id);
+            }
+        }
+    }
     stubs.into_iter().filter_map(|id| board.remove_track(id)).map(|t| (t.layer, t.seg.bbox())).collect()
 }
 
@@ -2047,6 +2239,60 @@ mod tests {
         let (mut b, n) = build(FixedState::UserFixed);
         assert_eq!(trim_anchor_stubs(&mut b, &[n], 1000), 0, "locked copper stays");
         assert_eq!(b.tracks().count(), 3);
+    }
+
+    /// A via step no route can take elsewhere (the parallelogram's diagonal would pass too
+    /// close to another net's track): the via moves onto the step's inner end, the track
+    /// on the other layer is rebuilt to the new centre, and the via is entered once per
+    /// layer.
+    #[test]
+    fn a_via_moves_onto_a_step_that_cannot_go() {
+        let rules = Rules::new(NetClass::new("default", LayerRule::new(100 * UM, 100 * UM)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, mm(20.0, 20.0)));
+        let mut b = Board::new("t", Stackup::kicad_signal(2), rules, outline);
+        let n = b.add_net("S", None).unwrap();
+        let o = b.add_net("O", None).unwrap();
+        pad(&mut b, "A", mm(2.0, 2.2), LayerId(0), n);
+        pad(&mut b, "B", mm(10.0, 6.0), LayerId(1), n);
+        let all = b.stackup().all();
+        let via = b.add_padstack(Padstack::through("v", all, Shape::circle(Point::ORIGIN, 225 * UM), 200 * UM));
+        b.add_via(n, mm(6.0, 6.0), via, None, FixedState::Unfixed).unwrap();
+        b.add_track(n, LayerId(0), mm(2.0, 2.2), mm(5.8, 6.0), 100 * UM, FixedState::Unfixed).unwrap();
+        b.add_track(n, LayerId(0), mm(5.8, 6.0), mm(6.0, 6.0), 100 * UM, FixedState::Unfixed).unwrap();
+        b.add_track(n, LayerId(1), mm(6.0, 6.0), mm(10.0, 6.0), 100 * UM, FixedState::Unfixed).unwrap();
+        // Beside the diagonal: the parallelogram's diagonal, 0.14 mm closer, would not clear it.
+        b.add_track(o, LayerId(0), mm(3.0, 2.8), mm(5.0, 4.8), 100 * UM, FixedState::UserFixed).unwrap();
+        assert!(router_core::drc::check(&b).is_clean());
+        assert_eq!(router_core::drc::layout::net_strict_tees(&b, n).len(), 1, "three ends at the via");
+        assert_eq!(trim_anchor_stubs(&mut b, &[n], 1000), 1);
+        assert!(router_core::drc::layout::net_strict_tees(&b, n).is_empty());
+        assert_eq!(b.vias().next().unwrap().1.position, mm(5.8, 6.0));
+        assert!(b.tracks().any(|(_, t)| t.layer == LayerId(1) && (t.seg.a == mm(5.8, 6.0) || t.seg.b == mm(5.8, 6.0))));
+        assert_eq!(ratsnest(&b).incomplete_nets, 0);
+        assert!(router_core::drc::check(&b).is_clean());
+    }
+
+    /// A step from a via's centre to a point inside its pad where nothing else of the net
+    /// ends (into a pad the via's pad already overlaps) goes: the via is entered once.
+    #[test]
+    fn dead_end_steps_inside_a_via_are_trimmed() {
+        let rules = Rules::new(NetClass::new("default", LayerRule::new(100 * UM, 100 * UM)));
+        let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, mm(20.0, 20.0)));
+        let mut b = Board::new("t", Stackup::kicad_signal(2), rules, outline);
+        let n = b.add_net("S", None).unwrap();
+        pad(&mut b, "A", mm(5.75, 6.0), LayerId(0), n);
+        pad(&mut b, "B", mm(10.0, 10.0), LayerId(1), n);
+        pad(&mut b, "C", mm(2.0, 10.0), LayerId(1), n);
+        let all = b.stackup().all();
+        let via = b.add_padstack(Padstack::through("v", all, Shape::circle(Point::ORIGIN, 225 * UM), 200 * UM));
+        b.add_via(n, mm(6.0, 6.0), via, None, FixedState::Unfixed).unwrap();
+        b.add_track(n, LayerId(0), mm(6.0, 6.0), mm(5.8, 6.0), 100 * UM, FixedState::Unfixed).unwrap();
+        b.add_track(n, LayerId(1), mm(6.0, 6.0), mm(10.0, 10.0), 100 * UM, FixedState::Unfixed).unwrap();
+        b.add_track(n, LayerId(1), mm(2.0, 10.0), mm(6.0, 6.0), 100 * UM, FixedState::Unfixed).unwrap();
+        assert_eq!(router_core::drc::layout::net_strict_tees(&b, n).len(), 1, "four ends at the via");
+        assert_eq!(trim_anchor_stubs(&mut b, &[n], 1000), 1);
+        assert_eq!(b.tracks().count(), 2);
+        assert_eq!(ratsnest(&b).incomplete_nets, 0);
     }
 
     /// A stub across a pad (a track lying wholly in the pad's copper, after the track

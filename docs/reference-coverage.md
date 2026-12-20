@@ -294,7 +294,10 @@ centre-to-centre).** — **Done.**
 - Plain signal nets (no supply, areas, pair, delay or length goal) left with a strict tee
   (`StrictTee`: a pad or via with a third track end) are routed again after negotiation
   as one open chain of their pads (`pathfinder::chain_reroute`, `access::chain_order`),
-  kept only where the chain is better; `--no-daisy-chains` turns it off.
+  kept only where the chain is better; `--no-daisy-chains` turns it off. A chain's last
+  grid step into a via (a turn inside the via's pad: a third track end) is rebuilt by the
+  optimiser (`optimize::trim_anchor_stubs`, moving the via onto the step where no route
+  fits), and no optimiser route turns inside a via it ends on (`layout::route_legal`).
 
 ## 5. Vias
 

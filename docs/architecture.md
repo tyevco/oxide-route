@@ -452,13 +452,31 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        a via or pad: a diagonal ending 0.2 mm short of a via's centre (inside its copper)
        and a step into the centre count three ends. `optimize::trim_anchor_stubs` (last
        in the optimise stage) rebuilds such a chain end by a simple route whose last turn
-       is outside the via (no longer, no more bends, legal), and drops stubs lying wholly
-       in a pad; per step, kept only if the net's other warnings and nearby pours do not
-       get worse. Via joins stay at the centre (`Board::via_layers_used` and the delay
-       model find them only there). Not done: pair nets (their pair-via fans and pad exits
-       are most of a full re-route's count), supply nets (they may branch at pads), steps
-       whose rebuilt route is blocked, and real branches (two connections meeting at a
-       pad or via). For those, after negotiation `pathfinder::chain_reroute` (default
+       is outside the via (no longer, no more bends, legal); where every such route is
+       blocked (on a crowded board the shifted diagonal usually meets a neighbour's via),
+       it moves the via onto the step's end instead (`shift_via`, nets whose delay is not
+       measured: the via must fit there as the router's probes require, and its joins on
+       the other layers are rebuilt to the new centre by simple routes); and it drops
+       stubs lying wholly in a pad and dead-end steps from a via's centre inside its pad.
+       Per step, kept only if the net's other warnings and nearby pours do not get worse.
+       Via joins stay at the centre (`Board::via_layers_used` and the delay model find
+       them only there). Most such steps were not the router's but the optimiser's own:
+       the straightening and dejog took a jog next to a via out by a one-bend route whose
+       bend fell inside the via. `drc::layout::route_legal` now refuses a route turning
+       inside the pad of a via it ends on (`turns_in_via`, signal nets), so they leave
+       that jog instead (and `ExtraBends` does not ask for such a route). On the real
+       6-layer board's partial run this took the routed signals' tee spots 50 → 22 (nets
+       30 → 16; whole board 235 → 207) for 3 more nets over the jog limit; on the full
+       re-route 423 → 393 for 4 more (and one more GND / supply pour neck), routes,
+       vias and pairs unchanged. The jogs are those the straightening used to turn into
+       a via tee: the checker flags a jog only past two on a net, a tee always. Tried and dropped: an A* price on a turn one step from a via (it cut the
+       negotiated steps 36 → 13 but moved the negotiation enough to add via-budget,
+       branch and square-corner warnings), and letting dejog take the via route with the
+       via moved (its rebuilt joins jogged more after the mitres). Not done: pair nets
+       (their pair-via fans and pad exits are most of a full re-route's count), supply
+       nets (they may branch at pads), steps where neither a route nor the via can move,
+       via-to-via runs offset by one lattice step (one end keeps the step or the middle
+       keeps a jog), and real branches (two connections meeting at a pad or via). For those, after negotiation `pathfinder::chain_reroute` (default
        on, `--no-daisy-chains` off) routes each plain signal net with a `StrictTee`
        again alone on the finished board as one open chain of its islands
        (`access::chain_order`: exact shortest open path up to 12 islands, nearest
