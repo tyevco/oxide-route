@@ -278,6 +278,17 @@ struct RouteArgs {
     /// the sidecar's `[board] remove_unused_pads`).
     #[arg(long)]
     remove_unused_pads: bool,
+    /// Lay no thermal stubs: by default, after the other copper stages, each thermal pad
+    /// the run's own copper still starves gets a track of its pour's net from its centre
+    /// across the relief onto the pour (KiCad counts it as a spoke).
+    #[arg(long)]
+    no_thermal_stubs: bool,
+    /// Route no nets again for starved thermals: by default, after the other copper
+    /// stages, the run's nets whose copper starves a thermal pad are routed again clear of
+    /// its spokes and optimised (each kept only if fewer pads are starved and no warning
+    /// kind grows), before any stubs are laid.
+    #[arg(long)]
+    no_relieve_thermals: bool,
 }
 
 #[derive(Args, Debug)]
@@ -641,32 +652,31 @@ fn build_pipeline(
             p = p.hold(nets.clone());
         }
     }
+    let route_opts = router_engine::RouteOptions {
+        nets: (!nets.is_empty()).then(|| nets.clone()),
+        max_iterations: args.max_iterations,
+        delay_detours: !args.no_detours,
+        pair_vias: !args.no_pair_vias,
+        via_budgets: args.via_budgets,
+        cleanup_via_budgets: !args.no_cleanup_via_budgets,
+        daisy_chains: !args.no_daisy_chains,
+        thermal_relief: args.thermal_relief,
+        price_spokes: args.price_spokes,
+        // `--stitch-all` alone stitches pairs and impedance classes within 1 mm.
+        stitch_radius: args
+            .stitch_radius_mm
+            .or(args.stitch_all.then_some(DEFAULT_STITCH_RADIUS_MM))
+            .map(|mm| (mm * 1e6).round() as i64),
+        stitch_all: args.stitch_all,
+        plan_on_supply_pours: args.plan_on_supply_pours,
+        remove_existing: !keep_existing,
+        ..router_engine::RouteOptions::default()
+    };
     if args.route {
-        p = p.route(router_pipeline::Route {
-            options: router_engine::RouteOptions {
-                nets: (!nets.is_empty()).then(|| nets.clone()),
-                max_iterations: args.max_iterations,
-                delay_detours: !args.no_detours,
-                pair_vias: !args.no_pair_vias,
-                via_budgets: args.via_budgets,
-                cleanup_via_budgets: !args.no_cleanup_via_budgets,
-                daisy_chains: !args.no_daisy_chains,
-                thermal_relief: args.thermal_relief,
-                price_spokes: args.price_spokes,
-                // `--stitch-all` alone stitches pairs and impedance classes within 1 mm.
-                stitch_radius: args
-                    .stitch_radius_mm
-                    .or(args.stitch_all.then_some(DEFAULT_STITCH_RADIUS_MM))
-                    .map(|mm| (mm * 1e6).round() as i64),
-                stitch_all: args.stitch_all,
-                plan_on_supply_pours: args.plan_on_supply_pours,
-                remove_existing: !keep_existing,
-                ..router_engine::RouteOptions::default()
-            },
-        });
+        p = p.route(router_pipeline::Route { options: route_opts.clone() });
     }
     if args.optimize {
-        p = p.stage(router_pipeline::Optimize { nets });
+        p = p.stage(router_pipeline::Optimize { nets: nets.clone() });
     }
     if args.tune {
         for g in &args.tune_groups {
@@ -684,6 +694,13 @@ fn build_pipeline(
                 groups: (!args.tune_groups.is_empty()).then(|| args.tune_groups.clone()),
                 shove: !args.no_shove,
             },
+        });
+    }
+    if (args.route || args.optimize) && (!args.no_thermal_stubs || !args.no_relieve_thermals) {
+        p = p.thermals(router_pipeline::Thermals {
+            options: route_opts,
+            relieve: !args.no_relieve_thermals,
+            stubs: !args.no_thermal_stubs,
         });
     }
     if args.remove_unused_pads || board.rules.limits.remove_unused_pads {
@@ -728,7 +745,7 @@ fn run_stages(
                     t.windows.iter().map(|w| (w.net.clone(), w.before_mm, w.after_mm, w.meanders)).collect();
                 out.tune = Some(summary);
             }
-            StageReport::UnusedPads(_) | StageReport::Custom(_) => {}
+            StageReport::UnusedPads(_) | StageReport::Thermals(_) | StageReport::Custom(_) => {}
         }
     }
     Ok(out)
@@ -816,6 +833,13 @@ impl Observer for StageLog {
             }
             StageReport::Tune(t) => log_tune(board, t),
             StageReport::UnusedPads(n) => info!(phase = "nfp", pads_removed = n, "non-functional via pads removed"),
+            StageReport::Thermals(t) => info!(
+                phase = "thermals",
+                relieved = t.relieved,
+                stubs = t.stubs,
+                elapsed_ms = ms,
+                "starved thermals relieved"
+            ),
             StageReport::Custom(_) => info!(phase = %run.name, elapsed_ms = ms, "stage complete"),
         }
     }

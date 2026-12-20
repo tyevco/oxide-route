@@ -320,6 +320,11 @@ fn measure(
         })
         .optimize()
         .tune(router_pipeline::Tune { options: router_engine::TuneOptions { groups, ..Default::default() } })
+        .thermals(router_pipeline::Thermals {
+            options: router_engine::RouteOptions { nets: net_ids.clone(), ..Default::default() },
+            relieve: true,
+            stubs: true,
+        })
         .run(board)
         .expect("built-in stages do not fail");
     let rep = run.route().expect("the pipeline routes");

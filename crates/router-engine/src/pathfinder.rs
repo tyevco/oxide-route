@@ -1582,7 +1582,7 @@ fn cleanup_pass(board: &mut Board, opts: &RouteOptions, checker: bool, only_budg
 /// lies over (bounding boxes, per layer) in no more islands than on `before`, pours
 /// included (`connectivity::net_islands`): a reroute that saves a via or a bend never
 /// cuts a pour apart, held or not.
-fn pours_whole(before: &Board, after: &Board, net: NetId) -> bool {
+pub(crate) fn pours_whole(before: &Board, after: &Board, net: NetId) -> bool {
     let mut near: Vec<(LayerId, router_core::Rect)> = after
         .tracks()
         .filter(|(_, t)| t.net == net && t.fixed == FixedState::Unfixed)

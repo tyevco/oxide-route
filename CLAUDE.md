@@ -9,7 +9,7 @@ Organize the project as a Cargo workspace:
 - `router-dsn`: Specctra `.dsn` parser and `.ses` serializer (`winnow` or `nom`), plus `constraints.toml` sidecar loader (`serde` + `toml`).
 - `router-bga`: Topological BGA grid detector, power/ground plane-drop solver, ring/quadrant classifier, dog-bone & VIPPO microvia synthesizer, and network-flow escape router.
 - `router-engine`: Coupled differential-pair ribbon router, PathFinder negotiated-congestion A* router, octilinear push-and-shove, and propagation-delay serpentine length tuner.
-- `router-pipeline`: the stage pipeline (`Pipeline` of `Stage`s: fanout, route, optimise, tune, unused-pad removal, custom stages) over one `Board`, observable stage by stage; the one place the stage order and inputs are decided.
+- `router-pipeline`: the stage pipeline (`Pipeline` of `Stage`s: fanout, route, optimise, tune, thermals, unused-pad removal, custom stages) over one `Board`, observable stage by stage; the one place the stage order and inputs are decided.
 - `router-cli`: Headless CLI (`clap`), structured JSON progress logs (`tracing`), and a standalone SVG board visualizer for step-by-step geometric debugging.
 
 ### Data-Oriented Design & Precision
@@ -512,6 +512,21 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   lost, islands not up, fewer starved pads and no `drc::check` kind up (both boards as
   routed, before the optimiser, the net straightened on each) and no `Hairpin` /
   `ExtraBends` on the rerouted net (`drc::layout::net_chain_rules`).
+  After the copper stages the pipeline's thermals stage (`router_pipeline::Thermals`, on
+  by default; `--no-relieve-thermals`, `--no-thermal-stubs`) works on the finished board:
+  `router_engine::relieve_settled` routes again, per starved pad, the run's nets
+  (`movable_net`) whose `Unfixed` copper alone blocks the fewest spokes it needs, with
+  those spokes under temporary keepouts, then optimises them (`optimize_on` on those
+  nets), kept only with every connection routed, islands not up, other nets' pours not
+  cut (`pours_whole`), fewer starved pads, no `drc::check` kind up, ≤ 50 % + 2 mm more
+  copper and no more vias; then `router_engine::stub_starved_thermals` gives each pad
+  the run's own (`Unfixed`) copper still starves a stub of its pour's net (a held pour's
+  net too: it adds, it moves nothing): a straight octilinear track at the class width
+  from the pad's centre (or a via of the net in it) across the relief onto the pour,
+  never along a kept spoke, clear of other nets, keepouts and the edge, touching no other
+  copper of its net, judged on the pad (`thermal_pads_in` round the pad's centre) and
+  taken off again near any DRC kind that grew with it; KiCad counts it as a spoke. Pads
+  locked or held copper starves are the design's and get nothing.
   The optimiser's
   tidy (`optimize::tidy`, before and after the acute fix, transactional per net, pair nets
   excluded) splits tracks at same-net joins and exact crossings, drops duplicates (the
