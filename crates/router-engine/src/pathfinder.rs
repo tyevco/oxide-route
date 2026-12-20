@@ -1871,6 +1871,20 @@ fn cleanup_pass(board: &mut Board, opts: &RouteOptions, checker: bool, pass: Pas
         let (nlen, nvias) = copper(&scratch, net);
         let next = per_net(&scratch);
         let after = next.get(&net).copied().unwrap_or(0);
+        // The net's warnings other than its via budget: the second round's equal count
+        // stands for a net still over its budget, never for one that traded its
+        // `ViaBudget` warning for a shape warning (a branch off a pad).
+        let shape_up = || {
+            let shape = |b: &Board| {
+                layout::route_shape_rules(b)
+                    .into_iter()
+                    .filter(|v| {
+                        matches!(v.kind, K::Hairpin | K::BranchOffPad | K::PowerBranch) && b.item_net(v.a) == Some(net)
+                    })
+                    .count()
+            };
+            shape(&scratch) > shape(board)
+        };
         let next_guard = guard(&scratch);
         let member = has_groups && board.match_groups.iter().any(|g| g.nets.contains(&net) || g.reference == Some(net));
         // The budget pass may spend some length on each via it saves.
@@ -1880,7 +1894,7 @@ fn cleanup_pass(board: &mut Board, opts: &RouteOptions, checker: bool, pass: Pas
             "did not route"
         } else if only_budget && nvias >= vias {
             "no path with fewer vias"
-        } else if after > before || (after == before && pass != Pass::BudgetFewer) {
+        } else if after > before || (after == before && (pass != Pass::BudgetFewer || shape_up())) {
             // The budget pass's second round also keeps a route with fewer vias that is
             // still over the budget: less layer hopping.
             "warnings not down"

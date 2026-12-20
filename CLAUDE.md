@@ -506,7 +506,7 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   wraps but moved the negotiation enough to grow antipad webs and strict tees);
   `StrictTee` (own check `strict_tees`) mirrors the board checker's strict tee rule
   (tees off pads / vias on any net, a signal net with ≥ 3 track ends on one pad or via,
-  splits under 45°); the optimiser's last pass (`optimize::trim_anchor_stubs`, plain
+  splits under 45°); a late optimiser pass (`optimize::trim_anchor_stubs`, plain
   signal nets) rebuilds a chain end whose last turn sits inside a via's copper by a simple
   route turning outside it, else (nets whose delay is not measured) moves the via onto
   that turn (`shift_via`: the via fits there as the router's probes require, its other
@@ -628,7 +628,8 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   not, is cut into more pieces (`pours_whole`, `connectivity::net_islands`) and no more
   thermal pads are starved; negotiation, the first cleanup and the sparing are untouched,
   so nothing else moves. It runs twice: first keeping only routes within the budget,
-  then any with fewer vias; both also refuse a route that leaves more pour warnings
+  then any with fewer vias (and no more `Hairpin` / `BranchOffPad` / `PowerBranch` on
+  the net: the second round never trades the `ViaBudget` warning for one); both also refuse a route that leaves more pour warnings
   near its changed copper (`more_pour_warnings`) or more `Jogs` / `ExtraBends` on it or
   on the plain nets beside its changed copper once the optimiser's shape passes ran on
   them (`more_bends`; in the first round one more, the `ViaBudget` warning it removes
