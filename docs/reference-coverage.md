@@ -176,7 +176,11 @@ centre-to-centre).** — **Done.**
 - Implementation: pin-to-pin skew in ps, `intra_pair_skew_tolerance_ps`; a KiCad mm
   `skew (within_diff_pairs)` is matched as KiCad measures it, in length
   (`intra_pair_skew_nm`, `drc::kicad_lengths`), and DRC `SkewOutOfRange` checks every
-  KiCad skew rule (pairs and lane groups) as KiCad's `skew_out_of_range` does.
+  KiCad skew rule (pairs and lane groups) as KiCad's `skew_out_of_range` does. The
+  rules are met by default on the finished board (`router_engine::match_skew_rules`,
+  after optimise and tune): pairs re-phased, failing lane groups tuned, within the
+  pairs' uncoupled limits; pairs a later lane-group rule takes are matched in length
+  for the group (KiCad's precedence).
 
 **Pair vias: both legs, same padstack, symmetric.** — **Done.**
 - Sources: TI p 12; SC 20 pp 54–55.

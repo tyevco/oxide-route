@@ -325,9 +325,21 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
    not a fallback. Diff-pair *width* (separate from track width in
    KiCad) is not used. An mm intra-pair `skew (within_diff_pairs)` is phase-matched in
    KiCad's length model (copper plus the via barrels used, `drc::kicad_lengths`), and a
-   cross-net mm `skew` group is matched in it by `--tune`; DRC `SkewOutOfRange` checks
-   every skew rule as KiCad does (a net's last matching rule only), so a run that leaves
-   a lane group unmatched (no `--tune`) says so instead of reporting its pairs met.
+   cross-net mm `skew` group is matched in it by the tuner; DRC `SkewOutOfRange` checks
+   every skew rule as KiCad does (a net's last matching rule only). The design's skew
+   rules are KiCad's pass / fail, not an opt-in, so a run that routes, optimises or tunes
+   ends with the skew rules stage (`router_pipeline::SkewRules`, `--no-skew-rules` to
+   skip; only the thermals stage, which never moves a pair or group member, follows it): pairs the optimiser or tuner left outside their pair rule are re-phased, and
+   failing lane groups are tuned, transactionally, never taking a pair within its
+   `diff_pair_uncoupled` limit past it. That limit is the binding one on dense boards:
+   each coupled bump's turns cost about 3.3 pair pitches of coupled length, so pairs
+   whose routes already use most of their uncoupled budget (breakouts) cannot take the
+   bumps a lane group needs; those groups stay failing (reported) until routing leaves
+   the room (shorter breakouts, or length added as one wide ribbon detour). A pair
+   outside its own mm limit inside a tight bundle (the neighbour pair at clearance on the
+   far side) has no room for phase bumps or serpentines on its shorter leg either; at
+   route time its length matching is then tried again without the per-layer delay bumps
+   that lengthened the other leg.
 8. **Return paths on imported boards.** KiCad has no stitching-via requirement per net
    class, so none are added by default; `--stitch-radius-mm` gives pairs and impedance
    classes one. Stitching fences or via shields are not generated.

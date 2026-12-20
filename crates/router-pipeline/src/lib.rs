@@ -34,7 +34,7 @@ use router_bga::{ArrayFanout, DetectOptions, Detection, FanoutOptions};
 use router_core::ids::NetId;
 use router_core::units::Coord;
 use router_core::{Board, Point};
-use router_engine::{OptimizeReport, RouteOptions, RouteReport, TuneOptions, TuneReport, WindowTune};
+use router_engine::{OptimizeReport, RouteOptions, RouteReport, SkewReport, TuneOptions, TuneReport, WindowTune};
 
 /// The lattice the board is routed on. The fanout asks for it before the router does, so
 /// escapes end where the router can pick them up.
@@ -72,7 +72,8 @@ pub struct Context {
 }
 
 /// One step of the pipeline. Built-in stages are [`Fanout`], [`Route`], [`Optimize`],
-/// [`Tune`], [`Thermals`] and [`RemoveUnusedPads`]; anything else implementing this runs the same way.
+/// [`Tune`], [`SkewRules`], [`Thermals`] and [`RemoveUnusedPads`] (in that order when
+/// built by the CLI or `bench`); anything else implementing this runs the same way.
 pub trait Stage: Send {
     /// Short name for reports and logs.
     fn name(&self) -> &str;
@@ -98,6 +99,8 @@ pub enum StageReport {
     Route(RouteReport),
     Optimize(OptimizeReport),
     Tune(TuneRun),
+    /// KiCad skew rules met where they still failed.
+    Skew(SkewReport),
     /// Non-functional via pads removed.
     UnusedPads(usize),
     /// Starved thermal pads relieved: nets routed again, stubs laid.
@@ -162,6 +165,10 @@ impl PipelineReport {
     /// The (last) tuning's report.
     pub fn tune(&self) -> Option<&TuneRun> {
         self.find(|r| if let StageReport::Tune(x) = r { Some(x) } else { None })
+    }
+
+    pub fn skew(&self) -> Option<&SkewReport> {
+        self.find(|r| if let StageReport::Skew(x) = r { Some(x) } else { None })
     }
     /// How long the named stage took (the last one of that name).
     pub fn elapsed(&self, name: &str) -> Option<Duration> {
@@ -238,6 +245,11 @@ impl Pipeline {
     /// Appends delay matching (match groups, then length windows).
     pub fn tune(self, t: Tune) -> Self {
         self.stage(t)
+    }
+
+    /// Appends the KiCad skew rules stage ([`SkewRules`]).
+    pub fn skew_rules(self, s: SkewRules) -> Self {
+        self.stage(s)
     }
 
     /// Appends the starved-thermal fixes ([`Thermals`]).
@@ -381,6 +393,34 @@ impl Stage for Tune {
         let groups = router_engine::tune_match_groups(board, &opts);
         let windows = router_engine::tune_length_windows(board, &opts);
         Ok(StageReport::Tune(TuneRun { groups, windows }))
+    }
+}
+
+/// The design's own KiCad `skew` rules (`Board::skew_rules`) met where they still fail
+/// after the other stages (`router_engine::match_skew_rules`): pairs re-phased to their
+/// `within_diff_pairs` rule, and, with `groups`, failing lane groups tuned. A no-op on
+/// boards without skew rules or whose rules all pass. Runs after optimise and tune, before
+/// [`Thermals`] (which relieves what its meanders starve).
+#[derive(Clone, Debug)]
+pub struct SkewRules {
+    pub options: TuneOptions,
+    pub groups: bool,
+}
+
+impl Default for SkewRules {
+    fn default() -> Self {
+        SkewRules { options: TuneOptions::default(), groups: true }
+    }
+}
+
+impl Stage for SkewRules {
+    fn name(&self) -> &str {
+        "skew"
+    }
+
+    fn run(&mut self, board: &mut Board, ctx: &Context) -> Result<StageReport, StageError> {
+        let opts = TuneOptions { snap: ctx.snap, ..self.options.clone() };
+        Ok(StageReport::Skew(router_engine::match_skew_rules(board, &opts, self.groups)))
     }
 }
 

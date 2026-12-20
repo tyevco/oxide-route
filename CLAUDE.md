@@ -9,7 +9,7 @@ Organize the project as a Cargo workspace:
 - `router-dsn`: Specctra `.dsn` parser and `.ses` serializer (`winnow` or `nom`), plus `constraints.toml` sidecar loader (`serde` + `toml`).
 - `router-bga`: Topological BGA grid detector, power/ground plane-drop solver, ring/quadrant classifier, dog-bone & VIPPO microvia synthesizer, and network-flow escape router.
 - `router-engine`: Coupled differential-pair ribbon router, PathFinder negotiated-congestion A* router, octilinear push-and-shove, and propagation-delay serpentine length tuner.
-- `router-pipeline`: the stage pipeline (`Pipeline` of `Stage`s: fanout, route, optimise, tune, thermals, unused-pad removal, custom stages) over one `Board`, observable stage by stage; the one place the stage order and inputs are decided.
+- `router-pipeline`: the stage pipeline (`Pipeline` of `Stage`s: fanout, route, optimise, tune, skew rules, thermals, unused-pad removal, custom stages) over one `Board`, observable stage by stage; the one place the stage order and inputs are decided.
 - `router-cli`: Headless CLI (`clap`), structured JSON progress logs (`tracing`), and a standalone SVG board visualizer for step-by-step geometric debugging.
 
 ### Data-Oriented Design & Precision
@@ -267,6 +267,25 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   against its last matching `skew` rule only (KiCad's precedence: a later lane-group rule
   takes the pair rule's nets), lengths are copper plus the via barrels used, and runs
   into pads are not clipped (KiCad passes designed boards that clipping would fail).
+  A pair whose nets a later lane-group rule takes is phase matched in that length model
+  to a quarter of the group's limit (or its class's pair limit if tighter), since the
+  group compares its legs too; per-layer phase bumps may not take a length-held pair
+  past its limit. The design's skew rules are met by default after optimise and tune,
+  before the thermals stage
+  (`router_pipeline::SkewRules`, `router_engine::match_skew_rules`, `--no-skew-rules`;
+  the CLI adds it whenever it routes, optimises or tunes a board with skew rules, and
+  `bench` on such boards): only where a rule still fails, pairs outside a
+  `within_diff_pairs` rule get serpentines on their shorter leg and failing lane groups
+  are tuned, each on a clone kept only if its rule's excess shrinks (a lane group's by
+  over 0.5 µm), no rule's grows and no pair within its uncoupled limit goes past it;
+  held copper is never lengthened, and a board whose rules pass is untouched.
+  A pair is re-phased by phase bumps beside its partner first (`pair::phase_bumps`, at
+  most twice the gap high), serpentines on its shorter leg only for what they leave.
+  When per-layer bumps leave a length-held pair outside its length limit at route time,
+  its length matching is tried again without them and the closer result is kept.
+  The tuner takes back a coupled bump that takes a pair within its uncoupled limit past
+  it (every bump's turns cost about 3.3 pair pitches of coupled length), then tries the
+  least that brings the pair within tolerance; a pair already past it is tuned as before.
 - Push-and-shove only moves `Unfixed` single-ended tracks (never diff-pair legs, pads, vias
   or locked copper), stays octilinear, and runs on a board clone (transactional).
 - Meanders keep ≥ `meander_gap_multiplier` widths between parallel legs, never enter
@@ -411,7 +430,10 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   unchanged.
 - Stage order and inputs live in `router_pipeline` only: the CLI (`build_pipeline`), `bench`
   and embedders build a `Pipeline`; never sequence fanout / route / optimise / tune by hand in
-  a front end. Sidecar BGA sections become fanout options in `router_cli::plan::fanout`.
+  a front end. The CLI and `bench` order them fanout, route, optimise, tune, skew rules,
+  thermals (copper stages first; the thermals stage last so it relieves what any of them
+  starves), unused-pad removal. Sidecar BGA sections become fanout options in
+  `router_cli::plan::fanout`.
 - See `docs/architecture.md` for the layering and the ranked list of known gaps; update it
   when one closes.
 - Delay detours (`router_engine::elongate`) only lengthen single-ended members that are
@@ -470,7 +492,7 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   (≥ 0.05 mm²) of a zone whose net is not ground, each ground via of any span whose centre
   lies inside the piece's outer outline (holes included: a closed outline is at distance 0
   inside) or within its radius plus `POUR_EDGE_MARGIN` of it (`Fill::outer_near`); the
-  optimiser's last move (`wrap::slide_wrapped_drops`) slides each `Unfixed` ground drop
+  optimiser's move right after `trim_anchor_stubs` (`wrap::slide_wrapped_drops`) slides each `Unfixed` ground drop
   (a via joined on one layer only, by a plain stub from a pad of its net, or in the pad
   with no track; a via in a pad that a track leaves links that pad and stays)
   that sits inside or within that margin of a non-ground zone outline (any layer) along a
@@ -533,8 +555,8 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   lost, islands not up, fewer starved pads and no `drc::check` kind up (both boards as
   routed, before the optimiser, the net straightened on each) and no `Hairpin` /
   `ExtraBends` on the rerouted net (`drc::layout::net_chain_rules`).
-  After the copper stages the pipeline's thermals stage (`router_pipeline::Thermals`, on
-  by default; `--no-relieve-thermals`, `--no-thermal-stubs`) works on the finished board:
+  After the copper stages (skew rules included) the pipeline's thermals stage
+  (`router_pipeline::Thermals`, on by default; `--no-relieve-thermals`, `--no-thermal-stubs`) works on the finished board:
   `router_engine::relieve_settled` routes again, per starved pad, the run's nets
   (`movable_net`) whose `Unfixed` copper alone blocks the fewest spokes it needs, with
   those spokes under temporary keepouts, then optimises them (`optimize_on` on those

@@ -5,7 +5,8 @@
 //! its own, the DSN fixture with its sidecar, the KiCad mini board) plus every `.kicad_pcb`
 //! found under the given paths (e.g. `$OXIDE_KICAD_BOARDS`). Each case runs the pipeline the
 //! CLI runs with the same defaults: fanout where the case has BGAs, routing from scratch,
-//! optimisation, and delay tuning where the case has match groups.
+//! optimisation, delay tuning where the case has match groups, and the design's KiCad skew
+//! rules where it has them.
 //!
 //! Quality metrics are deterministic; times depend on the machine and its load.
 
@@ -314,19 +315,23 @@ fn measure(
     if let Some(f) = fanout {
         pipeline = pipeline.fanout(f);
     }
-    let run = pipeline
+    pipeline = pipeline
         .route(router_pipeline::Route {
             options: router_engine::RouteOptions { nets: net_ids.clone(), ..Default::default() },
         })
         .optimize()
-        .tune(router_pipeline::Tune { options: router_engine::TuneOptions { groups, ..Default::default() } })
-        .thermals(router_pipeline::Thermals {
-            options: router_engine::RouteOptions { nets: net_ids.clone(), ..Default::default() },
-            relieve: true,
-            stubs: true,
-        })
-        .run(board)
-        .expect("built-in stages do not fail");
+        .tune(router_pipeline::Tune { options: router_engine::TuneOptions { groups, ..Default::default() } });
+    // The design's KiCad skew rules are met by default, as the CLI does.
+    if !board.skew_rules.is_empty() {
+        pipeline = pipeline.skew_rules(router_pipeline::SkewRules::default());
+    }
+    // Then the starved-thermal fixes, last, as the CLI orders them.
+    pipeline = pipeline.thermals(router_pipeline::Thermals {
+        options: router_engine::RouteOptions { nets: net_ids.clone(), ..Default::default() },
+        relieve: true,
+        stubs: true,
+    });
+    let run = pipeline.run(board).expect("built-in stages do not fail");
     let rep = run.route().expect("the pipeline routes");
     let route_s = run.elapsed("route").map_or(0.0, |d| d.as_secs_f64());
     let tune = (!board.match_groups.is_empty()).then(|| &run.tune().expect("the pipeline tunes").groups);

@@ -285,6 +285,11 @@ struct RouteArgs {
     /// Never shove other nets' tracks to make room for meanders.
     #[arg(long)]
     no_shove: bool,
+    /// Leave the design's own KiCad `skew` rules (`.kicad_dru`) as the other stages left
+    /// them: by default, after routing / optimising / tuning, pairs outside their
+    /// `within_diff_pairs` rule are re-phased and failing lane groups are tuned.
+    #[arg(long)]
+    no_skew_rules: bool,
     /// Remove vias' non-functional inner-layer pads after the other stages (also set by
     /// the sidecar's `[board] remove_unused_pads`).
     #[arg(long)]
@@ -531,11 +536,7 @@ fn analyze_and_render(
     // KiCad's skew rules are a pass / fail of their own: say so when any is not met.
     let skew = report.warnings.iter().filter(|v| v.kind == drc::ViolationKind::SkewOutOfRange).count();
     if skew > 0 {
-        warn!(
-            phase = "drc",
-            nets = skew,
-            "nets outside their KiCad skew rule (SkewOutOfRange); lane groups are matched only with --tune"
-        );
+        warn!(phase = "drc", nets = skew, "nets outside their KiCad skew rule (SkewOutOfRange)");
     }
     if let Some(path) = &args.drc_out {
         let mut text = String::new();
@@ -709,6 +710,24 @@ fn build_pipeline(
             },
         });
     }
+    // The design's own skew rules are KiCad's pass / fail, not an opt-in: met by default
+    // wherever routing or optimising changed copper (a no-op where every rule passes).
+    if (args.route || args.optimize || args.tune) && !args.no_skew_rules && !board.skew_rules.is_empty() {
+        if args.max_meander_mm <= 0.0 {
+            bail!("--max-meander-mm must be positive");
+        }
+        p = p.skew_rules(router_pipeline::SkewRules {
+            options: router_engine::TuneOptions {
+                snap,
+                max_amplitude: mm(args.max_meander_mm),
+                groups: None,
+                shove: !args.no_shove,
+            },
+            groups: true,
+        });
+    }
+    // Last copper stage: starved thermal pads, after everything else that lays copper
+    // (skew meanders included) so what they starve is relieved too.
     if (args.route || args.optimize) && (!args.no_thermal_stubs || !args.no_relieve_thermals) {
         p = p.thermals(router_pipeline::Thermals {
             options: route_opts,
@@ -758,7 +777,7 @@ fn run_stages(
                     t.windows.iter().map(|w| (w.net.clone(), w.before_mm, w.after_mm, w.meanders)).collect();
                 out.tune = Some(summary);
             }
-            StageReport::UnusedPads(_) | StageReport::Thermals(_) | StageReport::Custom(_) => {}
+            StageReport::Skew(_) | StageReport::UnusedPads(_) | StageReport::Thermals(_) | StageReport::Custom(_) => {}
         }
     }
     Ok(out)
@@ -845,6 +864,7 @@ impl Observer for StageLog {
                 );
             }
             StageReport::Tune(t) => log_tune(board, t),
+            StageReport::Skew(s) => log_skew(s, ms),
             StageReport::UnusedPads(n) => info!(phase = "nfp", pads_removed = n, "non-functional via pads removed"),
             StageReport::Thermals(t) => info!(
                 phase = "thermals",
@@ -1029,6 +1049,37 @@ fn log_tune(board: &Board, t: &router_pipeline::TuneRun) {
             "lengthened to its length window"
         );
     }
+}
+
+/// Logs what the skew rules stage changed.
+fn log_skew(s: &router_engine::SkewReport, ms: f64) {
+    for p in &s.pairs {
+        info!(
+            phase = "skew",
+            rule = %p.rule,
+            pair = %p.pair,
+            before_mm = p.before_mm,
+            after_mm = p.after_mm,
+            meanders = p.meanders,
+            "pair re-phased to its KiCad skew rule"
+        );
+    }
+    for g in &s.groups {
+        info!(
+            phase = "skew",
+            group = %g.name,
+            spread_before_ps = g.spread_before_ps,
+            spread_after_ps = g.spread_after_ps,
+            "lane group tuned to its KiCad skew rule"
+        );
+    }
+    info!(
+        phase = "skew",
+        failing_before = s.failing_before,
+        failing_after = s.failing_after,
+        elapsed_ms = ms,
+        "KiCad skew rules"
+    );
 }
 
 /// Reads a `.kicad_pcb` (with its `.kicad_pro`) into the same shape as a loaded DSN. The
