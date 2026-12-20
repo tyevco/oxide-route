@@ -471,8 +471,14 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   (tees off pads / vias on any net, a signal net with ≥ 3 track ends on one pad or via,
   splits under 45°); the optimiser's last pass (`optimize::trim_anchor_stubs`, plain
   signal nets) rebuilds a chain end whose last turn sits inside a via's copper by a simple
-  route turning outside it and drops stubs lying wholly in a pad, per step kept only if
+  route turning outside it, else (nets whose delay is not measured) moves the via onto
+  that turn (`shift_via`: the via fits there as the router's probes require, its other
+  joins rebuilt to the new centre by simple routes), and drops stubs lying wholly in a
+  pad and dead-end steps from a via's centre inside its pad, per step kept only if
   nothing else of the net (nor nearby pours) gets worse; via joins stay at the centre.
+  `drc::layout::route_legal` refuses a route turning inside the pad of a via it ends on
+  (`turns_in_via`, signal nets), so the straightening, dejog and branch rejoins never
+  lay one and `ExtraBends` does not count it as a simpler route.
   Before that, `pathfinder::chain_reroute` (end of `route_board`,
   `RouteOptions::daisy_chains`, default on, `--no-daisy-chains`) routes each plain signal net
   (`access::daisy_chainable`: not a strict-tee supply, no areas, pair, match group,
