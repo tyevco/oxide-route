@@ -426,13 +426,18 @@ pub fn stub_starved_thermals(board: &mut Board, snap: Coord) -> usize {
             }
         }
     }
-    // Take stubs off where a warning kind grew with them.
-    for _ in 0..3 {
+    // Take stubs off where a warning kind grew with them; if a kind still grows and no
+    // stub is near what grew (or after a few rounds), take every stub off: no kind may
+    // grow for them.
+    for round in 0..=3 {
         if added.is_empty() {
             break;
         }
         let r = router_core::drc::check(board);
-        let now = kinds(board);
+        let mut now: BTreeMap<String, usize> = BTreeMap::new();
+        for v in r.violations.iter().chain(&r.warnings) {
+            *now.entry(format!("{:?}", v.kind)).or_default() += 1;
+        }
         let grown: BTreeSet<String> = now
             .iter()
             .filter(|(k, n)| k.as_str() != "StarvedThermal" && **n > before.get(*k).copied().unwrap_or(0))
@@ -448,12 +453,15 @@ pub fn stub_starved_thermals(board: &mut Board, snap: Coord) -> usize {
             .filter(|v| grown.contains(&format!("{:?}", v.kind)))
             .map(|v| v.location)
             .collect();
+        let near = |id: router_core::ids::TrackId, e: Point, b: &Board| {
+            let sh = b.track(id).shape();
+            spots.iter().any(|&p| !sh.clearance_ok(&Shape::circle(p, 0), STUB_BLAME) || p == e)
+        };
+        let all = round == 3 || !added.iter().any(|&(id, e)| near(id, e, board));
         let mut keep = Vec::new();
         for (id, e) in added {
-            let t = board.track(id);
-            let sh = t.shape();
-            if spots.iter().any(|&p| !sh.clearance_ok(&Shape::circle(p, 0), STUB_BLAME) || p == e) {
-                tracing::debug!(?grown, at = ?e, "thermal stub taken off");
+            if all || near(id, e, board) {
+                tracing::debug!(?grown, at = ?e, all, "thermal stub taken off");
                 board.remove_track(id);
             } else {
                 keep.push((id, e));

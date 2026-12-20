@@ -349,7 +349,7 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
     (no kind may grow), then `stub_starved_thermals` lays a stub of the pour's net
     from each pad the run's copper still starves across its relief onto the pour,
     which KiCad counts as a spoke (held pours included: the stub only adds copper).
-    On the real carrier board this took KiCad's `starved_thermal` from 9 to 3 on a
+    On a real board this took KiCad's `starved_thermal` from 9 to 3 on a
     partial signal route and from 26 to 20 on a full re-route, no other KiCad or
     warning kind up. What is left is pads walled in by copper the stage may not move
     (pairs, nets with areas, held or locked copper, other pads), and a few pads where
@@ -507,7 +507,7 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        connected-track walk does; 0 on a real designed board where KiCad reports 0, and
        per-pad spoke counts agreeing with KiCad's saved fill on nine pads in ten; on
        routed boards within a few pads of KiCad's refill: 3 / 3 and 17 / 20 on the
-       carrier's runs). Rerouting the nets whose copper starves a pad during routing
+       real board's two runs). Rerouting the nets whose copper starves a pad during routing
        (`relieve_starved_thermals`) and pricing spokes in the search (`SpokeGuard`) are
        opt-in; the thermals stage repairs the finished board by default (reroutes, then
        stubs onto the pour), but pads walled in by pairs, area nets or held copper stay
