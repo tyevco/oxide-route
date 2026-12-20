@@ -342,7 +342,19 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
     other warnings. Starved pads can also be repaired after routing (`--thermal-relief`,
     `router_engine::relieve_starved_thermals`: the blocking nets routed again with the
     spokes kept clear, transactional; a few pads per board), opt-in too since a kept
-    reroute can still end with an extra bend once the optimiser has run. A partial
+    reroute can still end with an extra bend once the optimiser has run. On by
+    default instead, after every copper stage, the pipeline's thermals stage
+    (`router_pipeline::Thermals`) repairs the finished board: `relieve_settled` routes
+    the blocking nets again and optimises them, judged whole against `drc::check`
+    (no kind may grow), then `stub_starved_thermals` lays a stub of the pour's net
+    from each pad the run's copper still starves across its relief onto the pour,
+    which KiCad counts as a spoke (held pours included: the stub only adds copper).
+    On a real board this took KiCad's `starved_thermal` from 9 to 3 on a
+    partial signal route and from 26 to 20 on a full re-route, no other KiCad or
+    warning kind up. What is left is pads walled in by copper the stage may not move
+    (pairs, nets with areas, held or locked copper, other pads), and a few pads where
+    the check and KiCad disagree by a few µm or on a piece KiCad drops as an isolated
+    island. A partial
     route (`RouteOptions::nets`) may not repair the nets it holds, so there the cuts are
     found after routing (`router_engine::held`: held zones rastered once without the
     routed copper, culprits by halving) and the cells they took are priced
@@ -549,10 +561,12 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        relief gaps, higher-priority zones, joined tracks and vias counted as KiCad's
        connected-track walk does; 0 on a real designed board where KiCad reports 0, and
        per-pad spoke counts agreeing with KiCad's saved fill on nine pads in ten; on
-       routed boards it reports about half of what KiCad reported for the same runs, an
-       open gap). Rerouting the nets whose copper starves a pad
+       routed boards within a few pads of KiCad's refill: 3 / 3 and 17 / 20 on the
+       real board's two runs). Rerouting the nets whose copper starves a pad during routing
        (`relieve_starved_thermals`) and pricing spokes in the search (`SpokeGuard`) are
-       both opt-in; the router does not avoid starving thermals by default.
+       opt-in; the thermals stage repairs the finished board by default (reroutes, then
+       stubs onto the pour), but pads walled in by pairs, area nets or held copper stay
+       starved.
     *  Same-net overlaps (`SelfOverlap`, the board checker's `TRACK_SELF_OVERLAP`):
        duplicates, sliver tracks, fold-backs and copper of one net touching where the
        on-layer route between the two tracks is long or missing. The router still lays

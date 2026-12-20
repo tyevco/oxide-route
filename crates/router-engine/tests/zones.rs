@@ -424,6 +424,11 @@ fn a_partial_route_spares_a_held_pour() {
 /// through two spokes (±y), and a signal net S whose pads sit either side of it 0.9 mm up:
 /// the straight route between them runs across the +y spoke's end.
 fn starving_board() -> (Board, NetId) {
+    thermal_pad_board(true)
+}
+
+/// [`starving_board`], with or without the pads of other nets along x.
+fn thermal_pad_board(others: bool) -> (Board, NetId) {
     use router_core::board::{ThermalRelief, ZoneConnection};
     let mut b = board();
     let gnd = b.add_net("GND", None).unwrap();
@@ -445,7 +450,7 @@ fn starving_board() -> (Board, NetId) {
     };
     place(&mut b, "G", mm(15.0, 10.0), gnd);
     // Pads of two unrouted nets 1 mm either side take the spokes along x.
-    for (k, x) in [14.0, 16.0].into_iter().enumerate() {
+    for (k, x) in [14.0, 16.0].into_iter().enumerate().filter(|_| others) {
         let n = b.add_net(format!("X{k}"), None).unwrap();
         place(&mut b, &format!("X{k}"), mm(x, 10.0), n);
     }
@@ -623,4 +628,60 @@ fn ground_via_in_a_linked_pad_is_not_slid() {
     assert_eq!(net_islands(&b, &items(&b)).len(), 1, "A stays joined");
     assert_eq!(o.drops_slid, 0, "{o:?}");
     assert!(b.vias().any(|(_, v)| v.net == gnd && v.position == mm(6.0, 10.0)));
+}
+
+/// A starved thermal pad gets a stub of its pour's net from its centre across the relief
+/// onto the pour (a second path, not along the spoke it keeps): it is no longer starved
+/// and the board stays clean. A pad starved by locked copper (the design's) gets none.
+#[test]
+fn starved_thermal_pads_get_a_stub_onto_the_pour() {
+    use router_core::board::FixedState;
+    let starve = |fixed: FixedState| {
+        let (mut b, sig) = thermal_pad_board(false);
+        // Short runs of S across the +x, -x and +y spokes' ends; the diagonals stay open.
+        for (a, z) in [((0.85, -0.25), (0.85, 0.25)), ((-0.85, -0.25), (-0.85, 0.25)), ((-0.25, 0.85), (0.25, 0.85))] {
+            let p = |(x, y): (f64, f64)| mm(15.0 + x, 10.0 + y);
+            b.add_track(sig, LayerId(0), p(a), p(z), 150 * UM, fixed).unwrap();
+        }
+        assert_eq!(drc::starved_thermals(&b).len(), 1, "{:#?}", drc::thermal_pads(&b));
+        b
+    };
+    let c = mm(15.0, 10.0);
+    let mut held = starve(FixedState::UserFixed);
+    assert_eq!(router_engine::stub_starved_thermals(&mut held, 10), 0);
+    assert_eq!(drc::starved_thermals(&held).len(), 1);
+    let mut b = starve(FixedState::Unfixed);
+    let gnd = b.net_by_name("GND").unwrap();
+    assert_eq!(router_engine::stub_starved_thermals(&mut b, 10), 1);
+    assert!(drc::starved_thermals(&b).is_empty(), "{:#?}", drc::thermal_pads(&b));
+    let stubs: Vec<_> = b.tracks().filter(|(_, t)| t.net == gnd).map(|(_, t)| t.seg).collect();
+    assert_eq!(stubs.len(), 1);
+    assert!(stubs[0].a == c || stubs[0].b == c, "{stubs:?}");
+    // Not along the kept -y spoke.
+    let other = if stubs[0].a == c { stubs[0].b } else { stubs[0].a };
+    assert!(other.x != c.x, "{other:?}");
+    assert!(drc::check(&b).is_clean());
+}
+
+/// A starved thermal pad with a via of its net off its centre gets its stub from the via's
+/// centre (a track ending inside a via off its centre is flagged by the EDA tool), judged
+/// on the pad itself.
+#[test]
+fn a_thermal_stub_leaves_from_a_via_in_the_pad() {
+    use router_core::board::FixedState;
+    let (mut b, sig) = thermal_pad_board(false);
+    for (a, z) in [((0.85, -0.25), (0.85, 0.25)), ((-0.85, -0.25), (-0.85, 0.25)), ((-0.25, 0.85), (0.25, 0.85))] {
+        let p = |(x, y): (f64, f64)| mm(15.0 + x, 10.0 + y);
+        b.add_track(sig, LayerId(0), p(a), p(z), 150 * UM, FixedState::Unfixed).unwrap();
+    }
+    let gnd = b.net_by_name("GND").unwrap();
+    let via = b.rules.class(b.rules.default_class()).via_padstack.unwrap();
+    let at = mm(15.05, 10.05);
+    b.add_via(gnd, at, via, None, FixedState::UserFixed).unwrap();
+    assert_eq!(drc::starved_thermals(&b).len(), 1, "{:#?}", drc::thermal_pads(&b));
+    assert_eq!(router_engine::stub_starved_thermals(&mut b, 10), 1);
+    assert!(drc::starved_thermals(&b).is_empty(), "{:#?}", drc::thermal_pads(&b));
+    let stubs: Vec<_> = b.tracks().filter(|(_, t)| t.net == gnd).map(|(_, t)| t.seg).collect();
+    assert_eq!(stubs.len(), 1);
+    assert!(stubs[0].a == at || stubs[0].b == at, "{stubs:?}");
 }

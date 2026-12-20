@@ -72,7 +72,7 @@ pub struct Context {
 }
 
 /// One step of the pipeline. Built-in stages are [`Fanout`], [`Route`], [`Optimize`],
-/// [`Tune`] and [`RemoveUnusedPads`]; anything else implementing this runs the same way.
+/// [`Tune`], [`Thermals`] and [`RemoveUnusedPads`]; anything else implementing this runs the same way.
 pub trait Stage: Send {
     /// Short name for reports and logs.
     fn name(&self) -> &str;
@@ -100,6 +100,8 @@ pub enum StageReport {
     Tune(TuneRun),
     /// Non-functional via pads removed.
     UnusedPads(usize),
+    /// Starved thermal pads relieved: nets routed again, stubs laid.
+    Thermals(ThermalsRun),
     /// A custom stage's own report.
     Custom(Box<dyn Any + Send>),
 }
@@ -110,6 +112,15 @@ pub struct FanoutRun {
     pub detection: Detection,
     /// One per `detection.arrays`, in the same order.
     pub arrays: Vec<ArrayFanout>,
+}
+
+/// What the thermals stage did.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ThermalsRun {
+    /// Reroutes kept (`router_engine::relieve_settled`).
+    pub relieved: usize,
+    /// Stubs laid (`router_engine::stub_starved_thermals`).
+    pub stubs: usize,
 }
 
 /// Delay matching: match groups, then length windows.
@@ -226,6 +237,11 @@ impl Pipeline {
 
     /// Appends delay matching (match groups, then length windows).
     pub fn tune(self, t: Tune) -> Self {
+        self.stage(t)
+    }
+
+    /// Appends the starved-thermal fixes ([`Thermals`]).
+    pub fn thermals(self, t: Thermals) -> Self {
         self.stage(t)
     }
 
@@ -365,6 +381,34 @@ impl Stage for Tune {
         let groups = router_engine::tune_match_groups(board, &opts);
         let windows = router_engine::tune_length_windows(board, &opts);
         Ok(StageReport::Tune(TuneRun { groups, windows }))
+    }
+}
+
+/// Starved thermal pads on the finished board: with `relieve`, the run's nets whose
+/// copper blocks a pad's spokes are routed again clear of them and re-optimised
+/// (`router_engine::relieve_settled`, transactional); with `stubs`, each pad still
+/// starved by the run's own copper gets a
+/// track from its centre across the relief onto the pour
+/// (`router_engine::stub_starved_thermals`), which KiCad counts as a spoke.
+/// `options.pitch`, `grid_origin` and `snap` are taken from the pipeline.
+#[derive(Clone, Debug, Default)]
+pub struct Thermals {
+    pub options: RouteOptions,
+    pub relieve: bool,
+    pub stubs: bool,
+}
+
+impl Stage for Thermals {
+    fn name(&self) -> &str {
+        "thermals"
+    }
+
+    fn run(&mut self, board: &mut Board, ctx: &Context) -> Result<StageReport, StageError> {
+        let (pitch, grid_origin) = ctx.lattice.resolve(board, ctx.snap);
+        let opts = RouteOptions { pitch, grid_origin, snap: ctx.snap, ..self.options.clone() };
+        let relieved = if self.relieve { router_engine::relieve_settled(board, &opts) } else { 0 };
+        let stubs = if self.stubs { router_engine::stub_starved_thermals(board, ctx.snap) } else { 0 };
+        Ok(StageReport::Thermals(ThermalsRun { relieved, stubs }))
     }
 }
 

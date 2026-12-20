@@ -571,7 +571,12 @@ capacitors.** — **Partial.**
   counts joined tracks and vias as its DRC does; on request routed copper that starves a
   pad is routed again with the spokes kept clear (`--thermal-relief`,
   `router_engine::relieve_starved_thermals`) and the search prices spokes a pad cannot
-  spare (`--price-spokes`, `drc::SpokeGuard`).
+  spare (`--price-spokes`, `drc::SpokeGuard`). By default the pipeline's thermals stage
+  repairs the finished board: the blocking nets routed again and optimised
+  (`relieve_settled`, transactional), then a stub of the pour's net from each pad the
+  run's copper still starves across its relief onto the pour (`stub_starved_thermals`),
+  which KiCad counts as a spoke. Pads walled in by copper the stage may not move stay
+  starved, so the gate is not yet 0 on every board.
 
 ## 8. Manufacturing
 
