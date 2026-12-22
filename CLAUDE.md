@@ -9,7 +9,7 @@ Organize the project as a Cargo workspace:
 - `router-dsn`: Specctra `.dsn` parser and `.ses` serializer (`winnow` or `nom`), plus `constraints.toml` sidecar loader (`serde` + `toml`).
 - `router-bga`: Topological BGA grid detector, power/ground plane-drop solver, ring/quadrant classifier, dog-bone & VIPPO microvia synthesizer, and network-flow escape router.
 - `router-engine`: Coupled differential-pair ribbon router, PathFinder negotiated-congestion A* router, octilinear push-and-shove, and propagation-delay serpentine length tuner.
-- `router-pipeline`: the stage pipeline (`Pipeline` of `Stage`s: fanout, route, optimise, tune, skew rules, thermals, unused-pad removal, custom stages) over one `Board`, observable stage by stage; the one place the stage order and inputs are decided.
+- `router-pipeline`: the stage pipeline (`Pipeline` of `Stage`s: fanout, route, optimise, tune, skew rules, thermals, clean joins, unused-pad removal, custom stages) over one `Board`, observable stage by stage; the one place the stage order and inputs are decided.
 - `router-cli`: Headless CLI (`clap`), structured JSON progress logs (`tracing`), and a standalone SVG board visualizer for step-by-step geometric debugging.
 
 ### Data-Oriented Design & Precision
@@ -446,8 +446,9 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
 - Stage order and inputs live in `router_pipeline` only: the CLI (`build_pipeline`), `bench`
   and embedders build a `Pipeline`; never sequence fanout / route / optimise / tune by hand in
   a front end. The CLI and `bench` order them fanout, route, optimise, tune, skew rules,
-  thermals (copper stages first; the thermals stage last so it relieves what any of them
-  starves), unused-pad removal. Sidecar BGA sections become fanout options in
+  thermals (after the other copper stages so it relieves what any of them starves), clean
+  joins (transactional over every DRC kind, on the finished board), unused-pad removal.
+  Sidecar BGA sections become fanout options in
   `router_cli::plan::fanout`.
 - See `docs/architecture.md` for the layering and the ranked list of known gaps; update it
   when one closes.
@@ -539,6 +540,21 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   down, connectivity and open connections kept, no net's shape warning (per kind), its
   topology rules, edge / antipad advice or held-pour cuts up, ≤ 50 % + 2 mm more copper,
   and no more vias unless one per tee removed within `layout::via_budget`.
+  What the optimiser's local passes still leave, `clean::clean_reroute` (the
+  pipeline's `CleanJoins` stage, with `--optimize`, on by default, `--no-clean-joins`;
+  after the thermals stage, whose relief would otherwise judge and move other copper
+  than it does without the pass) routes again: each plain signal net (daisy-chainable,
+  no delay or return path to keep) flagged `StrictTee` or `Jogs`, first the piece of a run round a
+  fault (cut on lattice nodes inside straight `Unfixed` tracks, 1 / 3 / 8 mm out), then a
+  whole run between two anchors, then the whole net as one chain, by a search with the
+  joins' shapes in its state (45° turns only, none inside a pad or via of the net, a
+  jog priced as `JOG_COST` of track). Each change is kept only if the net has fewer of
+  those faults and more of neither, no copper thinner (nor a larger share of it under
+  its class width), connectivity kept, other nets'
+  pours whole, no more vias past the budget, ≤ 50 % + 2 mm more copper (none on a converter's
+  switch node, told by name: `clean::switch_node`) and no
+  `drc::check` kind up on the whole board (at most `MAX_JUDGED` runs). Only `Unfixed`
+  copper of the net moves; log target `clean_reroute`.
   `PourEdgeAngle` (own check `pour_edge_angles`) flags outline / cut-out edges off
   0/45/90° by over 0.5°, runs of gently turning chords within an arc sagitta (flattened arcs) exempt.
   `drc::starved_thermals` (`StarvedThermal`, KiCad `starved_thermal`) counts as KiCad

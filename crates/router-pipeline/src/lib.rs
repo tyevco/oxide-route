@@ -72,7 +72,7 @@ pub struct Context {
 }
 
 /// One step of the pipeline. Built-in stages are [`Fanout`], [`Route`], [`Optimize`],
-/// [`Tune`], [`SkewRules`], [`Thermals`] and [`RemoveUnusedPads`] (in that order when
+/// [`Tune`], [`SkewRules`], [`Thermals`], [`CleanJoins`] and [`RemoveUnusedPads`] (in that order when
 /// built by the CLI or `bench`); anything else implementing this runs the same way.
 pub trait Stage: Send {
     /// Short name for reports and logs.
@@ -105,6 +105,8 @@ pub enum StageReport {
     UnusedPads(usize),
     /// Starved thermal pads relieved: nets routed again, stubs laid.
     Thermals(ThermalsRun),
+    /// Pieces of nets routed again without strict tees or jogs.
+    CleanJoins(usize),
     /// A custom stage's own report.
     Custom(Box<dyn Any + Send>),
 }
@@ -255,6 +257,11 @@ impl Pipeline {
     /// Appends the starved-thermal fixes ([`Thermals`]).
     pub fn thermals(self, t: Thermals) -> Self {
         self.stage(t)
+    }
+
+    /// Appends the last clean-up of strict tees and jogs over every net ([`CleanJoins`]).
+    pub fn clean_joins(self) -> Self {
+        self.stage(CleanJoins)
     }
 
     /// Appends removal of vias' non-functional inner pads.
@@ -449,6 +456,24 @@ impl Stage for Thermals {
         let relieved = if self.relieve { router_engine::relieve_settled(board, &opts) } else { 0 };
         let stubs = if self.stubs { router_engine::stub_starved_thermals(board, ctx.snap) } else { 0 };
         Ok(StageReport::Thermals(ThermalsRun { relieved, stubs }))
+    }
+}
+
+/// Strict tees and jogs left on plain signal nets of the finished board, routed again
+/// piece by piece (`router_engine::clean_reroute`, transactional: no DRC kind grows).
+/// After [`Thermals`], so what it keeps is judged on the board as it is written.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CleanJoins;
+
+impl Stage for CleanJoins {
+    fn name(&self) -> &str {
+        "clean_joins"
+    }
+
+    fn run(&mut self, board: &mut Board, ctx: &Context) -> Result<StageReport, StageError> {
+        let (pitch, origin) = ctx.lattice.resolve(board, ctx.snap);
+        let nets: Vec<NetId> = board.nets().map(|(id, _)| id).collect();
+        Ok(StageReport::CleanJoins(router_engine::clean_reroute(board, &nets, ctx.snap, pitch, origin)))
     }
 }
 

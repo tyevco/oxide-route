@@ -305,6 +305,8 @@ centre-to-centre).** — **Done.**
   fits), and no optimiser route turns inside a via it ends on (`layout::route_legal`).
   Coupled pairs' legs have such turns slid out of their vias and pads before phase
   matching (`pair_anchors`), within the pair's uncoupled limit.
+  Steps and jogs those leave are routed again piece by piece with straight joins
+  (`clean::clean_reroute`, the pipeline's last copper stage), kept only where no DRC kind grows.
 
 ## 5. Vias
 

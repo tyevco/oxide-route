@@ -16,6 +16,7 @@
 mod access;
 mod astar;
 mod branches;
+mod clean;
 mod delay;
 mod elongate;
 mod fx;
@@ -40,6 +41,7 @@ mod via_array;
 mod widen;
 mod wrap;
 
+pub use clean::clean_reroute;
 pub use delay::{NetDelay, WindowNet, WindowReport, length_windows, net_delay, net_delays};
 pub use elongate::DetourReport;
 pub use optimize::{OptimizeReport, optimize, optimize_on};

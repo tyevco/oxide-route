@@ -185,3 +185,15 @@ fn held_copper_is_locked_for_later_stages_and_released_after() {
     assert!(e.is_err());
     assert_eq!(unfixed(&b), before);
 }
+
+/// The last clean-up reports what it routed again; a board without router copper has
+/// nothing for it to move.
+#[test]
+fn clean_joins_leaves_a_board_without_router_copper_alone() {
+    let mut b = board();
+    let was = copper(&b);
+    let run = Pipeline::new(100).clean_joins().run(&mut b).unwrap();
+    assert_eq!(run.stages[0].name, "clean_joins");
+    assert!(matches!(run.stages[0].report, StageReport::CleanJoins(0)));
+    assert_eq!(copper(&b), was);
+}

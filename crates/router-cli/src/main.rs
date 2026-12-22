@@ -305,6 +305,11 @@ struct RouteArgs {
     /// kind grows), before any stubs are laid.
     #[arg(long)]
     no_relieve_thermals: bool,
+    /// Leave strict tees and jogs the optimiser could not take out: by default, with
+    /// `--optimize`, the pieces of plain signal nets that hold them are routed again at
+    /// the very end (each kept only if no warning kind grows).
+    #[arg(long)]
+    no_clean_joins: bool,
 }
 
 #[derive(Args, Debug)]
@@ -726,14 +731,18 @@ fn build_pipeline(
             groups: true,
         });
     }
-    // Last copper stage: starved thermal pads, after everything else that lays copper
-    // (skew meanders included) so what they starve is relieved too.
+    // Starved thermal pads, after every other stage that lays copper (skew meanders
+    // included) so what they starve is relieved too.
     if (args.route || args.optimize) && (!args.no_thermal_stubs || !args.no_relieve_thermals) {
         p = p.thermals(router_pipeline::Thermals {
             options: route_opts,
             relieve: !args.no_relieve_thermals,
             stubs: !args.no_thermal_stubs,
         });
+    }
+    // On the finished board, so nothing after it moves what it judged.
+    if args.optimize && !args.no_clean_joins {
+        p = p.clean_joins();
     }
     if args.remove_unused_pads || board.rules.limits.remove_unused_pads {
         p = p.remove_unused_pads();
@@ -777,7 +786,11 @@ fn run_stages(
                     t.windows.iter().map(|w| (w.net.clone(), w.before_mm, w.after_mm, w.meanders)).collect();
                 out.tune = Some(summary);
             }
-            StageReport::Skew(_) | StageReport::UnusedPads(_) | StageReport::Thermals(_) | StageReport::Custom(_) => {}
+            StageReport::Skew(_)
+            | StageReport::UnusedPads(_)
+            | StageReport::Thermals(_)
+            | StageReport::CleanJoins(_)
+            | StageReport::Custom(_) => {}
         }
     }
     Ok(out)
@@ -873,6 +886,9 @@ impl Observer for StageLog {
                 elapsed_ms = ms,
                 "starved thermals relieved"
             ),
+            StageReport::CleanJoins(n) => {
+                info!(phase = "clean", rerouted = n, elapsed_ms = ms, "strict tees and jogs routed again")
+            }
             StageReport::Custom(_) => info!(phase = %run.name, elapsed_ms = ms, "stage complete"),
         }
     }

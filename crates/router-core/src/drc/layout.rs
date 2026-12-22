@@ -170,6 +170,11 @@ pub fn net_review_rules(board: &Board, net: NetId) -> Vec<Violation> {
     out
 }
 
+/// `Jogs` over one net's copper only.
+pub fn net_jogs(board: &Board, net: NetId) -> Vec<Violation> {
+    jogs(board, &NetTracks::of(board, Some(net)))
+}
+
 /// The chain rules (`Hairpin`, `ExtraBends` with its simpler-route search) over one
 /// net's copper only (`Corner90` is a junction rule: `route_shape_rules`).
 pub fn net_chain_rules(board: &Board, net: NetId) -> Vec<Violation> {

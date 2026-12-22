@@ -253,9 +253,9 @@ pub(crate) struct Tune {
 /// Price of each other-net hole a via's plane void would merge with, in vias.
 /// Extra via cost (× `via_cost`) where a neck-down clearance is tighter than the hole
 /// clearance allows next to a via (`Env::hole_binds`).
-const HOLE_NECK_COST: f64 = 2.0;
+pub(crate) const HOLE_NECK_COST: f64 = 2.0;
 
-const ANTIPAD_COST: f64 = 1.0;
+pub(crate) const ANTIPAD_COST: f64 = 1.0;
 /// Extra cost (× `via_cost`) of a ground via inside, or within its radius plus
 /// `drc::POUR_EDGE_MARGIN` of, another net's zone outline (`Env::wraps_pour`).
 pub(crate) const POUR_WRAP_COST: f64 = 3.0;
