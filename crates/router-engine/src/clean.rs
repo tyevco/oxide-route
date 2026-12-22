@@ -947,6 +947,19 @@ fn copper_len(b: &Board, net: NetId) -> f64 {
     b.tracks().filter(|(_, t)| t.net == net && t.fixed == FixedState::Unfixed).map(|(_, t)| t.seg.length()).sum()
 }
 
+/// Mean width (nm) `net`'s tracks are short of their class width by, over their length:
+/// up where a net narrowed at one tight place is laid narrow for more of its way.
+fn width_short(b: &Board, net: NetId) -> f64 {
+    let class = b.rules.class(b.net(net).class);
+    let (mut short, mut len) = (0.0, 0.0);
+    for (_, t) in b.tracks().filter(|(_, t)| t.net == net) {
+        let l = t.seg.length();
+        short += l * (class.rule(t.layer).trace_width - t.width).max(0) as f64;
+        len += l;
+    }
+    if len > 0.0 { short / len } else { 0.0 }
+}
+
 /// A net this pass may route again: a plain daisy-chainable signal, no delay or return
 /// path to keep, with router copper. (Supply nets were tried: their jogs left on a real
 /// board sit where pours, thermals and shared drops allow no other way.)
@@ -1218,7 +1231,7 @@ impl Judge {
             return Err(Refused::Copper);
         }
         let thinnest = |b: &Board| b.tracks().filter(|(_, t)| t.net == net).map(|(_, t)| t.width).min();
-        if thinnest(trial) < thinnest(board) {
+        if thinnest(trial) < thinnest(board) || width_short(trial, net) > width_short(board, net) + 1.0 {
             return Err(Refused::Thinner);
         }
         let vias = |b: &Board| b.vias().filter(|(_, v)| v.net == net).count();

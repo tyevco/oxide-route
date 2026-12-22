@@ -182,3 +182,49 @@ fn tuned_nets_are_left_alone() {
     assert_eq!(clean(&mut b), 0);
     assert_eq!(copper(&b), was);
 }
+
+/// A net narrowed only where a gap needs it (the optimiser widened the rest back) stays
+/// wide everywhere else: a clean route laid narrow for more of its way is refused.
+#[test]
+fn a_tight_gap_does_not_narrow_the_whole_run() {
+    let mut b = board();
+    let d = b.rules.default_class();
+    b.rules.class_mut(d).default_rule.trace_width = 2 * W;
+    b.rules.class_mut(d).min_trace_width = Some(W);
+    b.rules.class_mut(d).via_padstack = None;
+    let (a, c) = (b.add_net("A", None).unwrap(), b.add_net("C", None).unwrap());
+    pad(&mut b, "A1", mm(2.0, 5.2), a);
+    pad(&mut b, "A2", mm(16.0, 5.2), a);
+    // A 0.49 mm gap at x 10.6 .. 11.0, open nowhere else from edge to edge.
+    for (y, edge) in [(4.88, 0.5), (5.52, 19.5)] {
+        run(&mut b, c, TOP, &[(10.6, edge), (10.6, y), (11.0, y)], FixedState::UserFixed);
+    }
+    // Four steps just before the gap; 0.3 mm wide but for x 10.2 .. 11.4.
+    let pts = [
+        (2.0, 5.2),
+        (7.8, 5.2),
+        (8.0, 5.0),
+        (8.4, 5.0),
+        (8.6, 5.2),
+        (9.0, 5.2),
+        (9.2, 5.0),
+        (9.6, 5.0),
+        (9.8, 5.2),
+        (10.2, 5.2),
+        (11.4, 5.2),
+        (16.0, 5.2),
+    ];
+    for s in pts.windows(2) {
+        let w = if s[0].0 == 10.2 { W } else { 2 * W };
+        b.add_track(a, TOP, mm(s[0].0, s[0].1), mm(s[1].0, s[1].1), w, FixedState::Unfixed).unwrap();
+    }
+    assert_sound(&b);
+    assert_eq!(count(&b, drc::ViolationKind::Jogs), 1);
+    let narrow = |b: &Board| -> f64 {
+        b.tracks().filter(|(_, t)| t.net == a && t.width < 2 * W).map(|(_, t)| t.seg.length()).sum()
+    };
+    let was = narrow(&b);
+    clean(&mut b);
+    assert_sound(&b);
+    assert!(narrow(&b) <= was + 1.0, "{} mm narrow, was {}", narrow(&b) / 1e6, was / 1e6);
+}

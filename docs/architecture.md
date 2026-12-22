@@ -554,7 +554,8 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        again alone, with the shapes the rules ask for in the search state: 45° turns only,
        no turn inside a pad or via of the net, a jog priced as 4 mm of track. Four price
        sets are tried per piece, and each result is judged on the whole board's DRC by
-       kind, so `StrictTee` and `Jogs` go down together and nothing else goes up. On a real
+       kind, so `StrictTee` and `Jogs` go down together and nothing else goes up;
+       a route laid under its class width for a larger share of the net's copper is refused. On a real
        6-layer board it took the partial run's jogs 8 → 0 and tee spots 202 → 193 (the
        routed signals' 17 → 8), the full re-route's 6 → 2 (both supplies) and 391 → 381,
        with antipad webs and pour slivers down too, for 2 to 4 minutes more on a busy

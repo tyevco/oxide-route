@@ -534,7 +534,8 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   whole run between two anchors, then the whole net as one chain, by a search with the
   joins' shapes in its state (45° turns only, none inside a pad or via of the net, a
   jog priced as `JOG_COST` of track). Each change is kept only if the net has fewer of
-  those faults and more of neither, no copper thinner, connectivity kept, other nets'
+  those faults and more of neither, no copper thinner (nor a larger share of it under
+  its class width), connectivity kept, other nets'
   pours whole, no more vias past the budget, ≤ 50 % + 2 mm more copper and no
   `drc::check` kind up on the whole board (at most `MAX_JUDGED` runs). Only `Unfixed`
   copper of the net moves; log target `clean_reroute`.

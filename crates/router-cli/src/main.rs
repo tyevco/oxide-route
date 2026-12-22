@@ -731,8 +731,8 @@ fn build_pipeline(
             groups: true,
         });
     }
-    // After every stage that shapes copper: starved thermal pads, after everything else that lays copper
-    // (skew meanders included) so what they starve is relieved too.
+    // Starved thermal pads, after every other stage that lays copper (skew meanders
+    // included) so what they starve is relieved too.
     if (args.route || args.optimize) && (!args.no_thermal_stubs || !args.no_relieve_thermals) {
         p = p.thermals(router_pipeline::Thermals {
             options: route_opts,
