@@ -292,7 +292,8 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   clone, kept only if a rule's excess or the pairs' uncoupled excess shrinks and no
   rule's excess, no pair's limit, no pour's islands and no `drc::check` kind gets worse
   (plain nets the moved copper lets run straighter are optimised first); pairs matched
-  in delay (`skew::length_held` is `None`) are never redrawn.
+  in delay (a sidecar tolerance or match group) or held in a length window
+  (`skew::length_held` is `None`) are never redrawn.
   A pair is re-phased by phase bumps beside its partner first (`pair::phase_bumps`, at
   most twice the gap high), serpentines on its shorter leg only for what they leave.
   When per-layer bumps leave a length-held pair outside its length limit at route time,

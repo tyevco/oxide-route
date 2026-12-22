@@ -13,7 +13,8 @@
 //!    spend and straight runs to bump. On a clone, kept only if a rule's excess or the
 //!    pairs' uncoupled excess shrinks and no rule's excess, no pour's islands and no
 //!    `drc::check` kind (against the board the stage was given) gets worse. Only pairs
-//!    matched in length (`length_held`): one matched in delay (sidecar) stays as it is;
+//!    matched in length (`length_held`): one matched in delay (sidecar) or held in a
+//!    length window stays as it is;
 //! 1. each pair whose rule is `within_diff_pairs` and whose legs differ by more than the
 //!    rule's `max` gets phase bumps on its shorter leg beside the partner
 //!    (`pair::phase_bumps`), serpentines for what they leave (a clone, kept only if the
@@ -205,11 +206,16 @@ fn rephase_pairs(board: &mut Board, snap: router_core::units::Coord, report: &mu
 
 /// How closely (nm) a pair held to a KiCad length skew must match its legs: a quarter of
 /// its lane group's limit or its class's pair limit, the tighter (as routing phase matches
-/// it). `None` for a pair matched in delay (a sidecar tolerance, or no rule).
+/// it). `None` for a pair matched in delay (a sidecar tolerance or match group, or no
+/// rule) and for one with an absolute length window, which a shorter route could leave.
 fn length_held(board: &Board, p: NetId, n: NetId) -> Option<f64> {
     let class =
         board.rules.class(board.diff_pair_of(p).and_then(|d| board.diff_pair(d).class).unwrap_or(board.net(p).class));
     if class.intra_pair_skew_tolerance_ps.is_some() && class.intra_pair_skew_nm.is_none() {
+        return None;
+    }
+    let timed = board.match_groups.iter().filter(|g| !g.by_length).flat_map(|g| g.nets.iter().chain(&g.reference));
+    if timed.chain(board.length_windows.iter().flat_map(|w| &w.nets)).any(|x| *x == p || *x == n) {
         return None;
     }
     let group =
@@ -512,6 +518,11 @@ mod tests {
         assert_eq!(r.redrawn.len(), 1);
         assert!(!uncoupled_over(&b).contains(&true));
         assert!(router_core::drc::check(&b).is_clean());
+        // A sidecar delay group's members are matched in delay: never redrawn.
+        let mut timed = build(FixedState::Unfixed);
+        let group = MatchGroup { name: "timed".into(), by_length: false, ..timed.match_groups[0].clone() };
+        timed.match_groups.push(group);
+        assert!(match_skew_rules(&mut timed, &opts, true).redrawn.is_empty());
         let mut held = build(FixedState::UserFixed);
         let before: Vec<_> = held.tracks().filter(|(_, t)| t.seg.a.y < 20 * MM).map(|(_, t)| t.clone()).collect();
         let r = match_skew_rules(&mut held, &opts, true);

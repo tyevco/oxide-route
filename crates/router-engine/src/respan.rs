@@ -347,7 +347,10 @@ fn square_bumps(
                     }
                     pts.pop();
                     pts.push(t.seg.b);
-                    clear(board, [short, short], t.layer, w, [&pts, &pts], &[ls.tracks[s.pi].0]).then_some(pts)
+                    // Meanders stay out of neck-down courtyards.
+                    let open = pts[1..pts.len() - 1].iter().all(|&q| !board.in_neckdown_region(q));
+                    (open && clear(board, [short, short], t.layer, w, [&pts, &pts], &[ls.tracks[s.pi].0]))
+                        .then_some(pts)
                 });
                 if let Some(pts) = found {
                     let better = best.as_ref().is_none_or(|b| (k, -steps) > (b.0, -b.1));
@@ -528,6 +531,16 @@ mod tests {
         );
         let before = uncoupled_length(&b, p, n).0;
         let mut trapezoids = b.clone();
+        // None inside a neck-down region.
+        let mut necked = b.clone();
+        necked.neck_regions.push(router_core::board::NeckRegion {
+            outline: Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(40 * MM, 40 * MM))),
+            name: "area".into(),
+            width: None,
+            clearance: Some(W),
+            layers: None,
+        });
+        assert_eq!(square_bumps(&mut necked, n, p, 2.0 * MM as f64, None, 100), (0, 0.0));
         let (bumps, left) = rephase(&mut b, p, n, 100);
         assert!(bumps >= 2 && left.abs() <= PHASE_SLACK_NM, "{bumps} {left}");
         let l = kicad_lengths(&b, &[p, n]);

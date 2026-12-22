@@ -332,8 +332,8 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
    skip; only the thermals stage, which never moves a pair or group member, follows it): pairs the optimiser or tuner left outside their pair rule are re-phased, and
    failing lane groups are tuned, transactionally, never taking a pair within its
    `diff_pair_uncoupled` limit past it. That limit is the binding one on dense boards.
-   On a real carrier board's full re-route the parts of it were measured on fifteen
-   camera pairs (10 to 24 mm uncoupled each, 12 mm allowed): per leg 1 to 7 mm at the pad
+   On a real board's full re-route the parts of it were measured on fifteen
+   pairs (10 to 24 mm uncoupled each, 12 mm allowed): per leg 1 to 7 mm at the pad
    ends, 1 to 6 mm round vias, up to 9 mm on phase bump slopes and 2 to 16 mm on the
    ribbon's own bends, a staircase of 40 to 113 turns a leg. So the stage first redraws
    such pairs with fewer turns and squarer bumps (`router_engine::respan`), which leaves
