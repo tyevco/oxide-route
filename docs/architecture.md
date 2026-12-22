@@ -530,7 +530,7 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        (their pair-via fans and pad exits are most of a full re-route's count), supply
        nets (they may branch at pads), steps where neither a route nor the via can move,
        via-to-via runs offset by one lattice step (one end keeps the step or the middle
-       keeps a jog), and real branches (two connections meeting at a pad or via). For those, after negotiation `pathfinder::chain_reroute` (default
+       keeps a jog; now `clean_reroute`, below), and real branches (two connections meeting at a pad or via). For those, after negotiation `pathfinder::chain_reroute` (default
        on, `--no-daisy-chains` off) routes each plain signal net with a `StrictTee`
        again alone on the finished board as one open chain of its islands
        (`access::chain_order`: exact shortest open path up to 12 islands, nearest
@@ -546,6 +546,26 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        routes but still meets a pad three ways (a via in the pad, a last grid step), or
        costs vias. Judging the tees after a trial `trim_anchor_stubs` was ten times
        slower and kept no more.
+    *  Leftover steps and jogs (`clean::clean_reroute`, the pipeline's `CleanJoins`
+       stage, after the thermals stage, `--no-clean-joins` off): the
+       via-to-via runs offset by one lattice step and the jogs next to vias need a via and
+       the runs on its layers to move together. The piece of a run round the fault (then
+       the run between two anchors, then the net as one chain) is taken off and searched
+       again alone, with the shapes the rules ask for in the search state: 45° turns only,
+       no turn inside a pad or via of the net, a jog priced as 4 mm of track. Four price
+       sets are tried per piece, and each result is judged on the whole board's DRC by
+       kind, so `StrictTee` and `Jogs` go down together and nothing else goes up. On a real
+       6-layer board it took the partial run's jogs 8 → 0 and tee spots 202 → 193 (the
+       routed signals' 17 → 8), the full re-route's 6 → 2 (both supplies) and 391 → 381,
+       with antipad webs and pour slivers down too, for 2 to 4 minutes more on a busy
+       4-core machine (most of it the whole-board DRC of about 50 trials). Run at the end
+       of the optimise stage instead, the thermals stage found one pad fewer to relieve and
+       two pour wraps its reroute used to take out stayed.
+       Tried and dropped: moving up to three other nets out of the way (no net gained on
+       either run), and supply nets (their jogs sit where pours, thermals and shared
+       drops allow no other way). What is left are nets where every clean way is over
+       the via budget or nearer the board edge than fabs like, or that branch for real at
+       a via between more pads than a chain reaches; pair nets are not touched.
     *  Hairpins are judged on every net; only the tuner's and phase matching's own
        meanders (`Board::meander_tracks`) are exempt. That shows the router's hairpins on
        pair and delay nets (kvm boards 7–18, mostly pair legs) and the delay detours' bumps

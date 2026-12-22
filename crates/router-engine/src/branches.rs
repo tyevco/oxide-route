@@ -73,7 +73,7 @@ fn net_faults(board: &Board, net: NetId) -> [usize; 3] {
 /// Pieces of segment `a → b` outside every disc (centre, radius): the copper a search
 /// may come no closer to than the avoid gap, with room left to land on the discs' pads.
 /// Avoid shapes are never committed, so rounding the cut points is harmless.
-fn clip_outside(a: Point, b: Point, discs: &[(Point, f64)]) -> Vec<(Point, Point)> {
+pub(crate) fn clip_outside(a: Point, b: Point, discs: &[(Point, f64)]) -> Vec<(Point, Point)> {
     let (dx, dy) = ((b.x - a.x) as f64, (b.y - a.y) as f64);
     let len2 = dx * dx + dy * dy;
     // Parameter intervals of the segment inside some disc.

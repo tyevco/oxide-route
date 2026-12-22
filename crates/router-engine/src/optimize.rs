@@ -154,7 +154,7 @@ fn needs_tidy(board: &Board, net: NetId, keep_loops: bool, bypass: bool) -> bool
 /// Joins tracks of `net` that continue each other straight on at a point where nothing
 /// else of the net is (same layer, width and state; no pad or via there): what
 /// [`split_at_joins`] cut and nothing ended up joining.
-fn merge_straight(board: &mut Board, net: NetId) {
+pub(crate) fn merge_straight(board: &mut Board, net: NetId) {
     loop {
         let mut ends: HashMap<(LayerId, Point), Vec<TrackId>> = HashMap::new();
         for (id, t) in board.tracks().filter(|(_, t)| t.net == net && t.seg.a != t.seg.b) {

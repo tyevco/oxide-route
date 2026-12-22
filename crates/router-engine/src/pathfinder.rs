@@ -1497,7 +1497,7 @@ fn ripup_movable(board: &Board, opts: &RouteOptions, net: NetId) -> bool {
 }
 
 /// Removes the router (`Unfixed`) copper of `nets`.
-fn strip_unfixed(board: &mut Board, nets: &BTreeSet<NetId>) {
+pub(crate) fn strip_unfixed(board: &mut Board, nets: &BTreeSet<NetId>) {
     let tracks: Vec<_> = board
         .tracks()
         .filter(|(_, t)| t.fixed == FixedState::Unfixed && nets.contains(&t.net))

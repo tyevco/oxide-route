@@ -302,6 +302,8 @@ centre-to-centre).** — **Done.**
   grid step into a via (a turn inside the via's pad: a third track end) is rebuilt by the
   optimiser (`optimize::trim_anchor_stubs`, moving the via onto the step where no route
   fits), and no optimiser route turns inside a via it ends on (`layout::route_legal`).
+  Steps and jogs those leave are routed again piece by piece with straight joins
+  (`clean::clean_reroute`, the pipeline's last copper stage), kept only where no DRC kind grows.
 
 ## 5. Vias
 

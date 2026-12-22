@@ -325,12 +325,13 @@ fn measure(
     if !board.skew_rules.is_empty() {
         pipeline = pipeline.skew_rules(router_pipeline::SkewRules::default());
     }
-    // Then the starved-thermal fixes, last, as the CLI orders them.
+    // Then the starved-thermal fixes and the last clean-up, as the CLI orders them.
     pipeline = pipeline.thermals(router_pipeline::Thermals {
         options: router_engine::RouteOptions { nets: net_ids.clone(), ..Default::default() },
         relieve: true,
         stubs: true,
     });
+    pipeline = pipeline.clean_joins();
     let run = pipeline.run(board).expect("built-in stages do not fail");
     let rep = run.route().expect("the pipeline routes");
     let route_s = run.elapsed("route").map_or(0.0, |d| d.as_secs_f64());
