@@ -331,11 +331,20 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
    ends with the skew rules stage (`router_pipeline::SkewRules`, `--no-skew-rules` to
    skip; only the thermals stage, which never moves a pair or group member, follows it): pairs the optimiser or tuner left outside their pair rule are re-phased, and
    failing lane groups are tuned, transactionally, never taking a pair within its
-   `diff_pair_uncoupled` limit past it. That limit is the binding one on dense boards:
-   each coupled bump's turns cost about 3.3 pair pitches of coupled length, so pairs
-   whose routes already use most of their uncoupled budget (breakouts) cannot take the
-   bumps a lane group needs; those groups stay failing (reported) until routing leaves
-   the room (shorter breakouts, or length added as one wide ribbon detour). A pair
+   `diff_pair_uncoupled` limit past it. That limit is the binding one on dense boards.
+   On a real carrier board's full re-route the parts of it were measured on fifteen
+   camera pairs (10 to 24 mm uncoupled each, 12 mm allowed): per leg 1 to 7 mm at the pad
+   ends, 1 to 6 mm round vias, up to 9 mm on phase bump slopes and 2 to 16 mm on the
+   ribbon's own bends, a staircase of 40 to 113 turns a leg. So the stage first redraws
+   such pairs with fewer turns and squarer bumps (`router_engine::respan`), which leaves
+   the tuner coupled length and straight runs to work with: failing nets
+   went from 18 to 2 and pairs past the limit from 17 to 11, with no other kind up. What
+   is left there is a lane some 14 mm short in a corridor with no room for that much
+   ribbon: only another route closes it. Searching the pair (or its group) again on the settled board found
+   none, and `elongate::pair_detours`, which runs for such groups by default, finds
+   either no candidate or ones over 40 to 275 other items that do not converge; it also
+   measures a `by_length` group in delay, not length, which changed nothing there when
+   corrected. A pair
    outside its own mm limit inside a tight bundle (the neighbour pair at clearance on the
    far side) has no room for phase bumps or serpentines on its shorter leg either; at
    route time its length matching is then tried again without the per-layer delay bumps
@@ -381,7 +390,9 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
     planned around it, so very dense regions can still plateau.
 13. **Uncoupled length is measured, not budgeted.** `drc::uncoupled_length` follows
     KiCad's coupling model and warns (`PairUncoupled`), but the pair search prices
-    breakouts per end on its own geometry and does not budget the KiCad figure.
+    breakouts per end on its own geometry and does not budget the KiCad figure, nor the
+    turns of the ribbon; the skew rules stage redraws pairs past the limit afterwards
+    (item 7), on boards with skew rules only and for pairs matched in length.
 14. **Current on inner layers.** `--infer-current` draws every layer at the IPC width of
     an outer-only width rule's current (at most 3× the outer width) and falls back to the
     declared minimum where that does not fit; where the design carries such a current in

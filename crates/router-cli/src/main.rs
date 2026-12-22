@@ -1053,6 +1053,16 @@ fn log_tune(board: &Board, t: &router_pipeline::TuneRun) {
 
 /// Logs what the skew rules stage changed.
 fn log_skew(s: &router_engine::SkewReport, ms: f64) {
+    for p in &s.redrawn {
+        info!(
+            phase = "skew",
+            pair = %p.pair,
+            corners = p.corners,
+            uncoupled_before_mm = p.uncoupled_before_mm,
+            uncoupled_after_mm = p.uncoupled_after_mm,
+            "pair redrawn with fewer turns"
+        );
+    }
     for p in &s.pairs {
         info!(
             phase = "skew",

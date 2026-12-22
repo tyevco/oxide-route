@@ -5,8 +5,15 @@
 //! its last matching rule only, in KiCad's length model (`drc::kicad_lengths`). Pairs are
 //! phase matched as they are routed, but the stages after routing (optimiser, tuner) still
 //! change leg lengths, and lane groups are matched only by the tuner. This stage runs
-//! last and only where a rule still fails:
+//! last and only where a rule still fails or a pair is past its uncoupled limit:
 //!
+//! 0. the pairs of each failing lane group, then every other pair past its
+//!    `diff_pair_uncoupled` limit, are redrawn with fewer turns ([`crate::respan`]) and
+//!    phase matched again, and the lane group is tuned, which now has coupled length to
+//!    spend and straight runs to bump. On a clone, kept only if a rule's excess or the
+//!    pairs' uncoupled excess shrinks and no rule's excess, no pour's islands and no
+//!    `drc::check` kind (against the board the stage was given) gets worse. Only pairs
+//!    matched in length (`length_held`): one matched in delay (sidecar) stays as it is;
 //! 1. each pair whose rule is `within_diff_pairs` and whose legs differ by more than the
 //!    rule's `max` gets phase bumps on its shorter leg beside the partner
 //!    (`pair::phase_bumps`), serpentines for what they leave (a clone, kept only if the
@@ -15,15 +22,17 @@
 //!    is tuned on a clone ([`crate::tune_match_groups`]), kept only if its rule's excess
 //!    shrinks and no other rule's grows; pairs are then re-checked as in 1.
 //!
-//! Neither step may take a pair within its `diff_pair_uncoupled` limit (KiCad's too, DRC
+//! No step may take a pair within its `diff_pair_uncoupled` limit (KiCad's too, DRC
 //! `PairUncoupled`) past it: a serpentine on one leg is uncoupled, and every coupled
 //! bump's turns cost coupled length (about 3.3 pair pitches a bump; the tuner takes such
 //! bumps back itself). A pair already past it fails that rule however long its uncoupled
 //! stretch is, so lengthening it changes no rule's outcome there.
 //!
 //! Excess is what a rule's nets fall short of `longest − max` by, summed (nm). Only
-//! `Unfixed` copper is lengthened, so held copper never moves; where every rule passes
-//! nothing is touched.
+//! `Unfixed` copper is redrawn or lengthened, so held copper never moves; where every rule
+//! passes and every pair is within its uncoupled limit nothing is touched.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use router_core::Board;
 use router_core::LayerId;
@@ -48,9 +57,23 @@ pub struct PairSkewFix {
     pub meanders: usize,
 }
 
+/// A pair redrawn with fewer turns ([`crate::respan`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PairRedraw {
+    /// Pair name.
+    pub pair: String,
+    /// Corners removed from its legs (phase bumps included).
+    pub corners: usize,
+    /// Uncoupled length before and after (mm, KiCad's measure), group tuning included.
+    pub uncoupled_before_mm: f64,
+    pub uncoupled_after_mm: f64,
+}
+
 /// Result of [`match_skew_rules`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SkewReport {
+    /// Pairs redrawn with fewer turns (kept results only).
+    pub redrawn: Vec<PairRedraw>,
     /// Pairs re-phased.
     pub pairs: Vec<PairSkewFix>,
     /// Lane groups tuned (kept results only).
@@ -180,21 +203,174 @@ fn rephase_pairs(board: &mut Board, snap: router_core::units::Coord, report: &mu
     }
 }
 
+/// How closely (nm) a pair held to a KiCad length skew must match its legs: a quarter of
+/// its lane group's limit or its class's pair limit, the tighter (as routing phase matches
+/// it). `None` for a pair matched in delay (a sidecar tolerance, or no rule).
+fn length_held(board: &Board, p: NetId, n: NetId) -> Option<f64> {
+    let class =
+        board.rules.class(board.diff_pair_of(p).and_then(|d| board.diff_pair(d).class).unwrap_or(board.net(p).class));
+    if class.intra_pair_skew_tolerance_ps.is_some() && class.intra_pair_skew_nm.is_none() {
+        return None;
+    }
+    let group =
+        [p, n].iter().filter_map(|&x| board.skew_rule_of(x).filter(|r| !r.within_diff_pairs).map(|r| r.max / 4)).min();
+    group.into_iter().chain(class.intra_pair_skew_nm).min().map(|m| m as f64)
+}
+
+/// Violation and warning counts by kind.
+fn kinds(r: &router_core::drc::DrcReport) -> BTreeMap<String, usize> {
+    let mut m = BTreeMap::new();
+    for v in r.violations.iter().chain(&r.warnings) {
+        *m.entry(format!("{:?}", v.kind)).or_default() += 1;
+    }
+    m
+}
+
+/// Redraws `pairs` with fewer turns ([`crate::respan::straighten_pair`]) and matches their
+/// legs again, on a clone; tunes `group`; and keeps it all only if a rule's excess or the
+/// pairs' uncoupled excess shrinks and nothing gets worse (module docs, step 0).
+fn redraw(
+    board: &mut Board,
+    pairs: &[(NetId, NetId)],
+    group: Option<&SkewRule>,
+    opts: &TuneOptions,
+    base: &mut Option<BTreeMap<String, usize>>,
+    report: &mut SkewReport,
+) -> bool {
+    let snap = opts.snap.max(1);
+    let mut trial = board.clone();
+    let mut moved: Vec<(NetId, NetId, usize)> = Vec::new();
+    for &(p, n) in pairs {
+        let Some(max) = length_held(board, p, n) else { continue };
+        let mut one = trial.clone();
+        let corners = crate::respan::straighten_pair(&mut one, p, n, snap);
+        if corners == 0 {
+            continue;
+        }
+        let was = kicad_lengths(&trial, &[p, n]);
+        let (_, left) = crate::respan::rephase(&mut one, p, n, snap);
+        let unc = |b: &Board| router_core::drc::uncoupled_length(b, p, n).0;
+        if left.abs() <= max.max((was[&p] - was[&n]).abs()) && unc(&one) < unc(&trial) {
+            trial = one;
+            moved.push((p, n, corners));
+        }
+    }
+    if moved.is_empty() {
+        return false;
+    }
+    let mut tuned = None;
+    if let Some(rule) = group {
+        let o = TuneOptions { groups: Some(vec![rule.name.clone()]), ..opts.clone() };
+        tuned = Some(tune_match_groups(&mut trial, &o));
+    }
+    let (before, after) = (excesses(board), excesses(&trial));
+    let over = |b: &Board| -> f64 { pairs.iter().map(|&(p, n)| uncoupled_excess(b, p, n)).sum() };
+    let (over0, over1) = (over(board), over(&trial));
+    let gain = after.iter().sum::<f64>() < before.iter().sum::<f64>() - 500.0 || over1 < over0 - 500.0;
+    if !gain || !none_worse(&before, &after) || !none_uncoupled(&uncoupled_over(board), &uncoupled_over(&trial)) {
+        tracing::debug!(phase = "skew", ?before, ?after, over0, over1, "redraw: no gain");
+        return false;
+    }
+    let base = base.get_or_insert_with(|| kinds(&router_core::drc::check(board)));
+    let check = router_core::drc::check(&trial);
+    let mut now = kinds(&check);
+    // Room a pair leaves can let plain neighbours run straighter than they do: the
+    // optimiser's passes on those.
+    if now.get("ExtraBends") > base.get("ExtraBends") {
+        let nets: BTreeSet<NetId> = check
+            .warnings
+            .iter()
+            .filter(|v| v.kind == router_core::drc::ViolationKind::ExtraBends)
+            .filter_map(|v| trial.item_net(v.a))
+            .collect();
+        let nets: Vec<NetId> = nets.into_iter().collect();
+        crate::optimize::optimize_on(&mut trial, Some(&nets), snap, None);
+        now = kinds(&router_core::drc::check(&trial));
+    }
+    let worse: Vec<String> = now
+        .iter()
+        .filter(|(k, c)| **c > base.get(*k).copied().unwrap_or(0))
+        .map(|(k, c)| format!("{k} {}->{c}", base.get(k).copied().unwrap_or(0)))
+        .collect();
+    if !worse.is_empty() {
+        tracing::debug!(phase = "skew", worse = %worse.join(", "), "redraw: a DRC kind grew");
+        return false;
+    }
+    if !connected(board, &trial) || !none_worse(&before, &excesses(&trial)) {
+        tracing::debug!(phase = "skew", "redraw: a net or a pour cut apart");
+        return false;
+    }
+    for (p, n, corners) in moved {
+        let unc = |b: &Board| router_core::drc::uncoupled_length(b, p, n).0 / MM as f64;
+        report.redrawn.push(PairRedraw {
+            pair: board.diff_pair(board.diff_pair_of(p).expect("a pair")).name.clone(),
+            corners,
+            uncoupled_before_mm: unc(board),
+            uncoupled_after_mm: unc(&trial),
+        });
+    }
+    report.groups.extend(tuned.into_iter().flat_map(|t| t.groups));
+    *board = trial;
+    true
+}
+
+/// `true` if no net whose copper differs, and no net with zones, makes more islands on
+/// `after` than on `before`, pours included.
+fn connected(before: &Board, after: &Board) -> bool {
+    let mut nets: BTreeSet<NetId> = after.zones().map(|(_, z)| z.net).collect();
+    nets.extend(after.tracks().filter(|(id, _)| before.get_track(*id).is_none()).map(|(_, t)| t.net));
+    nets.extend(before.tracks().filter(|(id, _)| after.get_track(*id).is_none()).map(|(_, t)| t.net));
+    nets.into_iter().all(|n| crate::optimize::islands_of(after, n) <= crate::optimize::islands_of(before, n))
+}
+
+/// How far (nm) a pair is past its whole-pair uncoupled limit.
+fn uncoupled_excess(board: &Board, p: NetId, n: NetId) -> f64 {
+    let class = board.diff_pair_of(p).and_then(|d| board.diff_pair(d).class).unwrap_or(board.net(p).class);
+    let Some(m) = board.rules.class(class).max_uncoupled_length else { return 0.0 };
+    (router_core::drc::uncoupled_length(board, p, n).0 - (2 * m) as f64).max(0.0)
+}
+
 /// Meets the board's KiCad skew rules where they still fail (module docs). `groups`
-/// also tunes failing lane groups. Boards without skew rules, or whose rules all pass,
-/// are left untouched.
+/// also tunes failing lane groups. Boards without skew rules, or whose rules all pass
+/// with every pair within its uncoupled limit, are left untouched.
 pub fn match_skew_rules(board: &mut Board, opts: &TuneOptions, groups: bool) -> SkewReport {
     let mut report = SkewReport { failing_before: failing(board), ..SkewReport::default() };
-    if report.failing_before == 0 {
+    let snap = opts.snap.max(1);
+    let is_group = |board: &Board, r: &SkewRule| {
+        !r.within_diff_pairs && board.match_groups.iter().any(|g| g.name == r.name && g.by_length)
+    };
+    let mut base = None;
+    let mut done: Vec<NetId> = Vec::new();
+    if groups {
+        for rule in board.skew_rules.clone() {
+            if is_group(board, &rule) && !rule_shortfalls(board, &rule).is_empty() {
+                let pairs: Vec<(NetId, NetId)> =
+                    board.diff_pairs().map(|(_, d)| (d.p, d.n)).filter(|x| rule.nets.contains(&x.0)).collect();
+                if redraw(board, &pairs, Some(&rule), opts, &mut base, &mut report) {
+                    done.extend(pairs.iter().map(|x| x.0));
+                }
+            }
+        }
+    }
+    let over: Vec<(NetId, NetId)> = board
+        .diff_pairs()
+        .map(|(_, d)| (d.p, d.n))
+        .zip(uncoupled_over(board))
+        .filter(|x| x.1 && !done.contains(&x.0.0))
+        .map(|x| x.0)
+        .collect();
+    for (p, n) in over {
+        let rule = board.skew_rule_of(p).filter(|r| groups && is_group(board, r)).cloned();
+        redraw(board, &[(p, n)], rule.as_ref(), opts, &mut base, &mut report);
+    }
+    if failing(board) == 0 {
         return report;
     }
-    let snap = opts.snap.max(1);
     rephase_pairs(board, snap, &mut report);
     if groups {
         for ri in 0..board.skew_rules.len() {
             let rule = board.skew_rules[ri].clone();
-            let is_group = board.match_groups.iter().any(|g| g.name == rule.name && g.by_length);
-            if rule.within_diff_pairs || !is_group || rule_shortfalls(board, &rule).is_empty() {
+            if !is_group(board, &rule) || rule_shortfalls(board, &rule).is_empty() {
                 continue;
             }
             let (before, unc) = (excesses(board), uncoupled_over(board));
@@ -285,5 +461,62 @@ mod tests {
         let tracks = b.tracks().count();
         let r = match_skew_rules(&mut b, &opts, true);
         assert_eq!((r.failing_before, r.groups.len(), b.tracks().count()), (0, 0, tracks));
+    }
+
+    /// A pair whose staircase of turns has used up its uncoupled budget cannot take the
+    /// bump its lane group needs until it is redrawn; held copper is never redrawn.
+    #[test]
+    fn a_short_staircase_lane_is_redrawn_and_then_tuned() {
+        let build = |fixed: FixedState| {
+            let mut b = board();
+            let nets: Vec<NetId> = ["A_P", "A_N", "B_P", "B_N"].iter().map(|n| b.add_net(*n, None).unwrap()).collect();
+            let class = b.net(nets[0]).class;
+            let c = b.rules.class_mut(class);
+            c.max_uncoupled_length = Some(1_300_000);
+            c.intra_pair_skew_nm = Some(150_000);
+            b.add_diff_pair("A", nets[0], nets[1], None).unwrap();
+            b.add_diff_pair("B", nets[2], nets[3], None).unwrap();
+            // A: eight steps of a staircase; B: straight and 3 mm longer.
+            for (k, (dx, dy)) in [(0, 0), (124_300, -300_000)].into_iter().enumerate() {
+                let mut at = Point::new(3 * MM, 10 * MM + dy);
+                for i in 0..8 {
+                    let q = Point::new(3 * MM + dx + (i + 1) * 2 * MM + i * MM / 2, at.y);
+                    b.add_track(nets[k], LayerId(0), at, q, 100_000, fixed).unwrap();
+                    at = q + Point::new(MM / 2, MM / 2);
+                    b.add_track(nets[k], LayerId(0), q, at, 100_000, fixed).unwrap();
+                }
+                b.add_track(nets[k], LayerId(0), at, Point::new(25 * MM, at.y), 100_000, fixed).unwrap();
+                track(&mut b, nets[2 + k], 30 * MM + dy, 3 * MM, 29_600_000);
+            }
+            let fastest = b.stackup().layer(LayerId(0)).ps_per_mm();
+            b.match_groups.push(MatchGroup {
+                name: "lanes".into(),
+                reference: None,
+                nets: nets.clone(),
+                tolerance_ps: 0.7 * fastest,
+                meander_gap_multiplier: 3.0,
+                by_length: true,
+            });
+            b.skew_rules.push(SkewRule { name: "lanes".into(), nets, max: 700_000, within_diff_pairs: false });
+            b
+        };
+        let opts = TuneOptions { snap: 100, ..TuneOptions::default() };
+        let mut b = build(FixedState::Unfixed);
+        assert!(router_core::drc::check(&b).is_clean());
+        // The tuner alone has no budget for the bump.
+        let mut alone = b.clone();
+        tune_match_groups(&mut alone, &TuneOptions { groups: Some(vec!["lanes".into()]), ..opts.clone() });
+        assert_eq!(failing(&alone), 2);
+        let r = match_skew_rules(&mut b, &opts, true);
+        assert_eq!((r.failing_before, r.failing_after), (2, 0), "{r:?}");
+        assert_eq!(r.redrawn.len(), 1);
+        assert!(!uncoupled_over(&b).contains(&true));
+        assert!(router_core::drc::check(&b).is_clean());
+        let mut held = build(FixedState::UserFixed);
+        let before: Vec<_> = held.tracks().filter(|(_, t)| t.seg.a.y < 20 * MM).map(|(_, t)| t.clone()).collect();
+        let r = match_skew_rules(&mut held, &opts, true);
+        assert!(r.redrawn.is_empty());
+        let after: Vec<_> = held.tracks().filter(|(_, t)| t.seg.a.y < 20 * MM).map(|(_, t)| t.clone()).collect();
+        assert_eq!(before, after);
     }
 }
