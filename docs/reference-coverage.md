@@ -179,7 +179,8 @@ centre-to-centre).** — **Done.**
   KiCad skew rule (pairs and lane groups) as KiCad's `skew_out_of_range` does. The
   rules are met by default on the finished board (`router_engine::match_skew_rules`,
   after optimise and tune): pairs re-phased, failing lane groups tuned, within the
-  pairs' uncoupled limits; pairs a later lane-group rule takes are matched in length
+  pairs' uncoupled limits, after redrawing those groups' pairs and pairs past their
+  uncoupled limit with fewer turns (`router_engine::respan`); pairs a later lane-group rule takes are matched in length
   for the group (KiCad's precedence).
 
 **Pair vias: both legs, same padstack, symmetric.** — **Done.**

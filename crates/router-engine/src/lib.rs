@@ -28,6 +28,7 @@ mod pair;
 mod pathfinder;
 mod pours;
 mod prefs;
+mod respan;
 mod shove;
 mod skew;
 mod soft;
@@ -46,7 +47,7 @@ pub use pathfinder::{
     ConnReport, IterationReport, PairReport, RouteOptions, RouteReport, budget_reroute, chain_reroute, cleanup_reroute,
     route_board,
 };
-pub use skew::{PairSkewFix, SkewReport, match_skew_rules};
+pub use skew::{PairRedraw, PairSkewFix, SkewReport, match_skew_rules};
 pub use thermals::{relieve_settled, relieve_starved_thermals, stub_starved_thermals};
 
 /// Unlocked copper of the nets a run does not route, locked for the run

@@ -278,7 +278,22 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   `within_diff_pairs` rule get serpentines on their shorter leg and failing lane groups
   are tuned, each on a clone kept only if its rule's excess shrinks (a lane group's by
   over 0.5 µm), no rule's grows and no pair within its uncoupled limit goes past it;
-  held copper is never lengthened, and a board whose rules pass is untouched.
+  held copper is never lengthened, and a board whose rules pass, with every pair within
+  its uncoupled limit, is untouched. Before that the stage redraws pairs with fewer
+  turns (`router_engine::respan`; the pairs of each failing lane group together, then
+  each other pair past its uncoupled limit), since a routed ribbon's staircase of turns,
+  not its breakouts, is what uses up `diff_pair_uncoupled` on a dense board:
+  `straighten_pair` replaces a stretch between two places where the legs run side by
+  side on one layer by a straight run or one or two 45° turns where that fits
+  (`Unfixed` full-width copper, phase bumps inside included), `rephase` matches the
+  legs again in the length model with square bumps (four chamfers, about 0.6 mm of
+  coupled length per mm added against 2.4 for `pair::phase_bumps`' trapezoids), on the
+  layers where the leg is short first, and the group is tuned. Each group or pair is one
+  clone, kept only if a rule's excess or the pairs' uncoupled excess shrinks and no
+  rule's excess, no pair's limit, no pour's islands and no `drc::check` kind gets worse
+  (plain nets the moved copper lets run straighter are optimised first); pairs matched
+  in delay (a sidecar tolerance or match group) or held in a length window
+  (`skew::length_held` is `None`) are never redrawn.
   A pair is re-phased by phase bumps beside its partner first (`pair::phase_bumps`, at
   most twice the gap high), serpentines on its shorter leg only for what they leave.
   When per-layer bumps leave a length-held pair outside its length limit at route time,
