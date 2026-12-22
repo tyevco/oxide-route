@@ -555,8 +555,21 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        a via tee: the checker flags a jog only past two on a net, a tee always. Tried and dropped: an A* price on a turn one step from a via (it cut the
        negotiated steps 36 → 13 but moved the negotiation enough to add via-budget,
        branch and square-corner warnings), and letting dejog take the via route with the
-       via moved (its rebuilt joins jogged more after the mitres). Not done: pair nets
-       (their pair-via fans and pad exits are most of a full re-route's count), supply
+       via moved (its rebuilt joins jogged more after the mitres). Pair nets are
+       cleaned by the router instead, since the optimiser never reshapes them
+       (`pair_anchors`, on the settled routes before phase matching). Nearly all their
+       findings had one of two causes: the 45° fan of a pair via, shorter than the via's
+       radius (its bend, and often the lattice vertex after it, count as ends inside the
+       via), and legs that converge from the pad pitch to the pair's spacing before they
+       are out of a connector's long pads. Both are slid outwards at the same length. The
+       price is coupled length (about 0.15 mm per side of a pair via), and phase bumps
+       spend coupled length too, so each pair is judged after phase matching on a copy.
+       On the real 6-layer board's full re-route tees went 391 → 128, pair nets' 358 → 95,
+       with all 42 pairs coupled and no pair or skew warning kind up. The bumps that pay
+       for it show as hairpins to a tool that reads the written file without their tags
+       (73 → 83 there).
+       Left: pairs with no uncoupled length to spare, a pad and a via (or two vias) too
+       close for the turn to fit between, vias inside pads. Not done: supply
        nets (they may branch at pads), steps where neither a route nor the via can move,
        via-to-via runs offset by one lattice step (one end keeps the step or the middle
        keeps a jog), and real branches (two connections meeting at a pad or via). For those, after negotiation `pathfinder::chain_reroute` (default

@@ -303,6 +303,8 @@ centre-to-centre).** — **Done.**
   grid step into a via (a turn inside the via's pad: a third track end) is rebuilt by the
   optimiser (`optimize::trim_anchor_stubs`, moving the via onto the step where no route
   fits), and no optimiser route turns inside a via it ends on (`layout::route_legal`).
+  Coupled pairs' legs have such turns slid out of their vias and pads before phase
+  matching (`pair_anchors`), within the pair's uncoupled limit.
 
 ## 5. Vias
 

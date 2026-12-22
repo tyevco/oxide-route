@@ -29,7 +29,7 @@ use router_core::{Board, FixedState, LayerId, Point, Shape};
 use crate::optimize::{copper_islands_of, islands_of, strip_loose};
 
 /// The overlaps of `net`, every layer.
-fn overlaps(board: &Board, net: NetId) -> Vec<(LayerId, SelfOverlap)> {
+pub(crate) fn overlaps(board: &Board, net: NetId) -> Vec<(LayerId, SelfOverlap)> {
     let mut by: BTreeMap<LayerId, Vec<TrackId>> = BTreeMap::new();
     for (id, t) in board.tracks().filter(|(_, t)| t.net == net) {
         by.entry(t.layer).or_default().push(id);

@@ -25,6 +25,7 @@ mod held;
 mod optimize;
 mod overlaps;
 mod pair;
+mod pair_anchors;
 mod pathfinder;
 mod pours;
 mod prefs;
