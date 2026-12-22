@@ -1443,7 +1443,9 @@ fn pour_fed(board: &Board, net: NetId) -> bool {
 /// (`via_budget_cap`), and a reroute is never kept where it cuts another net's pour into
 /// more pieces ([`pours_whole`]) or starves more thermal pads.
 pub fn cleanup_reroute(board: &mut Board, opts: &RouteOptions) -> usize {
-    cleanup_pass(board, opts, opts.via_budgets, Pass::Cleanup)
+    // Pours are judged on every try, most of them as they were: remembered (no pad,
+    // keepout, zone or rule changes in there).
+    router_core::memo::with_memo(|| cleanup_pass(board, opts, opts.via_budgets, Pass::Cleanup))
 }
 
 /// The via budget's own cleanup pass (`RouteOptions::cleanup_via_budgets`, default), run
@@ -1457,6 +1459,11 @@ pub fn cleanup_reroute(board: &mut Board, opts: &RouteOptions) -> usize {
 /// vias. Negotiation, the first cleanup and the sparing are untouched, so nothing else
 /// moves. With `RouteOptions::budget_ripup`, [`budget_ripup`] follows.
 pub fn budget_reroute(board: &mut Board, opts: &RouteOptions) -> usize {
+    router_core::memo::with_memo(|| budget_passes(board, opts))
+}
+
+/// [`budget_reroute`]'s rounds, pours remembered (`router_core::memo`).
+fn budget_passes(board: &mut Board, opts: &RouteOptions) -> usize {
     let mut n = 0;
     // First only routes within the budget (what the checker counts), then any with fewer
     // vias: a net kept still over its budget takes room a later net could have used to
@@ -1851,6 +1858,7 @@ fn cleanup_pass(board: &mut Board, opts: &RouteOptions, checker: bool, pass: Pas
         if before == 0 {
             continue;
         }
+        let t0 = Instant::now();
         let islands = (crate::optimize::islands_of(board, net), crate::optimize::copper_islands_of(board, net));
         let (len, vias) = copper(board, net);
         let mut scratch = board.clone();
@@ -1868,6 +1876,7 @@ fn cleanup_pass(board: &mut Board, opts: &RouteOptions, checker: bool, pass: Pas
             ..opts.clone()
         };
         let rep = route_board_unsealed(&mut scratch, &sub);
+        let route_ms = t0.elapsed().as_secs_f64() * 1e3;
         let (nlen, nvias) = copper(&scratch, net);
         let next = per_net(&scratch);
         let after = next.get(&net).copied().unwrap_or(0);
@@ -1958,6 +1967,8 @@ fn cleanup_pass(board: &mut Board, opts: &RouteOptions, checker: bool, pass: Pas
                 len_mm = len / 1e6,
                 new_len_mm = nlen / 1e6,
                 kept = why.is_empty(),
+                route_ms,
+                judge_ms = t0.elapsed().as_secs_f64() * 1e3 - route_ms,
                 why,
                 "via budget reroute"
             );
@@ -2027,8 +2038,7 @@ fn more_bends(before: &Board, after: &Board, nets: &BTreeSet<NetId>, opts: &Rout
         let own: usize = judged.iter().zip(&per).filter(|(n, _)| nets.contains(n)).map(|(_, k)| k).sum();
         (own, per.iter().sum::<usize>() - own)
     };
-    let (own0, near0) = split(before);
-    let (own1, near1) = split(after);
+    let ((own0, near0), (own1, near1)) = router_core::memo::join(|| split(before), || split(after));
     own1 > own0 + allow || near1 > near0
 }
 
@@ -2067,9 +2077,10 @@ fn bends_of(board: &Board, nets: &[NetId], snap: Coord) -> Vec<usize> {
     crate::optimize::mitre(&mut b, nets, snap);
     crate::optimize::dejog(&mut b, nets, snap);
     nets.iter()
-        .map(|&n| {
+        .zip(layout::nets_chain_rules(&b, nets))
+        .map(|(&n, chains)| {
             layout::net_review_rules(&b, n).iter().filter(|v| v.kind == K::Jogs).count()
-                + layout::net_chain_rules(&b, n).iter().filter(|v| v.kind == K::ExtraBends).count()
+                + chains.iter().filter(|v| v.kind == K::ExtraBends).count()
         })
         .collect()
 }
@@ -2121,6 +2132,11 @@ const CHAIN_EXTRA_NM: f64 = 2_000_000.0;
 /// (`layout::via_budget`). Where the chain does not route, or is not better, the tree
 /// stays.
 pub fn chain_reroute(board: &mut Board, opts: &RouteOptions, watch: Option<&crate::held::HeldPours>) -> usize {
+    router_core::memo::with_memo(|| chain_passes(board, opts, watch))
+}
+
+/// [`chain_reroute`] with pours remembered (`router_core::memo`).
+fn chain_passes(board: &mut Board, opts: &RouteOptions, watch: Option<&crate::held::HeldPours>) -> usize {
     use router_core::drc::{ViolationKind as K, layout};
     let candidates: Vec<NetId> = board
         .nets()

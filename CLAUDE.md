@@ -702,15 +702,23 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   that ran out of states, never one that ran out of budget), so speed-ups keep results
   identical; check with `bench` that every board's numbers are unchanged.
 - The optimiser's judges re-pour only what changed, with results identical to pouring
-  afresh: `optimize_on` runs inside `router_core::memo::with_memo` (a zone's pour and its
-  pour warnings are reused while everything they read compares equal in full: tracks and
-  vias by id and value, no hashes; a stage inside it must not change pads, keepouts,
-  zones or rules); `pours::PourCache` (trim of anchor stubs) keeps each zone's raster for
+  afresh: `optimize_on` and the router's settled-board passes (cleanup, daisy-chain and
+  via budget reroutes) run inside `router_core::memo::with_memo` (a zone's pour, its pour
+  warnings and its thermal pads are reused while everything they read compares equal in
+  full: tracks and vias by id and value, no hashes; a stage inside it must not change
+  pads, keepouts, zones or rules; `memo::join` judges two boards at once); `pours::PourCache` (trim of anchor stubs) keeps each zone's raster for
   the board as it stands and re-pours a candidate only round the copper it changes
   (`FillMask::patched`: the changed items' voids' cells, against every item near them),
   as `dejog` does for its windows; judges that only count use `pours_count` /
   `Fill::sliver_parts`. Per-candidate board clones stay: undoing by re-adding removed
   copper gives it new ids, which changes iteration order and so the output.
+  Clones are cheap instead: the arenas and each layer's index tree are copy-on-write
+  (`router_core::shared::Shared`), so only what a clone changes is copied.
+- The searches of one connection (`astar::route_search`: plain, dearer vias, within the
+  via limit) share what the space itself answers (`astar::Space`: nodes, overlaps, via
+  sites; only what neither the via count nor the via price changes). Expansion order,
+  the expansion count the budget is checked against (superseded queue entries included)
+  and the order costs are summed in are part of the output: a faster search keeps them.
 - Vias the fanout or router drill into a soldered SMD pad are specified filled and capped
   (`drc::seal_vias_in_pads`); DRC `OpenViaInPad` flags any other open via in a pasted pad.
   Non-functional inner via pads are removed only on request (`router_core::nfp`,

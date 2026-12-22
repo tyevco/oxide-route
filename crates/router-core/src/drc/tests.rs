@@ -1159,6 +1159,42 @@ fn thermal_board(zone_clearance: Option<Coord>) -> (Board, crate::ids::PadId, cr
     (b, pad, gnd, sig)
 }
 
+/// Inside `memo::with_memo` thermal pads follow every change of the board as if judged
+/// afresh: tracks of other nets that take spokes, added and removed, and the pad's own.
+#[test]
+fn remembered_thermal_pads_follow_the_board() {
+    let (mut b, _, gnd, sig) = thermal_board(None);
+    let c = Point::new(10 * MM, 10 * MM);
+    let judge = |b: &Board| {
+        let pads: Vec<_> = thermal_pads(b).into_iter().map(|t| (t.pad, t.resolved, t.tracks)).collect();
+        (pads, starved_thermals(b), SpokeGuard::new(b))
+    };
+    let mut seen = Vec::new();
+    let mut step = |b: &Board| {
+        let fresh = std::thread::scope(|s| s.spawn(|| judge(b)).join().unwrap());
+        assert_eq!(judge(b), fresh);
+        assert_eq!(judge(b), fresh, "remembered");
+        seen.push(fresh.0[0].1.iter().filter(|&&r| r).count() + fresh.0[0].2);
+    };
+    crate::memo::with_memo(|| {
+        step(&b);
+        let mut walls = Vec::new();
+        for (dx, dy) in [(1, 0), (-1, 0), (0, 1)] {
+            let mid = c + Point::new(dx * 800 * UM, dy * 800 * UM);
+            let along = Point::new(dy * 2 * MM, dx * 2 * MM);
+            walls.push(b.add_track(sig, LayerId(0), mid - along, mid + along, 150 * UM, FixedState::Unfixed).unwrap());
+            step(&b);
+        }
+        b.add_track(gnd, LayerId(0), c, c - Point::new(0, 2 * MM), 200 * UM, FixedState::Unfixed).unwrap();
+        step(&b);
+        for w in walls {
+            b.remove_track(w);
+            step(&b);
+        }
+    });
+    assert_eq!(seen, [4, 3, 2, 1, 2, 3, 4, 5]);
+}
+
 /// KiCad counts a via in the pad's centre on a kept spoke, and a track from the pad to
 /// the pour, as spokes; a track ending inside the relief gap reaches no pour.
 #[test]
