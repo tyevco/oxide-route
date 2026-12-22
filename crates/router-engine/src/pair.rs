@@ -331,31 +331,26 @@ type ViaLeg = (Vec<Point>, Point, Vec<Point>);
 /// routes negotiation settled, before they are committed and phase matched, so it never
 /// changes which candidates negotiation picks.
 pub(crate) fn clean_route(env: &Env<'_>, r: &mut PairRoute, curls: bool) {
-    let Some((leg_p, leg_n)) = r.legs.as_mut() else { return };
-    let board = env.board;
-    let copper = |p: &Path| -> Vec<Avoid> {
-        let mut out: Vec<Avoid> = p.segs.iter().map(|s| (s.layer, Shape::track(s.a, s.b, s.width), None)).collect();
-        for v in &p.vias {
-            let ps = board.padstack(v.padstack);
-            for (l, sh) in &ps.shapes {
-                out.push((*l, sh.translated(v.at), ps.drill));
-            }
-        }
-        out
-    };
-    let gaps: Vec<(LayerId, Coord)> =
-        env.layers.iter().map(|&l| (l, board.required_clearance(l, Some(r.p_net), Some(r.n_net)))).collect();
     for k in 0..2 {
-        let mut e = env.with_extra(Vec::new());
-        e.avoid = copper(if k == 0 { &r.n } else { &r.p });
-        e.avoid_other_net = true;
-        e.avoid_gaps = gaps.clone();
+        let e = leg_env(env, r, k);
+        let Some((leg_p, leg_n)) = r.legs.as_mut() else { return };
         if k == 0 {
             r.p = crate::astar::clean_joins(&e, r.p_net, std::mem::take(&mut r.p), leg_p, curls);
         } else {
             r.n = crate::astar::clean_joins(&e, r.n_net, std::mem::take(&mut r.n), leg_n, curls);
         }
     }
+}
+
+/// `env` for new copper of leg `k` (0: P, 1: N) of `r`: the other leg is kept clear of at
+/// the pair clearance.
+pub(crate) fn leg_env<'a>(env: &Env<'a>, r: &PairRoute, k: usize) -> Env<'a> {
+    let mut e = env.with_extra(Vec::new());
+    e.avoid = crate::pair_anchors::leg_copper(env.board, if k == 0 { &r.n } else { &r.p });
+    e.avoid_other_net = true;
+    e.avoid_gaps =
+        env.layers.iter().map(|&l| (l, env.board.required_clearance(l, Some(r.p_net), Some(r.n_net)))).collect();
+    e
 }
 
 /// A leg split at its ribbon's first and last vertices: (source breakout, ribbon, target

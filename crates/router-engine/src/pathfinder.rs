@@ -2261,6 +2261,65 @@ pub fn chain_reroute(board: &mut Board, opts: &RouteOptions, watch: Option<&crat
     done
 }
 
+/// Moves the turns of the settled coupled pairs' legs out of the pads and vias they end on
+/// (`pair_anchors::clear_finished`), each pair judged phase matched among all other routes.
+fn clear_pair_anchors(env: &Env<'_>, jobs: &[Job], routes: &mut [Option<JobRoute>], opts: &RouteOptions) {
+    let t0 = std::time::Instant::now();
+    let board = env.board;
+    let same_pair =
+        |a: usize, b: usize| matches!((&jobs[a], &jobs[b]), (Job::Pair(p), Job::Pair(q)) if p.pair == q.pair);
+    // Every route on one board; a pair's own come off a copy of it while it is judged.
+    let mut full: Option<Board> = None;
+    let mut done = 0;
+    for k in 0..routes.len() {
+        let (Job::Pair(pj), Some(JobRoute::Pair(pr))) = (&jobs[k], &routes[k]) else { continue };
+        if !crate::pair_anchors::has_tees(board, pr) {
+            continue;
+        }
+        let siblings: Vec<&JobRoute> =
+            (0..routes.len()).filter(|&o| o != k && same_pair(o, k)).filter_map(|o| routes[o].as_ref()).collect();
+        let mut base = board.clone();
+        commit(&mut base, siblings.iter().copied());
+        let mut others = full
+            .get_or_insert_with(|| {
+                let mut b = board.clone();
+                commit(&mut b, routes.iter().flatten());
+                b
+            })
+            .clone();
+        let own = |n: NetId| n == pr.p_net || n == pr.n_net;
+        let kept: std::collections::HashSet<_> = board.tracks().filter(|(_, t)| own(t.net)).map(|(id, _)| id).collect();
+        let gone: Vec<_> =
+            others.tracks().filter(|(id, t)| own(t.net) && !kept.contains(id)).map(|(id, _)| id).collect();
+        for id in gone {
+            others.remove_track(id);
+        }
+        let kept: std::collections::HashSet<_> = board.vias().filter(|(_, v)| own(v.net)).map(|(id, _)| id).collect();
+        let gone: Vec<_> = others.vias().filter(|(id, v)| own(v.net) && !kept.contains(id)).map(|(id, _)| id).collect();
+        for id in gone {
+            others.remove_via(id);
+        }
+        commit(&mut others, siblings.iter().copied());
+        // As the report stage finishes it: a branched pair is matched on its last segment.
+        let last = !(k + 1..jobs.len()).any(|o| same_pair(o, k));
+        let o = RouteOptions { phase_match: opts.phase_match && last, ..opts.clone() };
+        let found = crate::pair_anchors::clear_finished(env, &base, &others, pj, pr, |b, r| {
+            crate::pair::finish_pair(b, pj, Some(r), None, &o)
+        });
+        if let Some((new, n)) = found {
+            done += n;
+            let new = JobRoute::Pair(new);
+            commit(&mut others, [&new]);
+            full = Some(others);
+            routes[k] = Some(new);
+        }
+    }
+    if done > 0 {
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+        tracing::info!(phase = "route", anchors = done, elapsed_ms, "pair turns moved out of pads and vias");
+    }
+}
+
 pub(crate) fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> RouteReport {
     let mut report = RouteReport::default();
     let nets: Vec<NetId> = match &opts.nets {
@@ -2405,6 +2464,8 @@ pub(crate) fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> Ro
             }
         }
     }
+    // Turns inside the pads and vias the legs end on are slid out.
+    clear_pair_anchors(&Env::new(board, &grid, &soft, &cong, neg_tune), &jobs, &mut routes, opts);
     let before = (!report.converged).then(|| board.clone());
     (report.tracks, report.vias) = commit(board, routes.iter().flatten());
     if let Some(before) = before {

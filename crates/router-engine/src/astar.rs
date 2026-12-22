@@ -84,7 +84,7 @@ pub(crate) struct ViaAt {
 }
 
 /// A routed connection.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Path {
     pub segs: Vec<Seg>,
     pub vias: Vec<ViaAt>,

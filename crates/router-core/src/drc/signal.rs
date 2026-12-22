@@ -625,10 +625,15 @@ fn breakout(
 
 /// Both legs' breakouts at each end of every point-to-point pair with copper: P's pad
 /// with the nearest N pad of the same part. Ends where either leg reaches no coupled
-/// copper are left out (the pair is not coupled there; `PairUncoupled` judges it).
-fn pair_breakouts(board: &Board) -> Vec<(&crate::board::DiffPair, Breakout, Breakout)> {
+/// copper are left out (the pair is not coupled there; `PairUncoupled` judges it). With
+/// `only`, that pair's alone.
+fn pair_breakouts(
+    board: &Board,
+    only: Option<crate::ids::DiffPairId>,
+) -> Vec<(&crate::board::DiffPair, Breakout, Breakout)> {
     let mut out = Vec::new();
-    for (_, pair) in board.diff_pairs().filter(|(_, d)| point_to_point(board, d)) {
+    let judged = board.diff_pairs().filter(|(id, d)| only.is_none_or(|o| o == *id) && point_to_point(board, d));
+    for (_, pair) in judged {
         let class = pair_class(board, pair);
         let (ip, inn) =
             (coupled_intervals(board, pair.p, pair.n, class), coupled_intervals(board, pair.n, pair.p, class));
@@ -675,8 +680,18 @@ fn pair_breakouts(board: &Board) -> Vec<(&crate::board::DiffPair, Breakout, Brea
 /// coupled by [`coupled_intervals`]'s test; length tagged phase-matching meanders add
 /// over their chord does not count. One warning per pair end.
 pub fn pair_breakout_lengths(board: &Board) -> Vec<Violation> {
+    breakout_lengths_of(board, None)
+}
+
+/// [`pair_breakout_lengths`] and [`pair_breakout_asymmetry`] warnings of one pair, for a
+/// judge that changes only that pair.
+pub fn breakout_warnings_of(board: &Board, pair: crate::ids::DiffPairId) -> [usize; 2] {
+    [breakout_lengths_of(board, Some(pair)).len(), breakout_asymmetry_of(board, Some(pair)).len()]
+}
+
+fn breakout_lengths_of(board: &Board, only: Option<crate::ids::DiffPairId>) -> Vec<Violation> {
     let mut out = Vec::new();
-    for (pair, bp, bn) in pair_breakouts(board) {
+    for (pair, bp, bn) in pair_breakouts(board, only) {
         let class = pair_class(board, pair);
         let layer = board.track(bp.coupled).layer;
         let rule = class.rule(layer);
@@ -790,13 +805,17 @@ pub fn pair_breakout_lengths(board: &Board) -> Vec<Violation> {
 /// [`SYMMETRY_SLACK_MIN`]. Length tagged phase-matching meanders add over their chord does
 /// not count (the bumps that make up a skew are meant to differ). One warning per pair end.
 pub fn pair_breakout_asymmetry(board: &Board) -> Vec<Violation> {
+    breakout_asymmetry_of(board, None)
+}
+
+fn breakout_asymmetry_of(board: &Board, only: Option<crate::ids::DiffPairId>) -> Vec<Violation> {
     let st = board.stackup();
     let octile = |a: (f64, f64), b: (f64, f64)| {
         let (dx, dy) = ((b.0 - a.0).abs(), (b.1 - a.1).abs());
         dx.max(dy) + (std::f64::consts::SQRT_2 - 1.0) * dx.min(dy)
     };
     let mut out = Vec::new();
-    for (pair, bp, bn) in pair_breakouts(board) {
+    for (pair, bp, bn) in pair_breakouts(board, only) {
         let class = pair_class(board, pair);
         let layer = board.track(bp.coupled).layer;
         let w = class.rule(layer).trace_width as f64;
