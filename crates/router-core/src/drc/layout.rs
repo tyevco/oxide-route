@@ -123,7 +123,7 @@ fn layout_rules_with(board: &Board, links: bool) -> Vec<Violation> {
     out.extend(duplicates(board, &nets));
     out.extend(tees(board, &nets));
     out.extend(junctions(board, &nets));
-    out.extend(chain_rules(board, &nets, true));
+    out.extend(chain_rules(board, &nets, Some(&LazySpokes::new())));
     out.extend(jogs(board, &nets));
     out.extend(if links { link_via_budgets(board, &nets) } else { via_budgets(board, &nets) });
     out.extend(dangling(board, &nets));
@@ -137,7 +137,7 @@ fn layout_rules_with(board: &Board, links: bool) -> Vec<Violation> {
 pub fn route_shape_rules(board: &Board) -> Vec<Violation> {
     let nets = NetTracks::new(board);
     let mut out = junctions(board, &nets);
-    out.extend(chain_rules(board, &nets, false));
+    out.extend(chain_rules(board, &nets, None));
     out.extend(link_via_budgets(board, &nets));
     out
 }
@@ -164,7 +164,7 @@ pub fn net_review_rules(board: &Board, net: NetId) -> Vec<Violation> {
     out.extend(tees(board, &nets));
     out.extend(dangling(board, &nets));
     out.extend(junctions(board, &nets));
-    out.extend(chain_rules(board, &nets, false));
+    out.extend(chain_rules(board, &nets, None));
     out.extend(jogs(board, &nets));
     out.extend(link_via_budgets(board, &nets));
     out
@@ -173,7 +173,14 @@ pub fn net_review_rules(board: &Board, net: NetId) -> Vec<Violation> {
 /// The chain rules (`Hairpin`, `ExtraBends` with its simpler-route search) over one
 /// net's copper only (`Corner90` is a junction rule: `route_shape_rules`).
 pub fn net_chain_rules(board: &Board, net: NetId) -> Vec<Violation> {
-    chain_rules(board, &NetTracks::of(board, Some(net)), true)
+    chain_rules(board, &NetTracks::of(board, Some(net)), Some(&LazySpokes::new()))
+}
+
+/// [`net_chain_rules`] of each of `nets`, in order (the board's thermal spokes are taken
+/// once for all of them).
+pub fn nets_chain_rules(board: &Board, nets: &[NetId]) -> Vec<Vec<Violation>> {
+    let spokes = LazySpokes::new();
+    nets.iter().map(|&n| chain_rules(board, &NetTracks::of(board, Some(n)), Some(&spokes))).collect()
 }
 
 /// A net's tracks on one layer.
@@ -1039,12 +1046,13 @@ pub fn hairpins(pts: &[Point], exempt: impl Fn(usize) -> bool) -> Vec<HairpinSpa
     out
 }
 
-/// `Hairpin` and `ExtraBends`.
-fn chain_rules(board: &Board, nets: &NetTracks, extra_bends: bool) -> Vec<Violation> {
+/// Thermal spokes pads cannot spare, taken only once a chain is up for a simpler route
+/// (a whole-board pass over every pour).
+type LazySpokes = std::cell::OnceCell<Option<super::SpokeGuard>>;
+
+/// `Hairpin` and, given the board's thermal spokes, `ExtraBends`.
+fn chain_rules(board: &Board, nets: &NetTracks, extra_bends: Option<&LazySpokes>) -> Vec<Violation> {
     let mut out = Vec::new();
-    // Thermal spokes pads cannot spare, taken only once a chain is up for a simpler route
-    // (a whole-board pass over every pour).
-    let spokes: std::cell::OnceCell<Option<super::SpokeGuard>> = std::cell::OnceCell::new();
     for c in chains(board, nets) {
         let pts = &c.pts;
         if pts.len() < 2 {
@@ -1066,9 +1074,7 @@ fn chain_rules(board: &Board, nets: &NetTracks, extra_bends: bool) -> Vec<Violat
                 format!("{name} turns by {:.0}° within {:.1} mm", h.turn.abs(), h.span / 1e6),
             ));
         }
-        if !extra_bends || high_speed(board, c.net) {
-            continue;
-        }
+        let Some(spokes) = extra_bends.filter(|_| !high_speed(board, c.net)) else { continue };
         let (a, b) = (pts[0], pts[pts.len() - 1]);
         let (dx, dy) = ((b.x - a.x).abs(), (b.y - a.y).abs());
         let octile = dx.max(dy) as f64 + (std::f64::consts::SQRT_2 - 1.0) * dx.min(dy) as f64;

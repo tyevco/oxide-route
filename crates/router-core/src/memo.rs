@@ -3,21 +3,21 @@
 //! An optimiser pass tries a local change, judges the whole board (connectivity with
 //! pours, the layout rules with their pour checks) and keeps or drops it, thousands of
 //! times; most zones are poured again each time although nothing they read changed.
-//! Inside [`with_memo`] a zone's pour ([`fill`]) and its pour warnings ([`pours`]) are
-//! reused when everything they read is the same as when they were computed, compared in
-//! full (items by identity and value, not by a hash), so every result is the one computing
-//! it again would give. Pads, keepouts, zones and rules are compared by identity only:
-//! a stage running inside the memo must not change them.
+//! Inside [`with_memo`] a zone's pour ([`fill`]), its pour warnings ([`pours`]) and its
+//! thermal pads ([`thermals`]) are reused when everything they read is the same as when
+//! they were computed, compared in full (items by identity and value, not by a hash), so
+//! every result is the one computing it again would give. Pads, keepouts, zones and rules
+//! are compared by identity only: a stage running inside the memo must not change them.
 
 use std::cell::RefCell;
 use std::sync::Arc;
 
 use crate::Board;
 use crate::board::{CopperArea, Track, Via};
-use crate::drc::Violation;
+use crate::drc::{ThermalPad, Violation};
 use crate::fill::Fill;
 use crate::geom::Rect;
-use crate::ids::{ItemRef, TrackId, ViaId};
+use crate::ids::{ItemRef, PadId, TrackId, ViaId};
 
 /// An item as a remembered result read it.
 #[derive(PartialEq)]
@@ -76,11 +76,57 @@ struct PoursKey {
     vias: Vec<(ViaId, Via)>,
 }
 
-#[derive(Default)]
+/// What `drc::thermal_pads` reads of one pour: the pour, the box its layer is read in with
+/// every item there, and the tracks at its thermal pads on other layers (one can join a
+/// through pad).
+#[derive(PartialEq)]
+struct ThermalKey {
+    area: CopperArea,
+    reach: Rect,
+    items: Vec<Item>,
+    joined: Vec<Item>,
+}
+
+impl ThermalKey {
+    /// Items it holds.
+    fn len(&self) -> usize {
+        self.items.len() + self.joined.len()
+    }
+}
+
+/// Remembered results of one kind, most recent last.
+type Kept<K, V> = Vec<(Arc<K>, Arc<V>)>;
+
+#[derive(Clone, Default)]
 struct Memo {
-    /// Most recent last.
-    fills: Vec<(FillKey, Arc<Fill>)>,
-    pours: Vec<(PoursKey, Arc<Vec<Violation>>)>,
+    fills: Kept<FillKey, Fill>,
+    pours: Kept<PoursKey, Vec<Violation>>,
+    thermals: Kept<ThermalKey, Vec<ThermalPad>>,
+}
+
+impl Memo {
+    /// Takes over the results `other` has and this memo does not.
+    fn absorb(&mut self, other: Memo) {
+        fn add<K, V>(own: &mut Kept<K, V>, new: Kept<K, V>, weight: impl Fn(&K, &V) -> usize, budget: usize) {
+            let known: std::collections::HashSet<_> = own.iter().map(|(k, _)| Arc::as_ptr(k)).collect();
+            own.extend(new.into_iter().filter(|(k, _)| !known.contains(&Arc::as_ptr(k))));
+            trim(own, weight, budget);
+        }
+        add(&mut self.fills, other.fills, |_, f| f.cells(), FILL_CELLS);
+        add(&mut self.pours, other.pours, |_, _| 1, ENTRIES);
+        add(&mut self.thermals, other.thermals, |k, _| k.len(), THERMAL_ITEMS);
+    }
+}
+
+/// Drops the oldest results past [`ENTRIES`] of them or `budget` of `weight` in all.
+fn trim<K, V>(list: &mut Kept<K, V>, weight: impl Fn(&K, &V) -> usize, budget: usize) {
+    let mut total: usize = list.iter().map(|(k, x)| weight(k, x)).sum();
+    let mut old = 0;
+    while old + 1 < list.len() && (list.len() - old > ENTRIES || total > budget) {
+        total -= weight(&list[old].0, &list[old].1);
+        old += 1;
+    }
+    list.drain(..old);
 }
 
 /// Results a memo keeps at most, per kind (more than a board has zone areas, so a sweep
@@ -89,6 +135,9 @@ const ENTRIES: usize = 512;
 
 /// Raster cells the remembered pours may hold together (4 bytes each).
 const FILL_CELLS: usize = 64 << 20;
+
+/// Items the keys of the remembered thermal pads may hold together (about 100 bytes each).
+const THERMAL_ITEMS: usize = 400_000;
 
 thread_local! {
     static MEMO: RefCell<Option<Memo>> = const { RefCell::new(None) };
@@ -103,6 +152,27 @@ pub fn with_memo<R>(f: impl FnOnce() -> R) -> R {
     out
 }
 
+/// Runs `f` and `g` at the same time and gives both results. Inside [`with_memo`] each
+/// starts from what is remembered, and what either adds is remembered after.
+pub fn join<A, B: Send>(f: impl FnOnce() -> A, g: impl FnOnce() -> B + Send) -> (A, B) {
+    let start = MEMO.with(|m| m.borrow().clone());
+    std::thread::scope(|s| {
+        let other = s.spawn(move || {
+            MEMO.with(|m| *m.borrow_mut() = start);
+            let out = g();
+            (out, MEMO.with(|m| m.borrow_mut().take()))
+        });
+        let a = f();
+        let (b, theirs) = other.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+        MEMO.with(|m| {
+            if let (Some(own), Some(theirs)) = (m.borrow_mut().as_mut(), theirs) {
+                own.absorb(theirs);
+            }
+        });
+        (a, b)
+    })
+}
+
 fn active() -> bool {
     MEMO.with(|m| m.borrow().is_some())
 }
@@ -111,15 +181,15 @@ fn active() -> bool {
 /// and keeps it.
 fn lookup<K: PartialEq, V>(
     key: K,
-    pick: impl Fn(&mut Memo) -> &mut Vec<(K, Arc<V>)>,
-    weight: impl Fn(&V) -> usize,
+    pick: impl Fn(&mut Memo) -> &mut Kept<K, V>,
+    weight: impl Fn(&K, &V) -> usize,
     budget: usize,
     make: impl FnOnce() -> V,
 ) -> Arc<V> {
     let hit = MEMO.with(|m| {
         let mut m = m.borrow_mut();
         let list = pick(m.as_mut()?);
-        let at = list.iter().position(|(k, _)| *k == key)?;
+        let at = list.iter().position(|(k, _)| **k == key)?;
         let e = list.remove(at);
         let v = e.1.clone();
         list.push(e);
@@ -132,12 +202,8 @@ fn lookup<K: PartialEq, V>(
     MEMO.with(|m| {
         if let Some(memo) = m.borrow_mut().as_mut() {
             let list = pick(memo);
-            list.push((key, v.clone()));
-            let mut total: usize = list.iter().map(|(_, x)| weight(x)).sum();
-            while list.len() > 1 && (list.len() > ENTRIES || total > budget) {
-                total -= weight(&list[0].1);
-                list.remove(0);
-            }
+            list.push((Arc::new(key), v.clone()));
+            trim(list, weight, budget);
         }
     });
     v
@@ -159,7 +225,7 @@ pub fn fill(board: &Board, area: &CopperArea, make: impl FnOnce() -> Fill) -> Ar
     if !active() {
         return Arc::new(make());
     }
-    lookup(fill_key(board, area), |m| &mut m.fills, Fill::cells, FILL_CELLS, make)
+    lookup(fill_key(board, area), |m| &mut m.fills, |_, f| f.cells(), FILL_CELLS, make)
 }
 
 /// The pour warnings of `area` (`make` gives them, from its pour), remembered inside
@@ -181,7 +247,36 @@ pub fn pours(
         .collect();
     let key =
         PoursKey { fill: fill_key(board, area), items: items_in(board, area, area.outline.bbox(), &|_| false), vias };
-    lookup(key, |m| &mut m.pours, |_| 1, ENTRIES, make)
+    lookup(key, |m| &mut m.pours, |_, _| 1, ENTRIES, make)
+}
+
+/// The thermal pads of `area` (`make` finds them among `pads`), remembered inside
+/// [`with_memo`]. `reach` is the box they read items of its layer in (the pours that cut
+/// it included); on their other layers they read the tracks that touch a pad.
+pub fn thermals(
+    board: &Board,
+    area: &CopperArea,
+    pads: &[PadId],
+    reach: Rect,
+    make: impl FnOnce() -> Vec<ThermalPad>,
+) -> Arc<Vec<ThermalPad>> {
+    if !active() {
+        return Arc::new(make());
+    }
+    let mut joined = Vec::new();
+    for &p in pads {
+        let pad = board.pad(p);
+        let Some(shape) = pad.shape_on(area.layer) else { continue };
+        for l in pad.layers.iter().filter(|&l| l != area.layer) {
+            joined.extend(board.query_rect(l, shape.bbox()).filter_map(|it| match it {
+                ItemRef::Track(id) => Some(Item::Track(id, board.track(id).clone())),
+                _ => None,
+            }));
+        }
+    }
+    joined.sort_unstable_by_key(Item::order);
+    let key = ThermalKey { area: bare(area), reach, items: items_in(board, area, reach, &|_| false), joined };
+    lookup(key, |m| &mut m.thermals, |k, _| k.len(), THERMAL_ITEMS, make)
 }
 
 #[cfg(test)]
@@ -252,6 +347,12 @@ mod tests {
             assert_eq!(remembered(&b), fresh(&b));
             b.remove_track(t);
             assert_eq!(remembered(&b), fresh(&b));
+            // Two boards at once, on two threads.
+            let mut c = b.clone();
+            c.add_track(sig, LayerId(0), mm(20.0, 0.5), mm(20.0, 19.5), 200 * UM, FixedState::Unfixed).unwrap();
+            let (x, y) = join(|| remembered(&b), || remembered(&c));
+            assert_eq!((x, y), (fresh(&b), fresh(&c)));
+            assert_eq!(remembered(&c), fresh(&c));
             b.remove_track(g);
             b.add_track(sig, LayerId(0), mm(10.0, 0.5), mm(10.0, 10.0), 300 * UM, FixedState::Unfixed).unwrap();
             assert_eq!(remembered(&b), fresh(&b));

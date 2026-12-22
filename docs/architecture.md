@@ -164,6 +164,24 @@ which changes iteration order and so the output. Optimise stage after: 10.5 s an
 24.5 s; whole runs 225 s → 37 s and 751 s → 496 s (base and new run side by side on a
 shared 4-core machine; the full re-route's routing itself, 468 s, is unchanged).
 
+The via budget pass (`pathfinder::budget_reroute`) then took most of a partial run: about
+550 s of 80 net tries, two thirds of it judging the 11 it kept (every zone poured again
+per net beside the change, to find guarded thermal spokes) and a third searching, mostly
+capped searches that ran out of expansions. Same output, byte for byte, with less work:
+* `drc::thermal_pads` over the whole board is remembered per pour inside `with_memo`,
+  which the router's settled-board passes now run in too, and nets judged on one board
+  share one spoke guard (`drc::layout::nets_chain_rules`);
+* the searches of one connection share what the space answers (`astar::Space`), and
+  search states live in flat blocks per slot and via count (`astar::Tree`);
+* board clones share arenas and index trees until one changes (`router_core::shared`),
+  and the two boards a reroute is judged on are judged at once (`memo::join`).
+
+CPU time of the whole partial run 742 s → 223 s (wall 1151 s → 382 s side by side on a
+loaded 4-core machine), of the fixture bench 130 s → 70 s; the full re-route takes 765 s
+of CPU. What is left of the pass is capped searches that end without a path (their
+expansion count is part of the output, so pruning them would change results) and the
+optimiser's shape passes run on both boards of each kept net.
+
 The via counts are not like for like: the originals include GND stitching fields, which
 oxide-route does not generate (only per-class stitching next to signal vias). The table is
 reproducible: `OXIDE_KICAD_BOARDS=<dirs> cargo run -p router-cli --release -- bench
@@ -488,8 +506,8 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        every other warning kind equal or down and no connection or pair lost; the
        fixtures are unchanged. The rest is what one net cannot do alone on that board:
        still over budget with every movable net cleared, or behind more nets than a
-       transactional move may touch. The pass now takes minutes on that board (the
-       larger searches and the shape judges), not seconds.
+       transactional move may touch. The pass still takes a minute or more on that board
+       (the larger searches and the shape judges), not seconds.
        Branches the simple routes leave are then
        searched pad to pad on the routing lattice (`branches::reroute_branches`, in the
        optimise stage after `rejoin_branches`: one layer, no via, ending only at pads of

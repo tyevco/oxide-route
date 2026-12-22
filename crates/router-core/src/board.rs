@@ -11,6 +11,7 @@ use crate::geom::{Point, Polygon, Rect, Segment, Shape, Transform};
 use crate::ids::*;
 use crate::layer::{LayerId, LayerKind, LayerSet, Stackup};
 use crate::rules::Rules;
+use crate::shared::Shared;
 use crate::spatial::SpatialIndex;
 use crate::units::{Coord, MAX_COORD};
 
@@ -844,20 +845,20 @@ pub struct Board {
     outline: Polygon,
     /// Edge index of the outline (shared by clones: the outline never changes).
     outline_index: std::sync::Arc<crate::geom::EdgeIndex>,
-    nets: SlotMap<NetId, Net>,
-    net_by_name: HashMap<String, NetId>,
-    padstacks: SlotMap<PadstackId, Padstack>,
-    footprints: SlotMap<FootprintId, Footprint>,
-    components: SlotMap<ComponentId, Component>,
-    pads: SlotMap<PadId, Pad>,
-    tracks: SlotMap<TrackId, Track>,
-    vias: SlotMap<ViaId, Via>,
-    keepouts: SlotMap<KeepoutId, Keepout>,
-    zones: SlotMap<ZoneId, Zone>,
+    nets: Shared<SlotMap<NetId, Net>>,
+    net_by_name: Shared<HashMap<String, NetId>>,
+    padstacks: Shared<SlotMap<PadstackId, Padstack>>,
+    footprints: Shared<SlotMap<FootprintId, Footprint>>,
+    components: Shared<SlotMap<ComponentId, Component>>,
+    pads: Shared<SlotMap<PadId, Pad>>,
+    tracks: Shared<SlotMap<TrackId, Track>>,
+    vias: Shared<SlotMap<ViaId, Via>>,
+    keepouts: Shared<SlotMap<KeepoutId, Keepout>>,
+    zones: Shared<SlotMap<ZoneId, Zone>>,
     /// Pads connected inside their component (jumpers, flow-through parts, net ties).
     pad_links: Vec<(PadId, PadId)>,
-    diff_pairs: SlotMap<DiffPairId, DiffPair>,
-    pair_of_net: HashMap<NetId, DiffPairId>,
+    diff_pairs: Shared<SlotMap<DiffPairId, DiffPair>>,
+    pair_of_net: Shared<HashMap<NetId, DiffPairId>>,
     index: SpatialIndex,
 }
 
@@ -890,19 +891,19 @@ impl Board {
             stackup,
             outline_index: std::sync::Arc::new(crate::geom::EdgeIndex::new(&outline)),
             outline,
-            nets: SlotMap::with_key(),
-            net_by_name: HashMap::new(),
-            padstacks: SlotMap::with_key(),
-            footprints: SlotMap::with_key(),
-            components: SlotMap::with_key(),
-            pads: SlotMap::with_key(),
-            tracks: SlotMap::with_key(),
-            vias: SlotMap::with_key(),
-            keepouts: SlotMap::with_key(),
-            zones: SlotMap::with_key(),
+            nets: Shared::new(SlotMap::with_key()),
+            net_by_name: Shared::default(),
+            padstacks: Shared::new(SlotMap::with_key()),
+            footprints: Shared::new(SlotMap::with_key()),
+            components: Shared::new(SlotMap::with_key()),
+            pads: Shared::new(SlotMap::with_key()),
+            tracks: Shared::new(SlotMap::with_key()),
+            vias: Shared::new(SlotMap::with_key()),
+            keepouts: Shared::new(SlotMap::with_key()),
+            zones: Shared::new(SlotMap::with_key()),
             pad_links: Vec::new(),
-            diff_pairs: SlotMap::with_key(),
-            pair_of_net: HashMap::new(),
+            diff_pairs: Shared::new(SlotMap::with_key()),
+            pair_of_net: Shared::default(),
             index,
         }
     }
@@ -2239,16 +2240,16 @@ impl Board {
     /// Rebuilds the spatial index from scratch with bulk loading.
     pub fn rebuild_index(&mut self) {
         let mut entries = Vec::new();
-        for (id, p) in &self.pads {
+        for (id, p) in self.pads.iter() {
             entries.extend(p.shapes.iter().map(|(l, s)| (*l, s.bbox(), ItemRef::Pad(id))));
         }
-        for (id, t) in &self.tracks {
+        for (id, t) in self.tracks.iter() {
             entries.push((t.layer, t.shape().bbox(), ItemRef::Track(id)));
         }
-        for (id, v) in &self.vias {
+        for (id, v) in self.vias.iter() {
             entries.extend(v.shapes.iter().map(|(l, s)| (*l, s.bbox(), ItemRef::Via(id))));
         }
-        for (id, k) in &self.keepouts {
+        for (id, k) in self.keepouts.iter() {
             let bbox = k.shape.bbox();
             entries.extend(k.layers.iter().map(|l| (l, bbox, ItemRef::Keepout(id))));
         }

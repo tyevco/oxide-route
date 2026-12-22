@@ -33,6 +33,7 @@ pub mod memo;
 pub mod nfp;
 pub mod reference;
 pub mod rules;
+mod shared;
 pub mod spatial;
 pub mod units;
 pub mod voltage;

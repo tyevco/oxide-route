@@ -84,7 +84,7 @@ pub(crate) struct ViaAt {
 }
 
 /// A routed connection.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Path {
     pub segs: Vec<Seg>,
     pub vias: Vec<ViaAt>,
@@ -863,19 +863,6 @@ impl Ord for F {
     }
 }
 
-/// (node i, node j, layer index, incoming direction (8: none), vias so far). The via count
-/// stays 0 unless the class limits vias (`NetClass::max_vias`).
-type State = (i64, i64, usize, usize, u8);
-/// Per-search cache of planar move evaluations: (node, layer index, direction) → result.
-type EdgeCache = FxMap<(i64, i64, usize, usize), Option<(Coord, usize)>>;
-
-#[derive(Clone, Debug)]
-enum Step {
-    Start(Vec<Point>),
-    Move,
-    Via(PadstackId),
-}
-
 /// Cleans a pair leg's joins before chamfering (the optimiser never reshapes pair nets):
 /// two segments meeting at a point with no via that double back along one line become
 /// one, and a corner sharper than 90° is cut by a chord between points on its two
@@ -1463,9 +1450,10 @@ pub(crate) fn route_search(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Acc
         .max_vias
         .filter(|_| !env.via_limit_off)
         .map(|m| m.saturating_sub(env.vias_spent).min(u8::MAX as u32) as u8);
-    let first = search(env, net, src, dst, None);
+    let mut space = Space::default();
+    let first = search(env, net, src, dst, None, &mut space, false);
     let found = match (room, &first) {
-        (Some(m), Ok((p, _))) if p.vias.len() > m as usize => search(env, net, src, dst, Some(m)),
+        (Some(m), Ok((p, _))) if p.vias.len() > m as usize => search(env, net, src, dst, Some(m), &mut space, false),
         _ => first,
     };
     // The net's via budget is soft: a path over it is searched again with vias priced
@@ -1496,7 +1484,7 @@ pub(crate) fn route_search(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Acc
     }
     let mut best = found;
     let vias = |r: &Result<(Path, f64), NoRoute>| r.as_ref().map_or(usize::MAX, |(p, _)| p.vias.len());
-    let cheaper = search(&steep, net, src, dst, room);
+    let cheaper = search(&steep, net, src, dst, room, &mut space, true);
     if vias(&cheaper) < vias(&best) && pours(&cheaper) <= limit {
         best = cheaper;
     }
@@ -1506,7 +1494,7 @@ pub(crate) fn route_search(env: &Env<'_>, net: NetId, src: &[Access], dst: &[Acc
         // (`NoRoute::Budget`) before it finds the way within the budget.
         let mut capped_env = steep.with_extra(steep.extra.clone());
         capped_env.tune.budget = capped_env.tune.budget.saturating_mul(CAPPED_BUDGET_SCALE);
-        let capped = search(&capped_env, net, src, dst, Some(room.map_or(b, |m| m.min(b))));
+        let capped = search(&capped_env, net, src, dst, Some(room.map_or(b, |m| m.min(b))), &mut space, true);
         tracing::trace!(
             target: "via_budget",
             net = %env.board.net(net).name,
@@ -1581,12 +1569,16 @@ pub(crate) const CAPPED_BUDGET_SCALE: usize = 8;
 pub(crate) const BUDGET_VIA_SCALE: f64 = 8.0;
 
 /// One A* search; `via_room`: vias it may still place (`None`: unlimited, not counted).
+/// `space` is what this connection's searches share (between the same `src` and `dst`, on
+/// the same copper), `steep` whether `env` holds the dearer-via prices.
 fn search(
     env: &Env<'_>,
     net: NetId,
     src: &[Access],
     dst: &[Access],
     via_room: Option<u8>,
+    space: &mut Space,
+    steep: bool,
 ) -> Result<(Path, f64), NoRoute> {
     let grid = env.grid;
     let r = env.tune.landing_radius;
@@ -1669,8 +1661,13 @@ fn search(
         to_points.min(to_areas) * min_delay * env.tune.weight
     };
 
-    let mut g: FxMap<State, f64> = FxMap::default();
-    let mut parent: FxMap<State, (Option<State>, Step)> = FxMap::default();
+    // What the search space remembers (shared with this connection's other searches).
+    space.price(steep);
+    let nl = env.layers.len();
+    let is_goal =
+        |i: i64, j: i64| (0..nl).any(|li| goals.contains_key(&(i, j, li)) || exit_goals.contains_key(&(i, j, li)));
+    let mut tree = Tree::default();
+    let mut starts_by: FxMap<u32, Vec<Point>> = FxMap::default();
     let mut heap = BinaryHeap::new();
     let mut tick = 0u64;
     for s in src {
@@ -1697,12 +1694,12 @@ fn search(
                 } else {
                     env.start_dir.unwrap_or(8)
                 };
-                let st = (i, j, li, dir, 0);
-                if g.get(&st).is_none_or(|&old| c < old) {
-                    g.insert(st, c);
-                    parent.insert(st, (None, Step::Start(poly)));
+                let n = space.node(grid, i, j, &h, &is_goal);
+                let st = tree.state(n * nl + li, dir, 0);
+                if tree.relax(st, c, NONE) {
+                    starts_by.insert(st, poly);
                     tick += 1;
-                    heap.push(Reverse((F(c + h(grid.pt(i, j))), tick, st)));
+                    heap.push(Reverse((F(c + space.nodes[n].h), tick, st)));
                 }
             }
         }
@@ -1710,41 +1707,58 @@ fn search(
 
     let pitch = grid.pitch as f64;
     let turn_pen = [0.0, 0.1 * pitch, 0.6 * pitch];
+    // Layers a via joins from each layer: in its span, within the class's stub limit.
+    let hops: Vec<Vec<usize>> = (0..nl)
+        .map(|li| {
+            let Some(ps) = via_ps else { return Vec::new() };
+            let span = env.board.padstack(ps).layers();
+            (0..nl)
+                .filter(|&lj| lj != li && span.contains(env.layers[li]) && span.contains(env.layers[lj]))
+                .filter(|&lj| stub_ok(ps, env.layers[li], env.layers[lj]))
+                .collect()
+        })
+        .collect();
     let mut expanded = 0usize;
-    let mut cache: EdgeCache = FxMap::default();
-    let mut via_cache: FxMap<(i64, i64), Option<(usize, usize)>> = FxMap::default();
     // A plane drop priced above a plain via (`Env::wraps_pour`): kept while cheaper ones
     // may still be found, returned once every state left costs at least as much.
     let mut pending: Option<(Path, f64)> = None;
-    // `Env::wraps_pour` per node (the search's one via padstack).
-    let mut wrap_cache: FxMap<(i64, i64), bool> = FxMap::default();
     while let Some(Reverse((_, _, st))) = heap.pop() {
-        let gc = g[&st];
+        let gc = tree.g(st);
         if pending.as_ref().is_some_and(|(_, c)| *c <= gc) {
             return Ok(pending.take().expect("pending drop"));
         }
-        let (i, j, li, dir, nv) = st;
         // A state reached as cheaply with fewer vias was expanded already.
-        if (0..nv).any(|k| g.get(&(i, j, li, dir, k)).is_some_and(|&o| o <= gc)) {
+        if tree.dominated(st, gc) {
             continue;
         }
-        let here = grid.pt(i, j);
+        if tree.expanded(st) {
+            // Popped again at the cost it was expanded at: nothing new to do or find, but
+            // it counts against the budget like any other.
+            expanded += 1;
+            if expanded > env.tune.budget {
+                return pending.ok_or(NoRoute::Budget);
+            }
+            continue;
+        }
+        let (slot, dir, nv) = tree.place(st);
+        let (n, li) = (slot / nl, slot % nl);
+        let Node { i, j, at: here, goal, .. } = space.nodes[n];
         for &(a, ali) in &areas {
             if !a.contains(here) {
                 continue;
             }
             if !a.via_drop && ali == Some(li) {
-                return Ok((build(env, net, st, &parent, vec![here]), gc));
+                return Ok((build(env, net, st, &tree, space, &starts_by, via_ps, vec![here]), gc));
             }
             if a.via_drop && via_room.is_none_or(|m| nv < m) {
                 // A via here reaches the plane layer; it must clear everything else.
                 if let Some(ps) = via_ps.filter(|&ps| stub_ok(ps, env.layers[li], a.layer)) {
-                    let wraps = *wrap_cache.entry((i, j)).or_insert_with(|| env.wraps_pour(net, ps, here));
+                    let wraps = space.wraps(env, net, ps, n);
                     let c = gc + env.tune.via_cost * if wraps { 1.0 + POUR_WRAP_COST } else { 1.0 };
                     if pending.as_ref().is_none_or(|(_, pc)| c < *pc)
-                        && env.via_eval(net, ps, here).is_some_and(|ov| ov == 0)
+                        && matches!(space.site(env, net, ps, n), ViaSite::Free(0, _))
                     {
-                        let mut path = build(env, net, st, &parent, vec![here]);
+                        let mut path = build(env, net, st, &tree, space, &starts_by, via_ps, vec![here]);
                         path.vias.push(ViaAt { at: here, padstack: ps });
                         if !wraps {
                             return Ok((path, c));
@@ -1754,120 +1768,54 @@ fn search(
                 }
             }
         }
-        if let Some(ks) = goals.get(&(i, j, li)) {
-            let mut best: Option<(Vec<Point>, f64)> = None;
-            for &k in ks {
-                let t = dst[k].point;
-                let land = if t == here { Some((vec![here], 0.0)) } else { env.landing(net, li, here, t) };
-                if let Some((poly, c)) = land {
-                    if best.as_ref().is_none_or(|(_, bc)| c < *bc) {
-                        best = Some((poly, c));
+        if goal {
+            if let Some(ks) = goals.get(&(i, j, li)) {
+                let mut best: Option<(Vec<Point>, f64)> = None;
+                for &k in ks {
+                    let t = dst[k].point;
+                    let land = if t == here { Some((vec![here], 0.0)) } else { env.landing(net, li, here, t) };
+                    if let Some((poly, c)) = land {
+                        if best.as_ref().is_none_or(|(_, bc)| c < *bc) {
+                            best = Some((poly, c));
+                        }
                     }
                 }
+                if let Some((poly, c)) = best {
+                    return Ok((build(env, net, st, &tree, space, &starts_by, via_ps, poly), gc + c));
+                }
             }
-            if let Some((poly, c)) = best {
-                return Ok((build(env, net, st, &parent, poly), gc + c));
+            if let Some((poly, c)) = exit_goals.get(&(i, j, li)) {
+                return Ok((build(env, net, st, &tree, space, &starts_by, via_ps, poly.clone()), gc + c));
             }
-        }
-        if let Some((poly, c)) = exit_goals.get(&(i, j, li)) {
-            return Ok((build(env, net, st, &parent, poly.clone()), gc + c));
         }
         expanded += 1;
         if expanded > env.tune.budget {
             return pending.ok_or(NoRoute::Budget);
         }
+        tree.close(st);
         // Planar moves.
-        for (d, &(di, dj)) in DIRS.iter().enumerate() {
+        for d in 0..DIRS.len() {
             let tn = if dir < 8 { turn(dir, d) } else { 0 };
             if tn > 2 {
                 continue;
             }
-            let (ni, nj) = (i + di, j + dj);
-            if !grid.contains(ni, nj) {
-                continue;
-            }
-            let there = grid.pt(ni, nj);
-            if env.bounds.is_some_and(|r| !r.contains(there)) {
-                continue;
-            }
-            let Some((_, ov)) =
-                *cache.entry((i, j, li, d)).or_insert_with(|| env.seg_eval(net, env.layers[li], here, there, 0))
-            else {
-                continue;
-            };
-            let ng = gc + env.move_cost(li, here, there, ov, (i, j)) + turn_pen[tn];
-            let ns = (ni, nj, li, d, nv);
-            if g.get(&ns).is_none_or(|&old| ng < old) {
-                g.insert(ns, ng);
-                parent.insert(ns, (Some(st), Step::Move));
+            let Some((to, cost)) = space.step(env, net, n, li, d, &h, &is_goal) else { continue };
+            let ng = gc + cost + turn_pen[tn];
+            let ns = tree.state(to * nl + li, d, nv);
+            if tree.relax(ns, ng, st) {
                 tick += 1;
-                heap.push(Reverse((F(ng + h(there)), tick, ns)));
+                heap.push(Reverse((F(ng + space.nodes[to].h), tick, ns)));
             }
         }
         // Layer changes.
-        if let Some(ps) = via_ps.filter(|_| via_room.is_none_or(|m| nv < m)) {
-            let span = env.board.padstack(ps).layers();
-            if !span.contains(env.layers[li]) {
-                continue;
-            }
-            let Some((ov, crowd)) = *via_cache.entry((i, j)).or_insert_with(|| {
-                // Return-sensitive jobs (pairs, match groups, impedance classes) keep the
-                // routes their delays were matched on.
-                let crowd = |ov| (ov, if env.delay_free(net) { env.antipad_crowding(net, ps, here) } else { 0 });
-                env.via_eval(net, ps, here).map(crowd)
-            }) else {
-                continue;
-            };
-            let mut cost = env.tune.via_cost * (1.0 + env.cong.pf * env.tune.pf_scale * ov as f64);
-            // A via whose plane void merges with another net's slots the plane: kept apart
-            // where there is room (Bogatin, *SI/PI Simplified* pp 247–248).
-            cost += env.tune.via_cost * ANTIPAD_COST * crowd as f64;
-            // Where a neck-down clearance lets copper closer to a via pad than the hole
-            // clearance lets it to the drill, a via costs its neighbours more room than
-            // the copper rule shows: dropped outside such regions where possible.
-            if env.hole_binds(ps, here) {
-                cost += env.tune.via_cost * HOLE_NECK_COST;
-            }
-            // A ground via a supply pour's edge would wrap round (or that stands in the
-            // pour): dropped outside the supply's zones where there is room.
-            if *wrap_cache.entry((i, j)).or_insert_with(|| env.wraps_pour(net, ps, here)) {
-                cost += env.tune.via_cost * POUR_WRAP_COST;
-            }
-            // Every change is priced as if it changed return plane, also one that keeps a
-            // plane (which needs no stitching via, and gets none: see `stitch`): pricing
-            // only plane changes made layer hops cheap and the delay stage worse.
-            if stitch.is_some_and(|rad| !env.gnd_via_near(here, rad)) {
-                cost += env.tune.stitch_penalty;
-            }
-            // A via pad on a held pour where routed copper cut it before (`crate::held`).
-            if let Some(g) = env.prefs.pour_guard
-                && span.iter().any(|l| g.hits(l, here, here))
-            {
-                cost += env.tune.via_cost * crate::held::POUR_CUT_FACTOR;
-            }
-            // A via pad across a thermal spoke a pad cannot spare (`crate::thermals`).
-            if let Some(g) = env.prefs.spokes {
-                let own = env.prefs.own.as_ref().map_or(&[][..], |n| &n[..]);
-                let stack = env.board.padstack(ps);
-                let class = env.board.rules.class(env.board.rules.default_class());
-                if span.iter().any(|l| {
-                    let r = stack.shape_on(l).map_or(0, |sh| sh.bbox().width() / 2);
-                    g.hits(l, here, here, r - class.rule(l).trace_width / 2, own)
-                }) {
-                    cost += env.tune.via_cost * crate::thermals::SPOKE_FACTOR;
-                }
-            }
-            for (lj, &layer) in env.layers.iter().enumerate() {
-                if lj == li || !span.contains(layer) || !stub_ok(ps, env.layers[li], layer) {
-                    continue;
-                }
-                let ns = (i, j, lj, 8, if via_room.is_some() { nv + 1 } else { 0 });
+        if let Some(ps) = via_ps.filter(|_| via_room.is_none_or(|m| nv < m) && !hops[li].is_empty()) {
+            let Some(cost) = space.via(env, net, ps, n, stitch) else { continue };
+            for &lj in &hops[li] {
+                let ns = tree.state(n * nl + lj, 8, if via_room.is_some() { nv + 1 } else { 0 });
                 let ng = gc + cost;
-                if g.get(&ns).is_none_or(|&old| ng < old) {
-                    g.insert(ns, ng);
-                    parent.insert(ns, (Some(st), Step::Via(ps)));
+                if tree.relax(ns, ng, st) {
                     tick += 1;
-                    heap.push(Reverse((F(ng + h(here)), tick, ns)));
+                    heap.push(Reverse((F(ng + space.nodes[n].h), tick, ns)));
                 }
             }
         }
@@ -1875,30 +1823,339 @@ fn search(
     pending.ok_or(NoRoute::Exhausted)
 }
 
-/// Reconstructs the path ending in state `last` followed by the landing `tail`.
+/// No node, block or parent state.
+const NONE: u32 = u32::MAX;
+/// No node that way (off the lattice or the search's bounds).
+const OUTSIDE: u32 = u32::MAX - 1;
+
+/// A lattice node a connection's searches have come to.
+#[derive(Clone, Copy)]
+struct Node {
+    i: i64,
+    j: i64,
+    at: Point,
+    /// The heuristic from here.
+    h: f64,
+    /// Some layer of it is a goal node.
+    goal: bool,
+}
+
+/// What a via at a node meets, whatever vias cost.
+#[derive(Clone, Copy)]
+enum ViaSite {
+    Unknown,
+    Blocked,
+    /// Tentative copper it overlaps, and the antipads it crowds.
+    Free(usize, usize),
+}
+
+/// What is remembered of the search space of one connection: everything here depends on
+/// the board, the tentative copper and the connection only, so its searches
+/// ([`route_search`]: plain, with dearer vias, within the via budget) share it. A search
+/// comes to a node in up to 9 directions and at several via counts, and the dearer
+/// searches go over the plain one's ground again; the clearance probes and prices of each
+/// move are the bulk of a search's work.
+///
+/// Slot `n · layers + li` is node `n` on routable layer index `li`.
+#[derive(Default)]
+struct Space {
+    index: FxMap<(i64, i64), u32>,
+    nodes: Vec<Node>,
+    /// Per node: its neighbours ([`NONE`]: not looked up yet).
+    next: Vec<[u32; 8]>,
+    vias: Vec<ViaSite>,
+    /// Per node: `Env::wraps_pour`.
+    wrap: Vec<Option<bool>>,
+    /// Per slot and direction: overlaps of the move ([`UNSEEN`], [`BLOCKED`]).
+    overlaps: Vec<[i32; 8]>,
+    /// Per slot and direction: price of the move at the current prices (NaN: not priced).
+    cost: Vec<[f64; 8]>,
+    /// Per node: price of a via at the current prices (NaN: not priced).
+    via_cost: Vec<f64>,
+    /// The prices above are the dearer-via search's.
+    steep: bool,
+}
+
+/// [`Space::overlaps`]: the move has not been probed.
+const UNSEEN: i32 = -2;
+/// [`Space::overlaps`]: fixed copper or the edge is in the way.
+const BLOCKED: i32 = -1;
+
+impl Space {
+    /// Sets which prices moves and vias are remembered at (forgetting the others).
+    fn price(&mut self, steep: bool) {
+        if self.steep != steep {
+            self.steep = steep;
+            self.cost.fill([f64::NAN; 8]);
+            self.via_cost.fill(f64::NAN);
+        }
+    }
+
+    /// The node `(i, j)`, added if new.
+    fn node(
+        &mut self,
+        grid: &Grid,
+        i: i64,
+        j: i64,
+        h: &dyn Fn(Point) -> f64,
+        is_goal: &dyn Fn(i64, i64) -> bool,
+    ) -> usize {
+        let new = self.nodes.len() as u32;
+        let n = *self.index.entry((i, j)).or_insert(new);
+        if n == new {
+            let at = grid.pt(i, j);
+            self.nodes.push(Node { i, j, at, h: h(at), goal: is_goal(i, j) });
+            self.next.push([NONE; 8]);
+            self.vias.push(ViaSite::Unknown);
+            self.wrap.push(None);
+            self.via_cost.push(f64::NAN);
+        }
+        n as usize
+    }
+
+    /// The move from node `n` in direction `d` on layer index `li`: the node it leads to
+    /// and its price, turns not counted (`None`: blocked).
+    #[allow(clippy::too_many_arguments)]
+    fn step(
+        &mut self,
+        env: &Env<'_>,
+        net: NetId,
+        n: usize,
+        li: usize,
+        d: usize,
+        h: &dyn Fn(Point) -> f64,
+        is_goal: &dyn Fn(i64, i64) -> bool,
+    ) -> Option<(usize, f64)> {
+        let nl = env.layers.len();
+        let slot = n * nl + li;
+        if self.overlaps.len() <= slot {
+            self.overlaps.resize(self.nodes.len() * nl, [UNSEEN; 8]);
+            self.cost.resize(self.nodes.len() * nl, [f64::NAN; 8]);
+        }
+        let mut ov = self.overlaps[slot][d];
+        if ov == BLOCKED {
+            return None;
+        }
+        let cost = self.cost[slot][d];
+        if !cost.is_nan() {
+            return Some((self.next[n][d] as usize, cost));
+        }
+        let Node { i, j, at: here, .. } = self.nodes[n];
+        let (ni, nj) = (i + DIRS[d].0, j + DIRS[d].1);
+        if self.next[n][d] == NONE {
+            let there = env.grid.pt(ni, nj);
+            let inside = env.grid.contains(ni, nj) && env.bounds.is_none_or(|r| r.contains(there));
+            self.next[n][d] = if inside { self.node(env.grid, ni, nj, h, is_goal) as u32 } else { OUTSIDE };
+        }
+        if self.next[n][d] == OUTSIDE {
+            self.overlaps[slot][d] = BLOCKED;
+            return None;
+        }
+        let there = env.grid.pt(ni, nj);
+        if ov == UNSEEN {
+            ov = env.seg_eval(net, env.layers[li], here, there, 0).map_or(BLOCKED, |(_, ov)| ov as i32);
+            self.overlaps[slot][d] = ov;
+            if ov == BLOCKED {
+                return None;
+            }
+        }
+        let cost = env.move_cost(li, here, there, ov as usize, (i, j));
+        self.cost[slot][d] = cost;
+        Some((self.next[n][d] as usize, cost))
+    }
+
+    /// `Env::wraps_pour` of a via of `ps` at node `n`.
+    fn wraps(&mut self, env: &Env<'_>, net: NetId, ps: PadstackId, n: usize) -> bool {
+        let at = self.nodes[n].at;
+        *self.wrap[n].get_or_insert_with(|| env.wraps_pour(net, ps, at))
+    }
+
+    /// What a via of `ps` at node `n` meets.
+    fn site(&mut self, env: &Env<'_>, net: NetId, ps: PadstackId, n: usize) -> ViaSite {
+        if matches!(self.vias[n], ViaSite::Unknown) {
+            let here = self.nodes[n].at;
+            self.vias[n] = env.via_eval(net, ps, here).map_or(ViaSite::Blocked, |ov| {
+                // Return-sensitive jobs (pairs, match groups, impedance classes) keep the
+                // routes their delays were matched on.
+                ViaSite::Free(ov, if env.delay_free(net) { env.antipad_crowding(net, ps, here) } else { 0 })
+            });
+        }
+        self.vias[n]
+    }
+
+    /// The price of a via of `ps` (the net's) at node `n` (`None`: blocked); `stitch`: the
+    /// class's stitching radius.
+    fn via(&mut self, env: &Env<'_>, net: NetId, ps: PadstackId, n: usize, stitch: Option<Coord>) -> Option<f64> {
+        let ViaSite::Free(ov, crowd) = self.site(env, net, ps, n) else { return None };
+        if !self.via_cost[n].is_nan() {
+            return Some(self.via_cost[n]);
+        }
+        let here = self.nodes[n].at;
+        let span = env.board.padstack(ps).layers();
+        let mut cost = env.tune.via_cost * (1.0 + env.cong.pf * env.tune.pf_scale * ov as f64);
+        // A via whose plane void merges with another net's slots the plane: kept apart
+        // where there is room (Bogatin, *SI/PI Simplified* pp 247–248).
+        cost += env.tune.via_cost * ANTIPAD_COST * crowd as f64;
+        // Where a neck-down clearance lets copper closer to a via pad than the hole
+        // clearance lets it to the drill, a via costs its neighbours more room than
+        // the copper rule shows: dropped outside such regions where possible.
+        if env.hole_binds(ps, here) {
+            cost += env.tune.via_cost * HOLE_NECK_COST;
+        }
+        // A ground via a supply pour's edge would wrap round (or that stands in the
+        // pour): dropped outside the supply's zones where there is room.
+        if self.wraps(env, net, ps, n) {
+            cost += env.tune.via_cost * POUR_WRAP_COST;
+        }
+        // Every change is priced as if it changed return plane, also one that keeps a
+        // plane (which needs no stitching via, and gets none: see `stitch`): pricing
+        // only plane changes made layer hops cheap and the delay stage worse.
+        if stitch.is_some_and(|rad| !env.gnd_via_near(here, rad)) {
+            cost += env.tune.stitch_penalty;
+        }
+        // A via pad on a held pour where routed copper cut it before (`crate::held`).
+        if let Some(g) = env.prefs.pour_guard
+            && span.iter().any(|l| g.hits(l, here, here))
+        {
+            cost += env.tune.via_cost * crate::held::POUR_CUT_FACTOR;
+        }
+        // A via pad across a thermal spoke a pad cannot spare (`crate::thermals`).
+        if let Some(g) = env.prefs.spokes {
+            let own = env.prefs.own.as_ref().map_or(&[][..], |n| &n[..]);
+            let stack = env.board.padstack(ps);
+            let class = env.board.rules.class(env.board.rules.default_class());
+            if span.iter().any(|l| {
+                let r = stack.shape_on(l).map_or(0, |sh| sh.bbox().width() / 2);
+                g.hits(l, here, here, r - class.rule(l).trace_width / 2, own)
+            }) {
+                cost += env.tune.via_cost * crate::thermals::SPOKE_FACTOR;
+            }
+        }
+        self.via_cost[n] = cost;
+        Some(cost)
+    }
+}
+
+/// The states a search has reached at one slot of its [`Space`] with one via count: per
+/// incoming direction (8: none) the cheapest cost found (NaN: not reached), the state it
+/// came from ([`NONE`]: a start) and whether it was expanded at that cost.
+struct Block {
+    g: [f64; 9],
+    parent: [u32; 9],
+    slot: u32,
+    /// The slot's block of another via count ([`NONE`]: no more).
+    next: u32,
+    expanded: u16,
+    vias: u8,
+}
+
+/// The states of one search. A state is `9 · block + incoming direction`; its via count
+/// stays 0 unless the search counts vias.
+#[derive(Default)]
+struct Tree {
+    blocks: Vec<Block>,
+    /// Per slot: its first block ([`NONE`]: not reached).
+    heads: Vec<u32>,
+}
+
+impl Tree {
+    /// The state of `slot` entered in direction `dir` after `vias` vias.
+    fn state(&mut self, slot: usize, dir: usize, vias: u8) -> u32 {
+        if self.heads.len() <= slot {
+            self.heads.resize((slot + 1).max(2 * self.heads.len()), NONE);
+        }
+        let mut b = self.heads[slot];
+        while b != NONE && self.blocks[b as usize].vias != vias {
+            b = self.blocks[b as usize].next;
+        }
+        if b == NONE {
+            b = self.blocks.len() as u32;
+            let next = std::mem::replace(&mut self.heads[slot], b);
+            self.blocks.push(Block { g: [f64::NAN; 9], parent: [NONE; 9], slot: slot as u32, next, expanded: 0, vias });
+        }
+        b * 9 + dir as u32
+    }
+
+    /// Reaches `st` from `from` at cost `g`; `false` if it was reached as cheaply before.
+    fn relax(&mut self, st: u32, g: f64, from: u32) -> bool {
+        let (b, d) = (&mut self.blocks[st as usize / 9], st as usize % 9);
+        let better = b.g[d].is_nan() || g < b.g[d];
+        if better {
+            b.g[d] = g;
+            b.parent[d] = from;
+            b.expanded &= !(1 << d);
+        }
+        better
+    }
+
+    fn g(&self, st: u32) -> f64 {
+        self.blocks[st as usize / 9].g[st as usize % 9]
+    }
+
+    fn expanded(&self, st: u32) -> bool {
+        self.blocks[st as usize / 9].expanded & (1 << (st % 9)) != 0
+    }
+
+    /// Marks `st` expanded at its present cost.
+    fn close(&mut self, st: u32) {
+        self.blocks[st as usize / 9].expanded |= 1 << (st % 9);
+    }
+
+    /// (slot, incoming direction, vias) of `st`.
+    fn place(&self, st: u32) -> (usize, usize, u8) {
+        let b = &self.blocks[st as usize / 9];
+        (b.slot as usize, st as usize % 9, b.vias)
+    }
+
+    /// `true` if the same slot was entered in `st`'s direction with fewer vias for at
+    /// most `g`.
+    fn dominated(&self, st: u32, g: f64) -> bool {
+        let (d, at) = (st as usize % 9, &self.blocks[st as usize / 9]);
+        if at.vias == 0 {
+            return false;
+        }
+        let mut b = self.heads[at.slot as usize];
+        while b != NONE {
+            let o = &self.blocks[b as usize];
+            if o.vias < at.vias && o.g[d] <= g {
+                return true;
+            }
+            b = o.next;
+        }
+        false
+    }
+}
+
+/// Reconstructs the path ending in state `last` followed by the landing `tail`; `starts`:
+/// the way from the pad to each start state, `via_ps` the padstack layer changes take.
+#[allow(clippy::too_many_arguments)]
 fn build(
     env: &Env<'_>,
     net: NetId,
-    last: State,
-    parent: &FxMap<State, (Option<State>, Step)>,
+    last: u32,
+    tree: &Tree,
+    space: &Space,
+    starts: &FxMap<u32, Vec<Point>>,
+    via_ps: Option<PadstackId>,
     tail: Vec<Point>,
 ) -> Path {
+    let nl = env.layers.len();
     // Walk back: collect (layer index, point) sequence with via markers.
     let mut rev: Vec<(usize, Point, Option<PadstackId>)> = Vec::new();
     let mut head: Vec<Point> = Vec::new();
-    let mut cur = Some(last);
-    while let Some(st) = cur {
-        let (i, j, li, _, _) = st;
-        let (prev, step) = &parent[&st];
-        match step {
-            Step::Start(poly) => {
-                rev.push((li, env.grid.pt(i, j), None));
-                head = poly.clone();
-            }
-            Step::Move => rev.push((li, env.grid.pt(i, j), None)),
-            Step::Via(ps) => rev.push((li, env.grid.pt(i, j), Some(*ps))),
+    let mut cur = last;
+    while cur != NONE {
+        let (slot, dir, _) = tree.place(cur);
+        let (n, li) = (slot / nl, slot % nl);
+        let prev = tree.blocks[cur as usize / 9].parent[dir];
+        let mut via = None;
+        if prev == NONE {
+            head = starts[&cur].clone();
+        } else if tree.place(prev).0 % nl != li {
+            via = via_ps;
         }
-        cur = *prev;
+        rev.push((li, space.nodes[n].at, via));
+        cur = prev;
     }
     rev.reverse();
     let start_li = rev.first().map_or(0, |x| x.0);
@@ -2183,6 +2440,50 @@ mod tests {
         b.match_groups.clear();
         b.rules.limits.antipad_price = Some(false);
         assert!(!priced(&b));
+    }
+
+    /// What one search remembers of its space never changes what the next one finds: dearer
+    /// vias and a via limit give the same path and cost on ground gone over before as on
+    /// fresh ground, and the limit holds.
+    #[test]
+    fn searches_that_share_their_space_find_the_same_paths() {
+        let mut fx = fixtures::bga_ddr_fixture(&BgaFixtureSpec::default());
+        // A wall on the top layer between the parts: every path has to dive under it.
+        let (soc, bb) = (fx.board.component(fx.soc).courtyard.clone().expect("courtyard"), fx.board.outline().bbox());
+        let gnd = fx.board.net_by_name("GND").expect("net");
+        let pads = fx.board.net(fx.board.net_by_name("DDR_DQ0").expect("net")).pads.clone();
+        let far = pads.iter().map(|&p| fx.board.pad(p).position.x).max().expect("pads");
+        let x = (soc.bbox().max.x + far) / 2;
+        let (lo, hi) = (Point::new(x, bb.min.y), Point::new(x, bb.max.y));
+        fx.board.add_track(gnd, LayerId(0), lo, hi, 200_000, router_core::FixedState::UserFixed).expect("track");
+        let b = &fx.board;
+        let grid = Grid::aligned(b.outline().bbox(), 200 * router_core::units::UM, Point::ORIGIN);
+        let soft = SoftIndex::new(b.stackup().len(), b.rules.max_clearance());
+        let cong = Congestion::default();
+        let env =
+            Env::new(b, &grid, &soft, &cong, crate::pathfinder::tune(&crate::pathfinder::RouteOptions::default()));
+        let mut steep = env.with_extra(Vec::new());
+        steep.tune.via_cost *= BUDGET_VIA_SCALE;
+        let (mut found, mut hops) = (0, 0);
+        for net in ["DDR_DQ0", "DDR_DQ1", "DDR_DQ2", "DDR_DQ3", "DDR_DQ4", "DDR_DQ5"] {
+            let net = b.net_by_name(net).expect("net");
+            let end = |p: usize| crate::access::island_access(b, &[router_core::ItemRef::Pad(b.net(net).pads[p])]);
+            let (src, dst) = (&end(0), &end(1));
+            let mut shared = Space::default();
+            let runs = [(&env, None, false), (&steep, None, true), (&steep, Some(2), true), (&env, Some(1), false)];
+            for (e, room, dear) in runs {
+                let a = search(e, net, src, dst, room, &mut shared, dear);
+                let fresh = search(e, net, src, dst, room, &mut Space::default(), dear);
+                assert_eq!(a, fresh);
+                if let Ok((p, _)) = a {
+                    assert!(p.break_point().is_none());
+                    assert!(room.is_none_or(|m| p.vias.len() <= m as usize));
+                    found += 1;
+                    hops += p.vias.len();
+                }
+            }
+        }
+        assert!(found > 6 && hops > 0, "{found} paths, {hops} vias");
     }
 
     /// A merged segment keeps the neck-down status (by midpoint) of both its pieces, so it
