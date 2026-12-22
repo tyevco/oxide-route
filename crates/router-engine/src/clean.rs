@@ -1316,7 +1316,7 @@ mod tests {
 
     #[test]
     fn a_switch_node_never_grows() {
-        let mut b = router_core::fixtures::bga_ddr_board();
+        let mut b = router_core::fixtures::bga_ddr_board(&Default::default());
         let (sw, sig) = (b.add_net("U2_SW", None).unwrap(), b.add_net("SIG", None).unwrap());
         assert!(longest(&b, sw, 10e6) < 10.01e6);
         assert_eq!(longest(&b, sig, 10e6), 17e6);
