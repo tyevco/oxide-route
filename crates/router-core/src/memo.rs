@@ -6,8 +6,8 @@
 //! Inside [`with_memo`] a zone's pour ([`fill`]), its pour warnings ([`pours`]) and its
 //! thermal pads ([`thermals`]) are reused when everything they read is the same as when
 //! they were computed, compared in full (items by identity and value, not by a hash), so
-//! every result is the one computing it again would give. Pads, keepouts, zones and rules are compared by identity only:
-//! a stage running inside the memo must not change them.
+//! every result is the one computing it again would give. Pads, keepouts, zones and rules
+//! are compared by identity only: a stage running inside the memo must not change them.
 
 use std::cell::RefCell;
 use std::sync::Arc;
