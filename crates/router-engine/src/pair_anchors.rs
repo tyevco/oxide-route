@@ -288,8 +288,17 @@ fn run_from(path: &Path, i: usize, forward: bool) -> (std::ops::Range<usize>, Ve
 
 /// `path` with every turn inside the anchor copper at `at` slid out along its run, and
 /// the ribbon's vertices moved with it (never removed: phase matching finds the ribbon's
-/// tracks by them); `None` if a run cannot be cleared.
-fn clear_anchor(env: &Env<'_>, net: NetId, path: &Path, ribbon: &[Point], at: Point) -> Option<(Path, Vec<Point>)> {
+/// tracks by them); `None` if a run cannot be cleared. `others` holds every other route as
+/// it is now: the soft index still has them as negotiated, before they were cleaned,
+/// balanced and slid themselves.
+fn clear_anchor(
+    env: &Env<'_>,
+    others: &Board,
+    net: NetId,
+    path: &Path,
+    ribbon: &[Point],
+    at: Point,
+) -> Option<(Path, Vec<Point>)> {
     let board = env.board;
     let snap = env.tune.snap.max(1);
     let (mut path, mut ribbon) = (path.clone(), ribbon.to_vec());
@@ -310,7 +319,9 @@ fn clear_anchor(env: &Env<'_>, net: NetId, path: &Path, ribbon: &[Point], at: Po
             }
             let free = |a: Point, b: Point| {
                 let shape = Shape::track(a, b, s.width);
-                !board.has_conflict(&shape, s.layer, Some(net), ProbeKind::Track)
+                // Out of a neck-down region the run's width may be too narrow.
+                s.width >= env.width(net, s.layer, a, b)
+                    && !others.has_conflict(&shape, s.layer, Some(net), ProbeKind::Track)
                     && env.avoid_ok(&shape, s.layer)
                     && env.overlaps(&shape, s.layer, net) == 0
                     && board.segment_edge_ok(a, b, board.edge_clearance(s.layer) + s.width / 2)
@@ -391,6 +402,19 @@ fn skew_left(board: &Board, pj: &PairJob, rep: &PairReport) -> f64 {
     .max(0.0)
 }
 
+/// How far (mm) the pair's nets are past the ceilings of the board's length windows: the
+/// length repair has run, so nothing would take a slide's extra length back.
+fn over_length(b: &Board, pj: &PairJob) -> f64 {
+    let mut over = 0.0;
+    for w in &b.length_windows {
+        for n in [pj.p.net, pj.n.net].into_iter().filter(|n| w.nets.contains(n)) {
+            let mm = crate::delay::net_delays(b, &[n])[&n].routed_mm();
+            over += w.max.map_or(0.0, |m| (mm - m as f64 / MM as f64).max(0.0));
+        }
+    }
+    over
+}
+
 /// The whole-pair uncoupled limit (KiCad's `diff_pair_uncoupled`, twice the per-end one).
 fn uncoupled_limit(board: &Board, pj: &PairJob) -> f64 {
     board.rules.class(pj.class).max_uncoupled_length.map_or(f64::INFINITY, |m| 2.0 * m as f64)
@@ -402,8 +426,8 @@ fn uncoupled_limit(board: &Board, pj: &PairJob) -> f64 {
 /// route on it) and measured: first with every slide there is, then with those that keep
 /// the unmatched pair within its limits, then with the room the bumps were short of kept
 /// back, last with those that cost nothing. The first that ends no further past its
-/// uncoupled limit and its skew tolerance, and with no more breakout warnings, than the
-/// untouched route does is taken, `None` if there is none.
+/// uncoupled limit, its skew tolerance and its length windows' ceilings, and with no more
+/// breakout warnings, than the untouched route does is taken, `None` if there is none.
 pub(crate) fn clear_finished(
     env: &Env<'_>,
     base: &Board,
@@ -418,7 +442,7 @@ pub(crate) fn clear_finished(
         let mut b = others.clone();
         commit(&mut b, [&route]);
         let skew = skew_left(env.board, pj, &finish(&mut b, &route));
-        (verdict(&b, pj, limit), skew)
+        (verdict(&b, pj, limit), skew, over_length(&b, pj))
     };
     let mut was = None;
     let mut short = 0.0;
@@ -431,7 +455,7 @@ pub(crate) fn clear_finished(
             _ => f64::NEG_INFINITY,
         };
         let mut new = r.clone();
-        let n = clear_anchors(env, base, pj, &mut new, room);
+        let n = clear_anchors(env, base, others, pj, &mut new, room);
         if n == 0 {
             return None;
         }
@@ -443,7 +467,7 @@ pub(crate) fn clear_finished(
         let was = *was.get_or_insert_with(|| finished(r));
         let now = finished(&new);
         tracing::debug!(target: "pair_anchors", pair = %env.board.diff_pair(pj.pair).name, n, round, ?was, ?now, "finished");
-        if no_worse(now.0, was.0) && now.1 <= was.1 + SKEW_SLACK {
+        if no_worse(now.0, was.0) && now.1 <= was.1 + SKEW_SLACK && now.2 <= was.2 + 1e-6 {
             return Some((new, n));
         }
         short = (now.0.0 - was.0.0).max(0.0);
@@ -474,10 +498,11 @@ pub(crate) fn has_tees(board: &Board, r: &PairRoute) -> bool {
 /// Slides the turns of a settled coupled route's legs out of the pads and vias they end
 /// on (see the module notes), one anchor at a time: kept only where the strict tee rule
 /// then has nothing left to say of that anchor, the leg keeps its partner's pair clearance
-/// and everything else's, its net has no more other layout warnings, and the pair's uncoupled length and breakouts stay within their
-/// limits, the uncoupled one being `limit` (infinite: neither is judged). `base` is the
-/// board with the pair's other segments on it. Returns the anchors cleared.
-fn clear_anchors(env: &Env<'_>, base: &Board, pj: &PairJob, r: &mut PairRoute, limit: f64) -> usize {
+/// and everything else's, its net has no more other layout warnings, and the pair's
+/// uncoupled length and breakouts stay within their limits, the uncoupled one being
+/// `limit` (infinite: neither is judged). `base` is the board with the pair's other
+/// segments on it, `others` that with every other route too. Returns the anchors cleared.
+fn clear_anchors(env: &Env<'_>, base: &Board, others: &Board, pj: &PairJob, r: &mut PairRoute, limit: f64) -> usize {
     let board = env.board;
     // Below zero nothing is within it: then any slide that adds uncoupled length is refused.
     let limit = limit.max(0.0);
@@ -505,7 +530,7 @@ fn clear_anchors(env: &Env<'_>, base: &Board, pj: &PairJob, r: &mut PairRoute, l
             if before < 3 {
                 continue;
             }
-            let Some((new, ribbon)) = clear_anchor(&e, net, path, leg, p) else {
+            let Some((new, ribbon)) = clear_anchor(&e, others, net, path, leg, p) else {
                 tracing::debug!(target: "pair_anchors", net = %board.net(net).name, "no slide at {} ({before} ends)", board.at_mm(p));
                 continue;
             };
@@ -553,7 +578,7 @@ mod tests {
     use crate::soft::SoftIndex;
     use router_core::board::Padstack;
     use router_core::rules::{LayerRule, NetClass, Rules};
-    use router_core::{LayerSet, Polygon, Stackup};
+    use router_core::{FixedState, LayerSet, Polygon, Stackup};
 
     fn pt(x: i64, y: i64) -> Point {
         Point::new(x * UM, y * UM)
@@ -578,10 +603,11 @@ mod tests {
     /// Both legs of a coupled route through a pair via: every fan leaves its via straight,
     /// no via counts more than two track ends, the legs keep their length and their pair
     /// clearance, and every ribbon vertex is still a segment end. A pair already at its
-    /// uncoupled limit keeps its fans.
+    /// uncoupled limit keeps its fans, and so does a leg whose way out another route has
+    /// taken since the soft index was filled.
     #[test]
     fn pair_via_fans_are_cleared_within_the_uncoupled_limit() {
-        for (limit, cleared) in [(5 * MM, 2), (100 * UM, 0)] {
+        for (limit, blocked, cleared) in [(5 * MM, false, 2), (100 * UM, false, 0), (5 * MM, true, 1)] {
             let rules = Rules::new(NetClass::new("default", LayerRule::new(150 * UM, 150 * UM)));
             let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, pt(30_000, 20_000)));
             let mut b = Board::new("fans", Stackup::kicad_signal(2), rules, outline);
@@ -635,7 +661,14 @@ mod tests {
             let env = Env::new(&b, &grid, &soft, &cong, tune);
             let total = |p: &Path| p.segs.iter().map(|s| len(s.a, s.b)).sum::<f64>();
             let before = total(&r.p);
-            assert_eq!(clear_anchors(&env, &b, &pj, &mut r, uncoupled_limit(&b, &pj)), cleared);
+            // Clear of the pair as it is, too close to where P's fan would slide to.
+            let mut others = b.clone();
+            if blocked {
+                let net = others.add_net("OTHER", None).unwrap();
+                let (a, z) = (pt(9_620, y + 550), pt(9_620, y + 900));
+                others.add_track(net, LayerId(0), a, z, 150 * UM, FixedState::Unfixed).unwrap();
+            }
+            assert_eq!(clear_anchors(&env, &b, &others, &pj, &mut r, uncoupled_limit(&b, &pj)), cleared);
             assert!((total(&r.p) - before).abs() < 1.0 && (total(&r.n) - before).abs() < 1.0);
             let legs = r.legs.clone().unwrap();
             for (path, leg) in [(&r.p, &legs.0), (&r.n, &legs.1)] {
@@ -643,10 +676,10 @@ mod tests {
                 assert!(leg.iter().all(|v| path.segs.iter().any(|s| s.a == *v || s.b == *v)), "{leg:?} {path:?}");
                 assert_eq!(path.break_point(), None);
             }
-            let mut done = b.clone();
+            let mut done = others;
             commit(&mut done, [&JobRoute::Pair(r)]);
             let tees = router_core::drc::layout::strict_tees(&done).len();
-            assert_eq!(tees, if cleared == 0 { 2 } else { 0 });
+            assert_eq!(tees, 2 - cleared);
             assert!(router_core::drc::check(&done).violations.is_empty());
         }
     }

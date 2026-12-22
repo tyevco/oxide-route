@@ -678,9 +678,12 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   radius; legs converge inside a row of long pads) are slid out along the leg: straight
   out of the centre past the copper, then the same 45° step onto the old line, so no
   strict tee is left there. Per anchor kept only if that anchor's tee is gone, the pair
-  clearance and everything else's kept and no other layout warning of the net up; per
+  clearance and everything else's kept (every other route's as it is by then, cleaned,
+  balanced and slid: the soft index still has them as negotiated), never at less than the
+  width due there, and no other layout warning of the net up; per
   pair kept only if the pair, phase matched on a copy of the board with every other
-  route, ends no further past its uncoupled limit and skew tolerance and with no more
+  route, ends no further past its uncoupled limit, skew tolerance and length windows'
+  ceilings and with no more
   breakout warnings than the untouched route (all slides, then those within the
   limit, then with room kept back for the bumps, then those that cost nothing). A slide
   splits the ribbon only exactly on its own line: KiCad counts only exactly parallel
