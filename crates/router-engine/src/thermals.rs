@@ -184,7 +184,6 @@ pub fn relieve_starved_thermals(board: &mut Board, opts: &RouteOptions) -> usize
         };
         tried.insert(net);
         let mut scratch = board.clone();
-        let mut keepouts = Vec::new();
         for &(layer, s, pad) in spokes {
             let Some(pad_net) = board.item_net(pad) else { continue };
             let Some(area) = areas.iter().find(|a| a.layer == layer && a.net == pad_net) else { continue };
@@ -199,16 +198,15 @@ pub fn relieve_starved_thermals(board: &mut Board, opts: &RouteOptions) -> usize
                 .unwrap_or_else(|| board.rules.max_clearance().max(board.area_clearance(area)))
                 + SPOKE_MARGIN;
             let shape = Shape::track(s.edge, s.end, s.width + 2 * d);
-            if let Ok(id) = scratch.add_keepout(Keepout {
+            // (One off the coordinate range keeps nothing clear.)
+            let _ = scratch.add_keepout(Keepout {
                 name: Some("thermal spoke".into()),
                 shape,
                 layers: LayerSet::single(layer),
                 kind: KeepoutKind::All,
                 holes: Vec::new(),
                 net: Some(pad_net),
-            }) {
-                keepouts.push(id);
-            }
+            });
         }
         let islands = (crate::optimize::islands_of(board, net), crate::optimize::copper_islands_of(board, net));
         let sub = RouteOptions {
@@ -221,9 +219,7 @@ pub fn relieve_starved_thermals(board: &mut Board, opts: &RouteOptions) -> usize
             ..opts.clone()
         };
         let rep = route_board_unsealed(&mut scratch, &sub);
-        for id in keepouts {
-            scratch.remove_keepout(id);
-        }
+        scratch.restore_keepouts(board);
         let name = &board.net(net).name;
         if !rep.failed.is_empty()
             || (crate::optimize::islands_of(&scratch, net), crate::optimize::copper_islands_of(&scratch, net)) > islands
@@ -539,7 +535,6 @@ pub fn relieve_settled(board: &mut Board, opts: &RouteOptions) -> usize {
         let Some((key, spokes, nets)) = job else { break };
         tried.insert(key);
         let mut scratch = board.clone();
-        let mut keepouts = Vec::new();
         for &(layer, s, pad) in &spokes {
             let Some(pad_net) = board.item_net(pad) else { continue };
             let Some(area) = areas.iter().find(|a| a.layer == layer && a.net == pad_net) else { continue };
@@ -556,16 +551,15 @@ pub fn relieve_settled(board: &mut Board, opts: &RouteOptions) -> usize {
                 .max()
                 .unwrap_or_else(|| board.rules.max_clearance().max(board.area_clearance(area)))
                 + SPOKE_MARGIN;
-            if let Ok(id) = scratch.add_keepout(Keepout {
+            // (One off the coordinate range keeps nothing clear.)
+            let _ = scratch.add_keepout(Keepout {
                 name: Some("thermal spoke".into()),
                 shape: Shape::track(s.edge, s.end, s.width + 2 * d),
                 layers: LayerSet::single(layer),
                 kind: KeepoutKind::All,
                 holes: Vec::new(),
                 net: Some(pad_net),
-            }) {
-                keepouts.push(id);
-            }
+            });
         }
         let islands: Vec<_> = nets
             .iter()
@@ -584,9 +578,7 @@ pub fn relieve_settled(board: &mut Board, opts: &RouteOptions) -> usize {
         };
         let vias_before: BTreeSet<_> = board.vias().map(|(id, _)| id).collect();
         let rep = route_board_unsealed(&mut scratch, &sub);
-        for id in keepouts {
-            scratch.remove_keepout(id);
-        }
+        scratch.restore_keepouts(board);
         // Vias drilled into soldered pads are specified filled and capped, as routing does.
         router_core::drc::seal_vias_in_pads(&mut scratch, |id, _| !vias_before.contains(&id));
         let names: Vec<&str> = nets.iter().map(|&n| board.net(n).name.as_str()).collect();

@@ -427,7 +427,9 @@ impl Stage for SkewRules {
 
     fn run(&mut self, board: &mut Board, ctx: &Context) -> Result<StageReport, StageError> {
         let opts = TuneOptions { snap: ctx.snap, ..self.options.clone() };
-        Ok(StageReport::Skew(router_engine::match_skew_rules(board, &opts, self.groups)))
+        // Judged by whole-board DRC runs on copies that differ in a few nets.
+        let report = router_core::memo::with_memo(|| router_engine::match_skew_rules(board, &opts, self.groups));
+        Ok(StageReport::Skew(report))
     }
 }
 
@@ -453,9 +455,12 @@ impl Stage for Thermals {
     fn run(&mut self, board: &mut Board, ctx: &Context) -> Result<StageReport, StageError> {
         let (pitch, grid_origin) = ctx.lattice.resolve(board, ctx.snap);
         let opts = RouteOptions { pitch, grid_origin, snap: ctx.snap, ..self.options.clone() };
-        let relieved = if self.relieve { router_engine::relieve_settled(board, &opts) } else { 0 };
-        let stubs = if self.stubs { router_engine::stub_starved_thermals(board, ctx.snap) } else { 0 };
-        Ok(StageReport::Thermals(ThermalsRun { relieved, stubs }))
+        // Judged by whole-board DRC runs on copies that differ in a few nets.
+        let run = router_core::memo::with_memo(|| ThermalsRun {
+            relieved: if self.relieve { router_engine::relieve_settled(board, &opts) } else { 0 },
+            stubs: if self.stubs { router_engine::stub_starved_thermals(board, ctx.snap) } else { 0 },
+        });
+        Ok(StageReport::Thermals(run))
     }
 }
 

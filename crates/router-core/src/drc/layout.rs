@@ -117,18 +117,19 @@ pub fn via_budget_rules(board: &Board) -> Vec<Violation> {
 
 fn layout_rules_with(board: &Board, links: bool) -> Vec<Violation> {
     let nets = NetTracks::new(board);
-    let mut out = Vec::new();
-    out.extend(angles(board));
-    out.extend(self_crossings(board, &nets));
-    out.extend(duplicates(board, &nets));
-    out.extend(tees(board, &nets));
-    out.extend(junctions(board, &nets));
-    out.extend(chain_rules(board, &nets, Some(&LazySpokes::new())));
-    out.extend(jogs(board, &nets));
-    out.extend(if links { link_via_budgets(board, &nets) } else { via_budgets(board, &nets) });
-    out.extend(dangling(board, &nets));
-    out.extend(pours(board));
-    out
+    let rules: [&(dyn Fn() -> Vec<Violation> + Sync); 10] = [
+        &|| angles(board),
+        &|| self_crossings(board, &nets),
+        &|| duplicates(board, &nets),
+        &|| tees(board, &nets),
+        &|| junctions(board, &nets),
+        &|| chain_rules(board, &nets, Some(&LazySpokes::new())),
+        &|| jogs(board, &nets),
+        &|| if links { link_via_budgets(board, &nets) } else { via_budgets(board, &nets) },
+        &|| dangling(board, &nets),
+        &|| pours(board),
+    ];
+    crate::memo::par_map(&rules, |r| r()).concat()
 }
 
 /// The cheap routing-shape rules only (`Corner90`, `BranchOffPad`, `PowerBranch`,
@@ -890,25 +891,37 @@ pub fn route_legal(board: &Board, net: NetId, layer: LayerId, width: Coord, own:
     }
     let ids = own;
     let (a, b) = (route[0], route[route.len() - 1]);
-    let others: Vec<crate::geom::Segment> = board
-        .tracks()
-        .filter(|(id, t)| t.net == net && t.layer == layer && !ids.contains(id))
-        .map(|(_, t)| t.seg)
-        .collect();
-    // The copper of the net's pad or via under `p` on this layer, if any.
+    // The copper of the net's pad or via under `p` on this layer, if any (of vias on one
+    // spot, the first).
     let cover = |p: Point| -> Option<Shape> {
-        board
-            .vias()
-            .filter(|(_, v)| v.net == net && v.position == p)
-            .find_map(|(_, v)| v.shape_on(layer).cloned())
-            .or_else(|| {
-                board
-                    .net(net)
-                    .pads
-                    .iter()
-                    .find_map(|&pd| board.pad(pd).shape_on(layer).filter(|s| s.contains_point(p)).cloned())
-            })
+        let vias = board.query_rect(layer, Rect::from_center(p, 1, 1)).filter_map(|it| match it {
+            ItemRef::Via(v) if board.via(v).net == net && board.via(v).position == p => Some(v),
+            _ => None,
+        });
+        vias.min().and_then(|v| board.via(v).shape_on(layer).cloned()).or_else(|| {
+            board
+                .net(net)
+                .pads
+                .iter()
+                .find_map(|&pd| board.pad(pd).shape_on(layer).filter(|s| s.contains_point(p)).cloned())
+        })
     };
+    let covers = [cover(a), cover(b)];
+    // The net's other tracks the route or the copper under its ends can meet.
+    let mut near = Rect::new(route[0], route[0]);
+    for &p in route {
+        near = near.union(&Rect::new(p, p));
+    }
+    for s in covers.iter().flatten() {
+        near = near.union(&s.bbox());
+    }
+    let others: Vec<crate::geom::Segment> = board
+        .query_rect(layer, near)
+        .filter_map(|it| match it {
+            ItemRef::Track(id) if board.track(id).net == net && !ids.contains(&id) => Some(board.track(id).seg),
+            _ => None,
+        })
+        .collect();
     let edge = board.edge_clearance(layer) + width / 2;
     let legal = |route: &[Point]| {
         route.windows(2).all(|w| {
@@ -941,8 +954,7 @@ pub fn route_legal(board: &Board, net: NetId, layer: LayerId, width: Coord, own:
                             seg.dist_to_point(of) > 0.0 && o.dist_to_point(sf) > 0.0
                         })
                 })
-        }) && [(a, route[1]), (b, route[route.len() - 2])].iter().all(|&(e, next)| {
-            let shape = cover(e);
+        }) && [(a, route[1]), (b, route[route.len() - 2])].iter().zip(&covers).all(|(&(e, next), shape)| {
             let min_cos = if shape.is_some() { std::f64::consts::FRAC_1_SQRT_2 } else { 0.0 };
             let on = |q: Point| shape.as_ref().map_or(q == e, |s| s.contains_point(q));
             others.iter().filter(|o| on(o.a) || on(o.b)).all(|o| {
@@ -1398,17 +1410,13 @@ pub fn pours_near(board: &Board, layer: LayerId, rect: Rect) -> Vec<Violation> {
 }
 
 fn pours_where(board: &Board, pick: impl Fn(&crate::board::CopperArea) -> bool) -> Vec<Violation> {
-    let mut out = Vec::new();
-    for area in board.copper_areas().into_iter().filter(|a| pick(a)) {
-        if area.zone.is_none() {
-            continue;
-        }
-        let found = crate::memo::pours(board, &area, POUR_EDGE_MARGIN * 4, || {
-            pours_of(board, &area, &crate::fill::Fill::shared(board, &area))
-        });
-        out.extend(found.iter().cloned());
-    }
-    out
+    let areas: Vec<_> = board.copper_areas().into_iter().filter(|a| a.zone.is_some() && pick(a)).collect();
+    let found = crate::memo::par_map(&areas, |area| {
+        crate::memo::pours(board, area, POUR_EDGE_MARGIN * 4, || {
+            pours_of(board, area, &crate::fill::Fill::shared(board, area))
+        })
+    });
+    found.iter().flat_map(|f| f.iter().cloned()).collect()
 }
 
 /// The pour rules (`PourSliver`, `PourEdgeWrap`) of one zone's copper area, poured as

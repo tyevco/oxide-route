@@ -444,7 +444,7 @@ pub fn drill_to_copper_checks(board: &Board) -> Vec<Violation> {
 /// warning per item.
 pub fn fab_edge_clearances(board: &Board) -> Vec<Violation> {
     let st = board.stackup();
-    let outline = board.outline();
+    let edges: Vec<(Rect, crate::geom::Segment)> = board.outline().edges().map(|e| (Rect::new(e.a, e.b), e)).collect();
     let mut out = Vec::new();
     let items = board
         .tracks()
@@ -463,12 +463,18 @@ pub fn fab_edge_clearances(board: &Board) -> Vec<Violation> {
                 continue;
             }
             let Some(shape) = board.item_shape(item, l) else { continue };
-            if !board.edge_ok(shape.core.anchor(), 0) {
-                continue; // outside or on the edge: the hard check reports it
-            }
-            let gap = outline.edges().map(|e| shape.gap(&Shape::track(e.a, e.b, 0))).fold(f64::INFINITY, f64::min);
+            // (Edges whose box is further than that are further than that themselves.)
+            let near = shape.bbox().inflate(need);
+            let gap = edges
+                .iter()
+                .filter(|(b, _)| b.intersects(&near))
+                .map(|(_, e)| shape.gap(&Shape::track(e.a, e.b, 0)))
+                .fold(f64::INFINITY, f64::min);
             if gap < design as f64 || gap >= need as f64 {
                 continue;
+            }
+            if !board.edge_ok(shape.core.anchor(), 0) {
+                continue; // outside or on the edge: the hard check reports it
             }
             out.push(Violation {
                 kind: ViolationKind::FabEdgeClearance,

@@ -454,10 +454,9 @@ pub fn thermal_pads(board: &Board) -> Vec<ThermalPad> {
 pub fn thermal_pads_in(board: &Board, window: Option<Rect>) -> Vec<ThermalPad> {
     use crate::board::ZoneConnection;
     let areas = board.copper_areas();
-    let mut out = Vec::new();
-    for (ai, area) in areas.iter().enumerate() {
-        let Some(zone) = area.zone.map(|z| board.zone(z)) else { continue };
-        let Some(t) = zone.thermal else { continue };
+    let of_area = |ai: usize| -> Vec<ThermalPad> {
+        let area = &areas[ai];
+        let Some(t) = area.zone.and_then(|z| board.zone(z).thermal) else { return Vec::new() };
         let pads: Vec<_> = board
             .net(area.net)
             .pads
@@ -476,20 +475,16 @@ pub fn thermal_pads_in(board: &Board, window: Option<Rect>) -> Vec<ThermalPad> {
             })
             .collect();
         if pads.is_empty() {
-            continue;
+            return Vec::new();
         }
         if window.is_some() {
-            out.extend(thermal_pads_of(board, &areas, ai, &pads, window));
-        } else {
-            let make = || thermal_pads_of(board, &areas, ai, &pads, None);
-            out.extend(
-                crate::memo::thermals(board, area, &pads, thermal_reach(board, &areas, ai, &pads), make)
-                    .iter()
-                    .cloned(),
-            );
+            return thermal_pads_of(board, &areas, ai, &pads, window);
         }
-    }
-    out
+        let make = || thermal_pads_of(board, &areas, ai, &pads, None);
+        crate::memo::thermals(board, area, &pads, thermal_reach(board, &areas, ai, &pads), make).to_vec()
+    };
+    let all: Vec<usize> = (0..areas.len()).collect();
+    crate::memo::par_map(&all, |&ai| of_area(ai)).concat()
 }
 
 /// The box items on the pour's layer are read in to judge its thermal pads `pads`

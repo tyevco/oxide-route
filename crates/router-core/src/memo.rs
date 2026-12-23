@@ -1,21 +1,33 @@
 //! Results remembered while a stage judges many copies of one board.
 //!
 //! An optimiser pass tries a local change, judges the whole board (connectivity with
-//! pours, the layout rules with their pour checks) and keeps or drops it, thousands of
-//! times; most zones are poured again each time although nothing they read changed.
-//! Inside [`with_memo`] a zone's pour ([`fill`]), its pour warnings ([`pours`]) and its
-//! thermal pads ([`thermals`]) are reused when everything they read is the same as when
-//! they were computed, compared in full (items by identity and value, not by a hash), so
-//! every result is the one computing it again would give. Pads, keepouts, zones and rules
-//! are compared by identity only: a stage running inside the memo must not change them.
+//! pours, the layout rules with their pour checks, the whole DRC) and keeps or drops it,
+//! thousands of times; most zones are poured again each time although nothing they read
+//! changed. Inside [`with_memo`] a zone's pour ([`fill`]), its pour warnings ([`pours`])
+//! and its thermal pads ([`thermals`]) are reused when everything they read is the same as
+//! when they were computed, compared in full (items by identity and value, not by a hash),
+//! so every result is the one computing it again would give. Pads, nets, padstacks,
+//! keepouts and zones are compared by identity (`board::Design`: a board that changed one
+//! shares no result with the board it was copied from); rules are not compared: a stage
+//! running inside the memo must not change them.
+//!
+//! A pour that is not remembered is made from one that is: the most alike remembered pour
+//! of the zone, poured again round the copper that differs (`fill::Poured::patched`), which
+//! gives the same raster.
+//!
+//! The memo belongs to the thread that called [`with_memo`]. Work it hands to other
+//! threads sees it only where they take it over ([`handle`], [`Handle::enter`]), as the
+//! DRC's parallel checks do; they then share it, each result made once.
 
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+use rayon::prelude::*;
 
 use crate::Board;
-use crate::board::{CopperArea, Track, Via};
+use crate::board::{CopperArea, Design, Track, Via};
 use crate::drc::{ThermalPad, Violation};
-use crate::fill::Fill;
+use crate::fill::{Fill, Poured};
 use crate::geom::Rect;
 use crate::ids::{ItemRef, PadId, TrackId, ViaId};
 
@@ -24,7 +36,7 @@ use crate::ids::{ItemRef, PadId, TrackId, ViaId};
 enum Item {
     Track(TrackId, Track),
     Via(ViaId, Via),
-    /// Pads, keepouts and other items that do not change inside the memo.
+    /// Pads, keepouts and other items of the board's `Design`.
     Fixed(ItemRef),
 }
 
@@ -34,6 +46,15 @@ impl Item {
             Item::Track(id, _) => ItemRef::Track(*id),
             Item::Via(id, _) => ItemRef::Via(*id),
             Item::Fixed(it) => *it,
+        }
+    }
+
+    /// The box of its copper on `layer` (`None`: none there, or an item that never changes).
+    fn bbox(&self, layer: crate::LayerId) -> Option<Rect> {
+        match self {
+            Item::Track(_, t) => Some(t.shape().bbox()),
+            Item::Via(_, v) => v.shape_on(layer).map(|s| s.bbox()),
+            Item::Fixed(_) => None,
         }
     }
 }
@@ -63,6 +84,7 @@ fn bare(area: &CopperArea) -> CopperArea {
 /// but the tracks and vias of the zone's own net (they never cut it).
 #[derive(PartialEq)]
 struct FillKey {
+    design: Design,
     area: CopperArea,
     items: Vec<Item>,
 }
@@ -81,6 +103,7 @@ struct PoursKey {
 /// through pad).
 #[derive(PartialEq)]
 struct ThermalKey {
+    design: Design,
     area: CopperArea,
     reach: Rect,
     items: Vec<Item>,
@@ -94,36 +117,59 @@ impl ThermalKey {
     }
 }
 
-/// Remembered results of one kind, most recent last.
-type Kept<K, V> = Vec<(Arc<K>, Arc<V>)>;
-
-#[derive(Clone, Default)]
-struct Memo {
-    fills: Kept<FillKey, Fill>,
-    pours: Kept<PoursKey, Vec<Violation>>,
-    thermals: Kept<ThermalKey, Vec<ThermalPad>>,
+/// The items of two sorted lists that differ: those only in `old` (or changed), those only
+/// in `new` (or changed). `None` past `limit` of them.
+fn changed<'a>(old: &'a [Item], new: &'a [Item], limit: usize) -> Option<(Vec<&'a Item>, Vec<&'a Item>)> {
+    let (mut gone, mut come) = (Vec::new(), Vec::new());
+    let (mut i, mut j) = (0, 0);
+    while i < old.len() || j < new.len() {
+        if gone.len() + come.len() > limit {
+            return None;
+        }
+        let order = match (old.get(i), new.get(j)) {
+            (Some(a), Some(b)) => a.order().cmp(&b.order()),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            _ => std::cmp::Ordering::Greater,
+        };
+        if order.is_eq() && old[i] == new[j] {
+            (i, j) = (i + 1, j + 1);
+            continue;
+        }
+        if order.is_le() {
+            gone.push(&old[i]);
+            i += 1;
+        }
+        if order.is_ge() {
+            come.push(&new[j]);
+            j += 1;
+        }
+    }
+    Some((gone, come))
 }
 
-impl Memo {
-    /// Takes over the results `other` has and this memo does not.
-    fn absorb(&mut self, other: Memo) {
-        fn add<K, V>(own: &mut Kept<K, V>, new: Kept<K, V>, weight: impl Fn(&K, &V) -> usize, budget: usize) {
-            let known: std::collections::HashSet<_> = own.iter().map(|(k, _)| Arc::as_ptr(k)).collect();
-            own.extend(new.into_iter().filter(|(k, _)| !known.contains(&Arc::as_ptr(k))));
-            trim(own, weight, budget);
-        }
-        add(&mut self.fills, other.fills, |_, f| f.cells(), FILL_CELLS);
-        add(&mut self.pours, other.pours, |_, _| 1, ENTRIES);
-        add(&mut self.thermals, other.thermals, |k, _| k.len(), THERMAL_ITEMS);
-    }
+/// A remembered result: what it read, and the result once it is made (whoever asks for it
+/// first makes it, others wait for it).
+struct Entry<K, V> {
+    key: K,
+    value: OnceLock<V>,
+}
+
+/// Remembered results of one kind, most recent last.
+type Kept<K, V> = Vec<Arc<Entry<K, V>>>;
+
+#[derive(Default)]
+struct Memo {
+    fills: Kept<FillKey, Poured>,
+    pours: Kept<PoursKey, Arc<Vec<Violation>>>,
+    thermals: Kept<ThermalKey, Arc<Vec<ThermalPad>>>,
 }
 
 /// Drops the oldest results past [`ENTRIES`] of them or `budget` of `weight` in all.
-fn trim<K, V>(list: &mut Kept<K, V>, weight: impl Fn(&K, &V) -> usize, budget: usize) {
-    let mut total: usize = list.iter().map(|(k, x)| weight(k, x)).sum();
+fn trim<K, V>(list: &mut Kept<K, V>, weight: impl Fn(&Entry<K, V>) -> usize, budget: usize) {
+    let mut total: usize = list.iter().map(|e| weight(e)).sum();
     let mut old = 0;
     while old + 1 < list.len() && (list.len() - old > ENTRIES || total > budget) {
-        total -= weight(&list[old].0, &list[old].1);
+        total -= weight(&list[old]);
         old += 1;
     }
     list.drain(..old);
@@ -139,74 +185,91 @@ const FILL_CELLS: usize = 64 << 20;
 /// Items the keys of the remembered thermal pads may hold together (about 100 bytes each).
 const THERMAL_ITEMS: usize = 400_000;
 
+/// Remembered pours of a zone looked at for the one most like a new one.
+const ALIKE: usize = 8;
+
+/// Items that may differ for a pour to be made from a remembered one.
+const PATCH_ITEMS: usize = 200;
+
+/// The memo a thread works in, to take over on another ([`handle`]); empty outside
+/// [`with_memo`].
+#[derive(Clone, Default)]
+pub struct Handle(Option<Arc<Mutex<Memo>>>);
+
 thread_local! {
-    static MEMO: RefCell<Option<Memo>> = const { RefCell::new(None) };
+    static MEMO: RefCell<Handle> = const { RefCell::new(Handle(None)) };
 }
 
-/// Runs `f` with pours and pour warnings remembered on this thread (see the module). For
-/// stages that change no pad, keepout, zone or rule while it runs.
-pub fn with_memo<R>(f: impl FnOnce() -> R) -> R {
-    let outer = MEMO.with(|m| m.borrow_mut().replace(Memo::default()));
-    let out = f();
-    MEMO.with(|m| *m.borrow_mut() = outer);
-    out
+/// This thread's memo.
+pub fn handle() -> Handle {
+    MEMO.with(|m| m.borrow().clone())
 }
 
-/// Runs `f` and `g` at the same time and gives both results. Inside [`with_memo`] each
-/// starts from what is remembered, and what either adds is remembered after.
-pub fn join<A, B: Send>(f: impl FnOnce() -> A, g: impl FnOnce() -> B + Send) -> (A, B) {
-    let start = MEMO.with(|m| m.borrow().clone());
-    std::thread::scope(|s| {
-        let other = s.spawn(move || {
-            MEMO.with(|m| *m.borrow_mut() = start);
-            let out = g();
-            (out, MEMO.with(|m| m.borrow_mut().take()))
-        });
-        let a = f();
-        let (b, theirs) = other.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
-        MEMO.with(|m| {
-            if let (Some(own), Some(theirs)) = (m.borrow_mut().as_mut(), theirs) {
-                own.absorb(theirs);
+impl Handle {
+    /// Runs `f` with this memo as the thread's, whatever the thread's own was (a worker may
+    /// be lent to other work in the middle of its own).
+    pub fn enter<R>(&self, f: impl FnOnce() -> R) -> R {
+        struct Back(Handle);
+        impl Drop for Back {
+            fn drop(&mut self) {
+                let own = std::mem::take(&mut self.0);
+                MEMO.with(|m| *m.borrow_mut() = own);
             }
-        });
+        }
+        let _back = Back(MEMO.with(|m| m.replace(self.clone())));
+        f()
+    }
+
+    /// This memo, or a new one where there is none: for a function that reads the same
+    /// pours several times over and is also called outside [`with_memo`].
+    pub(crate) fn or_new(self) -> Handle {
+        if self.0.is_some() { self } else { Handle(Some(Arc::default())) }
+    }
+}
+
+/// Runs `f` with pours, pour warnings and thermal pads remembered on this thread (see the
+/// module). For stages that change no rule while they run; inside another `with_memo` it
+/// is part of that one.
+pub fn with_memo<R>(f: impl FnOnce() -> R) -> R {
+    handle().or_new().enter(f)
+}
+
+/// Runs `f` and `g` at the same time and gives both results, both in this thread's memo.
+pub fn join<A, B: Send>(f: impl FnOnce() -> A, g: impl FnOnce() -> B + Send) -> (A, B) {
+    let memo = handle();
+    std::thread::scope(|s| {
+        let other = s.spawn(move || memo.enter(g));
+        let a = f();
+        let b = other.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
         (a, b)
     })
 }
 
-fn active() -> bool {
-    MEMO.with(|m| m.borrow().is_some())
+/// `f` of each of `items`, in their order, made in parallel, all in this thread's memo. Never
+/// inside the making of a remembered result: the thread making it could then be lent to work
+/// that waits for that very result.
+pub(crate) fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let memo = handle();
+    items.par_iter().map(|x| memo.enter(|| f(x))).collect()
 }
 
-/// Looks `key` up in the list `pick` selects (moving a hit to the end), else computes it
-/// and keeps it.
-fn lookup<K: PartialEq, V>(
+/// The entry of `key` in the list `pick` selects (moved to the end), added if there is none.
+fn entry<K: PartialEq, V>(
+    memo: &Mutex<Memo>,
     key: K,
     pick: impl Fn(&mut Memo) -> &mut Kept<K, V>,
-    weight: impl Fn(&K, &V) -> usize,
+    weight: impl Fn(&Entry<K, V>) -> usize,
     budget: usize,
-    make: impl FnOnce() -> V,
-) -> Arc<V> {
-    let hit = MEMO.with(|m| {
-        let mut m = m.borrow_mut();
-        let list = pick(m.as_mut()?);
-        let at = list.iter().position(|(k, _)| **k == key)?;
-        let e = list.remove(at);
-        let v = e.1.clone();
-        list.push(e);
-        Some(v)
-    });
-    if let Some(v) = hit {
-        return v;
-    }
-    let v = Arc::new(make());
-    MEMO.with(|m| {
-        if let Some(memo) = m.borrow_mut().as_mut() {
-            let list = pick(memo);
-            list.push((Arc::new(key), v.clone()));
-            trim(list, weight, budget);
-        }
-    });
-    v
+) -> Arc<Entry<K, V>> {
+    let mut memo = memo.lock().unwrap_or_else(PoisonError::into_inner);
+    let list = pick(&mut memo);
+    let e = match list.iter().rposition(|e| e.key == key) {
+        Some(at) => list.remove(at),
+        None => Arc::new(Entry { key, value: OnceLock::new() }),
+    };
+    list.push(e.clone());
+    trim(list, weight, budget);
+    e
 }
 
 fn fill_key(board: &Board, area: &CopperArea) -> FillKey {
@@ -217,15 +280,40 @@ fn fill_key(board: &Board, area: &CopperArea) -> FillKey {
         ItemRef::Via(id) => board.via(id).net == area.net,
         _ => false,
     };
-    FillKey { area: bare(area), items: items_in(board, area, reach, &own) }
+    FillKey { design: board.design(), area: bare(area), items: items_in(board, area, reach, &own) }
 }
 
-/// The pour of `area` (`make` pours it), remembered inside [`with_memo`].
-pub fn fill(board: &Board, area: &CopperArea, make: impl FnOnce() -> Fill) -> Arc<Fill> {
-    if !active() {
-        return Arc::new(make());
+/// The pour of `area`, remembered inside [`with_memo`].
+pub fn fill(board: &Board, area: &CopperArea) -> Arc<Fill> {
+    let Handle(Some(memo)) = handle() else { return Arc::new(Fill::of(board, area)) };
+    // (A pour still being made weighs nothing yet; the next trim counts it.)
+    let weight = |e: &Entry<FillKey, Poured>| e.value.get().map_or(0, |p| p.fill.cells());
+    let e = entry(&memo, fill_key(board, area), |m| &mut m.fills, weight, FILL_CELLS);
+    e.value.get_or_init(|| poured(&memo, board, area, &e.key)).fill.clone()
+}
+
+/// The pour of `area` (`key`), made from the most alike remembered pour of the zone if
+/// there is one alike enough.
+fn poured(memo: &Mutex<Memo>, board: &Board, area: &CopperArea, key: &FillKey) -> Poured {
+    let alike: Vec<Arc<Entry<FillKey, Poured>>> = {
+        let memo = memo.lock().unwrap_or_else(PoisonError::into_inner);
+        let same = |e: &&Arc<Entry<FillKey, Poured>>| {
+            e.value.get().is_some() && e.key.design == key.design && e.key.area == key.area
+        };
+        memo.fills.iter().rev().filter(same).take(ALIKE).cloned().collect()
+    };
+    let nearest = alike
+        .iter()
+        .filter_map(|e| Some((e.value.get()?, changed(&e.key.items, &key.items, PATCH_ITEMS)?)))
+        .min_by_key(|(_, (gone, come))| gone.len() + come.len());
+    match nearest {
+        Some((old, (gone, come))) => {
+            let gone: Vec<Rect> = gone.iter().filter_map(|i| i.bbox(area.layer)).collect();
+            let come: Vec<ItemRef> = come.iter().map(|i| i.order()).collect();
+            old.patched(board, area, &gone, &come)
+        }
+        None => Poured::of(board, area),
     }
-    lookup(fill_key(board, area), |m| &mut m.fills, |_, f| f.cells(), FILL_CELLS, make)
 }
 
 /// The pour warnings of `area` (`make` gives them, from its pour), remembered inside
@@ -236,9 +324,7 @@ pub fn pours(
     near: crate::units::Coord,
     make: impl FnOnce() -> Vec<Violation>,
 ) -> Arc<Vec<Violation>> {
-    if !active() {
-        return Arc::new(make());
-    }
+    let Handle(Some(memo)) = handle() else { return Arc::new(make()) };
     let bb = area.outline.bbox().inflate(near);
     let vias: Vec<(ViaId, Via)> = board
         .vias()
@@ -247,7 +333,8 @@ pub fn pours(
         .collect();
     let key =
         PoursKey { fill: fill_key(board, area), items: items_in(board, area, area.outline.bbox(), &|_| false), vias };
-    lookup(key, |m| &mut m.pours, |_, _| 1, ENTRIES, make)
+    let e = entry(&memo, key, |m| &mut m.pours, |_| 1, ENTRIES);
+    e.value.get_or_init(|| Arc::new(make())).clone()
 }
 
 /// The thermal pads of `area` (`make` finds them among `pads`), remembered inside
@@ -260,9 +347,7 @@ pub fn thermals(
     reach: Rect,
     make: impl FnOnce() -> Vec<ThermalPad>,
 ) -> Arc<Vec<ThermalPad>> {
-    if !active() {
-        return Arc::new(make());
-    }
+    let Handle(Some(memo)) = handle() else { return Arc::new(make()) };
     let mut joined = Vec::new();
     for &p in pads {
         let pad = board.pad(p);
@@ -275,8 +360,10 @@ pub fn thermals(
         }
     }
     joined.sort_unstable_by_key(Item::order);
-    let key = ThermalKey { area: bare(area), reach, items: items_in(board, area, reach, &|_| false), joined };
-    lookup(key, |m| &mut m.thermals, |k, _| k.len(), THERMAL_ITEMS, make)
+    let items = items_in(board, area, reach, &|_| false);
+    let key = ThermalKey { design: board.design(), area: bare(area), reach, items, joined };
+    let e = entry(&memo, key, |m| &mut m.thermals, |e| e.key.len(), THERMAL_ITEMS);
+    e.value.get_or_init(|| Arc::new(make())).clone()
 }
 
 #[cfg(test)]

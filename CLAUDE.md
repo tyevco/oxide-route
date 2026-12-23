@@ -554,7 +554,9 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   pours whole, no more vias past the budget, ≤ 50 % + 2 mm more copper (none on a converter's
   switch node, told by name: `clean::switch_node`) and no
   `drc::check` kind up on the whole board (at most `MAX_JUDGED` runs). Only `Unfixed`
-  copper of the net moves; log target `clean_reroute`.
+  copper of the net moves; log target `clean_reroute`. Its four price sets search one
+  board, so they share what the board alone answers (`clean::Ground`: legal moves, via
+  sites); the first is judged alone, the rest are searched in parallel and judged in order.
   `PourEdgeAngle` (own check `pour_edge_angles`) flags outline / cut-out edges off
   0/45/90° by over 0.5°, runs of gently turning chords within an arc sagitta (flattened arcs) exempt.
   `drc::starved_thermals` (`StarvedThermal`, KiCad `starved_thermal`) counts as KiCad
@@ -748,14 +750,24 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   that ran out of states, never one that ran out of budget), so speed-ups keep results
   identical; check with `bench` that every board's numbers are unchanged.
 - The optimiser's judges re-pour only what changed, with results identical to pouring
-  afresh: `optimize_on` and the router's settled-board passes (cleanup, daisy-chain and
-  via budget reroutes) run inside `router_core::memo::with_memo` (a zone's pour, its pour
-  warnings and its thermal pads are reused while everything they read compares equal in
-  full: tracks and vias by id and value, no hashes; a stage inside it must not change
-  pads, keepouts, zones or rules; `memo::join` judges two boards at once); `pours::PourCache` (trim of anchor stubs) keeps each zone's raster for
-  the board as it stands and re-pours a candidate only round the copper it changes
-  (`FillMask::patched`: the changed items' voids' cells, against every item near them),
-  as `dejog` does for its windows; judges that only count use `pours_count` /
+  afresh: `optimize_on`, the router's settled-board passes (cleanup, daisy-chain and
+  via budget reroutes) and the skew-rules, thermals and clean-joins stages run inside
+  `router_core::memo::with_memo` (a zone's pour, its pour warnings and its thermal pads are
+  reused while everything they read compares equal in full: tracks and vias by id and
+  value, no hashes; pads, nets, padstacks, keepouts and zones by the identity of their
+  copy-on-write arenas, `board::Design`; rules are not compared, so a stage inside it must
+  not change them, and temporary keepouts are taken off with `Board::restore_keepouts`,
+  which gives the copy its board's arena back). A pour that is not remembered is made from
+  the most alike remembered one of the zone, poured again only round the copper that
+  differs (`fill::Poured::patched`). The memo is the calling thread's: `drc::check` takes
+  it along to its parallel checks (`memo::handle`, `Handle::enter`; without one its checks
+  share one for the run), and any other work handed to threads must do the same to use it
+  (`memo::join` judges two boards at once). So a whole-board `drc::check` of a copy that
+  differs in one net costs a fraction of a fresh one and gives the same report (a random
+  edit test compares them); `pours::PourCache` (trim of anchor stubs) keeps each zone's
+  raster for the board as it stands and re-pours a candidate only round the copper it
+  changes (`FillMask::patched`: the changed items' voids' cells, against every item near
+  them), as `dejog` does for its windows; judges that only count use `pours_count` /
   `Fill::sliver_parts`. Per-candidate board clones stay: undoing by re-adding removed
   copper gives it new ids, which changes iteration order and so the output.
   Clones are cheap instead: the arenas and each layer's index tree are copy-on-write

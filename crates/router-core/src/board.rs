@@ -862,12 +862,46 @@ pub struct Board {
     index: SpatialIndex,
 }
 
+/// What of a board the stages that only lay copper leave alone: its pads, nets, padstacks,
+/// keepouts and zones, by identity (holding them keeps that identity from being reused).
+/// Two boards with equal designs are copies of one board that differ in tracks and vias
+/// (or in the plain fields: rules, stackup, …) only.
+#[derive(Clone, Debug)]
+pub(crate) struct Design {
+    pads: Shared<SlotMap<PadId, Pad>>,
+    nets: Shared<SlotMap<NetId, Net>>,
+    padstacks: Shared<SlotMap<PadstackId, Padstack>>,
+    keepouts: Shared<SlotMap<KeepoutId, Keepout>>,
+    zones: Shared<SlotMap<ZoneId, Zone>>,
+}
+
+impl PartialEq for Design {
+    fn eq(&self, o: &Self) -> bool {
+        self.pads.same(&o.pads)
+            && self.nets.same(&o.nets)
+            && self.padstacks.same(&o.padstacks)
+            && self.keepouts.same(&o.keepouts)
+            && self.zones.same(&o.zones)
+    }
+}
+
 fn check_rect(r: &Rect) -> Result<(), BoardError> {
     let ok = |c: Coord| (-MAX_COORD..=MAX_COORD).contains(&c);
     if ok(r.min.x) && ok(r.min.y) && ok(r.max.x) && ok(r.max.y) { Ok(()) } else { Err(BoardError::OutOfRange) }
 }
 
 impl Board {
+    /// The board's [`Design`] as it stands.
+    pub(crate) fn design(&self) -> Design {
+        Design {
+            pads: self.pads.clone(),
+            nets: self.nets.clone(),
+            padstacks: self.padstacks.clone(),
+            keepouts: self.keepouts.clone(),
+            zones: self.zones.clone(),
+        }
+    }
+
     /// Creates an empty board.
     pub fn new(name: impl Into<String>, stackup: Stackup, rules: Rules, outline: Polygon) -> Self {
         let index = SpatialIndex::new(stackup.len());
@@ -1560,6 +1594,18 @@ impl Board {
         Ok(id)
     }
 
+    /// Takes off the keepouts this copy of `base` was given for a time. Its keepouts are
+    /// then `base`'s own again (one [`Design`]), so what is remembered of one board
+    /// (`memo`) still serves the other.
+    pub fn restore_keepouts(&mut self, base: &Board) {
+        let own: Vec<KeepoutId> = self.keepouts.keys().filter(|&k| !base.keepouts.contains_key(k)).collect();
+        for k in own {
+            self.remove_keepout(k);
+        }
+        debug_assert_eq!(self.keepouts.len(), base.keepouts.len(), "not a copy of the board");
+        self.keepouts = base.keepouts.clone();
+    }
+
     /// Removes a keepout region (and its index entries).
     pub fn remove_keepout(&mut self, id: KeepoutId) -> Option<Keepout> {
         let k = self.keepouts.remove(id)?;
@@ -1972,12 +2018,15 @@ impl Board {
             ItemCond::PadNumber(g) => pad.is_some_and(|p| glob_match(g, &p.pin)),
             ItemCond::NotPadNumber(g) => !pad.is_some_and(|p| glob_match(g, &p.pin)),
             ItemCond::Footprint(cs) => pad.is_some_and(|p| cs.contains(&p.component)),
-            ItemCond::EnclosedBy(name) => {
-                self.rule_areas.iter().any(|a| glob_match(name, &a.name) && v.shape.within(&a.outline, 0))
-            }
+            // (Boxes first: an item is near few areas, and names are matched per item.)
+            ItemCond::EnclosedBy(name) => self.rule_areas.iter().any(|a| {
+                a.outline.bbox().intersects(&v.shape.bbox())
+                    && glob_match(name, &a.name)
+                    && v.shape.within(&a.outline, 0)
+            }),
             ItemCond::Intersects(name) => self.rule_areas.iter().any(|a| {
-                glob_match(name, &a.name)
-                    && a.outline.bbox().intersects(&v.shape.bbox())
+                a.outline.bbox().intersects(&v.shape.bbox())
+                    && glob_match(name, &a.name)
                     && v.shape.touches_polygon(&a.outline)
             }),
             ItemCond::Nets(ns) => v.net.is_some_and(|n| ns.contains(&n)),

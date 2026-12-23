@@ -353,10 +353,17 @@ pub fn check(board: &Board) -> DrcReport {
 /// run in parallel; results are sorted (violations) or kept in [`CHECKS`] order
 /// (warnings), so reports are deterministic.
 pub fn check_with(board: &Board, opts: &DrcOptions) -> DrcReport {
+    // The checks run on other threads: they take the caller's memo with them (or share one
+    // for this run: several read the same pours).
+    let memo = crate::memo::handle().or_new();
     let (hard, found) = rayon::join(
         || hard_checks(board),
         || -> Vec<(&Check, Vec<Violation>)> {
-            CHECKS.par_iter().filter(|c| !opts.skip.contains(c.name)).map(|c| (c, (c.run)(board))).collect()
+            CHECKS
+                .par_iter()
+                .filter(|c| !opts.skip.contains(c.name))
+                .map(|c| (c, memo.enter(|| (c.run)(board))))
+                .collect()
         },
     );
     let (mut violations, items_checked, pairs_checked) = hard;
