@@ -595,10 +595,13 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   pipeline's `OwnPour` stage, with `--optimize`, on by default, `--no-own-pour`; after
   clean joins) takes the run's own (`Unfixed`) ones off where covered to their full width
   (slack 0, so no path gets narrower); pairs, match groups, length windows, meanders and arc
-  chords stay, and so does a route's last step into a via's centre while the route does.
-  All are tried at once, then without those beside what got worse, then by halves (at most
-  `MAX_JUDGED` whole-board DRC runs), kept only with no net in more islands and no DRC kind
-  up. Held ones are reported only. Stages judge their changes with `drc::judge`, which is
+  chords stay. A removal never bares a track end that stays: in a pad, on a via's centre or
+  on a track's centre line before means so after (`held`, `without_bared_ends`), so a run
+  goes whole down to its pads, vias and tees, and one with a piece that is not covered (or
+  held, or refused) stays whole rather than leave a stub in the pour. All are tried at
+  once, then without the runs beside what got worse, then by halves of the runs, never
+  splitting one (at most `MAX_JUDGED` whole-board DRC runs), kept only with no net in more
+  islands and no DRC kind up. Held ones are reported only. Stages judge their changes with `drc::judge`, which is
   `drc::check` without this check: a stub into the net's own pour (a drop slid off a pour
   edge) is no reason to refuse a change, as the last stage takes it off.
   `PourEdgeAngle` (own check `pour_edge_angles`) flags outline / cut-out edges off
