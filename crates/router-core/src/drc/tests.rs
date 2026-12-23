@@ -2636,3 +2636,92 @@ fn restored_keepouts_leave_the_board_as_it_was() {
         assert_eq!(check(&d).warnings, check(&b).warnings);
     });
 }
+
+/// `TrackInOwnPour`: a track the net's own fill covers is reported once with its net, layer
+/// and length; one that leaves the pour, crosses another net's void or lies where no pour
+/// may go is not.
+#[test]
+fn tracks_wholly_inside_their_own_pour_are_reported() {
+    use crate::board::{Keepout, KeepoutKind, Zone};
+    let at = |x: i64, y: i64| Point::new(x * 100 * UM, y * 100 * UM);
+    let lay = |b: &mut Board, net, p: Point, q: Point| {
+        b.add_track(net, LayerId(0), p, q, 150 * UM, FixedState::Unfixed).unwrap()
+    };
+    let (b0, _, gnd, sig) = thermal_board(None);
+    let mut b = b0.clone();
+    let covered = lay(&mut b, gnd, at(70, 70), at(70, 90));
+    lay(&mut b, gnd, at(140, 70), at(160, 70)); // out of the zone
+    lay(&mut b, sig, at(70, 120), at(90, 120)); // another net's
+    assert_eq!(tracks_in_own_pour(&b, 0), [covered]);
+    let w = own_pour_tracks(&b);
+    assert_eq!(w.len(), 1);
+    assert_eq!((w[0].kind, w[0].layer, w[0].location), (ViolationKind::TrackInOwnPour, Some(LayerId(0)), at(70, 80)));
+    assert!(w[0].message.contains("2.000 mm track of GND on"), "{}", w[0].message);
+    // A stage's judge does not count it; the report does.
+    let has = |r: DrcReport| r.warnings.iter().any(|v| v.kind == ViolationKind::TrackInOwnPour);
+    assert!(has(check(&b)) && !has(judge(&b)));
+
+    // Each of these takes the pour off part of it.
+    let other = |x: i64| {
+        let mut b = b.clone();
+        lay(&mut b, sig, at(x, 75), at(x, 85));
+        b
+    };
+    assert!(tracks_in_own_pour(&other(72), 0).is_empty(), "another net's void");
+    assert_eq!(tracks_in_own_pour(&other(80), 0), [covered], "its void ends before the track");
+    let mut c = b.clone();
+    c.pour_keepouts.push(Keepout {
+        name: None,
+        shape: Shape::circle(at(70, 80), 200 * UM),
+        layers: LayerSet::single(LayerId(0)),
+        kind: KeepoutKind::All,
+        holes: Vec::new(),
+        net: None,
+    });
+    assert!(tracks_in_own_pour(&c, 0).is_empty(), "an area without pours");
+    // Another net's zone that fills first keeps off the track, and would not without it.
+    let over = |priority: u32| {
+        let mut b = b.clone();
+        let z = b.zones().next().unwrap().1.clone();
+        let outline = Polygon::from_rect(&Rect::new(at(60, 60), at(80, 100)));
+        b.add_zone(Zone { net: sig, priority, outline, ..z }).unwrap();
+        b
+    };
+    assert!(tracks_in_own_pour(&over(1), 0).is_empty());
+}
+
+/// A track 10 µm past its pour's outline: reported within [`EDGE_SLACK`], but only
+/// a track covered to its full width has none.
+#[test]
+fn a_track_at_the_edge_of_its_pour_is_covered_within_the_slack_only() {
+    let (mut b, _, gnd, _) = thermal_board(None);
+    // The zone starts at x = 5 mm; the track's edge reaches 10 µm past it.
+    let x = 5 * MM + 65 * UM;
+    let y = |mm: i64| Point::new(x, mm * MM);
+    let t = b.add_track(gnd, LayerId(0), y(7), y(9), 150 * UM, FixedState::Unfixed).unwrap();
+    assert_eq!(tracks_in_own_pour(&b, EDGE_SLACK), [t]);
+    assert!(tracks_in_own_pour(&b, 0).is_empty());
+}
+
+/// Over a thermal relief a track is covered only on a spoke of a pad that has spokes enough
+/// without it.
+#[test]
+fn a_track_across_a_relief_counts_only_along_a_spoke_to_spare() {
+    let (b0, _, gnd, sig) = thermal_board(None);
+    let c = Point::new(10 * MM, 10 * MM);
+    let with = |to: Point, sides: &[(i64, i64)]| {
+        let mut b = b0.clone();
+        b.add_track(gnd, LayerId(0), c, c + to, 150 * UM, FixedState::Unfixed).unwrap();
+        for &(dx, dy) in sides {
+            let mid = c + Point::new(dx * 600 * UM, dy * 600 * UM);
+            let along = Point::new(dy * MM, dx * MM);
+            b.add_track(sig, LayerId(0), mid - along, mid + along, 150 * UM, FixedState::Unfixed).unwrap();
+        }
+        tracks_in_own_pour(&b, 0).len()
+    };
+    assert_eq!(with(Point::new(2 * MM, 0), &[]), 1, "on a spoke, three others");
+    assert_eq!(with(Point::new(2 * MM, 2 * MM), &[]), 0, "between the spokes");
+    // The spoke it lies on and only one other are left: with those two it may go.
+    assert_eq!(with(Point::new(2 * MM, 0), &[(0, 1), (0, -1)]), 1);
+    assert_eq!(with(Point::new(2 * MM, 0), &[(0, 1), (0, -1), (-1, 0)]), 0, "its spoke is the only one");
+}

@@ -2505,7 +2505,7 @@ pub(crate) fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> Ro
             // copper is now a hard obstacle; a pair is held to its own clearance whole,
             // since nothing negotiates it afterwards. Kept only if DRC finds nothing new
             // (an uncoupled pair's two legs do not see each other).
-            let mut clean = (!dropped.is_empty()).then(|| router_core::drc::check(board).violations.len());
+            let mut clean = (!dropped.is_empty()).then(|| router_core::drc::judge(board).violations.len());
             for (k, _) in &dropped {
                 let empty = SoftIndex::new(
                     board.stackup().len(),
@@ -2539,7 +2539,7 @@ pub(crate) fn route_board_unsealed(board: &mut Board, opts: &RouteOptions) -> Ro
                 let one = [Some(r)];
                 let saved = board.clone();
                 let (t, v) = commit(board, one.iter().flatten());
-                let now = router_core::drc::check(board).violations.len();
+                let now = router_core::drc::judge(board).violations.len();
                 if let Some(c) = clean.filter(|&c| now > c) {
                     *board = saved;
                     note(format!("refused, its route would add {} DRC violation(s)", now - c));

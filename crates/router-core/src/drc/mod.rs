@@ -22,6 +22,7 @@ pub mod layout;
 mod clearance;
 mod fab;
 mod flex;
+mod own_pour;
 mod planes;
 mod power;
 mod signal;
@@ -32,6 +33,7 @@ mod tests;
 use clearance::*;
 pub use fab::*;
 pub use flex::*;
+pub use own_pour::*;
 pub use planes::*;
 pub use power::*;
 pub use signal::*;
@@ -210,6 +212,9 @@ pub enum ViolationKind {
     PourEdgeAngle,
     /// A pour piece narrower than 0.4 mm, a neck under it, or an island.
     PourSliver,
+    /// A track wholly inside its own net's pour: it adds no copper, only its joins
+    /// (`drc::tracks_in_own_pour`).
+    TrackInOwnPour,
 }
 
 /// One rule violation.
@@ -318,6 +323,7 @@ pub const CHECKS: &[Check] = &[
     Check { name: "pour_edge_angles", run: layout::pour_edge_angles },
     Check { name: "self_overlaps", run: layout::self_overlaps },
     Check { name: "strict_tees", run: layout::strict_tees },
+    Check { name: "own_pour_tracks", run: own_pour_tracks },
 ];
 
 /// Which warning checks run, and which count as errors. The default runs every check
@@ -347,6 +353,16 @@ impl DrcOptions {
 /// findings of [`CHECKS`] as warnings, unless a sidecar or the caller changed them).
 pub fn check(board: &Board) -> DrcReport {
     check_with(board, &board.drc)
+}
+
+/// [`check`] for a stage weighing one change of its copper against another: without
+/// [`own_pour_tracks`]. A short stub into the net's own pour adds no copper, and the last
+/// stage takes such tracks off (`router_engine::remove_own_pour_tracks`), so it is no
+/// reason to refuse a change that clears another fault (a drop slid off a pour's edge).
+pub fn judge(board: &Board) -> DrcReport {
+    let mut opts = board.drc.clone();
+    opts.skip.insert("own_pour_tracks".into());
+    check_with(board, &opts)
 }
 
 /// Runs a full DRC over the board as `opts` asks. The hard checks and the warning checks

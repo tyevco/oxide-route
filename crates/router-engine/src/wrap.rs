@@ -33,7 +33,7 @@ struct Drop {
 
 /// Warnings and violations by kind, as `bench` counts them.
 fn kinds(b: &Board) -> BTreeMap<String, usize> {
-    let r = drc::check(b);
+    let r = drc::judge(b);
     let mut out = BTreeMap::new();
     for v in
         r.violations.iter().map(|v| format!("E{:?}", v.kind)).chain(r.warnings.iter().map(|v| format!("{:?}", v.kind)))

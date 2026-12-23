@@ -197,3 +197,14 @@ fn clean_joins_leaves_a_board_without_router_copper_alone() {
     assert!(matches!(run.stages[0].report, StageReport::CleanJoins(0)));
     assert_eq!(copper(&b), was);
 }
+
+/// A board without copper of the run inside its pours is left as it is.
+#[test]
+fn own_pour_stage_leaves_a_board_without_router_copper_alone() {
+    let mut b = board();
+    let was = copper(&b);
+    let run = Pipeline::new(100).own_pour().run(&mut b).unwrap();
+    assert_eq!(run.stages[0].name, "own_pour");
+    assert!(matches!(run.stages[0].report, StageReport::OwnPour(0)));
+    assert_eq!(copper(&b), was);
+}

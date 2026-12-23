@@ -25,6 +25,7 @@ mod guide;
 mod held;
 mod optimize;
 mod overlaps;
+mod own_pour;
 mod pair;
 mod pair_anchors;
 mod pathfinder;
@@ -46,6 +47,7 @@ pub use delay::{NetDelay, WindowNet, WindowReport, length_windows, net_delay, ne
 pub use elongate::DetourReport;
 pub use optimize::{OptimizeReport, optimize, optimize_on};
 pub use overlaps::merge_overlaps;
+pub use own_pour::remove_own_pour_tracks;
 pub use pathfinder::{
     ConnReport, IterationReport, PairReport, RouteOptions, RouteReport, budget_reroute, chain_reroute, cleanup_reroute,
     route_board,

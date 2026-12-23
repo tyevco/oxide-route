@@ -231,6 +231,9 @@ pub struct PourTest<'a> {
     pub over: Vec<(Arc<crate::fill::Fill>, std::collections::HashSet<u32>, Coord)>,
     /// Half the zone's minimum width.
     pub half: Coord,
+    /// How much smaller than it is a void is taken: [`POUR_SLACK`] for the spokes the
+    /// filler keeps; 0 to be sure of the pour.
+    pub slack: Coord,
 }
 
 impl<'a> PourTest<'a> {
@@ -275,7 +278,7 @@ impl<'a> PourTest<'a> {
                 (fill, kept, d)
             })
             .collect();
-        PourTest { area, fill, reliefs, over, half: min_width / 2 }
+        PourTest { area, fill, reliefs, over, half: min_width / 2, slack: POUR_SLACK }
     }
 
     /// `true` if the pour covers `p` as the EDA tool fills it (KiCad's spoke test area):
@@ -284,7 +287,7 @@ impl<'a> PourTest<'a> {
     /// of other nets (by the clearance), clear of every other net's void (exact distances,
     /// so a point just clear of a void counts as it does in KiCad) and of keepouts; i.e. `p` survives
     /// the fill's minimum-width pruning (deflate, then inflate by `half`). Centres are
-    /// tried at `p` and on three rings around it; voids are taken [`POUR_SLACK`] smaller.
+    /// tried at `p` and on three rings around it; voids are taken `slack` smaller.
     pub fn holds(&self, board: &Board, p: Point) -> bool {
         self.holds_at(board, p, false)
     }
@@ -323,12 +326,12 @@ impl<'a> PourTest<'a> {
         let fits = |c: Point| {
             let dot = Shape::circle(c, half);
             area.contains(c)
-                && self.reliefs.iter().all(|(sh, gap)| sh.clearance_ok(&dot, (*gap - POUR_SLACK).max(0)))
+                && self.reliefs.iter().all(|(sh, gap)| sh.clearance_ok(&dot, (*gap - self.slack).max(0)))
                 && self.over.iter().all(|(o, kept, d)| {
-                    !o.any_near(c, half + (*d - POUR_SLACK).max(0), &|k| !finally || kept.contains(&k))
+                    !o.any_near(c, half + (*d - self.slack).max(0), &|k| !finally || kept.contains(&k))
                 })
                 && voids.iter().all(|(sh, d)| match d {
-                    Some(d) => sh.clearance_ok(&dot, (*d - POUR_SLACK).max(0)),
+                    Some(d) => sh.clearance_ok(&dot, (*d - self.slack).max(0)),
                     None => !sh.intersects(&dot),
                 })
         };

@@ -1226,7 +1226,7 @@ fn faults(board: &Board, net: NetId) -> (usize, usize) {
 
 /// Whole-board DRC, by kind (errors apart).
 fn kinds(b: &Board) -> BTreeMap<(bool, K), usize> {
-    let r = router_core::drc::check(b);
+    let r = router_core::drc::judge(b);
     let mut out = BTreeMap::new();
     for (e, v) in r.violations.iter().map(|v| (true, v)).chain(r.warnings.iter().map(|v| (false, v))) {
         *out.entry((e, v.kind)).or_insert(0) += 1;

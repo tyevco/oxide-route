@@ -9,7 +9,7 @@ Organize the project as a Cargo workspace:
 - `router-dsn`: Specctra `.dsn` parser and `.ses` serializer (`winnow` or `nom`), plus `constraints.toml` sidecar loader (`serde` + `toml`).
 - `router-bga`: Topological BGA grid detector, power/ground plane-drop solver, ring/quadrant classifier, dog-bone & VIPPO microvia synthesizer, and network-flow escape router.
 - `router-engine`: Coupled differential-pair ribbon router, PathFinder negotiated-congestion A* router, octilinear push-and-shove, and propagation-delay serpentine length tuner.
-- `router-pipeline`: the stage pipeline (`Pipeline` of `Stage`s: fanout, route, optimise, tune, skew rules, thermals, clean joins, unused-pad removal, custom stages) over one `Board`, observable stage by stage; the one place the stage order and inputs are decided.
+- `router-pipeline`: the stage pipeline (`Pipeline` of `Stage`s: fanout, route, optimise, tune, skew rules, thermals, clean joins, own-pour removal, unused-pad removal, custom stages) over one `Board`, observable stage by stage; the one place the stage order and inputs are decided.
 - `router-cli`: Headless CLI (`clap`), structured JSON progress logs (`tracing`), and a standalone SVG board visualizer for step-by-step geometric debugging.
 
 ### Data-Oriented Design & Precision
@@ -460,7 +460,8 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   and embedders build a `Pipeline`; never sequence fanout / route / optimise / tune by hand in
   a front end. The CLI and `bench` order them fanout, route, optimise, tune, skew rules,
   thermals (after the other copper stages so it relieves what any of them starves), clean
-  joins (transactional over every DRC kind, on the finished board), unused-pad removal.
+  joins (transactional over every DRC kind, on the finished board), own-pour removal (once
+  no stage lays copper any more), unused-pad removal.
   Sidecar BGA sections become fanout options in
   `router_cli::plan::fanout`.
 - See `docs/architecture.md` for the layering and the ranked list of known gaps; update it
@@ -579,6 +580,26 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   tracks as wide as before (`stars::carries`). The price sets of one attempt search one
   board, so they share what the board alone answers (`clean::Ground`: legal moves, via
   sites): the first is searched alone, the rest in parallel, and all are judged in order.
+  `TrackInOwnPour` (own check `own_pour_tracks`, `drc::tracks_in_own_pour`): a track whose
+  copper, each edge less `EDGE_SLACK` (20 µm) and without its round ends, lies wholly inside
+  one zone's fill of its own net, so it adds none. Judged from exact distances on the safe
+  side, not from the raster: the outline, cut-outs, board edge, `plane_void`s, drills,
+  keepouts and `Board::pour_keepouts` (rule areas that forbid pours, corners a zone's
+  smoothing rounds off; read by this check only), what the minimum width prunes
+  (`PourTest::holds_final` with no slack), and never near the outline of a zone that fills
+  first (another net's fill keeps off the track and would take its room). Over a thermal
+  relief it must lie on a spoke of a pad with `MIN_RESOLVED_SPOKES` kept without it. A
+  partly covered track is not one: it leads where the pour does not reach. Hatched zones and
+  plane layers without a zone cover nothing. `own_pour::remove_own_pour_tracks` (the
+  pipeline's `OwnPour` stage, with `--optimize`, on by default, `--no-own-pour`; after
+  clean joins) takes the run's own (`Unfixed`) ones off where covered to their full width
+  (slack 0, so no path gets narrower); pairs, match groups, length windows, meanders and arc
+  chords stay, and so does a route's last step into a via's centre while the route does.
+  All are tried at once, then without those beside what got worse, then by halves (at most
+  `MAX_JUDGED` whole-board DRC runs), kept only with no net in more islands and no DRC kind
+  up. Held ones are reported only. Stages judge their changes with `drc::judge`, which is
+  `drc::check` without this check: a stub into the net's own pour (a drop slid off a pour
+  edge) is no reason to refuse a change, as the last stage takes it off.
   `PourEdgeAngle` (own check `pour_edge_angles`) flags outline / cut-out edges off
   0/45/90° by over 0.5°, runs of gently turning chords within an arc sagitta (flattened arcs) exempt.
   `drc::starved_thermals` (`StarvedThermal`, KiCad `starved_thermal`) counts as KiCad
