@@ -445,10 +445,12 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
     vias within budget and every other pour whole, also at the width the EDA tool fills to
     (a first version judged pours at the fab's minimum width only and left a ground pad
     behind a neck KiCad does not fill). On a real 6-layer board it took the findings from
-    30 to 21 on a partial signal route (the routed nets' own 20 to 11; the rest is held
-    copper, which it never moves) and from 40 to 34 on a full re-route, and the millimetres
-    of other nets in supply pours from 737 to 623 and from 642 to 547, for about 80 s more
-    each; KiCad's DRC counts stayed the same in every kind. What is left has no way round
+    29 to 22 on a partial signal route (the routed nets' own 19 to 12; the rest is held
+    copper, which it never moves) and from 44 to 38 on a full re-route, and the millimetres
+    of other nets in supply pours from 737 to 622 and from 642 to 547, for about 80 s more
+    each; KiCad's DRC counts stayed the same in every kind. The
+    traces moved out of the way do cut the outer ground pours into more areas (still tied to
+    the ground planes by their vias). What is left has no way round
     within its via budget, would have ground pours wrap round more vias, or belongs to
     pairs and other nets it may not move. Pricing the pours during negotiation instead
     (twice a move's length) left the full re-route with about as many findings, more trace in the

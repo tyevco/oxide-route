@@ -464,8 +464,10 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   raster, as filled and with the foreign traces taken out) that ends under what it needs
   (the rail's class width on that layer, or `POUR_NECK`, 1 mm, where the class says
   nothing of its own; never more than the pads and vias on the lesser side are wide
-  together) and has lost two raster cells or more to traces, or when it runs `POUR_RUN` (10 mm) or
-  more in the pour. Held copper is reported like the router's. Every other stage's "no kind
+  together) and has lost two raster cells or more to traces or is cut apart, or when it runs
+  `POUR_RUN` (10 mm) or more in the pour. A pad or via joins the pour as wide as the pour
+  touches it anywhere round it (`Raster::under`), not at its centre: a trace along one side of
+  a long pad squeezes nothing, and a via on the pour's edge can still be cut off. Held copper is reported like the router's. Every other stage's "no kind
   may grow" judge leaves this kind out (`router_engine::judged`), since the last stage works
   it off: counting it there cost pairs their skew.
   `router_engine::leave_pours` (the pipeline's `LeavePours` stage, last copper stage, with

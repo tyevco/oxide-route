@@ -399,7 +399,7 @@ impl FillMask {
     }
 
     /// Copper cells whose centre lies within `d` of `shape`.
-    fn cells_near(&self, shape: &Shape, d: Coord) -> Vec<usize> {
+    pub(crate) fn cells_near(&self, shape: &Shape, d: Coord) -> Vec<usize> {
         let mut out = Vec::new();
         let mut one = |part: &Shape| {
             let b = part.bbox().inflate(d);

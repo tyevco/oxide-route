@@ -24,7 +24,8 @@ pub const POUR_ESCAPE: Coord = 2 * MM;
 /// across: the current has to go round a slot of that length wherever the pour's necks are.
 pub const POUR_RUN: Coord = 10 * MM;
 
-/// A neck has to lose this much (nm) to traces to count: two cells of the pour's raster.
+/// A neck has to lose this much (nm) to traces to count, unless they cut it: two cells of the
+/// pour's raster.
 const NECK_LOSS: Coord = 2 * CELL;
 
 /// What the traces do to one neck of a pour.
@@ -87,6 +88,56 @@ impl Raster<'_> {
     fn new(mask: &FillMask, half: Coord, cap: usize) -> Raster<'_> {
         let (cells, nx, origin) = mask.raster();
         Raster { cells, nx, origin, room: room(cells, nx, cap), half }
+    }
+
+    /// Joins each feed's own copper to the pour as wide as it touches it: a pad or via
+    /// carries the current to whichever side of it the pour is wide on, and past the pour's
+    /// edge. The cells under it count as wide as any, and where the free circle round a cell
+    /// (its `room`) reaches the feed, so do the cells between them as that one.
+    fn under(mut self, mask: &FillMask, feeds: &[Feed], cap: usize) -> Self {
+        let open = self.room.clone();
+        let most = open.iter().copied().max().unwrap_or(0);
+        for f in feeds {
+            // Each cell near the feed with (about) the nearest of the cells under it.
+            let mut from: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+            let mut queue = std::collections::VecDeque::new();
+            // (1 nm: a point in a polygon is at distance 0, which is clear of it.)
+            for k in mask.cells_near(&f.shape, 1) {
+                self.room[k] = most;
+                from.insert(k, k);
+                queue.push_back(k);
+            }
+            while let Some(k) = queue.pop_front() {
+                let s = from[&k];
+                let (i, j) = ((k % self.nx) as i64, (k / self.nx) as i64);
+                let (di, dj) = ((s % self.nx) as i64 - i, (s / self.nx) as i64 - j);
+                let d = ((di * di + dj * dj) as f64).sqrt();
+                if d + 1.0 <= f64::from(open[k]).sqrt() {
+                    let n = di.abs().max(dj.abs()).max(1);
+                    // Each step sideways and up apart, so the cells meet at their sides.
+                    let mut last = j;
+                    for t in 0..=n {
+                        let (x, y) = (i + di * t / n, j + dj * t / n);
+                        for y in [last, y] {
+                            let c = y as usize * self.nx + x as usize;
+                            if open[c] > 0 {
+                                self.room[c] = self.room[c].max(open[k]);
+                            }
+                        }
+                        last = y;
+                    }
+                }
+                if d < cap as f64 {
+                    for n in self.around(k) {
+                        if open[n] > 0 && !from.contains_key(&n) {
+                            from.insert(n, s);
+                            queue.push_back(n);
+                        }
+                    }
+                }
+            }
+        }
+        self
     }
 
     fn centre(&self, k: usize) -> Point {
@@ -365,26 +416,26 @@ fn traces_of(board: &Board, area: &CopperArea, fill: &Fill) -> Vec<PourTrace> {
     let half = board.rules.limits.min_trace_width / 2;
     let need = rail_width(board, area.net, area.layer);
     let cap = ((need - 2 * half).max(0) / CELL / 2 + 2) as usize;
-    let without = Raster::new(&bare, half, cap);
-    let with = Raster::new(&now, half, cap);
     let feeds = feeds(board, area);
+    let without = Raster::new(&bare, half, cap).under(&bare, &feeds, cap);
+    let with = Raster::new(&now, half, cap).under(&now, &feeds, cap);
     // The cell a feed joins the pour at: its centre, or the copper nearest it on its shape.
-    let cell_of = |f: &Feed| -> Option<usize> {
+    let cell_of = |r: &Raster<'_>, f: &Feed| -> Option<usize> {
         let c = f.shape.bbox().center();
-        without.cell(c).filter(|&k| without.cells[k]).or_else(|| {
+        r.cell(c).filter(|&k| r.cells[k]).or_else(|| {
             let b = f.shape.bbox();
             let (lo, hi) = (b.min, b.max);
             let steps = |a: Coord, z: Coord| (0..=(z - a) / CELL).map(move |s| a + s * CELL);
             steps(lo.y, hi.y)
                 .flat_map(|y| steps(lo.x, hi.x).map(move |x| Point::new(x, y)))
                 .filter(|&p| f.shape.contains_point(p))
-                .filter_map(|p| without.cell(p).filter(|&k| without.cells[k]).map(|k| (p.dist(c), k)))
+                .filter_map(|p| r.cell(p).filter(|&k| r.cells[k]).map(|k| (p.dist(c), k)))
                 .min_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)))
                 .map(|x| x.1)
         })
     };
-    let at0: Vec<Option<usize>> = feeds.iter().map(cell_of).collect();
-    let at1: Vec<Option<usize>> = at0.iter().map(|k| k.filter(|&k| with.cells[k])).collect();
+    let at0: Vec<Option<usize>> = feeds.iter().map(|f| cell_of(&without, f)).collect();
+    let at1: Vec<Option<usize>> = feeds.iter().map(|f| cell_of(&with, f)).collect();
 
     // The pieces the pour would have that feed something: only there does a trace take
     // copper that is used.
@@ -479,7 +530,8 @@ fn traces_of(board: &Board, area: &CopperArea, fill: &Fill) -> Vec<PourTrace> {
             continue;
         }
         let r0 = widest(j.a, j.b);
-        if without.width(r0).min(needed) < width + NECK_LOSS {
+        // A pour cut apart counts however narrow it was there.
+        if width > 0 && without.width(r0).min(needed) < width + NECK_LOSS {
             continue;
         }
         let neck = |at: Point| PourNeck { width, without: without.width(r0), needed, at };
@@ -709,6 +761,45 @@ mod tests {
         lay(&mut b, t, &[(20.0, 18.0), (20.0, 10.6)]);
         let v = traces_in_pours(&b);
         assert_eq!(v.len(), 2, "{v:#?}");
+    }
+
+    /// A trace close along one side of a long pad leaves its other side open: the current
+    /// takes the pad's own copper there.
+    #[test]
+    fn a_trace_beside_a_long_pad_does_not_squeeze_it() {
+        let (mut b, s) = pour("VCC3V3");
+        let r = b.net_by_name("VCC3V3").unwrap();
+        let bar = Shape::rect(Rect::new(mm(-0.6, -0.15), mm(0.6, 0.15)));
+        let ps = b.add_padstack(Padstack::smd("bar", TOP, bar));
+        let fp = b.add_footprint(Footprint {
+            name: "L".into(),
+            pins: vec![FootprintPin { name: "1".into(), padstack: ps, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+            courtyard: None,
+        });
+        let c = b.place_component("L", fp, Placement::front(mm(20.0, 10.0), 0)).unwrap();
+        let p = b.component(c).pads[0];
+        b.connect_pad(p, r).unwrap();
+        lay(&mut b, s, &[(18.0, 10.4), (22.0, 10.4)]);
+        let t = pour_traces(&b);
+        assert_eq!((t.len(), t[0].neck), (1, None));
+        // On both sides of it, all but its ends: now it is squeezed.
+        lay(&mut b, s, &[(18.0, 9.6), (22.0, 9.6)]);
+        assert!(pour_traces(&b)[0].neck.is_some());
+    }
+
+    /// A via on the pour's edge, its centre just inside, that a trace cuts off.
+    #[test]
+    fn a_via_on_the_pours_edge_cut_off_is_flagged() {
+        let (mut b, s) = pour("VCC3V3");
+        let r = b.net_by_name("VCC3V3").unwrap();
+        let through =
+            b.add_padstack(Padstack::through("v", b.stackup().all(), Shape::circle(Point::ORIGIN, 300 * UM), 300 * UM));
+        b.add_via(r, mm(20.0, 5.02), through, None, FixedState::Unfixed).unwrap();
+        assert!(traces_in_pours(&b).is_empty());
+        lay(&mut b, s, &[(19.0, 4.0), (19.0, 6.0), (21.0, 6.0), (21.0, 4.0)]);
+        let v = traces_in_pours(&b);
+        assert_eq!(v.len(), 1);
+        assert!(v[0].message.contains("cuts it apart"), "{}", v[0].message);
     }
 
     #[test]
