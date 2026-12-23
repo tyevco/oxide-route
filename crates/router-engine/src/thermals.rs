@@ -110,7 +110,7 @@ fn movable_net(board: &Board, opts: &RouteOptions, net: NetId) -> bool {
 fn kinds(board: &Board) -> BTreeMap<String, usize> {
     let r = router_core::drc::check(board);
     let mut m = BTreeMap::new();
-    for v in r.violations.iter().chain(&r.warnings) {
+    for v in r.violations.iter().chain(crate::judged(&r)) {
         *m.entry(format!("{:?}", v.kind)).or_default() += 1;
     }
     m
@@ -431,7 +431,7 @@ pub fn stub_starved_thermals(board: &mut Board, snap: Coord) -> usize {
         }
         let r = router_core::drc::check(board);
         let mut now: BTreeMap<String, usize> = BTreeMap::new();
-        for v in r.violations.iter().chain(&r.warnings) {
+        for v in r.violations.iter().chain(crate::judged(&r)) {
             *now.entry(format!("{:?}", v.kind)).or_default() += 1;
         }
         let grown: BTreeSet<String> = now

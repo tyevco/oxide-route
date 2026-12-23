@@ -9,7 +9,7 @@ Organize the project as a Cargo workspace:
 - `router-dsn`: Specctra `.dsn` parser and `.ses` serializer (`winnow` or `nom`), plus `constraints.toml` sidecar loader (`serde` + `toml`).
 - `router-bga`: Topological BGA grid detector, power/ground plane-drop solver, ring/quadrant classifier, dog-bone & VIPPO microvia synthesizer, and network-flow escape router.
 - `router-engine`: Coupled differential-pair ribbon router, PathFinder negotiated-congestion A* router, octilinear push-and-shove, and propagation-delay serpentine length tuner.
-- `router-pipeline`: the stage pipeline (`Pipeline` of `Stage`s: fanout, route, optimise, tune, skew rules, thermals, clean joins, unused-pad removal, custom stages) over one `Board`, observable stage by stage; the one place the stage order and inputs are decided.
+- `router-pipeline`: the stage pipeline (`Pipeline` of `Stage`s: fanout, route, optimise, tune, skew rules, thermals, clean joins, leave pours, unused-pad removal, custom stages) over one `Board`, observable stage by stage; the one place the stage order and inputs are decided.
 - `router-cli`: Headless CLI (`clap`), structured JSON progress logs (`tracing`), and a standalone SVG board visualizer for step-by-step geometric debugging.
 
 ### Data-Oriented Design & Precision
@@ -456,11 +456,35 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   counts all its legs). `astar::route_search` searches without counting first and counts
   vias only when that path has too many, so where the limit does not bind results are
   unchanged.
+- `TraceInPour` (`drc::traces_in_pours` over `drc::pour_traces`) judges other nets' traces in
+  each supply pour (zones of nets that are not ground: ground pours on routed layers are there
+  to flow round traces). A trace within `POUR_ESCAPE` (2 mm) of its own pads in the zone is
+  the escape they need and is not counted. A net warns, once per zone, when its trace
+  bounds or cuts a neck between the pour's own pads and vias (widest ways over the pour's
+  raster, as filled and with the foreign traces taken out) that ends under what it needs
+  (the rail's class width on that layer, or `POUR_NECK`, 1 mm, where the class says
+  nothing of its own; never more than the pads and vias on the lesser side are wide
+  together) and has lost two raster cells or more to traces, or when it runs `POUR_RUN` (10 mm) or
+  more in the pour. Held copper is reported like the router's. Every other stage's "no kind
+  may grow" judge leaves this kind out (`router_engine::judged`), since the last stage works
+  it off: counting it there cost pairs their skew.
+  `router_engine::leave_pours` (the pipeline's `LeavePours` stage, last copper stage, with
+  `--optimize`, on by default, `--no-leave-pours`) routes each flagged plain net of the run
+  (nets `clean_reroute` may move as signals; no pairs, match groups, length windows, areas or
+  return paths) again alone: its runs in pours one at a time, then whole, by the clean search
+  with supply pours priced, then the router's own (`RouteOptions::supply_pour_price`, for
+  this pass only). Kept only if the net runs ≥ 1 mm and 10 % less in supply pours or squeezes
+  them less, and neither more, on `clean_reroute`'s terms (connectivity, width, via budget,
+  copper, no strict tee or jog more), no DRC kind above its count when the pass began, no
+  track end more off a via's centre, and other nets' pours in no more islands also when
+  poured at the zones' `min_thickness` and half of it (`clean::pours::Thin`: `fill` keeps
+  ways the EDA tool drops). Only `Unfixed` copper of the net moves; log target `leave_pours`.
 - Stage order and inputs live in `router_pipeline` only: the CLI (`build_pipeline`), `bench`
   and embedders build a `Pipeline`; never sequence fanout / route / optimise / tune by hand in
   a front end. The CLI and `bench` order them fanout, route, optimise, tune, skew rules,
   thermals (after the other copper stages so it relieves what any of them starves), clean
-  joins (transactional over every DRC kind, on the finished board), unused-pad removal.
+  joins (transactional over every DRC kind, on the finished board), leave pours, unused-pad
+  removal.
   Sidecar BGA sections become fanout options in
   `router_cli::plan::fanout`.
 - See `docs/architecture.md` for the layering and the ranked list of known gaps; update it

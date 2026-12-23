@@ -170,6 +170,15 @@ impl<'a> Preferences<'a> {
         self.stagger = (!board.bend_areas.is_empty()).then(|| job_nets(job));
         self.own = Some(job_nets(job));
     }
+
+    /// Prices `net`'s moves on routable `layers` over other nets' supply pours (zones of
+    /// nets that are not ground) at `scale` times their length.
+    pub fn price_supply_pours(&mut self, board: &'a Board, layers: &[LayerId], net: NetId, scale: f64) {
+        let supply =
+            |z: &router_core::board::Zone| z.net != net && board.net(z.net).kind != router_core::board::NetKind::Ground;
+        let on = |l: LayerId| board.zones().map(|(_, z)| z).filter(|z| z.layer == l && supply(z)).collect();
+        self.budget_pours = Some((layers.iter().map(|&l| on(l)).collect(), scale));
+    }
 }
 
 /// The product of every preference's multiplier for the move `a → b` on routable layer

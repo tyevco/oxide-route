@@ -436,6 +436,24 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
     routed copper, culprits by halving) and the cells they took are priced
     (`PourGuard`, `POUR_CUT_FACTOR`) in a reroute of the culprits, then of the whole run,
     kept only if nothing is lost; necks a route has no other way past stay cut.
+    Traces that leave a supply pour in one piece but slot it are found by the
+    `TraceInPour` check (`drc::pour_traces`: necks between the pour's own pads and vias
+    narrowed under what the rail needs, or runs of 10 mm and more; ground pours are left
+    out, as they are there to flow round traces). The pipeline's last copper stage,
+    `router_engine::leave_pours` (`--no-leave-pours` off), routes the flagged plain nets
+    again round the pours, one at a time on the finished board, kept only with no DRC kind up,
+    vias within budget and every other pour whole, also at the width the EDA tool fills to
+    (a first version judged pours at the fab's minimum width only and left a ground pad
+    behind a neck KiCad does not fill). On a real 6-layer board it took the findings from
+    30 to 21 on a partial signal route (the routed nets' own 20 to 11; the rest is held
+    copper, which it never moves) and from 40 to 34 on a full re-route, and the millimetres
+    of other nets in supply pours from 737 to 623 and from 642 to 547, for about 80 s more
+    each; KiCad's DRC counts stayed the same in every kind. What is left has no way round
+    within its via budget, would have ground pours wrap round more vias, or belongs to
+    pairs and other nets it may not move. Pricing the pours during negotiation instead
+    (twice a move's length) left the full re-route with about as many findings, more trace in the
+    main supply pours, and more antipad webs, pour wraps and strict tees, so it is not
+    offered. Bare necks are judged at the rail's class width: no current is solved for.
 11. **Branched pairs.** A pair whose nets branch differently (unequal connection counts,
     or branches that do not run side by side) is routed single-ended and reported so.
 12. **Hole clearance in relaxed regions.** Where a neck-down clearance is far below

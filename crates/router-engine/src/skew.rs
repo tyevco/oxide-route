@@ -237,7 +237,7 @@ fn length_held(board: &Board, p: NetId, n: NetId) -> Option<f64> {
 /// Violation and warning counts by kind.
 fn kinds(r: &router_core::drc::DrcReport) -> BTreeMap<String, usize> {
     let mut m = BTreeMap::new();
-    for v in r.violations.iter().chain(&r.warnings) {
+    for v in r.violations.iter().chain(crate::judged(r)) {
         *m.entry(format!("{:?}", v.kind)).or_default() += 1;
     }
     m
@@ -259,7 +259,7 @@ impl Baseline {
     /// The items of kinds `now` has more of that were not there before.
     fn worse<'a>(&self, now: &'a router_core::drc::DrcReport) -> Vec<&'a router_core::drc::Violation> {
         let grown = kinds(now);
-        let more = |k: &str| grown[k] > self.kinds.get(k).copied().unwrap_or(0);
+        let more = |k: &str| grown.get(k).copied().unwrap_or(0) > self.kinds.get(k).copied().unwrap_or(0);
         let all = now.violations.iter().chain(&now.warnings);
         all.filter(|v| more(&format!("{:?}", v.kind)) && !self.messages.contains(&v.message)).collect()
     }

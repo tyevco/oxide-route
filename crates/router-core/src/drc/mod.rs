@@ -23,6 +23,7 @@ mod clearance;
 mod fab;
 mod flex;
 mod planes;
+mod pour_traces;
 mod power;
 mod signal;
 mod skew;
@@ -33,6 +34,7 @@ use clearance::*;
 pub use fab::*;
 pub use flex::*;
 pub use planes::*;
+pub use pour_traces::*;
 pub use power::*;
 pub use signal::*;
 pub use skew::*;
@@ -210,6 +212,9 @@ pub enum ViolationKind {
     PourEdgeAngle,
     /// A pour piece narrower than 0.4 mm, a neck under it, or an island.
     PourSliver,
+    /// Another net's trace in a supply pour narrows the pour between the pads and vias it
+    /// feeds (`drc::traces_in_pours`).
+    TraceInPour,
 }
 
 /// One rule violation.
@@ -318,6 +323,7 @@ pub const CHECKS: &[Check] = &[
     Check { name: "pour_edge_angles", run: layout::pour_edge_angles },
     Check { name: "self_overlaps", run: layout::self_overlaps },
     Check { name: "strict_tees", run: layout::strict_tees },
+    Check { name: "traces_in_pours", run: traces_in_pours },
 ];
 
 /// Which warning checks run, and which count as errors. The default runs every check

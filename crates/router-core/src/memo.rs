@@ -26,7 +26,7 @@ use rayon::prelude::*;
 
 use crate::Board;
 use crate::board::{CopperArea, Design, Track, Via};
-use crate::drc::{ThermalPad, Violation};
+use crate::drc::{PourTrace, ThermalPad, Violation};
 use crate::fill::{Fill, Poured};
 use crate::geom::Rect;
 use crate::ids::{ItemRef, PadId, TrackId, ViaId};
@@ -98,6 +98,14 @@ struct PoursKey {
     vias: Vec<(ViaId, Via)>,
 }
 
+/// What `drc::pour_traces` reads of one pour: everything that cuts it, and every item in its
+/// box (its own net's pads and vias are what it feeds).
+#[derive(PartialEq)]
+struct TracesKey {
+    fill: FillKey,
+    items: Vec<Item>,
+}
+
 /// What `drc::thermal_pads` reads of one pour: the pour, the box its layer is read in with
 /// every item there, and the tracks at its thermal pads on other layers (one can join a
 /// through pad).
@@ -162,6 +170,7 @@ struct Memo {
     fills: Kept<FillKey, Poured>,
     pours: Kept<PoursKey, Arc<Vec<Violation>>>,
     thermals: Kept<ThermalKey, Arc<Vec<ThermalPad>>>,
+    traces: Kept<TracesKey, Arc<Vec<PourTrace>>>,
 }
 
 /// Drops the oldest results past [`ENTRIES`] of them or `budget` of `weight` in all.
@@ -206,6 +215,12 @@ pub fn handle() -> Handle {
 }
 
 impl Handle {
+    /// An empty memo of its own, for boards judged by other rules than the thread's
+    /// ([`with_memo`]'s results are for one set of rules).
+    pub fn fresh() -> Handle {
+        Handle(Some(Arc::default()))
+    }
+
     /// Runs `f` with this memo as the thread's, whatever the thread's own was (a worker may
     /// be lent to other work in the middle of its own).
     pub fn enter<R>(&self, f: impl FnOnce() -> R) -> R {
@@ -334,6 +349,17 @@ pub fn pours(
     let key =
         PoursKey { fill: fill_key(board, area), items: items_in(board, area, area.outline.bbox(), &|_| false), vias };
     let e = entry(&memo, key, |m| &mut m.pours, |_| 1, ENTRIES);
+    e.value.get_or_init(|| Arc::new(make())).clone()
+}
+
+/// Other nets' traces in the pour of `area` (`make` gives them, from its pour), remembered
+/// inside [`with_memo`].
+pub fn traces(board: &Board, area: &CopperArea, make: impl FnOnce() -> Vec<PourTrace>) -> Arc<Vec<PourTrace>> {
+    let Handle(Some(memo)) = handle() else { return Arc::new(make()) };
+    // Of the net's own copper only its vias feed the pour; its tracks do not matter.
+    let own = |it: ItemRef| matches!(it, ItemRef::Track(t) if board.track(t).net == area.net);
+    let key = TracesKey { fill: fill_key(board, area), items: items_in(board, area, area.outline.bbox(), &own) };
+    let e = entry(&memo, key, |m| &mut m.traces, |_| 1, ENTRIES);
     e.value.get_or_init(|| Arc::new(make())).clone()
 }
 

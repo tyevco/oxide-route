@@ -168,6 +168,12 @@ pub struct RouteOptions {
     /// other warning kinds (antipad webs, strict tees); the optimiser's
     /// `wrap::slide_wrapped_drops` moves drops locally instead.
     pub wrap_vias: bool,
+    /// What a single-ended net's move over another net's supply pour (a zone of a net that
+    /// is not ground) costs, times its length (1: nothing more). Set by
+    /// [`crate::leave_pours`] for the nets it routes again alone. Not for whole runs: on a
+    /// real board's full re-route a price of 2 left as much in the pours, only elsewhere, and
+    /// more antipad webs, pour wraps and strict tees.
+    pub supply_pour_price: f64,
 }
 
 impl Default for RouteOptions {
@@ -210,6 +216,7 @@ impl Default for RouteOptions {
             price_spokes: false,
             spoke_guard: None,
             wrap_vias: false,
+            supply_pour_price: 1.0,
         }
     }
 }
@@ -850,6 +857,9 @@ impl Negotiation<'_> {
                         env.prefs.for_job(board, &self.jobs[k]);
                         env.prefs.pour_guard = self.pour_guard.as_deref();
                         env.prefs.spokes = self.spoke_guard.as_deref();
+                        if let (Job::Single(c), true) = (&self.jobs[k], opts.supply_pour_price > 1.0) {
+                            env.prefs.price_supply_pours(board, &env.layers, c.net, opts.supply_pour_price);
+                        }
                         // A job that failed twice (from both ends) is guided whatever its length.
                         if self.state[k].boost >= 4 {
                             env.guide_span = 0;
