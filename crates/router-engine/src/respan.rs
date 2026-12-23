@@ -774,19 +774,27 @@ mod tests {
     }
 
     /// Where N starts beside the middle of P's first track, the copper P meets at that
-    /// track's own start (within a width of the stretch) is no reason to refuse the redraw.
+    /// track's own start (within a width of the stretch) is no reason to refuse the redraw:
+    /// a step aside and back between two runs in line goes whole, which only a redraw from
+    /// the first run can do.
     #[test]
     fn a_stretch_starting_inside_a_track_is_redrawn_from_its_end() {
         let (mut b, p, n) = board();
-        staircase(&mut b, p, n, 5, FixedState::Unfixed);
-        let at = Point::new(5 * MM, 10 * MM);
-        lay(&mut b, p, &[at + Point::new(-60_000, 60_000), at], FixedState::Unfixed);
-        let first = Leg::of(&b, n, Some(at)).unwrap().tracks[0].clone();
-        b.remove_track(first.0);
-        lay(&mut b, n, &[first.1.seg.a + Point::new(30_000, 0), first.1.seg.b], FixedState::Unfixed);
+        let q = |x: Coord, y: Coord| Point::new(5 * MM + x, 10 * MM + y);
+        // N's corners lie further along by this where the pair turns towards P.
+        let shift = 124_300;
+        let step = |s: Coord, y: Coord| {
+            [(3 * MM + s, y), (4 * MM + s, y + MM), (7 * MM - s, y + MM), (8 * MM - s, y), (15 * MM, y)]
+        };
+        let line = |from: &[Point], s: Coord, y: Coord| -> Vec<Point> {
+            from.iter().copied().chain(step(s, y).map(|(x, y)| q(x, y))).collect()
+        };
+        lay(&mut b, p, &line(&[q(-60_000, 60_000), q(0, 0)], 0, 0), FixedState::Unfixed);
+        lay(&mut b, n, &line(&[q(30_000, -PITCH)], shift, -PITCH), FixedState::Unfixed);
         let e = (ends(&b, p), ends(&b, n));
-        assert_eq!(straighten_pair(&mut b, p, n, 100, false), 16);
+        assert_eq!(straighten_pair(&mut b, p, n, 100, false), 8);
         assert_eq!((ends(&b, p), ends(&b, n)), e);
+        assert_eq!(b.tracks().count(), 3);
         assert!(router_core::drc::check(&b).is_clean());
     }
 
