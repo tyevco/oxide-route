@@ -307,7 +307,9 @@ centre-to-centre).** — **Done.**
   Coupled pairs' legs have such turns slid out of their vias and pads before phase
   matching (`pair_anchors`), within the pair's uncoupled limit.
   Steps and jogs those leave are routed again piece by piece with straight joins
-  (`clean::clean_reroute`, the pipeline's last copper stage), kept only where no DRC kind grows.
+  (`clean::clean_reroute`, the pipeline's last copper stage), at another pad or via of the net
+  where a third run ends on one, kept only where no DRC kind grows. A supply's tees off its
+  pads and vias are moved onto one (`clean::stars`), never behind thinner copper.
 
 ## 5. Vias
 
