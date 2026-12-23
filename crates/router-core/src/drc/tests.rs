@@ -2690,6 +2690,28 @@ fn tracks_wholly_inside_their_own_pour_are_reported() {
     assert!(tracks_in_own_pour(&over(1), 0).is_empty());
 }
 
+/// A zone whose source gives no fill settings (every Specctra one) covers nothing: how its
+/// tool will relieve pads and prune the pour is not known.
+#[test]
+fn a_pour_without_fill_settings_covers_no_track() {
+    use crate::board::Zone;
+    let (b0, _, gnd, sig) = thermal_board(None);
+    let model = b0.zones().next().unwrap().1.clone();
+    let found = |change: &dyn Fn(&mut Zone)| {
+        let mut b = b0.clone();
+        let mut z = Zone { net: sig, layer: LayerId(1), ..model.clone() };
+        change(&mut z);
+        b.add_zone(z).unwrap();
+        let at = |y: i64| Point::new(7 * MM, y * MM);
+        b.add_track(sig, LayerId(1), at(7), at(9), 150 * UM, FixedState::Unfixed).unwrap();
+        b.add_track(gnd, LayerId(0), at(7), at(9), 150 * UM, FixedState::Unfixed).unwrap();
+        tracks_in_own_pour(&b, 0).len()
+    };
+    assert_eq!(found(&|_| ()), 2);
+    assert_eq!(found(&|z| z.thermal = None), 1);
+    assert_eq!(found(&|z| z.min_thickness = None), 1);
+}
+
 /// A track 10 µm past its pour's outline: reported within [`EDGE_SLACK`], but only
 /// a track covered to its full width has none.
 #[test]

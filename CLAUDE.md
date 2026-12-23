@@ -589,8 +589,9 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   (`PourTest::holds_final` with no slack), and never near the outline of a zone that fills
   first (another net's fill keeps off the track and would take its room). Over a thermal
   relief it must lie on a spoke of a pad with `MIN_RESOLVED_SPOKES` kept without it. A
-  partly covered track is not one: it leads where the pour does not reach. Hatched zones and
-  plane layers without a zone cover nothing. `own_pour::remove_own_pour_tracks` (the
+  partly covered track is not one: it leads where the pour does not reach. Hatched zones, plane
+  layers without a zone and zones without fill settings (`Zone::thermal` / `min_thickness`
+  `None`: every DSN zone) cover nothing. `own_pour::remove_own_pour_tracks` (the
   pipeline's `OwnPour` stage, with `--optimize`, on by default, `--no-own-pour`; after
   clean joins) takes the run's own (`Unfixed`) ones off where covered to their full width
   (slack 0, so no path gets narrower); pairs, match groups, length windows, meanders and arc

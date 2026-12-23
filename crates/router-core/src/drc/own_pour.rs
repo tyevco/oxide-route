@@ -80,7 +80,9 @@ pub fn own_pour_tracks(board: &Board) -> Vec<Violation> {
 /// ([`PourTest::holds_final`]).
 ///
 /// Cross-hatched zones cover nothing here, nor do plane layers without a zone (their fill
-/// is not modelled).
+/// is not modelled), nor zones whose source does not say how they are filled (Specctra
+/// gives outlines only: the reliefs, clearance and minimum width the tool will pour with
+/// are not known, so what its fill covers is not either).
 pub fn tracks_in_own_pour(board: &Board, slack: Coord) -> Vec<TrackId> {
     let areas = board.copper_areas();
     let tracks: Vec<TrackId> = board
@@ -143,11 +145,12 @@ impl Pours<'_> {
         let Some(zone) = area.zone.map(|z| board.zone(z)) else { return false };
         let track = board.track(id);
         let seg = track.seg;
+        // No fill settings, no telling what the tool's fill covers.
+        let Some(min_width) = zone.min_thickness.filter(|_| zone.thermal.is_some()) else { return false };
         if zone.hatched || !area.outline.contains(seg.a) {
             return false;
         }
         let limits = &board.rules.limits;
-        let min_width = zone.min_thickness.unwrap_or(limits.min_trace_width);
         let half = (track.width / 2 - self.slack).max(1);
         // The track without its end caps, and, where the fill's pruning keeps all of it for
         // sure, with them and as wide as that asks.
