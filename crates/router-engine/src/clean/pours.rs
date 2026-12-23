@@ -448,9 +448,9 @@ fn attempt(board: &mut Board, net: NetId, ctx: &Ctx, judge: &mut Judge) -> bool 
 /// stays. Each change is kept only if the net runs less in supply pours or squeezes them
 /// less, and neither more, on [`clean_reroute`]'s terms: as connected, as wide, no more strict
 /// tees or jogs, no more vias unless within its budget, at most half the copper taken off
-/// (plus 2 mm) added, no other net's pour, ground's included, cut into
-/// substantial parts or materially smaller than when the pass began (all changes together), and no DRC violation or
-/// warning kind above what the board had when the pass began. Returns the changes kept.
+/// (plus 2 mm) added, no other net's pour, ground's included, cut into substantial parts or
+/// materially smaller than when the pass began (all changes together), and no DRC violation
+/// or warning kind above what the board had then. Returns the changes kept.
 pub fn leave_pours(board: &mut Board, opts: &RouteOptions) -> usize {
     // Its judges check many copies of the board; no pad, zone or rule moves.
     router_core::memo::with_memo(|| leave(board, opts))

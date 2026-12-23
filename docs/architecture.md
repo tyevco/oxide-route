@@ -444,13 +444,20 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
     again round the pours, one at a time on the finished board, kept only with no DRC kind up,
     vias within budget and every other pour whole, also at the width the EDA tool fills to
     (a first version judged pours at the fab's minimum width only and left a ground pad
-    behind a neck KiCad does not fill). On a real 6-layer board it took the findings from
-    29 to 22 on a partial signal route (the routed nets' own 19 to 12; the rest is held
-    copper, which it never moves) and from 44 to 38 on a full re-route, and the millimetres
-    of other nets in supply pours from 737 to 622 and from 642 to 547, for about 80 s more
-    each; KiCad's DRC counts stayed the same in every kind. The
-    traces moved out of the way do cut the outer ground pours into more areas (still tied to
-    the ground planes by their vias). What is left has no way round
+    behind a neck KiCad does not fill). A second version moved traces into the outer ground
+    pours and cut them apart: their parts stay joined through the ground planes by their
+    vias, so no count of islands shows it, but KiCad's fill of the largest back area fell from
+    6047 to 3926 mm² on a partial signal route. Every pour is now also judged by its pieces as
+    KiCad refills it (`router_core::pieces`), all kept reroutes together against the board as
+    the stage began: no piece in two parts of 10 mm² or more, none materially smaller; a
+    search that would cut one runs again with those places priced. On that
+    real 6-layer board the findings go from 29 to 24 on the partial route (7 fewer before
+    ground pours counted) and from 44 to 38 on a full re-route (as before), the
+    millimetres of other nets in supply pours from 737 to 653 and from 642 to 548. KiCad's
+    largest ground areas end at 6032 (back) and 3423 mm² (front, from 3382) on the partial
+    route and slightly larger than before on the full one, in no more pieces; KiCad's DRC
+    counts stay the same in every kind. The stage takes 30 to 36 s there on four cores (80 to
+    130 s before), about 41 s on two. What is left has no way round
     within its via budget, would have ground pours wrap round more vias, or belongs to
     pairs and other nets it may not move. Pricing the pours during negotiation instead
     (twice a move's length) left the full re-route with about as many findings, more trace in the

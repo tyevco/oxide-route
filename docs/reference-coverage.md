@@ -505,7 +505,8 @@ needs).** — **Partial (board review request).**
   leads to are wide), or a run of 10 mm or more. Escapes of a net's own pads in the zone
   are left out, and so are ground pours, which flow round traces by design and have the
   planes beside them. `router_engine::leave_pours` routes flagged plain nets again round
-  the pours, transactionally.
+  the pours, transactionally; what it moves may not cut another pour, ground's included, into
+  substantial parts or shrink it materially (`router_core::pieces`).
 - Missing: the width asked for is the class's, not the current each way really takes; pairs,
   tuned nets and held copper are only reported; the router does not price supply pours
   while it negotiates.
