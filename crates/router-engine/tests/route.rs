@@ -391,6 +391,203 @@ fn a_class_via_limit_is_kept_even_when_vias_would_be_cheaper() {
 }
 
 #[test]
+fn a_signal_keeps_its_net_via_budget_across_connections() {
+    // Three pads in three bays of F.Cu walled off from each other up to `wall` mm: each
+    // connection can hop its wall by two vias, or go round over the top. A signal may
+    // use 2 + 1 vias for 3 pads (`drc::layout::via_budget`), so one connection hops and
+    // the other goes round; a supply net has no budget.
+    let run = |kind: Option<router_core::board::NetKind>, wall: f64, opts: RouteOptions| {
+        let mut b = board(2, true);
+        let a = b.add_net("A", None).unwrap();
+        if let Some(k) = kind {
+            b.set_net_kind(a, k);
+        }
+        tp(&mut b, "T1", mm(2.0, 3.0), 300 * UM, a);
+        tp(&mut b, "T2", mm(10.0, 3.0), 300 * UM, a);
+        tp(&mut b, "T3", mm(18.0, 3.0), 300 * UM, a);
+        for x in [6.0, 13.0] {
+            b.add_keepout(Keepout {
+                name: None,
+                shape: Shape::rect(Rect::new(mm(x, 0.0), mm(x + 1.0, wall))),
+                layers: LayerSet::single(LayerId(0)),
+                kind: KeepoutKind::All,
+                holes: Vec::new(),
+                net: None,
+            })
+            .unwrap();
+        }
+        let rep = route_board(&mut b, &opts);
+        assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
+        assert_clean_and_connected(&b);
+        let budget = drc::layout::via_budget(&b, a);
+        let warned = drc::layout::layout_rules(&b).iter().filter(|v| v.kind == drc::ViolationKind::ViaBudget).count();
+        (b.vias().count(), budget, warned)
+    };
+    let power = Some(router_core::board::NetKind::Power);
+    // A short wall: a via is cheaper than the 5 mm round it, until the budget is spent.
+    let (free, budget, _) = run(power, 5.0, RouteOptions::default());
+    assert_eq!((free, budget), (4, None), "both connections hop their wall");
+    // Without budgets the signal hops both walls as the supply does.
+    let off = RouteOptions { cleanup_via_budgets: false, ..RouteOptions::default() };
+    let (free, budget, warned) = run(None, 5.0, off.clone());
+    assert_eq!((free, budget, warned), (4, Some(3), 1), "routing without budgets ignores them");
+    // By default the cleanup reroute routes the net again within its budget.
+    let (vias, budget, warned) = run(None, 5.0, RouteOptions::default());
+    assert_eq!(budget, Some(3));
+    assert!(vias <= 3 && warned == 0, "{vias} vias");
+    let budgets = RouteOptions { via_budgets: true, ..off };
+    let (vias, budget, warned) = run(None, 5.0, budgets.clone());
+    assert_eq!(budget, Some(3));
+    assert!(vias <= 3 && warned == 0, "{vias} vias");
+    // A tall wall: only the hard budget (the cleanup reroute's) sends one connection round.
+    let (free, _, _) = run(power, 17.0, RouteOptions::default());
+    assert_eq!(free, 4);
+    let (vias, _, warned) = run(None, 17.0, RouteOptions { via_budget_cap: true, ..budgets });
+    assert!(vias <= 3 && warned == 0, "{vias} vias");
+}
+
+#[test]
+fn a_net_over_its_via_budget_moves_the_net_walling_it_in() {
+    // Two walls on F.Cu cross the board, so A (F.Cu pads either side) crosses both on
+    // B.Cu: two vias, its budget. X already runs down the middle on B.Cu (router copper,
+    // from pad to pad by two vias), so A alone hops up between the walls and down again:
+    // four. Routed alone again, A cannot do better; the rip-up (opt-in) routes A within
+    // its budget with X's copper gone and X again round it, on F.Cu between the walls.
+    let run = |opts: RouteOptions| {
+        let mut b = board(2, true);
+        let a = b.add_net("A", None).unwrap();
+        let x = b.add_net("X", None).unwrap();
+        tp(&mut b, "A1", mm(2.0, 10.0), 300 * UM, a);
+        tp(&mut b, "A2", mm(18.0, 10.0), 300 * UM, a);
+        tp(&mut b, "X1", mm(10.0, 1.0), 300 * UM, x);
+        tp(&mut b, "X2", mm(10.0, 19.0), 300 * UM, x);
+        for x0 in [6.0, 13.0] {
+            b.add_keepout(Keepout {
+                name: None,
+                shape: Shape::rect(Rect::new(mm(x0, 0.0), mm(x0 + 1.0, 20.0))),
+                layers: LayerSet::single(LayerId(0)),
+                kind: KeepoutKind::All,
+                holes: Vec::new(),
+                net: None,
+            })
+            .unwrap();
+        }
+        // B.Cu past X's vias is closed, so X's copper there is a wall too.
+        for (y0, y1) in [(0.0, 1.7), (18.3, 20.0)] {
+            b.add_keepout(Keepout {
+                name: None,
+                shape: Shape::rect(Rect::new(mm(9.6, y0), mm(10.4, y1))),
+                layers: LayerSet::single(LayerId(1)),
+                kind: KeepoutKind::All,
+                holes: Vec::new(),
+                net: None,
+            })
+            .unwrap();
+        }
+        let via = b.rules.class(b.rules.default_class()).via_padstack.unwrap();
+        let w = 150 * UM;
+        b.add_track(x, LayerId(0), mm(10.0, 1.0), mm(10.0, 2.0), w, FixedState::Unfixed).unwrap();
+        b.add_via(x, mm(10.0, 2.0), via, None, FixedState::Unfixed).unwrap();
+        b.add_track(x, LayerId(1), mm(10.0, 2.0), mm(10.0, 18.0), w, FixedState::Unfixed).unwrap();
+        b.add_via(x, mm(10.0, 18.0), via, None, FixedState::Unfixed).unwrap();
+        b.add_track(x, LayerId(0), mm(10.0, 18.0), mm(10.0, 19.0), w, FixedState::Unfixed).unwrap();
+        let rep = route_board(&mut b, &opts);
+        assert!(rep.failed.is_empty(), "{rep:#?}");
+        assert_clean_and_connected(&b);
+        let vias = |n| b.vias().filter(|(_, v)| v.net == n).count();
+        (vias(a), vias(x))
+    };
+    // X's copper stays as laid; only A is open.
+    let keep = RouteOptions { remove_existing: false, ..RouteOptions::default() };
+    let (a, x) = run(keep.clone());
+    assert_eq!((a, x), (4, 2), "alone, A hops round X");
+    let (a, x) = run(RouteOptions { budget_ripup: true, ..keep });
+    assert!(a <= 2 && x <= 2, "A {a} vias, X {x} vias");
+}
+
+#[test]
+fn a_via_budget_never_costs_a_connection() {
+    // The wall reaches the far edge: the only way across hops it. The net's held vias
+    // (budget spent) do not stop it being routed.
+    let mut b = board(2, true);
+    let a = b.add_net("A", None).unwrap();
+    tp(&mut b, "T1", mm(2.0, 3.0), 300 * UM, a);
+    tp(&mut b, "T2", mm(18.0, 3.0), 300 * UM, a);
+    let via = b.rules.class(b.rules.default_class()).via_padstack.unwrap();
+    for (y0, y) in [(3.0, 8.0), (8.0, 12.0)] {
+        b.add_track(a, LayerId(0), mm(2.0, y0), mm(2.0, y), 150 * UM, FixedState::UserFixed).unwrap();
+        b.add_via(a, mm(2.0, y), via, None, FixedState::UserFixed).unwrap();
+    }
+    b.add_keepout(Keepout {
+        name: None,
+        shape: Shape::rect(Rect::new(mm(9.0, 0.0), mm(11.0, 20.0))),
+        layers: LayerSet::single(LayerId(0)),
+        kind: KeepoutKind::All,
+        holes: Vec::new(),
+        net: None,
+    })
+    .unwrap();
+    let rep = route_board(&mut b, &RouteOptions { via_budgets: true, via_budget_cap: true, ..RouteOptions::default() });
+    assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
+    let rn = ratsnest(&b);
+    assert_eq!(rn.incomplete_nets, 0, "{:?}", rn.airwires);
+}
+
+#[test]
+fn a_via_budget_never_runs_over_a_held_pour() {
+    // The bays of `a_signal_keeps_its_net_via_budget_across_connections` (short walls),
+    // with a held ground pour on F.Cu over the walls' tops: the way round a wall runs
+    // across it. Keeping the budget there would buy a via with a pour crossing, so both
+    // connections hop their wall under it, as without the budget; the pour stays whole.
+    use router_core::board::Zone;
+    let run = |budgets: bool| {
+        let mut b = board(2, true);
+        let a = b.add_net("A", None).unwrap();
+        let gnd = b.add_net("GND", None).unwrap();
+        b.set_net_kind(gnd, router_core::board::NetKind::Ground);
+        tp(&mut b, "T1", mm(2.0, 3.0), 300 * UM, a);
+        tp(&mut b, "T2", mm(10.0, 3.0), 300 * UM, a);
+        tp(&mut b, "T3", mm(18.0, 3.0), 300 * UM, a);
+        tp(&mut b, "G1", mm(3.0, 10.0), 300 * UM, gnd);
+        tp(&mut b, "G2", mm(17.0, 10.0), 300 * UM, gnd);
+        for x in [6.0, 13.0] {
+            b.add_keepout(Keepout {
+                name: None,
+                shape: Shape::rect(Rect::new(mm(x, 0.0), mm(x + 1.0, 5.0))),
+                layers: LayerSet::single(LayerId(0)),
+                kind: KeepoutKind::All,
+                holes: Vec::new(),
+                net: None,
+            })
+            .unwrap();
+        }
+        b.add_zone(Zone {
+            name: None,
+            net: gnd,
+            layer: LayerId(0),
+            outline: Polygon::from_rect(&Rect::new(mm(0.5, 4.2), mm(19.5, 12.0))),
+            priority: 0,
+            holes: Vec::new(),
+            thermal: None,
+            hatched: false,
+            clearance: None,
+            min_thickness: None,
+            remove_islands: None,
+        })
+        .unwrap();
+        // No pour repairs: the search alone keeps off the pour.
+        let opts =
+            RouteOptions { nets: Some(vec![a]), pour_repairs: 0, via_budgets: budgets, ..RouteOptions::default() };
+        let rep = route_board(&mut b, &opts);
+        assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
+        let over = b.tracks().any(|(_, t)| t.net == a && t.layer == LayerId(0) && t.seg.a.y.max(t.seg.b.y) > 4 * MM);
+        (b.vias().count(), over, ratsnest(&b).incomplete_nets)
+    };
+    assert_eq!(run(false), (4, false, 0), "without the budget both connections hop");
+    assert_eq!(run(true), (4, false, 0), "the budget is not kept across the held pour");
+}
+
+#[test]
 fn a_class_stub_limit_hops_on_a_layer_that_uses_the_whole_barrel() {
     // A wall on F.Cu only; through vias. Hopping on an inner layer leaves the barrel below it
     // as a stub; hopping on B.Cu uses all of it.
@@ -523,6 +720,49 @@ fn the_optimiser_straightens_jogs() {
     assert_clean_and_connected(&b);
 }
 
+/// The straightening never cuts another net's pour: a jog that goes round a strip of
+/// pour joining two pads stays a jog rather than split the strip in two.
+#[test]
+fn the_optimiser_does_not_straighten_across_a_pour() {
+    use router_core::board::Zone;
+    let mut b = board(2, false);
+    let a = b.add_net("A", None).unwrap();
+    let g = b.add_net("G", None).unwrap();
+    let (l, w, u) = (LayerId(0), 150 * UM, FixedState::Unfixed);
+    tp(&mut b, "A1", mm(2.0, 5.0), 300 * UM, a);
+    tp(&mut b, "A2", mm(10.0, 5.0), 300 * UM, a);
+    // Two pads of G the strip joins, one on each side of the straight line.
+    tp(&mut b, "G1", mm(6.0, 4.3), 100 * UM, g);
+    tp(&mut b, "G2", mm(6.0, 5.6), 100 * UM, g);
+    for (p, q) in [
+        ((2.0, 5.0), (4.0, 5.0)),
+        ((4.0, 5.0), (5.0, 6.0)),
+        ((5.0, 6.0), (7.0, 6.0)),
+        ((7.0, 6.0), (8.0, 5.0)),
+        ((8.0, 5.0), (10.0, 5.0)),
+    ] {
+        b.add_track(a, l, mm(p.0, p.1), mm(q.0, q.1), w, u).unwrap();
+    }
+    b.add_zone(Zone {
+        name: None,
+        net: g,
+        layer: l,
+        outline: Polygon::from_rect(&Rect::new(mm(5.0, 4.0), mm(7.0, 5.8))),
+        priority: 0,
+        holes: Vec::new(),
+        thermal: None,
+        hatched: false,
+        clearance: None,
+        min_thickness: None,
+        remove_islands: None,
+    })
+    .unwrap();
+    let r = router_engine::optimize(&mut b, None, 10 * UM);
+    assert_eq!(r.straightened, 0, "{r:?}");
+    assert!(b.tracks().all(|(_, t)| t.seg.a.y.min(t.seg.b.y) >= 5 * MM), "nothing runs through the strip");
+    assert_eq!(ratsnest(&b).incomplete_nets, 0);
+}
+
 /// The tidy never splits or merges user-locked copper, even where its own net tees onto it.
 #[test]
 fn the_tidy_leaves_locked_tracks_whole() {
@@ -580,6 +820,31 @@ fn held_nets_keep_their_copper_exactly() {
     assert_clean_and_connected(&b);
 }
 
+/// A held fan-out escape (pad, stub, via: the design's copper on a loaded board) is
+/// continued from its via, so the via joins two layers instead of being left dangling by
+/// a route that reaches the pad another way; the escape itself stays exactly as it was.
+#[test]
+fn a_held_escape_is_continued_from_its_via() {
+    let mut b = board(2, true);
+    let a = b.add_net("A", None).unwrap();
+    tp(&mut b, "A1", mm(2.0, 5.0), 300 * UM, a);
+    tp(&mut b, "A2", mm(12.0, 5.0), 300 * UM, a);
+    let via = b.rules.class(b.rules.default_class()).via_padstack.unwrap();
+    let (l0, w, u) = (LayerId(0), 150 * UM, FixedState::UserFixed);
+    b.add_track(a, l0, mm(2.0, 5.0), mm(3.0, 6.0), w, u).unwrap();
+    // Written a nanometre off the stub's end, as other tools do.
+    b.add_via(a, mm(3.0, 6.0) + Point::new(-1, 0), via, None, u).unwrap();
+    let dangling = |b: &Board| drc::check(b).warnings.iter().filter(|w| w.kind == drc::ViolationKind::Dangling).count();
+    assert_eq!(dangling(&b), 1);
+    let rep = route_board(&mut b, &RouteOptions { nets: Some(vec![a]), ..RouteOptions::default() });
+    assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+    router_engine::optimize(&mut b, None, 10 * UM);
+    assert_eq!(dangling(&b), 0);
+    assert_eq!(b.tracks().filter(|(_, t)| t.fixed == u).count(), 1);
+    assert_eq!(b.vias().filter(|(_, v)| v.fixed == u).count(), 1);
+    assert_clean_and_connected(&b);
+}
+
 /// Rules 6 / 11 / 13 after negotiation: a plain net left with a hairpin is routed again
 /// alone on the finished board and keeps the cleaner route.
 #[test]
@@ -606,6 +871,27 @@ fn the_cleanup_reroutes_a_hairpin() {
     assert_eq!(n, 1);
     assert_eq!(hairpins(&b), 0);
     assert_clean_and_connected(&b);
+}
+
+/// The strict tee rule: a plain signal net is a daisy chain. Four pads round a centre one
+/// make a spanning tree with three track ends on the centre pad; the daisy-chain reroute
+/// routes the net again pad to pad and keeps it (no pad or via with a third track end).
+#[test]
+fn a_star_net_is_routed_again_as_a_daisy_chain() {
+    let star = |daisy: bool| {
+        let mut b = board(2, true);
+        let s = b.add_net("S", None).unwrap();
+        tp(&mut b, "B", mm(10.0, 10.0), 300 * UM, s);
+        tp(&mut b, "A", mm(6.0, 10.0), 300 * UM, s);
+        tp(&mut b, "C", mm(14.0, 10.0), 300 * UM, s);
+        tp(&mut b, "D", mm(10.0, 14.5), 300 * UM, s);
+        let report = route_board(&mut b, &RouteOptions { daisy_chains: daisy, ..RouteOptions::default() });
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert_clean_and_connected(&b);
+        drc::layout::net_strict_tees(&b, s).len()
+    };
+    assert!(star(false) > 0, "the tree branches at the centre pad");
+    assert_eq!(star(true), 0, "the chain enters and leaves each pad once");
 }
 
 /// Dead escape copper goes: a supply ball's drop via with no plane or zone of its net

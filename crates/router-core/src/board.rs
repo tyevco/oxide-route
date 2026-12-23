@@ -11,6 +11,7 @@ use crate::geom::{Point, Polygon, Rect, Segment, Shape, Transform};
 use crate::ids::*;
 use crate::layer::{LayerId, LayerKind, LayerSet, Stackup};
 use crate::rules::Rules;
+use crate::shared::Shared;
 use crate::spatial::SpatialIndex;
 use crate::units::{Coord, MAX_COORD};
 
@@ -744,6 +745,22 @@ pub struct LengthWindow {
     pub max: Option<Coord>,
 }
 
+/// A KiCad `skew` rule as KiCad's DRC applies it: over the nets whose last matching
+/// `skew` rule this is (a later rule takes a net from an earlier one), measured in KiCad's
+/// length model (`drc::kicad_lengths`). With `within_diff_pairs` each pair's two legs are
+/// compared, else every net with the longest.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SkewRule {
+    /// Rule name.
+    pub name: String,
+    /// Nets it applies to.
+    pub nets: Vec<NetId>,
+    /// Largest allowed difference from the longest net (nm).
+    pub max: Coord,
+    /// Compare the two legs of each differential pair only.
+    pub within_diff_pairs: bool,
+}
+
 /// What kind of new copper a clearance probe represents (keepouts apply selectively).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeKind {
@@ -798,6 +815,9 @@ pub struct Board {
     pub match_groups: Vec<MatchGroup>,
     /// Absolute length windows.
     pub length_windows: Vec<LengthWindow>,
+    /// KiCad `skew` rules in mm, each over the nets whose winning skew rule it is (DRC
+    /// `SkewOutOfRange`).
+    pub skew_rules: Vec<SkewRule>,
     /// Flex bend areas.
     pub bend_areas: Vec<BendArea>,
     /// Mixed-signal sections.
@@ -814,6 +834,10 @@ pub struct Board {
     pub meander_tracks: std::collections::HashSet<TrackId>,
     /// Named regions custom rules refer to (they constrain nothing by themselves).
     pub rule_areas: Vec<RuleArea>,
+    /// Regions no pour enters although copper may be laid there (rule areas that forbid
+    /// pours, corners a zone's smoothing rounds off): `drc::tracks_in_own_pour` reads them,
+    /// the raster fill does not.
+    pub pour_keepouts: Vec<Keepout>,
     /// Plain (non-plated) footprint holes.
     pub plain_holes: Vec<PlainHole>,
     /// Regions with their own relaxed width / clearance, besides the neck-down courtyards
@@ -825,21 +849,44 @@ pub struct Board {
     outline: Polygon,
     /// Edge index of the outline (shared by clones: the outline never changes).
     outline_index: std::sync::Arc<crate::geom::EdgeIndex>,
-    nets: SlotMap<NetId, Net>,
-    net_by_name: HashMap<String, NetId>,
-    padstacks: SlotMap<PadstackId, Padstack>,
-    footprints: SlotMap<FootprintId, Footprint>,
-    components: SlotMap<ComponentId, Component>,
-    pads: SlotMap<PadId, Pad>,
-    tracks: SlotMap<TrackId, Track>,
-    vias: SlotMap<ViaId, Via>,
-    keepouts: SlotMap<KeepoutId, Keepout>,
-    zones: SlotMap<ZoneId, Zone>,
+    nets: Shared<SlotMap<NetId, Net>>,
+    net_by_name: Shared<HashMap<String, NetId>>,
+    padstacks: Shared<SlotMap<PadstackId, Padstack>>,
+    footprints: Shared<SlotMap<FootprintId, Footprint>>,
+    components: Shared<SlotMap<ComponentId, Component>>,
+    pads: Shared<SlotMap<PadId, Pad>>,
+    tracks: Shared<SlotMap<TrackId, Track>>,
+    vias: Shared<SlotMap<ViaId, Via>>,
+    keepouts: Shared<SlotMap<KeepoutId, Keepout>>,
+    zones: Shared<SlotMap<ZoneId, Zone>>,
     /// Pads connected inside their component (jumpers, flow-through parts, net ties).
     pad_links: Vec<(PadId, PadId)>,
-    diff_pairs: SlotMap<DiffPairId, DiffPair>,
-    pair_of_net: HashMap<NetId, DiffPairId>,
+    diff_pairs: Shared<SlotMap<DiffPairId, DiffPair>>,
+    pair_of_net: Shared<HashMap<NetId, DiffPairId>>,
     index: SpatialIndex,
+}
+
+/// What of a board the stages that only lay copper leave alone: its pads, nets, padstacks,
+/// keepouts and zones, by identity (holding them keeps that identity from being reused).
+/// Two boards with equal designs are copies of one board that differ in tracks and vias
+/// (or in the plain fields: rules, stackup, …) only.
+#[derive(Clone, Debug)]
+pub(crate) struct Design {
+    pads: Shared<SlotMap<PadId, Pad>>,
+    nets: Shared<SlotMap<NetId, Net>>,
+    padstacks: Shared<SlotMap<PadstackId, Padstack>>,
+    keepouts: Shared<SlotMap<KeepoutId, Keepout>>,
+    zones: Shared<SlotMap<ZoneId, Zone>>,
+}
+
+impl PartialEq for Design {
+    fn eq(&self, o: &Self) -> bool {
+        self.pads.same(&o.pads)
+            && self.nets.same(&o.nets)
+            && self.padstacks.same(&o.padstacks)
+            && self.keepouts.same(&o.keepouts)
+            && self.zones.same(&o.zones)
+    }
 }
 
 fn check_rect(r: &Rect) -> Result<(), BoardError> {
@@ -848,6 +895,17 @@ fn check_rect(r: &Rect) -> Result<(), BoardError> {
 }
 
 impl Board {
+    /// The board's [`Design`] as it stands.
+    pub(crate) fn design(&self) -> Design {
+        Design {
+            pads: self.pads.clone(),
+            nets: self.nets.clone(),
+            padstacks: self.padstacks.clone(),
+            keepouts: self.keepouts.clone(),
+            zones: self.zones.clone(),
+        }
+    }
+
     /// Creates an empty board.
     pub fn new(name: impl Into<String>, stackup: Stackup, rules: Rules, outline: Polygon) -> Self {
         let index = SpatialIndex::new(stackup.len());
@@ -857,8 +915,10 @@ impl Board {
             rules,
             match_groups: Vec::new(),
             length_windows: Vec::new(),
+            skew_rules: Vec::new(),
             bend_areas: Vec::new(),
             rule_areas: Vec::new(),
+            pour_keepouts: Vec::new(),
             plain_holes: Vec::new(),
             neck_regions: Vec::new(),
             drc: Default::default(),
@@ -870,19 +930,19 @@ impl Board {
             stackup,
             outline_index: std::sync::Arc::new(crate::geom::EdgeIndex::new(&outline)),
             outline,
-            nets: SlotMap::with_key(),
-            net_by_name: HashMap::new(),
-            padstacks: SlotMap::with_key(),
-            footprints: SlotMap::with_key(),
-            components: SlotMap::with_key(),
-            pads: SlotMap::with_key(),
-            tracks: SlotMap::with_key(),
-            vias: SlotMap::with_key(),
-            keepouts: SlotMap::with_key(),
-            zones: SlotMap::with_key(),
+            nets: Shared::new(SlotMap::with_key()),
+            net_by_name: Shared::default(),
+            padstacks: Shared::new(SlotMap::with_key()),
+            footprints: Shared::new(SlotMap::with_key()),
+            components: Shared::new(SlotMap::with_key()),
+            pads: Shared::new(SlotMap::with_key()),
+            tracks: Shared::new(SlotMap::with_key()),
+            vias: Shared::new(SlotMap::with_key()),
+            keepouts: Shared::new(SlotMap::with_key()),
+            zones: Shared::new(SlotMap::with_key()),
             pad_links: Vec::new(),
-            diff_pairs: SlotMap::with_key(),
-            pair_of_net: HashMap::new(),
+            diff_pairs: Shared::new(SlotMap::with_key()),
+            pair_of_net: Shared::default(),
             index,
         }
     }
@@ -1539,6 +1599,29 @@ impl Board {
         Ok(id)
     }
 
+    /// Takes off the keepouts this copy of `base` was given for a time. Its keepouts are
+    /// then `base`'s own again (one [`Design`]), so what is remembered of one board
+    /// (`memo`) still serves the other.
+    pub fn restore_keepouts(&mut self, base: &Board) {
+        let own: Vec<KeepoutId> = self.keepouts.keys().filter(|&k| !base.keepouts.contains_key(k)).collect();
+        for k in own {
+            self.remove_keepout(k);
+        }
+        debug_assert_eq!(self.keepouts.len(), base.keepouts.len(), "not a copy of the board");
+        self.keepouts = base.keepouts.clone();
+    }
+
+    /// Removes a keepout region (and its index entries).
+    pub fn remove_keepout(&mut self, id: KeepoutId) -> Option<Keepout> {
+        let k = self.keepouts.remove(id)?;
+        let bbox = k.shape.bbox();
+        for l in k.layers.iter() {
+            let removed = self.index.remove(l, bbox, ItemRef::Keepout(id));
+            debug_assert!(removed, "spatial index out of sync");
+        }
+        Some(k)
+    }
+
     /// Keepout by id.
     #[inline]
     pub fn keepout(&self, id: KeepoutId) -> &Keepout {
@@ -1671,6 +1754,13 @@ impl Board {
     /// All differential pairs.
     pub fn diff_pairs(&self) -> impl Iterator<Item = (DiffPairId, &DiffPair)> {
         self.diff_pairs.iter()
+    }
+
+    /// The KiCad `skew` rule a net is checked against: its last matching one (a later
+    /// rule takes a net from an earlier one; [`Board::skew_rules`] keeps each net in that
+    /// one only).
+    pub fn skew_rule_of(&self, net: NetId) -> Option<&SkewRule> {
+        self.skew_rules.iter().find(|r| r.nets.contains(&net))
     }
 
     /// The pair a net belongs to.
@@ -1933,12 +2023,15 @@ impl Board {
             ItemCond::PadNumber(g) => pad.is_some_and(|p| glob_match(g, &p.pin)),
             ItemCond::NotPadNumber(g) => !pad.is_some_and(|p| glob_match(g, &p.pin)),
             ItemCond::Footprint(cs) => pad.is_some_and(|p| cs.contains(&p.component)),
-            ItemCond::EnclosedBy(name) => {
-                self.rule_areas.iter().any(|a| glob_match(name, &a.name) && v.shape.within(&a.outline, 0))
-            }
+            // (Boxes first: an item is near few areas, and names are matched per item.)
+            ItemCond::EnclosedBy(name) => self.rule_areas.iter().any(|a| {
+                a.outline.bbox().intersects(&v.shape.bbox())
+                    && glob_match(name, &a.name)
+                    && v.shape.within(&a.outline, 0)
+            }),
             ItemCond::Intersects(name) => self.rule_areas.iter().any(|a| {
-                glob_match(name, &a.name)
-                    && a.outline.bbox().intersects(&v.shape.bbox())
+                a.outline.bbox().intersects(&v.shape.bbox())
+                    && glob_match(name, &a.name)
                     && v.shape.touches_polygon(&a.outline)
             }),
             ItemCond::Nets(ns) => v.net.is_some_and(|n| ns.contains(&n)),
@@ -1964,14 +2057,20 @@ impl Board {
             .map(|r| r.clearance)
     }
 
-    /// The clearance a pour of `zone_net` on `layer` keeps from `item` of another net: the
-    /// nets' clearance, unless a pour rule (`Rules::pour_clearances`, the last that
-    /// matches) says otherwise.
-    /// The void `area` leaves around `item` of another net: the pour clearance, or the
-    /// zone's own clearance when larger (KiCad: the largest clearance wins). Fill and the
-    /// antipad checks share it.
+    /// The void `area` leaves around `item` of another net: the nets' clearance or the
+    /// zone's own clearance, the larger winning, unless a pour rule
+    /// (`Rules::pour_clearances`) matches: KiCad takes a zone's clearance as an implicit
+    /// rule that custom rules override, so a matching rule replaces it (its fill keeps a
+    /// rule's 0.09 mm from a track under a 0.25 mm zone clearance). A padstack's declared
+    /// antipad is the floor either way. Fill and the antipad checks share it.
     pub fn plane_void(&self, area: &CopperArea, item: ItemRef) -> Coord {
-        self.pour_clearance(area.layer, area.net, item).max(self.area_clearance(area)).max(self.item_antipad(item))
+        let clearance = match self.pour_rule(area.layer, area.net, item) {
+            Some(rule) => rule,
+            None => {
+                self.required_clearance(area.layer, Some(area.net), self.item_net(item)).max(self.area_clearance(area))
+            }
+        };
+        clearance.max(self.item_antipad(item))
     }
 
     /// The antipad an item's padstack declares (`Padstack::plane_clearance`; 0: none).
@@ -1994,7 +2093,17 @@ impl Board {
         area.zone.and_then(|z| self.zones[z].clearance).unwrap_or(0)
     }
 
+    /// The clearance a pour of `zone_net` on `layer` keeps from `item` of another net: the
+    /// nets' clearance, unless a pour rule (`Rules::pour_clearances`, the last that
+    /// matches) says otherwise.
     pub fn pour_clearance(&self, layer: LayerId, zone_net: NetId, item: ItemRef) -> Coord {
+        self.pour_rule(layer, zone_net, item)
+            .unwrap_or_else(|| self.required_clearance(layer, Some(zone_net), self.item_net(item)))
+    }
+
+    /// The clearance the last pour rule (`Rules::pour_clearances`) matching a pour of
+    /// `zone_net` on `layer` and `item` asks (at least the fab minimum), if one does.
+    pub fn pour_rule(&self, layer: LayerId, zone_net: NetId, item: ItemRef) -> Option<Coord> {
         let comp = match item {
             ItemRef::Pad(p) => Some(self.pads[p].component),
             _ => None,
@@ -2010,10 +2119,7 @@ impl Board {
                     view.is_some_and(|v| alts.iter().any(|cs| cs.iter().all(|c| self.item_cond_holds(c, &v))))
                 })
         });
-        match rule {
-            Some(r) => r.clearance.max(self.rules.limits.min_clearance),
-            None => self.required_clearance(layer, Some(zone_net), self.item_net(item)),
-        }
+        rule.map(|r| r.clearance.max(self.rules.limits.min_clearance))
     }
 
     /// Copper of nets other than `net` on `layer` closer than `limits.min_hole_clearance`
@@ -2042,7 +2148,7 @@ impl Board {
 
     /// The drill of a drilled item of another net on `layer`, as (centre, diameter): the
     /// hole other copper keeps `min_hole_clearance` from.
-    fn item_hole(&self, item: ItemRef) -> Option<(Point, Coord)> {
+    pub(crate) fn item_hole(&self, item: ItemRef) -> Option<(Point, Coord)> {
         match item {
             ItemRef::Via(v) => self.vias[v].drill.map(|d| (self.vias[v].position, d)),
             ItemRef::Pad(p) => self.pads[p].drill.filter(|&d| d > 0).map(|d| (self.pads[p].position, d)),
@@ -2188,16 +2294,16 @@ impl Board {
     /// Rebuilds the spatial index from scratch with bulk loading.
     pub fn rebuild_index(&mut self) {
         let mut entries = Vec::new();
-        for (id, p) in &self.pads {
+        for (id, p) in self.pads.iter() {
             entries.extend(p.shapes.iter().map(|(l, s)| (*l, s.bbox(), ItemRef::Pad(id))));
         }
-        for (id, t) in &self.tracks {
+        for (id, t) in self.tracks.iter() {
             entries.push((t.layer, t.shape().bbox(), ItemRef::Track(id)));
         }
-        for (id, v) in &self.vias {
+        for (id, v) in self.vias.iter() {
             entries.extend(v.shapes.iter().map(|(l, s)| (*l, s.bbox(), ItemRef::Via(id))));
         }
-        for (id, k) in &self.keepouts {
+        for (id, k) in self.keepouts.iter() {
             let bbox = k.shape.bbox();
             entries.extend(k.layers.iter().map(|l| (l, bbox, ItemRef::Keepout(id))));
         }

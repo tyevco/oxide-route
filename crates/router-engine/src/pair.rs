@@ -331,31 +331,26 @@ type ViaLeg = (Vec<Point>, Point, Vec<Point>);
 /// routes negotiation settled, before they are committed and phase matched, so it never
 /// changes which candidates negotiation picks.
 pub(crate) fn clean_route(env: &Env<'_>, r: &mut PairRoute, curls: bool) {
-    let Some((leg_p, leg_n)) = r.legs.as_mut() else { return };
-    let board = env.board;
-    let copper = |p: &Path| -> Vec<Avoid> {
-        let mut out: Vec<Avoid> = p.segs.iter().map(|s| (s.layer, Shape::track(s.a, s.b, s.width), None)).collect();
-        for v in &p.vias {
-            let ps = board.padstack(v.padstack);
-            for (l, sh) in &ps.shapes {
-                out.push((*l, sh.translated(v.at), ps.drill));
-            }
-        }
-        out
-    };
-    let gaps: Vec<(LayerId, Coord)> =
-        env.layers.iter().map(|&l| (l, board.required_clearance(l, Some(r.p_net), Some(r.n_net)))).collect();
     for k in 0..2 {
-        let mut e = env.with_extra(Vec::new());
-        e.avoid = copper(if k == 0 { &r.n } else { &r.p });
-        e.avoid_other_net = true;
-        e.avoid_gaps = gaps.clone();
+        let e = leg_env(env, r, k);
+        let Some((leg_p, leg_n)) = r.legs.as_mut() else { return };
         if k == 0 {
             r.p = crate::astar::clean_joins(&e, r.p_net, std::mem::take(&mut r.p), leg_p, curls);
         } else {
             r.n = crate::astar::clean_joins(&e, r.n_net, std::mem::take(&mut r.n), leg_n, curls);
         }
     }
+}
+
+/// `env` for new copper of leg `k` (0: P, 1: N) of `r`: the other leg is kept clear of at
+/// the pair clearance.
+pub(crate) fn leg_env<'a>(env: &Env<'a>, r: &PairRoute, k: usize) -> Env<'a> {
+    let mut e = env.with_extra(Vec::new());
+    e.avoid = crate::pair_anchors::leg_copper(env.board, if k == 0 { &r.n } else { &r.p });
+    e.avoid_other_net = true;
+    e.avoid_gaps =
+        env.layers.iter().map(|&l| (l, env.board.required_clearance(l, Some(r.p_net), Some(r.n_net)))).collect();
+    e
 }
 
 /// A leg split at its ribbon's first and last vertices: (source breakout, ribbon, target
@@ -2400,8 +2395,75 @@ fn phase_match(
     (bumps, added_ps)
 }
 
+/// Phase bumps ([`phase_match`]) on a finished board, where the pair's route is no longer
+/// at hand: each straight `Unfixed` track of `net` (longest first, tagged meanders left
+/// alone) that runs beside a parallel track of `partner` on its layer, within twice the
+/// pair's gap plus a width, takes bumps away from it until `need_ps` is added; only on
+/// `on`, if given. Returns (bumps, ps added).
+pub(crate) fn phase_bumps(
+    board: &mut Board,
+    net: NetId,
+    partner: NetId,
+    need_ps: f64,
+    on: Option<LayerId>,
+    snap: Coord,
+) -> (usize, f64) {
+    let snap = snap.max(1);
+    let class = board.diff_pair_of(net).and_then(|d| board.diff_pair(d).class).unwrap_or(board.net(net).class);
+    let class = board.rules.class(class);
+    let gaps: Vec<Option<Coord>> = board.stackup().all().iter().map(|l| Some(class.pair_gap(l))).collect();
+    let mut segs: Vec<(Point, Point, LayerId, Coord)> = board
+        .tracks()
+        .filter(|(id, t)| t.net == net && t.fixed == FixedState::Unfixed && !board.meander_tracks.contains(id))
+        .filter(|(_, t)| on.is_none_or(|l| l == t.layer))
+        .map(|(_, t)| (t.seg.a, t.seg.b, t.layer, t.width))
+        .collect();
+    segs.sort_by(|x, y| (y.1 - y.0).length().total_cmp(&(x.1 - x.0).length()).then((x.0, x.1).cmp(&(y.0, y.1))));
+    let (mut bumps, mut added) = (0, 0.0);
+    for (a, b, layer, width) in segs {
+        if need_ps - added <= 0.01 {
+            break;
+        }
+        let reach = 2.0 * gaps[layer.idx()].unwrap_or(0) as f64 + width as f64;
+        let ab = b - a;
+        let len = ab.length();
+        if len <= 0.0 {
+            continue;
+        }
+        // The partner's nearest parallel track overlapping this one along its direction.
+        let Some(foot) = board
+            .tracks()
+            .filter(|(_, t)| t.net == partner && t.layer == layer)
+            .filter_map(|(_, t)| {
+                let d = t.seg.b - t.seg.a;
+                if (ab.x as i128) * (d.y as i128) != (ab.y as i128) * (d.x as i128) {
+                    return None;
+                }
+                let along = |q: Point| ((q - a).x as f64 * ab.x as f64 + (q - a).y as f64 * ab.y as f64) / len;
+                let (s0, s1) = (along(t.seg.a), along(t.seg.b));
+                if s0.max(s1) <= 0.0 || s0.min(s1) >= len {
+                    return None;
+                }
+                let off = ((t.seg.a - a).x as f64 * ab.y as f64 - (t.seg.a - a).y as f64 * ab.x as f64) / len;
+                (off.abs() > 0.0 && off.abs() <= reach).then_some(off)
+            })
+            .min_by(|x, y| x.abs().total_cmp(&y.abs()))
+        else {
+            continue;
+        };
+        // `foot` is the partner's signed offset to the right of a→b; the leg's away
+        // direction is the opposite side.
+        let (nx, ny) = (ab.y as f64 / len, -(ab.x as f64) / len);
+        let q = |p: Point| Point::new(p.x + (nx * foot).round() as Coord, p.y + (ny * foot).round() as Coord);
+        let (k, ps) = phase_match(board, net, &[a, b], &[q(a), q(b)], need_ps - added, snap, &gaps);
+        bumps += k;
+        added += ps;
+    }
+    (bumps, added)
+}
+
 /// Per layer, how much longer (ps) the P leg's tracks are than the N leg's.
-fn layer_skews(board: &Board, p: NetId, n: NetId) -> Vec<(LayerId, f64)> {
+pub(crate) fn layer_skews(board: &Board, p: NetId, n: NetId) -> Vec<(LayerId, f64)> {
     let st = board.stackup();
     st.all()
         .iter()
@@ -2419,6 +2481,43 @@ fn layer_skews(board: &Board, p: NetId, n: NetId) -> Vec<(LayerId, f64)> {
         .collect()
 }
 
+/// Phase matching of a routed pair whose legs differ by `skew` (P − N, ps): bumps on the
+/// shorter leg where the ribbon meets its breakouts (coupled), serpentines on it for the
+/// rest or when routed uncoupled. Returns the cycles added and the skew left.
+fn match_skew(
+    board: &mut Board,
+    r: &PairRoute,
+    skew: f64,
+    tol: f64,
+    opts: &RouteOptions,
+    gaps: &[Option<Coord>],
+) -> (usize, f64) {
+    let snap = opts.snap.max(1);
+    let (mut bumps, added) = match &r.legs {
+        // Coupled: bumps on the shorter leg right where the ribbon meets its breakouts.
+        Some((lp, ln)) if r.coupled => {
+            let (net, leg, partner) = if skew < 0.0 { (r.p_net, lp, ln) } else { (r.n_net, ln, lp) };
+            phase_match(board, net, leg, partner, skew.abs(), snap, gaps)
+        }
+        // Routed uncoupled: serpentines on the shorter net.
+        _ => {
+            let net = if skew < 0.0 { r.p_net } else { r.n_net };
+            let (added, cycles) = crate::tune::lengthen(board, net, skew.abs(), snap);
+            (cycles, added)
+        }
+    };
+    let mut skew = if skew < 0.0 { skew + added } else { skew - added };
+    // Bumps that did not fit (e.g. other nets' detours took the room near the fanout
+    // exit): serpentines on the shorter leg make up the rest.
+    if r.coupled && skew.abs() > tol {
+        let net = if skew < 0.0 { r.p_net } else { r.n_net };
+        let (more, cycles) = crate::tune::lengthen(board, net, skew.abs(), snap);
+        bumps += cycles;
+        skew = if skew < 0.0 { skew + more } else { skew - more };
+    }
+    (bumps, skew)
+}
+
 /// Report for a pair, after phase matching on the committed board.
 pub(crate) fn finish_pair(
     board: &mut Board,
@@ -2430,6 +2529,20 @@ pub(crate) fn finish_pair(
     let name = board.diff_pair(pj.pair).name.clone();
     let class = board.rules.class(pj.class);
     let tol = class.intra_pair_skew_tolerance_ps.unwrap_or(1.0);
+    // KiCad's precedence: a pair whose nets a later lane-group `skew` rule takes is held
+    // to the group, not to its pair rule. The group compares every net with its longest
+    // in KiCad's length model, the two legs included, so the legs are matched in that
+    // model too (to a quarter of the group's limit, or the class's pair limit if
+    // tighter), unless a sidecar delay tolerance replaces the length limits.
+    let group_nm = [pj.p.net, pj.n.net]
+        .iter()
+        .filter_map(|&n| board.skew_rule_of(n).filter(|r| !r.within_diff_pairs).map(|r| r.max / 4))
+        .min();
+    let sidecar_ps = class.intra_pair_skew_tolerance_ps.is_some() && class.intra_pair_skew_nm.is_none();
+    let skew_nm = match group_nm {
+        Some(g) if !sidecar_ps => Some(class.intra_pair_skew_nm.map_or(g, |c| c.min(g))),
+        _ => class.intra_pair_skew_nm,
+    };
     let max_unc = class.max_uncoupled_length.map(|m| m as f64 / 1e6);
     let gaps: Vec<Option<Coord>> = board.stackup().all().iter().map(|l| Some(class.pair_gap(l))).collect();
     let Some(JobRoute::Pair(r)) = route else {
@@ -2443,6 +2556,7 @@ pub(crate) fn finish_pair(
             max_uncoupled_mm: max_unc,
             skew_ps_before: 0.0,
             skew_ps: 0.0,
+            skew_mm: None,
             bumps: 0,
             leg_vias: [0, 0],
             note: Some(err.unwrap_or("not routed").to_owned()),
@@ -2460,6 +2574,10 @@ pub(crate) fn finish_pair(
     let before = d[&r.p_net].total_ps() - d[&r.n_net].total_ps();
     let mut skew = before;
     let mut bumps = 0;
+    // The board before the per-layer bumps, kept when the pair is held to a KiCad length
+    // skew: if the length matching below cannot meet it after them, it is tried again
+    // without them (KiCad's rule is the pass / fail; per-layer skew is our refinement).
+    let mut pre_layer: Option<Board> = None;
     // Skew is corrected where it arises: a layer whose legs differ by more than the
     // tolerance gets serpentines on its shorter leg on that layer (SC 10 pp 36–37, 93; TI
     // p 6), on a clone, kept only if the worst layer's skew shrinks and the pin-to-pin
@@ -2495,40 +2613,64 @@ pub(crate) fn finish_pair(
             let fits = [r.p_net, r.n_net]
                 .iter()
                 .all(|&net| ceiling(net).is_none_or(|c| d[&net].routed_mm() <= c.max(was[&net].routed_mm())));
-            if fits && peak(&layer_skews(&trial, r.p_net, r.n_net)) < peak(&worst) && total.abs() <= skew.abs().max(tol)
+            // A pair held to a KiCad length skew (`skew_nm`) may not leave it, or get
+            // further past it, in that length model: per-layer bumps in delay can lengthen
+            // the leg that is longer in length, which the length matching below may have
+            // no room to undo.
+            let length_skew = |b: &Board| {
+                let l = router_core::drc::kicad_lengths(b, &[r.p_net, r.n_net]);
+                (l[&r.p_net] - l[&r.n_net]).abs()
+            };
+            let length_ok = skew_nm.is_none_or(|m| length_skew(&trial) <= length_skew(board).max(m as f64));
+            if fits
+                && length_ok
+                && peak(&layer_skews(&trial, r.p_net, r.n_net)) < peak(&worst)
+                && total.abs() <= skew.abs().max(tol)
             {
-                *board = trial;
+                let was = std::mem::replace(board, trial);
+                if skew_nm.is_some() {
+                    pre_layer = Some(was);
+                }
                 bumps += cycles;
                 skew = total;
             }
         }
     }
-    if opts.phase_match && skew.abs() > tol {
-        let added = match &r.legs {
-            // Coupled: bumps on the shorter leg right where the ribbon meets its breakouts.
-            Some((lp, ln)) if r.coupled => {
-                let (net, leg, partner) = if skew < 0.0 { (r.p_net, lp, ln) } else { (r.n_net, ln, lp) };
-                let (b, added) = phase_match(board, net, leg, partner, skew.abs(), opts.snap.max(1), &gaps);
-                bumps = b;
-                added
-            }
-            // Routed uncoupled: serpentines on the shorter net.
-            _ => {
-                let net = if skew < 0.0 { r.p_net } else { r.n_net };
-                let (added, cycles) = crate::tune::lengthen(board, net, skew.abs(), opts.snap.max(1));
-                bumps = cycles;
-                added
-            }
+    // KiCad's `skew (within_diff_pairs)` is a length: the legs are matched in its length
+    // model (`drc::kicad_lengths`: copper plus the via barrels used) on a copy of the
+    // stackup with one velocity everywhere (the fastest layer's, as the ps tolerance was
+    // converted), so every "ps" below is length at that rate.
+    let mut skew_mm = None;
+    if let Some(max_nm) = skew_nm.filter(|_| opts.phase_match) {
+        let length_skew = |b: &Board| {
+            let l = router_core::drc::kicad_lengths(b, &[r.p_net, r.n_net]);
+            l[&r.p_net] - l[&r.n_net]
         };
-        skew = if skew < 0.0 { skew + added } else { skew - added };
-        // Bumps that did not fit (e.g. other nets' detours took the room near the fanout
-        // exit): serpentines on the shorter leg make up the rest.
-        if r.coupled && skew.abs() > tol {
-            let net = if skew < 0.0 { r.p_net } else { r.n_net };
-            let (more, cycles) = crate::tune::lengthen(board, net, skew.abs(), opts.snap.max(1));
-            bumps += cycles;
-            skew = if skew < 0.0 { skew + more } else { skew - more };
+        let length_match = |b: &mut Board| {
+            let real = b.stackup().clone();
+            *b.stackup_mut() = real.uniform(crate::tune::length_dk(&real));
+            let rate = b.stackup().layer(LayerId(0)).ps_per_mm() / MM as f64;
+            let ls = length_skew(b) * rate;
+            let tol = max_nm as f64 * rate;
+            let added = if ls.abs() > tol { match_skew(b, r, ls, tol, opts, &gaps).0 } else { 0 };
+            *b.stackup_mut() = real;
+            added
+        };
+        bumps += length_match(board);
+        if let Some(mut alt) = pre_layer.take().filter(|_| length_skew(board).abs() > max_nm as f64) {
+            let alt_bumps = length_match(&mut alt);
+            if length_skew(&alt).abs() < length_skew(board).abs() {
+                *board = alt;
+                bumps = alt_bumps;
+            }
         }
+        skew_mm = Some(length_skew(board) / MM as f64);
+        let d = crate::delay::net_delays(board, &[r.p_net, r.n_net]);
+        skew = d[&r.p_net].total_ps() - d[&r.n_net].total_ps();
+    } else if opts.phase_match && skew.abs() > tol {
+        let (b, left) = match_skew(board, r, skew, tol, opts, &gaps);
+        bumps = b;
+        skew = left;
     }
     PairReport {
         name,
@@ -2540,6 +2682,7 @@ pub(crate) fn finish_pair(
         max_uncoupled_mm: max_unc,
         skew_ps_before: before,
         skew_ps: skew,
+        skew_mm,
         bumps,
         leg_vias: [r.p.vias.len(), r.n.vias.len()],
         note: r.note.clone(),

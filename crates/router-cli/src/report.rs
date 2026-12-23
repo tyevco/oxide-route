@@ -495,6 +495,10 @@ pub struct PairSummary {
     pub skew_ps_before: f64,
     /// Skew after phase matching (ps).
     pub skew_ps: f64,
+    /// Skew in KiCad's length model (mm, P − N) on the finished board, where the pair's
+    /// skew limit is a length (KiCad `skew (within_diff_pairs)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skew_mm: Option<f64>,
     /// Phase-matching bumps.
     pub bumps: usize,
     /// Router vias on the P and N legs.
@@ -510,6 +514,10 @@ impl RouteSummary {
         for p in &mut self.pairs {
             if let Some((_, d)) = board.diff_pairs().find(|(_, d)| d.name == p.name) {
                 p.uncoupled_total_mm = router_core::drc::uncoupled_length(board, d.p, d.n).0 / 1e6;
+                if p.skew_mm.is_some() {
+                    let l = router_core::drc::kicad_lengths(board, &[d.p, d.n]);
+                    p.skew_mm = Some((l[&d.p] - l[&d.n]) / 1e6);
+                }
             }
         }
     }
@@ -533,6 +541,7 @@ impl RouteSummary {
                     uncoupled_total_mm: p.uncoupled_total_mm,
                     skew_ps_before: p.skew_ps_before,
                     skew_ps: p.skew_ps,
+                    skew_mm: p.skew_mm,
                     bumps: p.bumps,
                     leg_vias: p.leg_vias,
                     note: p.note.clone(),
@@ -578,6 +587,8 @@ pub struct OptimizeSummary {
     pub loop_tracks_removed: usize,
     /// Dangling router tracks and vias removed.
     pub dangling_removed: usize,
+    /// Narrowed tracks widened again towards their class width.
+    pub widened: usize,
     /// Wall time (ms).
     pub elapsed_ms: f64,
 }
@@ -592,6 +603,7 @@ impl OptimizeSummary {
             acute_fixed: r.acute_fixed,
             loop_tracks_removed: r.loop_tracks_removed,
             dangling_removed: r.dangling_removed,
+            widened: r.widened,
             elapsed_ms,
         }
     }

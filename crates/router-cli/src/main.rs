@@ -214,6 +214,43 @@ struct RouteArgs {
     /// before.
     #[arg(long)]
     no_pair_vias: bool,
+    /// Keep low-speed signals within their via budget (two vias plus one per pad past
+    /// the second) while negotiating too: vias over the budget cost more (and so do other
+    /// nets' pours, so no via is bought with a pour crossing). Off by default: it moves
+    /// the rest of the routing unpredictably. Nets left over it are routed again once
+    /// routing is settled either way (see `--no-cleanup-via-budgets`).
+    #[arg(long)]
+    via_budgets: bool,
+    /// Leave nets over their via budget as routed: by default, once routing is settled,
+    /// each is routed again alone within it where that loses nothing, cuts no other
+    /// net's pour and starves no thermal pad.
+    #[arg(long)]
+    no_cleanup_via_budgets: bool,
+    /// After the via budget pass, route a few other plain signal nets again to make room
+    /// for a net still over its via budget: each such net whose within-budget route a few
+    /// other nets' routes wall in is routed within it and those nets again round it, kept
+    /// only where nothing gets worse (slow; on dense boards it rarely finds a move).
+    #[arg(long)]
+    budget_ripup: bool,
+    /// Leave multi-pad signal nets as the router's spanning trees: no daisy-chain
+    /// reroute of nets with a strict tee (a pad or via with a third track end).
+    #[arg(long)]
+    no_daisy_chains: bool,
+    /// Route again the nets whose routed copper starves a thermal pad of its spokes, with
+    /// the spokes kept clear (each kept only if fewer pads are starved and no warning kind
+    /// grows). Opt-in: a kept reroute can still end with an extra bend after optimising.
+    #[arg(long)]
+    thermal_relief: bool,
+    /// Price routes that would take a thermal spoke a pad cannot spare (a move across one
+    /// costs as much as a ten times longer one). Opt-in: fewer starved pads, but the
+    /// negotiation moves and other warnings can grow.
+    #[arg(long)]
+    price_spokes: bool,
+    /// Price ground vias placed inside, or within their radius plus 0.45 mm of, another
+    /// net's zone (where a supply pour's edge would wrap round them). Opt-in: on a full
+    /// re-route it moves the negotiation enough to grow other warnings.
+    #[arg(long)]
+    wrap_vias: bool,
     /// GND stitching via within this radius (mm) of every router via of a differential
     /// pair or impedance-controlled class that declares no `require_stitching_via_radius`.
     #[arg(long)]
@@ -222,6 +259,12 @@ struct RouteArgs {
     /// (with no `--stitch-radius-mm`, within 1 mm).
     #[arg(long)]
     stitch_all: bool,
+    /// Plan rails (nets other than ground that have a pour on a routable layer and no
+    /// plane) on their pours: only pads the pours do not reach get tracks (rails carried
+    /// by pours rather than a tree of narrow tracks). Routes may cut the pours; the pour
+    /// repair must then reconnect them, which can leave connections open.
+    #[arg(long)]
+    plan_on_supply_pours: bool,
     /// Do not detour match-group members that are short of their group's target delay
     /// (by default they are re-routed through bumps that land just under it).
     #[arg(long)]
@@ -242,10 +285,45 @@ struct RouteArgs {
     /// Never shove other nets' tracks to make room for meanders.
     #[arg(long)]
     no_shove: bool,
+    /// Leave the design's own KiCad `skew` rules (`.kicad_dru`) as the other stages left
+    /// them: by default, after routing / optimising / tuning, pairs outside their
+    /// `within_diff_pairs` rule are re-phased and failing lane groups are tuned.
+    #[arg(long)]
+    no_skew_rules: bool,
     /// Remove vias' non-functional inner-layer pads after the other stages (also set by
     /// the sidecar's `[board] remove_unused_pads`).
     #[arg(long)]
     remove_unused_pads: bool,
+    /// Lay no thermal stubs: by default, after the other copper stages, each thermal pad
+    /// the run's own copper still starves gets a track of its pour's net from its centre
+    /// across the relief onto the pour (KiCad counts it as a spoke).
+    #[arg(long)]
+    no_thermal_stubs: bool,
+    /// Route no nets again for starved thermals: by default, after the other copper
+    /// stages, the run's nets whose copper starves a thermal pad are routed again clear of
+    /// its spokes and optimised (each kept only if fewer pads are starved and no warning
+    /// kind grows), before any stubs are laid.
+    #[arg(long)]
+    no_relieve_thermals: bool,
+    /// Leave strict tees and jogs the optimiser could not take out: by default, with
+    /// `--optimize`, the pieces of plain signal nets that hold them are routed again at
+    /// the very end (each kept only if no warning kind grows).
+    #[arg(long)]
+    no_clean_joins: bool,
+    /// Leave traces in other nets' supply pours where they are: by default, with
+    /// `--optimize`, plain nets whose trace squeezes or slots such a pour (`TraceInPour`)
+    /// are routed again round it (each kept only if no warning kind grows).
+    #[arg(long)]
+    no_leave_pours: bool,
+    /// Keep tracks that lie wholly inside their own net's pour: by default, with
+    /// `--optimize`, unlocked ones are taken off at the end (they add no copper, only
+    /// tees and jogs), only where the net stays joined and no warning kind grows.
+    #[arg(long)]
+    no_own_pour: bool,
+    /// Of the tracks inside their own net's pour, take off only those this run laid: by
+    /// default the design's own go too, unless they are locked in the design.
+    #[arg(long)]
+    keep_held_in_pour: bool,
 }
 
 #[derive(Args, Debug)]
@@ -474,6 +552,11 @@ fn analyze_and_render(
     for v in report.violations.iter().take(20) {
         warn!(phase = "drc", kind = ?v.kind, "{}", v.message);
     }
+    // KiCad's skew rules are a pass / fail of their own: say so when any is not met.
+    let skew = report.warnings.iter().filter(|v| v.kind == drc::ViolationKind::SkewOutOfRange).count();
+    if skew > 0 {
+        warn!(phase = "drc", nets = skew, "nets outside their KiCad skew rule (SkewOutOfRange)");
+    }
     if let Some(path) = &args.drc_out {
         let mut text = String::new();
         for (sev, list) in [("error", &report.violations), ("warning", &report.warnings)] {
@@ -600,26 +683,33 @@ fn build_pipeline(
             p = p.hold(nets.clone());
         }
     }
+    let route_opts = router_engine::RouteOptions {
+        nets: (!nets.is_empty()).then(|| nets.clone()),
+        max_iterations: args.max_iterations,
+        delay_detours: !args.no_detours,
+        pair_vias: !args.no_pair_vias,
+        via_budgets: args.via_budgets,
+        cleanup_via_budgets: !args.no_cleanup_via_budgets,
+        budget_ripup: args.budget_ripup,
+        daisy_chains: !args.no_daisy_chains,
+        thermal_relief: args.thermal_relief,
+        price_spokes: args.price_spokes,
+        wrap_vias: args.wrap_vias,
+        // `--stitch-all` alone stitches pairs and impedance classes within 1 mm.
+        stitch_radius: args
+            .stitch_radius_mm
+            .or(args.stitch_all.then_some(DEFAULT_STITCH_RADIUS_MM))
+            .map(|mm| (mm * 1e6).round() as i64),
+        stitch_all: args.stitch_all,
+        plan_on_supply_pours: args.plan_on_supply_pours,
+        remove_existing: !keep_existing,
+        ..router_engine::RouteOptions::default()
+    };
     if args.route {
-        p = p.route(router_pipeline::Route {
-            options: router_engine::RouteOptions {
-                nets: (!nets.is_empty()).then(|| nets.clone()),
-                max_iterations: args.max_iterations,
-                delay_detours: !args.no_detours,
-                pair_vias: !args.no_pair_vias,
-                // `--stitch-all` alone stitches pairs and impedance classes within 1 mm.
-                stitch_radius: args
-                    .stitch_radius_mm
-                    .or(args.stitch_all.then_some(DEFAULT_STITCH_RADIUS_MM))
-                    .map(|mm| (mm * 1e6).round() as i64),
-                stitch_all: args.stitch_all,
-                remove_existing: !keep_existing,
-                ..router_engine::RouteOptions::default()
-            },
-        });
+        p = p.route(router_pipeline::Route { options: route_opts.clone() });
     }
     if args.optimize {
-        p = p.stage(router_pipeline::Optimize { nets });
+        p = p.stage(router_pipeline::Optimize { nets: nets.clone() });
     }
     if args.tune {
         for g in &args.tune_groups {
@@ -638,6 +728,43 @@ fn build_pipeline(
                 shove: !args.no_shove,
             },
         });
+    }
+    // The design's own skew rules are KiCad's pass / fail, not an opt-in: met by default
+    // wherever routing or optimising changed copper (a no-op where every rule passes).
+    if (args.route || args.optimize || args.tune) && !args.no_skew_rules && !board.skew_rules.is_empty() {
+        if args.max_meander_mm <= 0.0 {
+            bail!("--max-meander-mm must be positive");
+        }
+        p = p.skew_rules(router_pipeline::SkewRules {
+            options: router_engine::TuneOptions {
+                snap,
+                max_amplitude: mm(args.max_meander_mm),
+                groups: None,
+                shove: !args.no_shove,
+            },
+            groups: true,
+        });
+    }
+    // Starved thermal pads, after every other stage that lays copper (skew meanders
+    // included) so what they starve is relieved too.
+    if (args.route || args.optimize) && (!args.no_thermal_stubs || !args.no_relieve_thermals) {
+        p = p.thermals(router_pipeline::Thermals {
+            options: route_opts.clone(),
+            relieve: !args.no_relieve_thermals,
+            stubs: !args.no_thermal_stubs,
+        });
+    }
+    // On the finished board, so no other stage moves what they judged.
+    if args.optimize && !args.no_clean_joins {
+        p = p.clean_joins();
+    }
+    // Last to lay copper: it lets no warning kind grow past what the clean-up left.
+    if args.optimize && !args.no_leave_pours {
+        p = p.leave_pours(router_pipeline::LeavePours { options: route_opts });
+    }
+    // Last of the copper stages: it only takes copper off.
+    if args.optimize && !args.no_own_pour {
+        p = p.own_pour(router_pipeline::OwnPour { held: !args.keep_held_in_pour });
     }
     if args.remove_unused_pads || board.rules.limits.remove_unused_pads {
         p = p.remove_unused_pads();
@@ -681,7 +808,13 @@ fn run_stages(
                     t.windows.iter().map(|w| (w.net.clone(), w.before_mm, w.after_mm, w.meanders)).collect();
                 out.tune = Some(summary);
             }
-            StageReport::UnusedPads(_) | StageReport::Custom(_) => {}
+            StageReport::Skew(_)
+            | StageReport::UnusedPads(_)
+            | StageReport::Thermals(_)
+            | StageReport::LeavePours(_)
+            | StageReport::CleanJoins(_)
+            | StageReport::OwnPour(_)
+            | StageReport::Custom(_) => {}
         }
     }
     Ok(out)
@@ -762,12 +895,30 @@ impl Observer for StageLog {
                     corners_kept = s.corners_kept,
                     vias_removed = s.vias_removed,
                     acute_fixed = s.acute_fixed,
+                    widened = s.widened,
                     elapsed_ms = s.elapsed_ms,
                     "post-route optimisation complete"
                 );
             }
             StageReport::Tune(t) => log_tune(board, t),
+            StageReport::Skew(s) => log_skew(s, ms),
             StageReport::UnusedPads(n) => info!(phase = "nfp", pads_removed = n, "non-functional via pads removed"),
+            StageReport::Thermals(t) => info!(
+                phase = "thermals",
+                relieved = t.relieved,
+                stubs = t.stubs,
+                elapsed_ms = ms,
+                "starved thermals relieved"
+            ),
+            StageReport::LeavePours(n) => {
+                info!(phase = "leave_pours", rerouted = n, elapsed_ms = ms, "nets routed again out of supply pours")
+            }
+            StageReport::CleanJoins(n) => {
+                info!(phase = "clean", rerouted = n, elapsed_ms = ms, "strict tees and jogs routed again")
+            }
+            StageReport::OwnPour(n) => {
+                info!(phase = "own_pour", removed = n, elapsed_ms = ms, "tracks inside their own pour removed")
+            }
             StageReport::Custom(_) => info!(phase = %run.name, elapsed_ms = ms, "stage complete"),
         }
     }
@@ -851,6 +1002,7 @@ fn log_route(report: &router_engine::RouteReport, ms: f64) {
             pair = %p.name,
             coupled = p.coupled,
             skew_ps = p.skew_ps,
+            skew_mm = p.skew_mm,
             bumps = p.bumps,
             "differential pair"
         );
@@ -943,6 +1095,50 @@ fn log_tune(board: &Board, t: &router_pipeline::TuneRun) {
             "lengthened to its length window"
         );
     }
+}
+
+/// Logs what the skew rules stage changed.
+fn log_skew(s: &router_engine::SkewReport, ms: f64) {
+    for p in &s.redrawn {
+        info!(
+            phase = "skew",
+            pair = %p.pair,
+            corners = p.corners,
+            uncoupled_before_mm = p.uncoupled_before_mm,
+            uncoupled_after_mm = p.uncoupled_after_mm,
+            "pair redrawn with fewer turns"
+        );
+    }
+    for p in &s.pairs {
+        info!(
+            phase = "skew",
+            rule = %p.rule,
+            pair = %p.pair,
+            before_mm = p.before_mm,
+            after_mm = p.after_mm,
+            meanders = p.meanders,
+            "pair re-phased to its KiCad skew rule"
+        );
+    }
+    for g in &s.groups {
+        info!(
+            phase = "skew",
+            group = %g.name,
+            spread_before_ps = g.spread_before_ps,
+            spread_after_ps = g.spread_after_ps,
+            "lane group tuned to its KiCad skew rule"
+        );
+    }
+    if s.tees_cleared > 0 {
+        info!(phase = "skew", tees = s.tees_cleared, "strict tees cleared at redrawn pair ends");
+    }
+    info!(
+        phase = "skew",
+        failing_before = s.failing_before,
+        failing_after = s.failing_after,
+        elapsed_ms = ms,
+        "KiCad skew rules"
+    );
 }
 
 /// Reads a `.kicad_pcb` (with its `.kicad_pro`) into the same shape as a loaded DSN. The

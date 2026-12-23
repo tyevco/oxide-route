@@ -1,6 +1,12 @@
 //! Power and heat: thermal vias and reliefs, copper weights, via current capacity.
 
 use super::*;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use crate::geom::{Core, Segment};
+use crate::ids::NetId;
+use crate::units::UM;
 
 /// Heat one thermal via carries at a 10–20 °C rise: 150 mW for a 10 mil drill plated with
 /// 1 oz copper (Sierra Circuits, *PCB Via Design Guide* p 25: 100–200 mW), scaled by the
@@ -114,26 +120,353 @@ pub fn thermal_vias(board: &Board) -> Vec<Violation> {
     out
 }
 
+/// How far past the relief gap (beyond half the zone's minimum width) KiCad tests a spoke's
+/// end: its default max error.
+pub const SPOKE_EPSILON: Coord = 5_000;
+
+/// How far beyond a [`starved_thermals_in`] / [`thermal_pads_in`] window its pours are
+/// filled.
+pub const STARVED_WINDOW_MARGIN: Coord = 3_000_000;
+
 /// Spokes a thermal relief needs to reach its pour (KiCad's `min_resolved_spokes` default).
 pub const MIN_RESOLVED_SPOKES: usize = 2;
 
-/// Pads joined to a pour of their net through thermal spokes (the zone's connection, or the
-/// pad's own) of which fewer than [`MIN_RESOLVED_SPOKES`] reach the pour (KiCad
-/// `starved_thermal`). Four spokes are cast from the pad's centre, along its own axes
-/// (diagonals for a round pad, as KiCad draws them), across the relief gap and 0.1 mm
-/// into the pour; a spoke counts
-/// when its copper keeps clear of other nets (`Board::clearance_conflicts`) and its end
-/// lands in the pour's fill (`router_core::fill`, which voids around other copper). As in
-/// KiCad, copper of the net joined to the pad on that layer (tracks, and vias on the pad or
-/// its tracks) that the pour reaches counts as a spoke each, and a pad no spoke reaches is
-/// left to the connectivity check. One warning per pad and layer.
-pub fn starved_thermals(board: &Board) -> Vec<Violation> {
-    use crate::board::{ProbeKind, ZoneConnection};
-    use crate::geom::Core;
-    let st = board.stackup();
-    let mut out = Vec::new();
-    for area in board.copper_areas() {
-        let Some(t) = area.zone.and_then(|z| board.zone(z).thermal) else { continue };
+/// One thermal spoke as the EDA tool's filler builds it (KiCad `buildThermalSpokes`): a
+/// square-ended strip from the pad's centre along one of its axes (diagonals for a round
+/// pad) to `end`, the relief gap plus half the zone's minimum width past the pad. The
+/// filler keeps the spoke only if `end` lands on the pour (or on a spoke of another pad
+/// that lands on it in turn).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ThermalSpoke {
+    /// The pad's centre.
+    pub centre: Point,
+    /// Where the spoke leaves the pad.
+    pub edge: Point,
+    /// Its outer end (KiCad's test point).
+    pub end: Point,
+    /// Spoke width (nm).
+    pub width: Coord,
+}
+
+impl ThermalSpoke {
+    /// The spoke's copper (centre to end).
+    pub fn shape(&self) -> Shape {
+        Shape::track(self.centre, self.end, self.width)
+    }
+
+    /// `true` if `p` lies on the spoke as the EDA tool builds it: a square-ended strip from
+    /// the pad's centre to `end` (no round caps), shrunk by `margin` on every side (a
+    /// negative margin grows it). KiCad tests spoke ends and joined copper against this
+    /// strip, so a point behind the centre or a hair past the end is off it.
+    pub fn covers(&self, p: Point, margin: f64) -> bool {
+        let (dx, dy) = ((self.end.x - self.centre.x) as f64, (self.end.y - self.centre.y) as f64);
+        let len = dx.hypot(dy);
+        if len < 1.0 {
+            return false;
+        }
+        let (qx, qy) = ((p.x - self.centre.x) as f64, (p.y - self.centre.y) as f64);
+        let t = (qx * dx + qy * dy) / len;
+        let v = (qx * dy - qy * dx) / len;
+        t >= margin && t <= len - margin && v.abs() <= self.width as f64 / 2.0 - margin
+    }
+}
+
+/// A pad joined to a pour of its net through thermal spokes, as [`thermal_pads`] finds it.
+#[derive(Clone, Debug)]
+pub struct ThermalPad {
+    /// The pad.
+    pub pad: crate::ids::PadId,
+    /// The pour's net.
+    pub net: crate::ids::NetId,
+    /// The pour's layer.
+    pub layer: LayerId,
+    /// Index of the pour in `Board::copper_areas`.
+    pub area: usize,
+    /// Its four spokes.
+    pub spokes: Vec<ThermalSpoke>,
+    /// Per spoke: the filler keeps it (its end lands on the pour).
+    pub resolved: Vec<bool>,
+    /// Tracks of the net that join the pad to the pour (one end inside the pad, the other
+    /// on the pour): KiCad counts each as a spoke.
+    pub tracks: usize,
+}
+
+impl ThermalPad {
+    /// Spokes the pour resolves.
+    pub fn fill_spokes(&self) -> usize {
+        self.resolved.iter().filter(|&&r| r).count()
+    }
+
+    /// Spokes and joining tracks together: what KiCad compares with `min_resolved_spokes`.
+    pub fn spokes_reached(&self) -> usize {
+        self.fill_spokes() + self.tracks
+    }
+
+    /// KiCad's `starved_thermal`: some spoke reaches the pour (none: the pad is left to the
+    /// connectivity check) but, with the joining tracks, fewer than [`MIN_RESOLVED_SPOKES`].
+    pub fn starved(&self) -> bool {
+        self.fill_spokes() > 0 && self.spokes_reached() < MIN_RESOLVED_SPOKES
+    }
+}
+
+/// Slack (nm) the pour tests give the EDA tool's polygon arithmetic: KiCad's fill keeps
+/// spokes whose ends sit a few µm inside the exact minimum-width opening (seen on a
+/// designed board's saved fill, 1–5 µm), so voids and reliefs are taken this much smaller.
+pub const POUR_SLACK: Coord = 10_000;
+
+/// What a pour's fill is cut by around its thermal pads, for testing points on it as the
+/// EDA tool fills it ([`PourTest::holds`]).
+pub struct PourTest<'a> {
+    /// The pour.
+    pub area: &'a crate::board::CopperArea,
+    /// Its raster fill (only used to rule out points far from any pour).
+    pub fill: &'a crate::fill::Fill,
+    /// Its thermal pads' shapes with their relief gaps (the filler knocks them out first).
+    pub reliefs: Vec<(&'a Shape, Coord)>,
+    /// The fills of other nets' zones on the layer that fill first (higher priority), the
+    /// pieces their refill keeps, and the clearance the pour keeps from them (KiCad cuts a
+    /// pour by those fills grown by the clearance, so a pour still reaches its own copper
+    /// inside them; spokes are decided against every piece, the final pour only against
+    /// the kept ones).
+    pub over: Vec<(Arc<crate::fill::Fill>, std::collections::HashSet<u32>, Coord)>,
+    /// Half the zone's minimum width.
+    pub half: Coord,
+    /// How much smaller than it is a void is taken: [`POUR_SLACK`] for the spokes the
+    /// filler keeps; 0 to be sure of the pour.
+    pub slack: Coord,
+}
+
+impl<'a> PourTest<'a> {
+    /// The test for `area` (index `index` in `Board::copper_areas`, whose list is `areas`)
+    /// with the given reliefs and minimum width.
+    pub fn new(
+        board: &Board,
+        areas: &'a [crate::board::CopperArea],
+        index: usize,
+        fill: &'a crate::fill::Fill,
+        reliefs: Vec<(&'a Shape, Coord)>,
+        min_width: Coord,
+        window: Option<Rect>,
+    ) -> PourTest<'a> {
+        let area = &areas[index];
+        let prio = |a: &crate::board::CopperArea| a.zone.map(|z| board.zone(z).priority);
+        let mine = prio(area);
+        let over = areas
+            .iter()
+            .filter(|o| o.layer == area.layer && o.net != area.net && o.zone.is_some() && prio(o) > mine)
+            .map(|o| {
+                let fill = match window {
+                    Some(w) => Arc::new(crate::fill::Fill::of_window(board, o, w)),
+                    None => crate::fill::Fill::shared(board, o),
+                };
+                // Pieces the refill keeps: those copper of the zone's net touches, or all
+                // when the zone keeps its islands.
+                let remove = o.zone.is_some_and(|z| board.zone(z).remove_islands != Some(false));
+                let kept: std::collections::HashSet<u32> = if remove {
+                    board
+                        .query_rect(o.layer, o.outline.bbox())
+                        .filter(|&it| board.item_net(it) == Some(o.net))
+                        .filter_map(|it| board.item_shape(it, o.layer))
+                        .flat_map(|sh| fill.pieces_touching(&sh))
+                        .collect()
+                } else {
+                    (1..=fill.pieces() as u32).collect()
+                };
+                // The fill reaches half a minimum width past its raster cells.
+                let d =
+                    board.area_clearance(area).max(board.area_clearance(o)) + board.rules.limits.min_trace_width / 2;
+                (fill, kept, d)
+            })
+            .collect();
+        PourTest { area, fill, reliefs, over, half: min_width / 2, slack: POUR_SLACK }
+    }
+
+    /// `true` if the pour covers `p` as the EDA tool fills it (KiCad's spoke test area):
+    /// `p` lies in a disc of radius `half` (half the zone's minimum width) that fits inside
+    /// the outline, out of the thermal reliefs and away from higher-priority zones' fills
+    /// of other nets (by the clearance), clear of every other net's void (exact distances,
+    /// so a point just clear of a void counts as it does in KiCad) and of keepouts; i.e. `p` survives
+    /// the fill's minimum-width pruning (deflate, then inflate by `half`). Centres are
+    /// tried at `p` and on three rings around it; voids are taken `slack` smaller.
+    pub fn holds(&self, board: &Board, p: Point) -> bool {
+        self.holds_at(board, p, false)
+    }
+
+    /// [`PourTest::holds`] on the pour as it is finally left: higher-priority zones of other
+    /// nets cut it only by the pieces their refill keeps. KiCad decides spokes against
+    /// those zones' fills before their islands are removed ([`PourTest::holds`]), then
+    /// pours into the room the removed islands leave, so a track end there is on the pour
+    /// although no spoke could reach it.
+    pub fn holds_final(&self, board: &Board, p: Point) -> bool {
+        self.holds_at(board, p, true)
+    }
+
+    fn holds_at(&self, board: &Board, p: Point, finally: bool) -> bool {
+        use crate::board::KeepoutKind;
+        let area = self.area;
+        let half = (self.half - crate::units::UM).max(0);
+        if !area.contains(p) || self.fill.piece_near(p, half + 2 * crate::fill::CELL).is_none() {
+            return false;
+        }
+        let reach = board.rules.max_clearance().max(board.area_clearance(area)) + 2 * half;
+        // Every disc tried lies within this one (2 nm: their centres are rounded): what keeps
+        // clear of it keeps clear of them all.
+        let all = Shape::circle(p, 2 * half + 2);
+        let near = |sh: &Shape, d: Coord| !sh.clearance_ok(&all, d);
+        let slack = |d: Coord| (d - self.slack).max(0);
+        let reliefs: Vec<&(&Shape, Coord)> = self.reliefs.iter().filter(|(sh, gap)| near(sh, slack(*gap))).collect();
+        let voids: Vec<(std::borrow::Cow<'_, Shape>, Option<Coord>)> = board
+            .query_rect(area.layer, Rect::from_center(p, 2 * reach, 2 * reach))
+            .filter_map(|it| {
+                let shape = board.item_shape(it, area.layer)?;
+                match it {
+                    ItemRef::Keepout(k) => {
+                        let k = board.keepout(k);
+                        (!k.exempts(Some(area.net)) && matches!(k.kind, KeepoutKind::All) && k.holes.is_empty())
+                            .then_some((shape, None))
+                    }
+                    _ => pour_void(board, area, it).filter(|&d| near(&shape, slack(d))).map(|d| (shape, Some(d))),
+                }
+            })
+            .collect();
+        let fits = |c: Point| {
+            let dot = Shape::circle(c, half);
+            area.contains(c)
+                && reliefs.iter().all(|(sh, gap)| sh.clearance_ok(&dot, slack(*gap)))
+                && self
+                    .over
+                    .iter()
+                    .all(|(o, kept, d)| !o.any_near(c, half + slack(*d), &|k| !finally || kept.contains(&k)))
+                && voids.iter().all(|(sh, d)| match d {
+                    Some(d) => sh.clearance_ok(&dot, slack(*d)),
+                    None => !sh.intersects(&dot),
+                })
+        };
+        if fits(p) {
+            return true;
+        }
+        (1..=3).any(|ring| {
+            let r = half as f64 * ring as f64 / 3.0;
+            (0..24).any(|k| {
+                let a = std::f64::consts::PI * k as f64 / 12.0;
+                fits(Point::new(p.x + (r * a.cos()).round() as Coord, p.y + (r * a.sin()).round() as Coord))
+            })
+        })
+    }
+}
+
+/// The void the pour of `area` leaves around `item` (`Board::plane_void` for other nets'
+/// copper), or `None` when the pour flows over it. A pad of the pour's own net that the
+/// zone does not connect (KiCad zone connection "none") is knocked out too, at the
+/// zone's own clearance, as KiCad's filler does.
+fn pour_void(board: &Board, area: &crate::board::CopperArea, item: ItemRef) -> Option<Coord> {
+    use crate::board::ZoneConnection;
+    if board.item_net(item) != Some(area.net) {
+        return Some(board.plane_void(area, item));
+    }
+    let ItemRef::Pad(p) = item else { return None };
+    let zone = area.zone.map(|z| board.zone(z))?;
+    let conn = board.pad(p).thermal.connection.or(zone.thermal.map(|t| t.connection))?;
+    (conn == ZoneConnection::None).then(|| board.area_clearance(area).max(board.rules.limits.min_clearance))
+}
+
+/// `true` if spoke `s` keeps copper of at least `min_width` across every station from the
+/// pad's edge across the relief gap `gap` once the pour's other-net voids are cut out of
+/// it (the filler subtracts them after adding the spoke, then prunes what is narrower
+/// than the zone's minimum width). Stations every 25 µm, each sampled at 13 points across
+/// the spoke.
+fn spoke_survives(
+    board: &Board,
+    area: &crate::board::CopperArea,
+    over: &[(Arc<crate::fill::Fill>, std::collections::HashSet<u32>, Coord)],
+    s: &ThermalSpoke,
+    gap: Coord,
+    min_width: Coord,
+) -> bool {
+    use crate::board::KeepoutKind;
+    let reach = board.rules.max_clearance().max(board.area_clearance(area));
+    let body = Shape::track(s.edge, s.end, s.width);
+    let voids: Vec<(Shape, Coord)> = board
+        .query_rect(area.layer, body.bbox().inflate(reach))
+        .filter_map(|it| {
+            let shape = board.item_shape(it, area.layer)?.into_owned();
+            match it {
+                ItemRef::Keepout(k) => {
+                    let k = board.keepout(k);
+                    (!k.exempts(Some(area.net)) && matches!(k.kind, KeepoutKind::All) && k.holes.is_empty())
+                        .then_some((shape, 0))
+                }
+                _ => pour_void(board, area, it).map(|d| (shape, d)),
+            }
+        })
+        .collect();
+    if voids.is_empty() && over.is_empty() {
+        return true;
+    }
+    let (dx, dy) = ((s.end.x - s.edge.x) as f64, (s.end.y - s.edge.y) as f64);
+    let len = dx.hypot(dy);
+    if len < 1.0 {
+        return true;
+    }
+    let (ux, uy) = (dx / len, dy / len);
+    let (px, py) = (-uy, ux);
+    const ACROSS: usize = 13;
+    let step = s.width as f64 / (ACROSS - 1) as f64;
+    // Only across the relief gap: past it the spoke runs into the pour, which widens it.
+    let span = len.min(gap as f64);
+    let stations = ((span / 25_000.0).ceil() as usize).max(1);
+    (0..=stations).all(|i| {
+        let t = span * i as f64 / stations as f64;
+        let mut run = 0usize;
+        let mut best = 0usize;
+        for j in 0..ACROSS {
+            let o = -(s.width as f64) / 2.0 + j as f64 * step;
+            let p = Point::new(
+                s.edge.x + (ux * t + px * o).round() as Coord,
+                s.edge.y + (uy * t + py * o).round() as Coord,
+            );
+            let dot = Shape::circle(p, 0);
+            let clear = voids.iter().all(|(sh, d)| {
+                if *d == 0 { !sh.contains_point(p) } else { sh.clearance_ok(&dot, (*d - POUR_SLACK).max(0)) }
+            }) && over.iter().all(|(o, _, d)| !o.any_near(p, (*d - POUR_SLACK).max(0), &|_| true));
+            run = if clear { run + 1 } else { 0 };
+            best = best.max(run);
+        }
+        // `best` clear samples span (best − 1) steps; a sample's half-step either side too.
+        best as f64 * step + 1.0 >= min_width as f64
+    })
+}
+
+/// Every pad joined to a pour of its net through thermal spokes (the zone's connection, or
+/// the pad's own), with the spokes KiCad's filler would build and which of them it keeps.
+/// Per pour: the pads of its net on its layer whose centre it covers. A spoke is as wide
+/// as the relief's (the pad's own, else the zone's), at most the pad's smaller size (as
+/// KiCad clamps it); a pad whose spokes would be narrower than the zone's minimum width
+/// gets none (KiCad builds none). A spoke is kept when its end lands on the pour as the
+/// tool fills it ([`PourTest::holds`]: out of every thermal pad's relief gap, other nets'
+/// voids and higher-priority zones, wide enough to survive the minimum width), or on a
+/// spoke of another pad of the pour whose end lands on it in turn (two pads relieved
+/// towards each other; each end strictly on the other's square-ended strip, as KiCad
+/// tests it, so stacked pads do not hold each other), and when its copper still crosses
+/// the relief gap at the minimum width once other nets' voids and higher-priority zones
+/// are cut out of it. Voids are each item's `Board::plane_void` (a zone rule replaces the
+/// zone's own clearance, as in KiCad), and pads of the pour's own net it does not connect.
+/// A joined track counts when its far end is on the final pour or on a kept spoke's
+/// strip (a via behind the pad's centre is not).
+pub fn thermal_pads(board: &Board) -> Vec<ThermalPad> {
+    thermal_pads_in(board, None)
+}
+
+/// [`thermal_pads`] of the pads whose centres lie in `window` (all pads: `None`), for
+/// judging a local change: the pours are filled only within [`STARVED_WINDOW_MARGIN`] of
+/// the window (pieces cut at its edge, which spokes and joined copper near the pads do
+/// not reach), so compare its counts before and after, never with the board's.
+pub fn thermal_pads_in(board: &Board, window: Option<Rect>) -> Vec<ThermalPad> {
+    use crate::board::ZoneConnection;
+    let areas = board.copper_areas();
+    let of_area = |ai: usize| -> Vec<ThermalPad> {
+        let area = &areas[ai];
+        let Some(t) = area.zone.and_then(|z| board.zone(z).thermal) else { return Vec::new() };
         let pads: Vec<_> = board
             .net(area.net)
             .pads
@@ -142,6 +475,7 @@ pub fn starved_thermals(board: &Board) -> Vec<Violation> {
             .filter(|&p| {
                 let pad = board.pad(p);
                 pad.layers.contains(area.layer)
+                    && window.is_none_or(|w| w.contains(pad.position))
                     && area.contains(pad.position)
                     && match pad.thermal.connection.unwrap_or(t.connection) {
                         ZoneConnection::Thermal => true,
@@ -151,97 +485,323 @@ pub fn starved_thermals(board: &Board) -> Vec<Violation> {
             })
             .collect();
         if pads.is_empty() {
+            return Vec::new();
+        }
+        if window.is_some() {
+            return thermal_pads_of(board, &areas, ai, &pads, window);
+        }
+        let make = || thermal_pads_of(board, &areas, ai, &pads, None);
+        crate::memo::thermals(board, area, &pads, thermal_reach(board, &areas, ai, &pads), make).to_vec()
+    };
+    let all: Vec<usize> = (0..areas.len()).collect();
+    crate::memo::par_map(&all, |&ai| of_area(ai)).concat()
+}
+
+/// The box items on the pour's layer are read in to judge its thermal pads `pads`
+/// ([`thermal_pads_of`], no window): the pour, the pours that may cut it and the pads
+/// with their spokes, grown by the widest void looked for round a point of any of them.
+fn thermal_reach(board: &Board, areas: &[crate::board::CopperArea], index: usize, pads: &[crate::ids::PadId]) -> Rect {
+    let area = &areas[index];
+    let limits = &board.rules.limits;
+    let zone = area.zone.map(|z| board.zone(z));
+    let min_width = zone.and_then(|z| z.min_thickness).unwrap_or(limits.min_trace_width).max(0);
+    let gap = zone.and_then(|z| z.thermal).map_or(0, |t| t.gap.max(0));
+    let mut reach = area.outline.bbox();
+    for &p in pads {
+        let pad = board.pad(p);
+        let Some(sh) = pad.shape_on(area.layer) else { continue };
+        // A spoke is no wider than its pad, and no longer than the pad's extent plus the gap.
+        let bb = sh.bbox().union(&Rect::from_center(pad.position, 1, 1));
+        reach = reach.union(&bb.inflate(bb.width() + bb.height() + gap + SPOKE_EPSILON + min_width));
+    }
+    let mut void = board.rules.max_clearance().max(board.area_clearance(area));
+    for o in areas.iter().filter(|o| o.layer == area.layer && o.net != area.net && o.zone.is_some()) {
+        void = void.max(board.area_clearance(o));
+        reach = reach.union(&o.outline.bbox());
+    }
+    reach.inflate(2 * void + 4 * min_width + 2 * limits.min_trace_width + crate::units::MM)
+}
+
+/// [`thermal_pads_in`] for the pour `areas[ai]` and its thermal pads `pads`.
+fn thermal_pads_of(
+    board: &Board,
+    areas: &[crate::board::CopperArea],
+    ai: usize,
+    pads: &[crate::ids::PadId],
+    window: Option<Rect>,
+) -> Vec<ThermalPad> {
+    use crate::geom::Core;
+    let poured = window.map(|w| w.inflate(STARVED_WINDOW_MARGIN));
+    let area = &areas[ai];
+    let mut out = Vec::new();
+    let Some(zone) = area.zone.map(|z| board.zone(z)) else { return out };
+    let Some(t) = zone.thermal else { return out };
+    let gap = t.gap.max(0);
+    let min_width = zone.min_thickness.unwrap_or(board.rules.limits.min_trace_width).max(0);
+    // Each pad: its shape and spokes.
+    let mut built: Vec<(crate::ids::PadId, &Shape, Vec<ThermalSpoke>)> = Vec::new();
+    for &pid in pads {
+        let pad = board.pad(pid);
+        let Some(shape) = pad.shape_on(area.layer) else { continue };
+        let c = pad.position;
+        // The pad's axes: a polygon's first edge, an oval's length; a circle: diagonals.
+        let axis: (f64, f64) = match &shape.core {
+            Core::Polygon(p) => {
+                let v = p.points();
+                let d = v[1] - v[0];
+                (d.x as f64, d.y as f64)
+            }
+            Core::Segment(s) if s.a != s.b => ((s.b.x - s.a.x) as f64, (s.b.y - s.a.y) as f64),
+            _ => (1.0, 1.0),
+        };
+        let n = axis.0.hypot(axis.1).max(1.0);
+        let u = (axis.0 / n, axis.1 / n);
+        let dirs = [u, (-u.1, u.0), (-u.0, -u.1), (u.1, -u.0)];
+        // How far the pad reaches along a direction from its centre.
+        let reach = |d: (f64, f64)| -> f64 {
+            let pts: Vec<Point> = match &shape.core {
+                Core::Point(p) => vec![*p],
+                Core::Segment(s) => vec![s.a, s.b],
+                Core::Polygon(p) => p.points().to_vec(),
+            };
+            pts.iter().map(|q| (q.x - c.x) as f64 * d.0 + (q.y - c.y) as f64 * d.1).fold(f64::MIN, f64::max)
+                + shape.inflate as f64
+        };
+        let minor = 2.0 * reach(dirs[0]).min(reach(dirs[1]));
+        let width = pad.thermal.spoke_width.unwrap_or(t.spoke_width).min(minor as Coord).max(1);
+        if width < min_width {
             continue;
         }
-        let fill = crate::fill::Fill::of(board, &area);
-        for pid in pads {
-            let pad = board.pad(pid);
-            let Some(shape) = pad.shape_on(area.layer) else { continue };
-            let c = pad.position;
-            // The pad's axes: a polygon's first edge, an oval's length; a circle: diagonals.
-            let axis: (f64, f64) = match &shape.core {
-                Core::Polygon(p) => {
-                    let v = p.points();
-                    let d = v[1] - v[0];
-                    (d.x as f64, d.y as f64)
-                }
-                Core::Segment(s) if s.a != s.b => ((s.b.x - s.a.x) as f64, (s.b.y - s.a.y) as f64),
-                _ => (1.0, 1.0),
-            };
-            let n = axis.0.hypot(axis.1).max(1.0);
-            let u = (axis.0 / n, axis.1 / n);
-            let dirs = [u, (-u.1, u.0), (-u.0, -u.1), (u.1, -u.0)];
-            // How far the pad reaches along a direction from its centre.
-            let reach = |d: (f64, f64)| -> f64 {
-                let pts: Vec<Point> = match &shape.core {
-                    Core::Point(p) => vec![*p],
-                    Core::Segment(s) => vec![s.a, s.b],
-                    Core::Polygon(p) => p.points().to_vec(),
-                };
-                pts.iter().map(|q| (q.x - c.x) as f64 * d.0 + (q.y - c.y) as f64 * d.1).fold(f64::MIN, f64::max)
-                    + shape.inflate as f64
-            };
-            let spoke = pad.thermal.spoke_width.unwrap_or(t.spoke_width).max(1);
-            let gap = t.gap.max(0);
-            let at =
-                |d: (f64, f64), r: f64| Point::new(c.x + (d.0 * r).round() as Coord, c.y + (d.1 * r).round() as Coord);
-            let reached = dirs
-                .iter()
-                .filter(|&&d| {
-                    let r = reach(d);
-                    // Across the relief gap and one fill cell into the pour.
-                    let end = at(d, r + (gap + 100 * crate::units::UM) as f64);
-                    let track = Shape::track(at(d, r), end, spoke);
-                    fill.piece_at(end).is_some()
-                        && !board
-                            .clearance_conflicts(&track, area.layer, Some(area.net), ProbeKind::Track)
-                            .into_iter()
-                            .any(|it| board.item_net(it) != Some(area.net))
-                })
-                .count();
-            // KiCad leaves a pad no spoke reaches to the connectivity check (unconnected).
-            if reached == 0 {
-                continue;
+        let at = |d: (f64, f64), r: f64| Point::new(c.x + (d.0 * r).round() as Coord, c.y + (d.1 * r).round() as Coord);
+        let spokes = dirs
+            .iter()
+            .map(|&d| {
+                let r = reach(d);
+                // KiCad: the pad's box grown by the gap, its max error (5 µm) and half
+                // the zone's minimum width.
+                let end = at(d, r + (gap + SPOKE_EPSILON + min_width / 2) as f64);
+                ThermalSpoke { centre: c, edge: at(d, r), end, width }
+            })
+            .collect();
+        built.push((pid, shape, spokes));
+    }
+    if built.is_empty() {
+        return out;
+    }
+    let fill = match poured {
+        Some(w) => Arc::new(crate::fill::Fill::of_window(board, area, w)),
+        None => crate::fill::Fill::shared(board, area),
+    };
+    // Inside some thermal pad's relief gap: the filler knocks that out before testing.
+    let reliefs: Vec<(&Shape, Coord)> = built.iter().map(|(_, s, _)| (*s, gap)).collect();
+    let test = PourTest::new(board, areas, ai, &fill, reliefs, min_width, poured);
+    let on_pour = |p: Point| test.holds(board, p);
+    let mut resolved: Vec<Vec<bool>> =
+        built.iter().map(|(_, _, sp)| sp.iter().map(|s| on_pour(s.end)).collect()).collect();
+    // Spokes of two pads that end on each other hold each other.
+    for (i, (_, _, spokes)) in built.iter().enumerate() {
+        for (k, s) in spokes.iter().enumerate() {
+            if !resolved[i][k] {
+                resolved[i][k] = built.iter().enumerate().any(|(j, (_, _, other))| {
+                    j != i && other.iter().any(|o| o.covers(s.end, 1.0) && s.covers(o.end, 1.0))
+                });
             }
-            // Copper of the net joined to the pad on this layer (tracks touching it, and vias
-            // on it or on those tracks) that the pour reaches counts as a spoke each.
-            let tracks: Vec<Shape> = board
-                .tracks()
-                .filter(|(_, tr)| tr.net == area.net && tr.layer == area.layer && shape.intersects(&tr.shape()))
-                .map(|(_, tr)| tr.shape())
-                .collect();
-            let vias: Vec<Shape> = board
+        }
+    }
+    // A kept spoke still has to cross the relief gap: other nets' voids cut it, and
+    // what is left narrower than the zone's minimum width is pruned with the pour.
+    for (i, (_, _, spokes)) in built.iter().enumerate() {
+        for (k, s) in spokes.iter().enumerate() {
+            if resolved[i][k] && !spoke_survives(board, area, &test.over, s, gap, min_width) {
+                resolved[i][k] = false;
+            }
+        }
+    }
+    for ((pid, shape, spokes), resolved) in built.iter().zip(resolved) {
+        let pad = board.pad(*pid);
+        let kept: Vec<&ThermalSpoke> = spokes.iter().zip(&resolved).filter(|(_, r)| **r).map(|(s, _)| s).collect();
+        // Tracks and vias of the net joined to the pad with one end within half the relief
+        // gap of it and the other on the pour (the pour with its kept spokes): KiCad counts
+        // each as a spoke (a via is a track whose ends coincide: one in the pad's centre
+        // on a kept spoke counts).
+        let on_fill = |p: Point| test.holds_final(board, p) || kept.iter().any(|k| k.covers(p, -1.0));
+        let near = |p: Point| !shape.clearance_ok(&Shape::circle(p, 0), gap / 2 + 1);
+        let joined_track = |a: Point, b: Point| if near(a) { on_fill(b) } else { near(b) && on_fill(a) };
+        let tracks = board
+            .tracks()
+            .filter(|(_, tr)| tr.net == area.net && pad.layers.contains(tr.layer) && tr.shape().intersects(shape))
+            .filter(|(_, tr)| joined_track(tr.seg.a, tr.seg.b))
+            .count()
+            + board
                 .vias()
                 .filter(|(_, v)| v.net == area.net)
-                .filter_map(|(_, v)| v.shape_on(area.layer).cloned())
-                .filter(|vs| vs.intersects(shape) || tracks.iter().any(|t| t.intersects(vs)))
-                .collect();
-            let joined = tracks.iter().chain(&vias).filter(|s| !fill.pieces_touching(s).is_empty()).count();
-            let reached = reached + joined;
-            if reached >= MIN_RESOLVED_SPOKES {
+                .filter(|(_, v)| v.shape_on(area.layer).is_some_and(|vs| vs.intersects(shape)))
+                .filter(|(_, v)| near(v.position) && on_fill(v.position))
+                .count();
+        out.push(ThermalPad {
+            pad: *pid,
+            net: area.net,
+            layer: area.layer,
+            area: ai,
+            spokes: spokes.clone(),
+            resolved,
+            tracks,
+        });
+    }
+    out
+}
+
+/// Largest `extra` [`SpokeGuard::hits`] is asked about (a via pad's radius beyond a
+/// track's half width); larger is clamped.
+const VIA_EXTRA_MAX: Coord = 400 * UM;
+
+/// Bucket size of [`SpokeGuard`]'s index.
+const BUCKET: Coord = 500 * UM;
+
+/// One guarded spoke: its copper across the gap, its end, and how far (from a track's
+/// centre line) other copper must stay from each.
+#[derive(Clone, Debug, PartialEq)]
+struct GuardSpoke {
+    net: NetId,
+    body: Shape,
+    end: Point,
+    /// The pour's void around another net's track plus the track's half width.
+    body_reach: Coord,
+    /// That plus half the zone's minimum width: the room the spoke's end needs.
+    end_reach: Coord,
+}
+
+/// The thermal spokes routing must not take ([`SpokeGuard::new`]), per layer.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SpokeGuard {
+    spokes: Vec<GuardSpoke>,
+    index: BTreeMap<LayerId, HashMap<(i64, i64), Vec<usize>>>,
+}
+
+fn bucket(p: Point) -> (i64, i64) {
+    (p.x.div_euclid(BUCKET), p.y.div_euclid(BUCKET))
+}
+
+impl SpokeGuard {
+    /// The kept spokes of every thermal pad that reaches its pour through some spoke but no
+    /// more than [`MIN_RESOLVED_SPOKES`] spokes and joining tracks (`drc::thermal_pads`):
+    /// losing any of them starves the pad (or cuts it off). The reach uses the default
+    /// class's track width on the layer and the larger of the class clearance to the pour's
+    /// net and the zone's own clearance.
+    pub fn new(board: &Board) -> SpokeGuard {
+        let mut g = SpokeGuard::default();
+        let areas = board.copper_areas();
+        let class = board.rules.class(board.rules.default_class());
+        for tp in thermal_pads(board) {
+            if tp.fill_spokes() == 0 || tp.spokes_reached() > MIN_RESOLVED_SPOKES {
                 continue;
             }
+            let area = &areas[tp.area];
+            let half_min =
+                area.zone.and_then(|z| board.zone(z).min_thickness).unwrap_or(board.rules.limits.min_trace_width) / 2;
+            let void = board.required_clearance(tp.layer, Some(tp.net), None).max(board.area_clearance(area));
+            let body_reach = void + class.rule(tp.layer).trace_width / 2;
+            for (s, _) in tp.spokes.iter().zip(&tp.resolved).filter(|(_, r)| **r) {
+                let spoke = GuardSpoke {
+                    net: tp.net,
+                    body: Shape::track(s.edge, s.end, s.width),
+                    end: s.end,
+                    body_reach,
+                    end_reach: body_reach + half_min,
+                };
+                // Room for a via pad's `extra` too.
+                let bb = spoke.body.bbox().inflate(spoke.end_reach + VIA_EXTRA_MAX);
+                let (lo, hi) = (bucket(bb.min), bucket(bb.max));
+                let k = g.spokes.len();
+                let layer = g.index.entry(tp.layer).or_default();
+                for i in lo.0..=hi.0 {
+                    for j in lo.1..=hi.1 {
+                        layer.entry((i, j)).or_default().push(k);
+                    }
+                }
+                g.spokes.push(spoke);
+            }
+        }
+        g
+    }
+
+    /// Guarded spokes.
+    pub fn len(&self) -> usize {
+        self.spokes.len()
+    }
+
+    /// `true` if no spoke is guarded.
+    pub fn is_empty(&self) -> bool {
+        self.spokes.is_empty()
+    }
+
+    /// `true` if copper of another net than `own` along `a → b` on `layer` (a track's
+    /// centre line, `extra` wider on each side than the default track: a via pad's
+    /// radius beyond the track's half width) would take a guarded spoke.
+    pub fn hits(&self, layer: LayerId, a: Point, b: Point, extra: Coord, own: &[NetId]) -> bool {
+        let extra = extra.clamp(0, VIA_EXTRA_MAX);
+        let Some(map) = self.index.get(&layer) else { return false };
+        let (lo, hi) = (bucket(Point::new(a.x.min(b.x), a.y.min(b.y))), bucket(Point::new(a.x.max(b.x), a.y.max(b.y))));
+        let seg = Shape { core: if a == b { Core::Point(a) } else { Core::Segment(Segment::new(a, b)) }, inflate: 0 };
+        for i in lo.0..=hi.0 {
+            for j in lo.1..=hi.1 {
+                let Some(ks) = map.get(&(i, j)) else { continue };
+                for &k in ks {
+                    let s = &self.spokes[k];
+                    if own.contains(&s.net) {
+                        continue;
+                    }
+                    if !seg.clearance_ok(&s.body, s.body_reach + extra)
+                        || !seg.clearance_ok(&Shape::circle(s.end, 0), s.end_reach + extra)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Pads joined to a pour of their net through thermal spokes of which fewer than
+/// [`MIN_RESOLVED_SPOKES`] reach the pour (KiCad `starved_thermal`), as KiCad counts them
+/// ([`thermal_pads`]): the spokes its filler keeps, plus each track of the net with one
+/// end inside the pad and the other on the pour. A pad no spoke reaches is left to the
+/// connectivity check. One warning per pad and layer.
+pub fn starved_thermals(board: &Board) -> Vec<Violation> {
+    starved_thermals_in(board, None)
+}
+
+/// [`starved_thermals`] of the pads whose centres lie in `window` (all pads: `None`),
+/// from [`thermal_pads_in`]: for comparing a local change before and after.
+pub fn starved_thermals_in(board: &Board, window: Option<Rect>) -> Vec<Violation> {
+    let st = board.stackup();
+    thermal_pads_in(board, window)
+        .into_iter()
+        .filter(ThermalPad::starved)
+        .map(|tp| {
+            let pad = board.pad(tp.pad);
             let comp = board.component(pad.component);
-            out.push(Violation {
+            let reached = tp.spokes_reached();
+            Violation {
                 kind: ViolationKind::StarvedThermal,
-                layer: Some(area.layer),
-                a: ItemRef::Pad(pid),
+                layer: Some(tp.layer),
+                a: ItemRef::Pad(tp.pad),
                 b: None,
-                location: c,
+                location: pad.position,
                 required: MIN_RESOLVED_SPOKES as Coord,
                 actual: reached as f64,
                 message: format!(
                     "starved thermal: {}-{} ({}) reaches its pour on {} through {reached} spoke(s) or track(s) ({} needed)",
                     comp.refdes,
                     pad.pin,
-                    board.net(area.net).name,
-                    st.layer(area.layer).name,
+                    board.net(tp.net).name,
+                    st.layer(tp.layer).name,
                     MIN_RESOLVED_SPOKES
                 ),
-            });
-        }
-    }
-    out
+            }
+        })
+        .collect()
 }
 
 /// Thermal reliefs too thin for the current. A pad of a net whose class carries

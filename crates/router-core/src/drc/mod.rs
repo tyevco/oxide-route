@@ -22,18 +22,24 @@ pub mod layout;
 mod clearance;
 mod fab;
 mod flex;
+mod own_pour;
 mod planes;
+mod pour_traces;
 mod power;
 mod signal;
+mod skew;
 #[cfg(test)]
 mod tests;
 
 use clearance::*;
 pub use fab::*;
 pub use flex::*;
+pub use own_pour::*;
 pub use planes::*;
+pub use pour_traces::*;
 pub use power::*;
 pub use signal::*;
+pub use skew::*;
 
 /// Category of a rule violation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -162,6 +168,10 @@ pub enum ViolationKind {
     /// A pair's legs differ in delay on one layer by more than its skew allowance (the
     /// difference is made up, if at all, somewhere else).
     LayerSkew,
+    /// A net of a KiCad `skew` rule (or a pair leg, `within_diff_pairs`) shorter than the
+    /// rule's longest net by more than its `max`, in KiCad's length model (KiCad
+    /// `skew_out_of_range`; `drc::skew_out_of_range`).
+    SkewOutOfRange,
     /// A track not at 0 / 45 / 90 / 135° (`drc::layout`).
     AngleGrid,
     /// A track within 10° of an axis or diagonal but not on it (left tilted).
@@ -172,6 +182,9 @@ pub enum ViolationKind {
     Hairpin,
     /// A low-speed chain bends more than needed or runs long.
     ExtraBends,
+    /// A net's route jogs: more than `layout::MAX_JOGS` short segments between two turns
+    /// that undo each other (a sideways offset, a zig-zag, a hairpin).
+    Jogs,
     /// Two tracks meet at a right angle away from pads and vias.
     Corner90,
     /// A track ends on the inside of another track of its net.
@@ -180,8 +193,16 @@ pub enum ViolationKind {
     BranchOffPad,
     /// A supply net branches at a free point, or leaves a pad or via at under 45°.
     PowerBranch,
+    /// The strict tee rule (`layout::strict_tees`): three or more track ends meeting off
+    /// the net's pads and vias (or an end on another track's inside) on any net, a signal
+    /// net with three or more track ends on one pad or via, or a split of three or more
+    /// tracks with two leaving under 45° apart. Branch at a pad, chain the loads.
+    StrictTee,
     /// A zero-length track, or overlapping collinear tracks of one net.
     DuplicateSegment,
+    /// Tracks of one net on a layer overlapping other than at a join: doubled, folded
+    /// back, or a copy / branch lying on another (`layout::self_overlaps`).
+    SelfOverlap,
     /// A low-speed connection uses more than two vias per pad-to-pad connection.
     ViaBudget,
     /// A track end or via connects to nothing more.
@@ -193,6 +214,12 @@ pub enum ViolationKind {
     PourEdgeAngle,
     /// A pour piece narrower than 0.4 mm, a neck under it, or an island.
     PourSliver,
+    /// A track wholly inside its own net's pour: it adds no copper, only its joins
+    /// (`drc::tracks_in_own_pour`).
+    TrackInOwnPour,
+    /// Another net's trace in a supply pour narrows the pour between the pads and vias it
+    /// feeds (`drc::traces_in_pours`).
+    TraceInPour,
 }
 
 /// One rule violation.
@@ -296,8 +323,13 @@ pub const CHECKS: &[Check] = &[
     Check { name: "pair_breakout_lengths", run: pair_breakout_lengths },
     Check { name: "pair_breakout_asymmetry", run: pair_breakout_asymmetry },
     Check { name: "layer_skews", run: layer_skews },
+    Check { name: "skew_out_of_range", run: skew_out_of_range },
     Check { name: "layout_rules", run: layout::layout_rules },
     Check { name: "pour_edge_angles", run: layout::pour_edge_angles },
+    Check { name: "self_overlaps", run: layout::self_overlaps },
+    Check { name: "strict_tees", run: layout::strict_tees },
+    Check { name: "own_pour_tracks", run: own_pour_tracks },
+    Check { name: "traces_in_pours", run: traces_in_pours },
 ];
 
 /// Which warning checks run, and which count as errors. The default runs every check
@@ -329,14 +361,52 @@ pub fn check(board: &Board) -> DrcReport {
     check_with(board, &board.drc)
 }
 
+/// [`check`] for a stage weighing one change of its copper against another: without
+/// [`own_pour_tracks`]. A short stub into the net's own pour adds no copper, and the last
+/// stage takes such tracks off (`router_engine::remove_own_pour_tracks`), so it is no
+/// reason to refuse a change that clears another fault (a drop slid off a pour's edge).
+pub fn judge(board: &Board) -> DrcReport {
+    check_with(board, &judge_options(board))
+}
+
+/// The board's own options without the checks [`judge`] leaves out.
+fn judge_options(board: &Board) -> DrcOptions {
+    let mut opts = board.drc.clone();
+    opts.skip.insert("own_pour_tracks".into());
+    opts
+}
+
 /// Runs a full DRC over the board as `opts` asks. The hard checks and the warning checks
 /// run in parallel; results are sorted (violations) or kept in [`CHECKS`] order
 /// (warnings), so reports are deterministic.
 pub fn check_with(board: &Board, opts: &DrcOptions) -> DrcReport {
+    check_some(board, opts, true, &|_| true)
+}
+
+/// The part of [`judge`] that the checks `names` (of [`CHECKS`]) make; the hard checks are not
+/// among them. With [`judge_rest`] it adds up to the whole, for a judge that a few checks
+/// mostly settle.
+pub fn judge_part(board: &Board, names: &[&str]) -> DrcReport {
+    check_some(board, &judge_options(board), false, &|c| names.contains(&c.name))
+}
+
+/// What [`judge`] finds besides [`judge_part`] of `names`.
+pub fn judge_rest(board: &Board, names: &[&str]) -> DrcReport {
+    check_some(board, &judge_options(board), true, &|c| !names.contains(&c.name))
+}
+
+fn check_some(board: &Board, opts: &DrcOptions, hard: bool, pick: &(dyn Fn(&Check) -> bool + Sync)) -> DrcReport {
+    // The checks run on other threads: they take the caller's memo with them (or share one
+    // for this run: several read the same pours).
+    let memo = crate::memo::handle().or_new();
     let (hard, found) = rayon::join(
-        || hard_checks(board),
+        || if hard { hard_checks(board) } else { Default::default() },
         || -> Vec<(&Check, Vec<Violation>)> {
-            CHECKS.par_iter().filter(|c| !opts.skip.contains(c.name)).map(|c| (c, (c.run)(board))).collect()
+            CHECKS
+                .par_iter()
+                .filter(|c| pick(c) && !opts.skip.contains(c.name))
+                .map(|c| (c, memo.enter(|| (c.run)(board))))
+                .collect()
         },
     );
     let (mut violations, items_checked, pairs_checked) = hard;

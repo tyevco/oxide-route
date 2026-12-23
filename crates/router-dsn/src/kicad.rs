@@ -1720,6 +1720,18 @@ impl Reader<'_> {
         let name = z.child("name").and_then(|n| n.atom(0)).map(|a| a.text.to_owned()).filter(|n| !n.is_empty());
         if let Some(k) = z.child("keepout") {
             let forbids = |what: &str| k.child(what).and_then(|x| x.atom(0)).is_some_and(|a| a.text == "not_allowed");
+            if forbids("copperpour") {
+                // The pour stays out whatever else the area forbids.
+                let holes = rings[1..].iter().filter_map(|r| Polygon::try_new(r.clone())).collect();
+                board.pour_keepouts.push(Keepout {
+                    name: name.clone(),
+                    shape: Shape::polygon(outline.clone()),
+                    layers,
+                    kind: KeepoutKind::All,
+                    holes,
+                    net: None,
+                });
+            }
             let kind = match (forbids("tracks"), forbids("vias")) {
                 (true, true) => KeepoutKind::All,
                 (true, false) => KeepoutKind::Track,
@@ -1777,6 +1789,18 @@ impl Reader<'_> {
         // `(fill yes (mode hatch) …)`: a cross-hatched pour.
         let hatched =
             z.child("fill").and_then(|f| f.child("mode")).and_then(|m| m.atom(0)).is_some_and(|a| a.text == "hatch");
+        // `(fill … (smoothing fillet|chamfer) (radius X))`: the fill leaves the outline's
+        // corners off, no further than the radius from each.
+        if let Some(r) =
+            z.child("fill").filter(|f| f.child("smoothing").is_some()).and_then(|f| self.len_child(f, "radius"))
+        {
+            board.pour_keepouts.extend(outline.points().iter().chain(holes.iter().flat_map(|h| h.points())).map(
+                |&p| {
+                    let shape = Shape::circle(p, r);
+                    Keepout { name: None, shape, layers, kind: KeepoutKind::All, holes: Vec::new(), net: None }
+                },
+            ));
+        }
         // `(connect_pads … (clearance X))`: the zone's own clearance.
         let clearance = z.child("connect_pads").and_then(|c| self.len_child(c, "clearance")).filter(|&c| c > 0);
         // What KiCad's own fill drops when it refills: copper under `min_thickness`, and

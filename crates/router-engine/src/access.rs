@@ -3,14 +3,16 @@
 //!
 //! An island that contains a BGA escape (an `EscapeLocked` track with a free end) is only
 //! accessible at that free end — the escape terminal — so routes start where the fanout
-//! left off instead of cutting back into the BGA. Other islands are accessible at pad
-//! centres, vias and free track ends.
+//! left off instead of cutting back into the BGA. Likewise an island with a held via its
+//! copper joins on one layer only (a kept fan-out escape on a loaded board) is accessible
+//! only at that via, on its other layers. Other islands are accessible at pad centres,
+//! vias and free track ends.
 
 use std::collections::HashMap;
 
 use std::sync::Arc;
 
-use router_core::board::ProbeKind;
+use router_core::board::{CopperArea, ProbeKind};
 use router_core::connectivity::{Island, net_islands, planning_islands};
 use router_core::ids::{ItemRef, NetId};
 use router_core::units::Coord;
@@ -303,6 +305,21 @@ fn island_distance(a: &[Access], b: &[Access]) -> f64 {
 /// copper area it includes.
 fn access_of(board: &Board, island: &Island) -> Vec<Access> {
     let mut out = if island.items.is_empty() { Vec::new() } else { island_access(board, &island.items) };
+    // Held copper left open at a via (a kept fan-out escape: pad, stub, via) is continued
+    // from that via, like a BGA escape from its terminal: a route reaching the pad another
+    // way would leave the via and its stub dangling, and held copper may not be removed.
+    // Loose track ends of the island stay accessible (they are open too), but not those
+    // another of its tracks or vias covers (two stub pieces written a fraction of a micron
+    // apart, a stub ending a few nanometres off the via's centre).
+    if island.areas.is_empty() && !out.iter().any(|a| a.escape) {
+        let open = open_held_vias(board, &island.items);
+        if !open.is_empty() {
+            let loose: Vec<Access> =
+                out.into_iter().filter(|a| a.pad_width.is_none() && loose_end(board, &island.items, a)).collect();
+            out = open;
+            out.extend(loose);
+        }
+    }
     let routable = board.stackup().routable();
     for a in &island.areas {
         // Where a route that starts from the area starts: on the copper. For a piece of a
@@ -326,32 +343,117 @@ fn access_of(board: &Board, island: &Island) -> Vec<Access> {
     out
 }
 
+/// `true` if the point access `a` (a track end) is loose: no via and at most one track
+/// of `items` (its own) covers it on its layer.
+fn loose_end(board: &Board, items: &[ItemRef], a: &Access) -> bool {
+    let Some(l) = a.layers.first() else { return false };
+    let mut tracks = 0;
+    for &it in items {
+        let covers = board.item_shape(it, l).is_some_and(|s| s.contains_point(a.point));
+        match it {
+            ItemRef::Via(_) | ItemRef::Pad(_) if covers => return false,
+            ItemRef::Track(_) if covers => tracks += 1,
+            _ => {}
+        }
+    }
+    tracks <= 1
+}
+
+/// Held vias (`UserFixed`: the design's copper on a loaded board) of an island that its
+/// copper joins on exactly one layer, as the access points the island is continued from,
+/// on the via's other routable layers. A layer counts as joined, as DRC's `Dangling`
+/// judges it, where a track end of the island touches the via's pad, a pad or another
+/// via of the island overlaps it, or a copper area of the net covers it.
+fn open_held_vias(board: &Board, items: &[ItemRef]) -> Vec<Access> {
+    let routable = board.stackup().routable();
+    let mut out = Vec::new();
+    for &it in items {
+        let ItemRef::Via(vid) = it else { continue };
+        let v = board.via(vid);
+        if v.fixed != FixedState::UserFixed {
+            continue;
+        }
+        let mut areas: Option<Vec<router_core::board::CopperArea>> = None;
+        let mut used = LayerSet::default();
+        for l in v.layers.iter() {
+            let Some(sh) = board.item_shape(it, l) else { continue };
+            let joined = items.iter().any(|&o| match o {
+                ItemRef::Track(t) => {
+                    let t = board.track(t);
+                    t.layer == l && (sh.contains_point(t.seg.a) || sh.contains_point(t.seg.b))
+                }
+                ItemRef::Pad(_) | ItemRef::Via(_) if o != it => {
+                    board.item_shape(o, l).is_some_and(|os| os.intersects(&sh))
+                }
+                _ => false,
+            }) || areas
+                .get_or_insert_with(|| board.areas_of(v.net))
+                .iter()
+                .any(|a| a.layer == l && a.contains(v.position));
+            if joined {
+                used.insert(l);
+            }
+        }
+        if used.count() != 1 {
+            continue;
+        }
+        let mut free = v.layers.intersection(routable);
+        free.remove(used.first().expect("one layer"));
+        if !free.is_empty() {
+            out.push(Access::at(v.position, free, false));
+        }
+    }
+    out
+}
+
 /// Connections needed to join the islands of `net` (Prim's minimum spanning tree). Copper
 /// areas (zones, plane fills) are islands too, so pads can drop straight into a plane;
-/// areas are only ever destinations.
+/// areas are only ever destinations. With `daisy` (and a net [`daisy_chainable`] with
+/// three islands or more) the islands are joined as one open chain instead
+/// ([`chain_order`]): each island is entered and left once, so no pad or via of the net
+/// ends up with a third track end (the board checker's strict tee rule).
 pub(crate) fn net_connections(
     board: &Board,
     net: NetId,
     items: &[ItemRef],
     trust_pours: bool,
     decap_drops: bool,
+    bare_areas: bool,
+    daisy: bool,
 ) -> Vec<Conn> {
-    let mut groups = if trust_pours { net_islands(board, items) } else { planning_islands(board, items) };
-    if groups.len() < 2 {
+    let Some((mut groups, pours)) = planned_islands(board, net, items, trust_pours, decap_drops, bare_areas) else {
         return Vec::new();
+    };
+    if daisy && pours.is_empty() && groups.len() > 2 && groups.iter().all(|g| g.areas.is_empty()) {
+        let access: Vec<Vec<Access>> = groups.iter().map(|g| access_of(board, g)).collect();
+        if access.iter().all(|a| a.iter().all(|x| x.area.is_none())) {
+            let n = access.len();
+            let mut d = vec![vec![0.0; n]; n];
+            for i in 0..n {
+                for j in i + 1..n {
+                    let v = island_distance(&access[i], &access[j]);
+                    d[i][j] = v;
+                    d[j][i] = v;
+                }
+            }
+            let order = chain_order(&d);
+            let mut out = Vec::new();
+            for w in order.windows(2) {
+                let (s, t) = (w[0], w[1]);
+                let est = d[s][t];
+                let points = |k: usize| access[k].iter().filter(|a| a.area.is_none()).cloned().collect::<Vec<_>>();
+                let (s, t) = if points(s).is_empty() { (t, s) } else { (s, t) };
+                let src = points(s);
+                if est.is_finite() && !src.is_empty() {
+                    out.push(Conn { net, src, dst: access[t].clone(), est });
+                }
+            }
+            return out;
+        }
     }
-    // Decoupling on a board of pours only: a capacitor pad over a pour of its net on the
-    // other side drops to it by its own via rather than joining its neighbours' tracks
-    // (one via per capacitor; a shared one adds their inductance). Planning leaves pours on
-    // routable layers out, so such a pour is put back as a node only capacitors reach at
-    // their distance; other islands reach it at `POUR_JOIN_PENALTY` more, so one drop ties
-    // it into the tree and ordinary pads still join pad to pad. The result is judged on
-    // the pours as poured (`net_islands`) and the pour repair reconnects what routes cut.
     let is_cap: Vec<bool> = groups.iter().map(|g| !decap_pads(board, net, g).is_empty()).collect();
     let pour_start = groups.len();
-    if !trust_pours && decap_drops {
-        groups.extend(decap_pours(board, net, &groups));
-    }
+    groups.extend(pours);
     let access: Vec<Vec<Access>> = groups.iter().map(|g| access_of(board, g)).collect();
     let n = access.len();
     let dist = |i: usize, j: usize| {
@@ -416,16 +518,180 @@ pub(crate) fn net_connections(
     out
 }
 
+/// Exact open-path search ([`chain_order`]) up to this many islands; a greedy path
+/// improved by 2-opt above it.
+const CHAIN_EXACT_MAX: usize = 12;
+
+/// An order of the islands (distances `d`, symmetric) as one open path of small total
+/// length: exact (Held–Karp over subsets) up to [`CHAIN_EXACT_MAX`] islands, else the
+/// shortest nearest-neighbour path from any start, improved by 2-opt. Ties break on the
+/// lower index, so the order is deterministic.
+pub(crate) fn chain_order(d: &[Vec<f64>]) -> Vec<usize> {
+    let n = d.len();
+    if n <= 2 {
+        return (0..n).collect();
+    }
+    if n <= CHAIN_EXACT_MAX {
+        let full = 1usize << n;
+        // cost[mask][j]: shortest path visiting `mask`, ending at `j`.
+        let mut cost = vec![f64::INFINITY; full * n];
+        let mut prev = vec![usize::MAX; full * n];
+        for j in 0..n {
+            cost[(1 << j) * n + j] = 0.0;
+        }
+        for mask in 1..full {
+            for j in 0..n {
+                let c = cost[mask * n + j];
+                if mask & (1 << j) == 0 || !c.is_finite() {
+                    continue;
+                }
+                for k in 0..n {
+                    if mask & (1 << k) != 0 {
+                        continue;
+                    }
+                    let m2 = mask | (1 << k);
+                    let v = c + d[j][k];
+                    if v < cost[m2 * n + k] {
+                        cost[m2 * n + k] = v;
+                        prev[m2 * n + k] = j;
+                    }
+                }
+            }
+        }
+        let last = full - 1;
+        let mut end = 0;
+        for j in 1..n {
+            if cost[last * n + j] < cost[last * n + end] {
+                end = j;
+            }
+        }
+        if cost[last * n + end].is_finite() {
+            let mut out = Vec::with_capacity(n);
+            let (mut mask, mut j) = (last, end);
+            while j != usize::MAX {
+                out.push(j);
+                let p = prev[mask * n + j];
+                mask &= !(1 << j);
+                j = p;
+            }
+            out.reverse();
+            return out;
+        }
+    }
+    let len = |o: &[usize]| o.windows(2).map(|w| d[w[0]][w[1]]).sum::<f64>();
+    let mut best: Option<(f64, Vec<usize>)> = None;
+    for s in 0..n {
+        let mut used = vec![false; n];
+        let mut o = vec![s];
+        used[s] = true;
+        while o.len() < n {
+            let at = *o.last().expect("non-empty");
+            let k = (0..n).filter(|&k| !used[k]).min_by(|&a, &b| d[at][a].total_cmp(&d[at][b]).then(a.cmp(&b)));
+            let k = k.expect("unvisited island");
+            used[k] = true;
+            o.push(k);
+        }
+        // 2-opt: reverse a stretch while that shortens the path.
+        let mut improved = true;
+        while improved {
+            improved = false;
+            for i in 0..n - 1 {
+                for j in i + 1..n {
+                    let before = (if i > 0 { d[o[i - 1]][o[i]] } else { 0.0 })
+                        + (if j + 1 < n { d[o[j]][o[j + 1]] } else { 0.0 });
+                    let after = (if i > 0 { d[o[i - 1]][o[j]] } else { 0.0 })
+                        + (if j + 1 < n { d[o[i]][o[j + 1]] } else { 0.0 });
+                    if after + 1e-6 < before {
+                        o[i..=j].reverse();
+                        improved = true;
+                    }
+                }
+            }
+        }
+        let l = len(&o);
+        if best.as_ref().is_none_or(|(b, _)| l < *b) {
+            best = Some((l, o));
+        }
+    }
+    best.map(|(_, o)| o).unwrap_or_default()
+}
+
+/// `true` if `net` may be planned as a daisy chain (`net_connections` with `daisy`): a
+/// plain signal net, as the board checker's strict tee rule judges anchors (not a
+/// supply: `drc::layout::strict_power`), without copper areas, not a differential pair
+/// leg, and with no delay or length goal (match group, length window) or rise time (those
+/// are chained already, end-attached, by `net_connections`).
+pub(crate) fn daisy_chainable(board: &Board, net: NetId) -> bool {
+    !router_core::drc::layout::strict_power(board, net)
+        && board.areas_of(net).is_empty()
+        && board.diff_pair_of(net).is_none()
+        && board.rules.class(board.net(net).class).rise_time_ps.is_none()
+        && !board.match_groups.iter().any(|g| g.nets.contains(&net) || g.reference == Some(net))
+        && !board.length_windows.iter().any(|w| w.nets.contains(&net))
+}
+
 /// What a non-capacitor island pays (nm) to reach a pour put back for decoupling drops.
 const POUR_JOIN_PENALTY: f64 = 5_000_000.0;
 
-/// `true` if planning `net` would put a pour back for decoupling drops.
-pub(crate) fn plans_decap_drops(board: &Board, net: NetId, items: &[ItemRef]) -> bool {
+/// Islands `net_connections` joins, and the pours it adds for decoupling drops (`None`
+/// when there is nothing to join).
+///
+/// Decoupling on a board of pours: a capacitor pad over a pour of its net on the other
+/// side drops to it by its own via rather than joining its neighbours' tracks (one via
+/// per capacitor; a shared one adds their inductance). Such a pour is a node only
+/// capacitors reach at their distance; other islands reach it at `POUR_JOIN_PENALTY`
+/// more, so one drop ties it into the tree and ordinary pads still join pad to pad.
+/// Planning that leaves pours on routable layers out puts the pour back for this
+/// (`decap_pours`); planning on the pours as poured without their loose pieces
+/// (`!bare_areas`, a pour-fed supply net) keeps the loose pieces capacitors sit over
+/// (`decap_pieces`): a piece that already holds an item is an island like any other,
+/// which capacitors over it reach at their distance anyway. The result is judged on the
+/// pours as poured (`net_islands`) and the pour repair reconnects what routes cut.
+fn planned_islands(
+    board: &Board,
+    net: NetId,
+    items: &[ItemRef],
+    trust_pours: bool,
+    decap_drops: bool,
+    bare_areas: bool,
+) -> Option<(Vec<Island>, Vec<Island>)> {
+    let mut groups = if trust_pours { net_islands(board, items) } else { planning_islands(board, items) };
+    // Pieces of copper area that hold no item need no connection when they are not asked
+    // for (a pour's loose pieces: the EDA tool drops them on refill).
+    let mut loose = Vec::new();
+    if !bare_areas {
+        let (held, bare): (Vec<Island>, Vec<Island>) = groups.into_iter().partition(|g| !g.items.is_empty());
+        groups = held;
+        loose = bare;
+    }
+    if groups.len() < 2 {
+        return None;
+    }
+    let pours = if !decap_drops {
+        Vec::new()
+    } else if !trust_pours {
+        decap_pours(board, net, &groups)
+    } else if !bare_areas {
+        decap_pieces(board, net, &groups, loose.into_iter().flat_map(|g| g.areas).collect())
+    } else {
+        Vec::new()
+    };
+    Some((groups, pours))
+}
+
+/// `true` if planning `net` would put a pour back for decoupling drops (planned as
+/// `net_connections` with `trust_pours` and `bare_areas` plans it).
+pub(crate) fn plans_decap_drops(
+    board: &Board,
+    net: NetId,
+    items: &[ItemRef],
+    trust_pours: bool,
+    bare_areas: bool,
+) -> bool {
     if items.is_empty() || board.areas_of(net).is_empty() {
         return false;
     }
-    let groups = planning_islands(board, items);
-    groups.len() >= 2 && !decap_pours(board, net, &groups).is_empty()
+    planned_islands(board, net, items, trust_pours, true, bare_areas).is_some_and(|(_, pours)| !pours.is_empty())
 }
 
 /// Capacitor pads of `net` in `island` (two-pad `C…` parts).
@@ -448,13 +714,20 @@ fn decap_pads(board: &Board, net: NetId, island: &Island) -> Vec<router_core::id
 /// over from another layer, as islands of their own, for a net whose areas are all zones
 /// (a net with a plane layer drops to the plane already).
 fn decap_pours(board: &Board, net: NetId, groups: &[Island]) -> Vec<Island> {
+    decap_pieces(board, net, groups, board.areas_of(net))
+}
+
+/// Of `candidates` (copper areas of `net`: whole zones, or loose pieces of their pours),
+/// those on routable layers that a capacitor pad of an island without areas sits over
+/// from another layer, as islands of their own; none when the net has a plane layer.
+fn decap_pieces(board: &Board, net: NetId, groups: &[Island], candidates: Vec<CopperArea>) -> Vec<Island> {
     let areas = board.areas_of(net);
     if areas.is_empty() || areas.iter().any(|a| a.zone.is_none()) {
         return Vec::new();
     }
     let routable = board.stackup().routable();
     let pads: Vec<_> = groups.iter().filter(|g| g.areas.is_empty()).flat_map(|g| decap_pads(board, net, g)).collect();
-    areas
+    candidates
         .into_iter()
         .filter(|a| routable.contains(a.layer))
         .filter(|a| {
@@ -471,4 +744,39 @@ fn decap_pours(board: &Board, net: NetId, groups: &[Island]) -> Vec<Island> {
 /// deliberate plane connections.
 pub(crate) fn is_plane_net(board: &Board, net: NetId) -> bool {
     !board.areas_of(net).is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::chain_order;
+
+    fn dists(p: &[(f64, f64)]) -> Vec<Vec<f64>> {
+        p.iter().map(|a| p.iter().map(|b| ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt()).collect()).collect()
+    }
+
+    fn length(d: &[Vec<f64>], o: &[usize]) -> f64 {
+        o.windows(2).map(|w| d[w[0]][w[1]]).sum()
+    }
+
+    /// The chain visits every island once and, on a line, runs end to end.
+    #[test]
+    fn chain_order_is_the_short_open_path() {
+        let d = dists(&[(5.0, 0.0), (0.0, 0.0), (9.0, 0.0), (2.0, 0.0), (7.0, 0.0)]);
+        let o = chain_order(&d);
+        assert_eq!(o.len(), 5);
+        assert!((length(&d, &o) - 9.0).abs() < 1e-9, "{o:?}");
+        // A star: the open path runs along the bar and leaves it once for the arm
+        // (A-B-C, then C or A to D).
+        let d = dists(&[(10.0, 10.0), (6.0, 10.0), (14.0, 10.0), (10.0, 14.5)]);
+        let o = chain_order(&d);
+        assert!((length(&d, &o) - (8.0 + (16.0f64 + 20.25).sqrt())).abs() < 1e-6, "{o:?}");
+        // Above the exact limit: greedy + 2-opt still finds the line.
+        let pts: Vec<(f64, f64)> = (0..20).map(|k| (((k * 7) % 20) as f64, 0.0)).collect();
+        let d = dists(&pts);
+        let o = chain_order(&d);
+        let mut seen = o.clone();
+        seen.sort_unstable();
+        assert_eq!(seen, (0..20).collect::<Vec<_>>());
+        assert!((length(&d, &o) - 19.0).abs() < 1e-9, "{o:?}");
+    }
 }

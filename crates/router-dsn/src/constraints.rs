@@ -1602,6 +1602,11 @@ impl NetClassSection {
             class.parallel_gap = Some(2 * class.max_clearance());
         }
         class.intra_pair_skew_tolerance_ps = self.intra_pair_skew_tolerance_ps.or(class.intra_pair_skew_tolerance_ps);
+        // A sidecar delay tolerance replaces a `.kicad_dru` mm one for phase matching (as a
+        // sidecar match group replaces an mm group); DRC still checks KiCad's own rule.
+        if self.intra_pair_skew_tolerance_ps.is_some() {
+            class.intra_pair_skew_nm = None;
+        }
         class.require_stitching_via_radius =
             self.require_stitching_via_radius_nm.or(class.require_stitching_via_radius);
         class.via_padstack = via.or(class.via_padstack);
@@ -1793,6 +1798,26 @@ mod tests {
         assert!(applied.warnings.iter().any(|w| w.message.contains("no_such_check")), "{:?}", applied.warnings);
         assert_eq!(board.drc.skip, ["acute_angles".to_owned()].into());
         assert_eq!(board.drc.as_errors, ["parallel_runs".to_owned()].into());
+    }
+
+    /// A sidecar intra-pair tolerance in ps wins over a `.kicad_dru` mm one: the pair is
+    /// then phase-matched in delay.
+    #[test]
+    fn sidecar_pair_skew_in_ps_replaces_an_mm_limit() {
+        let mut board = router_core::fixtures::bga_ddr_board(&Default::default());
+        let id = board.rules.class_by_name("DDR_DIFF_85OHM").expect("class");
+        board.rules.class_mut(id).intra_pair_skew_nm = Some(100 * router_core::units::UM);
+        Constraints::from_toml("[net_classes.OTHER]\nintra_pair_skew_tolerance_ps = 2.0\n").unwrap().apply(&mut board);
+        assert_eq!(
+            board.rules.class(id).intra_pair_skew_nm,
+            Some(100 * router_core::units::UM),
+            "other classes keep it"
+        );
+        Constraints::from_toml("[net_classes.DDR_DIFF_85OHM]\nintra_pair_skew_tolerance_ps = 2.0\n")
+            .unwrap()
+            .apply(&mut board);
+        let class = board.rules.class(id);
+        assert_eq!((class.intra_pair_skew_nm, class.intra_pair_skew_tolerance_ps), (None, Some(2.0)));
     }
 
     /// A waiver moves the DRC item it names (rule, net, place in the source's axes) into

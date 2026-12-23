@@ -13,14 +13,27 @@
 //! - `ExtraBends`: a chain of a net without delay or impedance to keep has more than one
 //!   bend beyond the geometric minimum (0 when its ends line up at 0/45/90°, else 1), or is
 //!   over 3 % longer than the octilinear distance between its ends.
+//! - `Jogs`: a net (tuned nets excepted: pairs, match groups, length windows) with more than [`MAX_JOGS`] jogs: a chain
+//!   segment shorter than [`JOG_SHORT`] between two turns of at least [`JOG_MIN_TURN_DEG`]
+//!   that undo each other (opposite signs: an offset or zig-zag) or reverse (summing past
+//!   100°: a hairpin). Collinear pieces and a source arc's chords count as one segment; a
+//!   45° + 45° chamfered corner is not a jog ([`jogs_of`], the board checker's
+//!   `TRACK_JOGS` measure).
 //! - `Corner90`: two tracks meet at a right angle away from pads and vias.
 //! - `MidTrackTee`: a track ends on the inside of another track of its net.
 //! - `BranchOffPad`: a signal net branches at a free point or at a via.
 //! - `PowerBranch`: a supply net branches at a free point, or two of its tracks leave a pad
 //!   or via less than 45° apart.
 //! - `DuplicateSegment`: a zero-length track, or two collinear tracks of a net that overlap.
-//! - `ViaBudget`: a signal net without delay or impedance to keep uses more than two vias
-//!   per pad-to-pad connection.
+//! - `SelfOverlap`: a net's tracks on a layer overlap other than at a join: drawn twice,
+//!   a zero-length piece, a fold-back under 30° at a shared end, or copper touching where
+//!   the on-layer route between the two tracks is over max(4 × touch, 0.6 mm) or missing
+//!   (a second copy alongside, a branch lying on another); touches inside the net's pads
+//!   and vias do not count. Its own check (`self_overlaps`, the board checker's
+//!   `TRACK_SELF_OVERLAP`), outside [`layout_rules`].
+//! - `ViaBudget`: a signal net without delay, impedance or pair to keep has more vias than
+//!   two plus one per pad past the second ([`via_budget`], the board checker's
+//!   `SIGNAL_VIA_BUDGET`).
 //! - `Dangling`: a track end or via that connects to nothing more.
 //! - `PourEdgeWrap`: a supply zone's outline (or a cut-out) passes within a via's radius plus 0.45 mm
 //!   of another net's via (the outline wraps around it).
@@ -30,12 +43,21 @@
 //! - `PourSliver`: a zone's pour has a piece narrower than 0.4 mm, a neck under 0.4 mm, or
 //!   an island touching nothing of its net.
 //!
+//! - `StrictTee`: the board checker's strict `TRACK_T_JUNCTION` rule, on every net (high
+//!   speed and supply nets included): a tee (three or more track ends at a point off the
+//!   net's pads and vias on that layer, an end on another track's inside counting as
+//!   three), an anchor branch (a signal net with three or more track ends on one pad, the
+//!   net's vias in the pad counted, or on one via over all its layers) and an acute split
+//!   (three or more tracks at a point, two leaving under 45° apart, pads and vias
+//!   included). Its own check (`strict_tees`), outside [`layout_rules`]; one warning per
+//!   spot, its message naming the sub-rule (`tee`, `anchor`, `acute split`).
+//!
 //! Acute corners are `AcuteAngle` (`drc::acute_angles`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{Violation, ViolationKind};
-use crate::board::Board;
+use crate::board::{Board, NetKind};
 use crate::geom::{Point, Rect, Shape};
 use crate::ids::{ItemRef, NetId, PadId, TrackId};
 use crate::layer::LayerId;
@@ -47,12 +69,14 @@ pub const HAIRPIN_WINDOW: Coord = 4_000_000;
 pub const HAIRPIN_TURN_DEG: f64 = 150.0;
 /// Length over the octilinear distance a chain may take (fraction).
 pub const EXTRA_LENGTH: f64 = 0.03;
-/// Vias a pad-to-pad connection of a low-speed signal may use.
+/// Vias a low-speed signal's first pad-to-pad link may use ([`via_budget`]).
 pub const VIA_BUDGET: usize = 2;
 /// Margin beyond a via's radius within which a pour's edge wraps around it.
 pub const POUR_EDGE_MARGIN: Coord = 450_000;
 /// Narrowest pour piece or neck.
 pub const POUR_MIN_WIDTH: Coord = 400_000;
+/// Smallest pour piece `PourEdgeWrap` judges (nm², the board checker's 0.05 mm²).
+pub const POUR_WRAP_MIN_AREA: i128 = 50_000_000_000;
 
 /// Off-grid angle a track may have (degrees).
 pub const ANGLE_TOLERANCE_DEG: f64 = 0.5;
@@ -74,30 +98,56 @@ pub const ARC_TURN_MAX_DEG: f64 = 20.0;
 /// Fewest consecutive arc-like edges that make an arc run (exempt from `PourEdgeAngle`).
 pub const ARC_RUN_MIN: usize = 3;
 
-/// All layout-quality warnings.
+/// All layout-quality warnings (`ViaBudget` as the board checker counts it,
+/// [`via_budget`]).
 pub fn layout_rules(board: &Board) -> Vec<Violation> {
+    layout_rules_with(board, false)
+}
+
+/// [`layout_rules`] as the router judges a change by: `ViaBudget` per piece of copper
+/// (`link_via_budgets`), like [`route_shape_rules`] and [`net_review_rules`].
+pub fn router_layout_rules(board: &Board) -> Vec<Violation> {
+    layout_rules_with(board, true)
+}
+
+/// `BranchOffPad` and `PowerBranch` (and `Corner90`) over the copper of `nets` only, as
+/// [`layout_rules`] finds them there and in its order.
+pub fn branch_rules(board: &Board, nets: &[NetId]) -> Vec<Violation> {
+    let mut tracks = NetTracks::new(board);
+    tracks.groups.retain(|(n, _), _| nets.contains(n));
+    junctions(board, &tracks)
+}
+
+/// Every via budget warning as the board checker counts it ([`via_budget`]).
+pub fn via_budget_rules(board: &Board) -> Vec<Violation> {
+    via_budgets(board, &NetTracks::new(board))
+}
+
+fn layout_rules_with(board: &Board, links: bool) -> Vec<Violation> {
     let nets = NetTracks::new(board);
-    let mut out = Vec::new();
-    out.extend(angles(board));
-    out.extend(self_crossings(board, &nets));
-    out.extend(duplicates(board, &nets));
-    out.extend(tees(board, &nets));
-    out.extend(junctions(board, &nets));
-    out.extend(chain_rules(board, &nets, true));
-    out.extend(via_budgets(board, &nets));
-    out.extend(dangling(board, &nets));
-    out.extend(pours(board));
-    out
+    let rules: [&(dyn Fn() -> Vec<Violation> + Sync); 10] = [
+        &|| angles(board),
+        &|| self_crossings(board, &nets),
+        &|| duplicates(board, &nets),
+        &|| tees(board, &nets),
+        &|| junctions(board, &nets),
+        &|| chain_rules(board, &nets, Some(&LazySpokes::new())),
+        &|| jogs(board, &nets),
+        &|| if links { link_via_budgets(board, &nets) } else { via_budgets(board, &nets) },
+        &|| dangling(board, &nets),
+        &|| pours(board),
+    ];
+    crate::memo::par_map(&rules, |r| r()).concat()
 }
 
 /// The cheap routing-shape rules only (`Corner90`, `BranchOffPad`, `PowerBranch`,
-/// `Hairpin`, `ViaBudget`): no pours and no `ExtraBends` route search, for passes that
-/// judge many candidate routes.
+/// `Hairpin`, `ViaBudget` per piece of copper: `link_via_budgets`): no pours and no
+/// `ExtraBends` route search, for passes that judge many candidate routes.
 pub fn route_shape_rules(board: &Board) -> Vec<Violation> {
     let nets = NetTracks::new(board);
     let mut out = junctions(board, &nets);
-    out.extend(chain_rules(board, &nets, false));
-    out.extend(via_budgets(board, &nets));
+    out.extend(chain_rules(board, &nets, None));
+    out.extend(link_via_budgets(board, &nets));
     out
 }
 
@@ -113,10 +163,38 @@ pub fn net_topology_rules(board: &Board, net: NetId) -> Vec<Violation> {
     out
 }
 
+/// The layout rules a reshaped net is judged by, over its copper only: the topology rules
+/// ([`net_topology_rules`]), the junction rules, `Hairpin`, `Jogs` and `ViaBudget` per
+/// piece of copper (`link_via_budgets`; no `ExtraBends` route search, no pours).
+pub fn net_review_rules(board: &Board, net: NetId) -> Vec<Violation> {
+    let nets = NetTracks::of(board, Some(net));
+    let mut out = self_crossings(board, &nets);
+    out.extend(duplicates(board, &nets));
+    out.extend(tees(board, &nets));
+    out.extend(dangling(board, &nets));
+    out.extend(junctions(board, &nets));
+    out.extend(chain_rules(board, &nets, None));
+    out.extend(jogs(board, &nets));
+    out.extend(link_via_budgets(board, &nets));
+    out
+}
+
+/// `Jogs` over one net's copper only.
+pub fn net_jogs(board: &Board, net: NetId) -> Vec<Violation> {
+    jogs(board, &NetTracks::of(board, Some(net)))
+}
+
 /// The chain rules (`Hairpin`, `ExtraBends` with its simpler-route search) over one
 /// net's copper only (`Corner90` is a junction rule: `route_shape_rules`).
 pub fn net_chain_rules(board: &Board, net: NetId) -> Vec<Violation> {
-    chain_rules(board, &NetTracks::of(board, Some(net)), true)
+    chain_rules(board, &NetTracks::of(board, Some(net)), Some(&LazySpokes::new()))
+}
+
+/// [`net_chain_rules`] of each of `nets`, in order (the board's thermal spokes are taken
+/// once for all of them).
+pub fn nets_chain_rules(board: &Board, nets: &[NetId]) -> Vec<Vec<Violation>> {
+    let spokes = LazySpokes::new();
+    nets.iter().map(|&n| chain_rules(board, &NetTracks::of(board, Some(n)), Some(&spokes))).collect()
 }
 
 /// A net's tracks on one layer.
@@ -162,6 +240,119 @@ fn warn(
         actual,
         message: format!("{kind:?}: {what}{on} at {}", board.at_mm(at)),
     }
+}
+
+/// A jog's middle segment is shorter than this.
+pub const JOG_SHORT: Coord = 500_000;
+/// Both of a jog's turns are at least this sharp (degrees).
+pub const JOG_MIN_TURN_DEG: f64 = 20.0;
+/// A net may have this many jogs (one unavoidable offset at each end).
+pub const MAX_JOGS: usize = 2;
+
+/// Signed turn from direction `u` to `v`, degrees in (-180, 180].
+fn turn_deg(u: Point, v: Point) -> f64 {
+    (u.cross(v) as f64).atan2(u.dot(v) as f64).to_degrees()
+}
+
+/// The polyline with collinear pieces merged (turns under 1°) and runs of `arc` chords
+/// (segment `i` from `pts[i]` to `pts[i + 1]`) joined into one segment.
+pub fn merged_polyline(pts: &[Point], arc: &dyn Fn(usize) -> bool) -> Vec<Point> {
+    let mut out: Vec<Point> = Vec::new();
+    let mut prev_arc = false;
+    for (i, w) in pts.windows(2).enumerate() {
+        let (a, b) = (w[0], w[1]);
+        // Ends within a micron are one point (the board checker's coincidence).
+        if (b - a).x.abs().max((b - a).y.abs()) < 1_000 {
+            if let Some(last) = out.last_mut() {
+                *last = b;
+            }
+            continue;
+        }
+        if out.is_empty() {
+            out.push(a);
+            out.push(b);
+            prev_arc = arc(i);
+            continue;
+        }
+        let n = out.len();
+        let (p0, p1) = (out[n - 2], out[n - 1]);
+        let is_arc = arc(i);
+        if (prev_arc && is_arc) || turn_deg(p1 - p0, b - a).abs() < 1.0 {
+            out[n - 1] = b;
+        } else {
+            out.push(b);
+        }
+        prev_arc = is_arc;
+    }
+    out
+}
+
+/// Jogs of a merged polyline ([`merged_polyline`]): for each, the index of its middle
+/// segment (from `pts[i]` to `pts[i + 1]`) and that segment's length.
+pub fn jogs_of(pts: &[Point]) -> Vec<(usize, f64)> {
+    let mut out = Vec::new();
+    for i in 1..pts.len().saturating_sub(2) {
+        let (u, m, v) = (pts[i] - pts[i - 1], pts[i + 1] - pts[i], pts[i + 2] - pts[i + 1]);
+        let len = (m.x as f64).hypot(m.y as f64);
+        let (t1, t2) = (turn_deg(u, m), turn_deg(m, v));
+        if len < JOG_SHORT as f64
+            && t1.abs() >= JOG_MIN_TURN_DEG
+            && t2.abs() >= JOG_MIN_TURN_DEG
+            && (t1 * t2 < 0.0 || (t1 + t2).abs() > 100.0)
+        {
+            out.push((i, len));
+        }
+    }
+    out
+}
+
+/// `Jogs`: nets (differential pairs excepted) whose chains hold more than [`MAX_JOGS`]
+/// jogs; one warning per net, at its shortest jog.
+fn jogs(board: &Board, nets: &NetTracks) -> Vec<Violation> {
+    // Per net: jog count and its shortest jog (length, start, layer, a track of its chain).
+    type Worst = Option<(f64, Point, LayerId, TrackId)>;
+    let mut per: BTreeMap<NetId, (usize, Worst)> = BTreeMap::new();
+    for c in chains(board, nets) {
+        // Pairs, match groups and length windows carry deliberate tuning bumps (the
+        // checker's skip_diff_pairs / exclude_nets for tuned nets).
+        if tuned(board, c.net) {
+            continue;
+        }
+        let arc = |i: usize| c.tracks.get(i).is_some_and(|t| board.arc_tracks.contains(t));
+        let m = merged_polyline(&c.pts, &arc);
+        let found = jogs_of(&m);
+        if found.is_empty() {
+            continue;
+        }
+        let e = per.entry(c.net).or_default();
+        e.0 += found.len();
+        for (i, len) in found {
+            if e.1.is_none_or(|w| len < w.0) {
+                e.1 = Some((len, m[i], c.layer, c.first));
+            }
+        }
+    }
+    per.into_iter()
+        .filter(|(_, (n, _))| *n > MAX_JOGS)
+        .filter_map(|(net, (n, worst))| {
+            let (len, at, layer, t) = worst?;
+            Some(warn(
+                board,
+                ViolationKind::Jogs,
+                Some(layer),
+                ItemRef::Track(t),
+                None,
+                at,
+                n as f64,
+                format!(
+                    "{} jogs {n} times (offsets / zig-zags under {} mm, at most {MAX_JOGS}); shortest jog {:.3} mm",
+                    net_name(board, net),
+                    JOG_SHORT as f64 / 1e6,
+                    len / 1e6
+                ),
+            ))
+        })
+        .collect()
 }
 
 /// The pad or via of `net` whose copper on `layer` covers `p`.
@@ -669,8 +860,15 @@ pub fn simple_routes(a: Point, b: Point, snap: Coord, width: Coord) -> Vec<Vec<P
 /// its length, crosses no other copper of the net, and meets the copper at the chain's
 /// ends at 90° or more (45° for anything leaving the same pad or via). This is the test
 /// behind `ExtraBends` (layout rule 7: a simpler legal route existed) and what the
-/// optimiser's straightening applies.
-pub fn simpler_route(board: &Board, chain: &PlainChain, snap: Coord) -> Option<Vec<Point>> {
+/// optimiser's straightening applies. With `spokes`, a route that would take a thermal
+/// spoke a pad cannot spare (`SpokeGuard::hits`) is not legal either: the detour round it
+/// is what the route needs.
+pub fn simpler_route(
+    board: &Board,
+    chain: &PlainChain,
+    snap: Coord,
+    spokes: Option<&super::SpokeGuard>,
+) -> Option<Vec<Point>> {
     let (net, layer, pts, ids) = (chain.net, chain.layer, &chain.pts, &chain.tracks);
     if pts.len() < 2 {
         return None;
@@ -684,6 +882,7 @@ pub fn simpler_route(board: &Board, chain: &PlainChain, snap: Coord) -> Option<V
         let rb = bends(r).0;
         (rb < n_bends || long && rb <= n_bends && poly_len(r) <= (1.0 + EXTRA_LENGTH) * oct + 1_000.0)
             && route_legal(board, net, layer, width, ids, r)
+            && spokes.is_none_or(|g| !r.windows(2).any(|w| g.hits(layer, w[0], w[1], 0, &[net])))
     })
 }
 
@@ -691,31 +890,46 @@ pub fn simpler_route(board: &Board, chain: &PlainChain, snap: Coord) -> Option<V
 /// every piece clears everything but `own` (`Board::clearance_conflicts`), keeps the edge
 /// clearance along its length, and crosses no other copper of the net; and at each end it
 /// meets the copper there at 90° or more (45° for anything leaving the same pad or via).
+/// On a signal net (not [`strict_power`]) a route ending on a via's centre does not turn
+/// inside that via's pad: the short piece's far end would be a third track end on the via
+/// (`StrictTee`, an anchor branch), so that route is not a simpler one.
 pub fn route_legal(board: &Board, net: NetId, layer: LayerId, width: Coord, own: &[TrackId], route: &[Point]) -> bool {
-    if route.len() < 2 {
+    if route.len() < 2 || turns_in_via(board, net, layer, route) {
         return false;
     }
     let ids = own;
     let (a, b) = (route[0], route[route.len() - 1]);
-    let others: Vec<crate::geom::Segment> = board
-        .tracks()
-        .filter(|(id, t)| t.net == net && t.layer == layer && !ids.contains(id))
-        .map(|(_, t)| t.seg)
-        .collect();
-    // The copper of the net's pad or via under `p` on this layer, if any.
+    // The copper of the net's pad or via under `p` on this layer, if any (of vias on one
+    // spot, the first).
     let cover = |p: Point| -> Option<Shape> {
-        board
-            .vias()
-            .filter(|(_, v)| v.net == net && v.position == p)
-            .find_map(|(_, v)| v.shape_on(layer).cloned())
-            .or_else(|| {
-                board
-                    .net(net)
-                    .pads
-                    .iter()
-                    .find_map(|&pd| board.pad(pd).shape_on(layer).filter(|s| s.contains_point(p)).cloned())
-            })
+        let vias = board.query_rect(layer, Rect::from_center(p, 1, 1)).filter_map(|it| match it {
+            ItemRef::Via(v) if board.via(v).net == net && board.via(v).position == p => Some(v),
+            _ => None,
+        });
+        vias.min().and_then(|v| board.via(v).shape_on(layer).cloned()).or_else(|| {
+            board
+                .net(net)
+                .pads
+                .iter()
+                .find_map(|&pd| board.pad(pd).shape_on(layer).filter(|s| s.contains_point(p)).cloned())
+        })
     };
+    let covers = [cover(a), cover(b)];
+    // The net's other tracks the route or the copper under its ends can meet.
+    let mut near = Rect::new(route[0], route[0]);
+    for &p in route {
+        near = near.union(&Rect::new(p, p));
+    }
+    for s in covers.iter().flatten() {
+        near = near.union(&s.bbox());
+    }
+    let others: Vec<crate::geom::Segment> = board
+        .query_rect(layer, near)
+        .filter_map(|it| match it {
+            ItemRef::Track(id) if board.track(id).net == net && !ids.contains(&id) => Some(board.track(id).seg),
+            _ => None,
+        })
+        .collect();
     let edge = board.edge_clearance(layer) + width / 2;
     let legal = |route: &[Point]| {
         route.windows(2).all(|w| {
@@ -748,8 +962,7 @@ pub fn route_legal(board: &Board, net: NetId, layer: LayerId, width: Coord, own:
                             seg.dist_to_point(of) > 0.0 && o.dist_to_point(sf) > 0.0
                         })
                 })
-        }) && [(a, route[1]), (b, route[route.len() - 2])].iter().all(|&(e, next)| {
-            let shape = cover(e);
+        }) && [(a, route[1]), (b, route[route.len() - 2])].iter().zip(&covers).all(|(&(e, next), shape)| {
             let min_cos = if shape.is_some() { std::f64::consts::FRAC_1_SQRT_2 } else { 0.0 };
             let on = |q: Point| shape.as_ref().map_or(q == e, |s| s.contains_point(q));
             others.iter().filter(|o| on(o.a) || on(o.b)).all(|o| {
@@ -764,6 +977,24 @@ pub fn route_legal(board: &Board, net: NetId, layer: LayerId, width: Coord, own:
         })
     };
     legal(route)
+}
+
+/// Whether `route` (on `layer`, for a signal net) turns inside the pad of a via of `net`
+/// sitting on one of its ends: its second or last-but-one vertex lies in that via's pad.
+pub fn turns_in_via(board: &Board, net: NetId, layer: LayerId, route: &[Point]) -> bool {
+    if route.len() < 3 || strict_power(board, net) {
+        return false;
+    }
+    let n = route.len();
+    [(route[0], route[1]), (route[n - 1], route[n - 2])].iter().any(|&(e, next)| {
+        board.query_rect(layer, Rect::from_center(e, 1, 1)).any(|it| match it {
+            ItemRef::Via(v) => {
+                let v = board.via(v);
+                v.net == net && v.position == e && v.shape_on(layer).is_some_and(|sh| sh.contains_point(next))
+            }
+            _ => false,
+        })
+    })
 }
 
 /// Bends of a polyline (turns and reversals at inner vertices), and the fewest an
@@ -840,8 +1071,12 @@ pub fn hairpins(pts: &[Point], exempt: impl Fn(usize) -> bool) -> Vec<HairpinSpa
     out
 }
 
-/// `Hairpin` and `ExtraBends`.
-fn chain_rules(board: &Board, nets: &NetTracks, extra_bends: bool) -> Vec<Violation> {
+/// Thermal spokes pads cannot spare, taken only once a chain is up for a simpler route
+/// (a whole-board pass over every pour).
+type LazySpokes = std::cell::OnceCell<Option<super::SpokeGuard>>;
+
+/// `Hairpin` and, given the board's thermal spokes, `ExtraBends`.
+fn chain_rules(board: &Board, nets: &NetTracks, extra_bends: Option<&LazySpokes>) -> Vec<Violation> {
     let mut out = Vec::new();
     for c in chains(board, nets) {
         let pts = &c.pts;
@@ -864,9 +1099,7 @@ fn chain_rules(board: &Board, nets: &NetTracks, extra_bends: bool) -> Vec<Violat
                 format!("{name} turns by {:.0}° within {:.1} mm", h.turn.abs(), h.span / 1e6),
             ));
         }
-        if !extra_bends || high_speed(board, c.net) {
-            continue;
-        }
+        let Some(spokes) = extra_bends.filter(|_| !high_speed(board, c.net)) else { continue };
         let (a, b) = (pts[0], pts[pts.len() - 1]);
         let (dx, dy) = ((b.x - a.x).abs(), (b.y - a.y).abs());
         let octile = dx.max(dy) as f64 + (std::f64::consts::SQRT_2 - 1.0) * dx.min(dy) as f64;
@@ -875,7 +1108,12 @@ fn chain_rules(board: &Board, nets: &NetTracks, extra_bends: bool) -> Vec<Violat
         let extra = len - octile;
         let chain = PlainChain { net: c.net, layer: c.layer, pts: c.pts.clone(), tracks: c.tracks.clone() };
         if (bends > least + 1 || extra > EXTRA_LENGTH * octile + 1_000.0)
-            && let Some(r) = simpler_route(board, &chain, 1)
+            && let Some(r) = simpler_route(
+                board,
+                &chain,
+                1,
+                spokes.get_or_init(|| Some(super::SpokeGuard::new(board)).filter(|g| !g.is_empty())).as_ref(),
+            )
         {
             let rb = super::layout::bends(&r).0;
             out.push(warn(
@@ -898,6 +1136,46 @@ fn chain_rules(board: &Board, nets: &NetTracks, extra_bends: bool) -> Vec<Violat
     out
 }
 
+/// The via budget of a low-speed signal net (the board checker's `SIGNAL_VIA_BUDGET`):
+/// [`VIA_BUDGET`] vias for its first pad-to-pad link (down and back up) and one more per
+/// pad past the second, counted over all the net's vias. `None` for nets the rule
+/// exempts: supplies (by kind, or named or classed as rails: [`rail_named`]),
+/// differential pairs and nets with a delay, impedance or length to keep ([`high_speed`]).
+pub fn via_budget(board: &Board, net: NetId) -> Option<usize> {
+    if board.net(net).kind.is_supply()
+        || rail_named(board, net)
+        || high_speed(board, net)
+        || board.diff_pair_of(net).is_some()
+    {
+        return None;
+    }
+    Some(VIA_BUDGET + copper_pads(board, net).saturating_sub(2))
+}
+
+/// The pads of `net` with copper (what [`via_budget`] counts).
+fn copper_pads(board: &Board, net: NetId) -> usize {
+    board.net(net).pads.iter().filter(|&&p| !board.pad(p).shapes.is_empty()).count()
+}
+
+/// A net whose name or class reads as a rail although [`crate::board::NetKind::classify`]
+/// takes it as a signal (a hierarchical `/sheet/VCC5V0_BUCK`, `VIN_JACK`): the via
+/// budget's power exemption, as the board checker words it (in the whole name or its last
+/// path element: `*VCC*`, `*VDD*`, `*VBUS*`,
+/// `*VIN*`, `*VSYS*`, `V[0-9]*`, `+*`; classes `*POWER*`, `*PWR*`).
+fn rail_named(board: &Board, net: NetId) -> bool {
+    let full = board.net(net).name.to_ascii_uppercase();
+    let leaf = full.rsplit('/').next().unwrap_or(&full).to_string();
+    let class = board.rules.class(board.net(net).class).name.to_ascii_uppercase();
+    // The checker globs the whole name and its last path element alike.
+    let rail = |n: &str| {
+        let b = n.as_bytes();
+        ["VCC", "VDD", "VBUS", "VIN", "VSYS"].iter().any(|p| n.contains(p))
+            || n.starts_with('+')
+            || (b.first() == Some(&b'V') && b.get(1).is_some_and(u8::is_ascii_digit))
+    };
+    rail(&full) || rail(&leaf) || class.contains("POWER") || class.contains("PWR")
+}
+
 /// Disjoint sets over item indices.
 struct Dsu(Vec<usize>);
 
@@ -917,14 +1195,17 @@ impl Dsu {
     }
 }
 
-/// `ViaBudget`: per piece of a net's copper (tracks and vias, pads not joining), the vias
-/// against the pads it joins.
-fn via_budgets(board: &Board, nets: &NetTracks) -> Vec<Violation> {
+/// The router's own `ViaBudget` judge (`route_shape_rules`, `net_review_rules`,
+/// [`router_layout_rules`]): per piece of a net's copper (tracks and vias, pads not
+/// joining), the vias against [`VIA_BUDGET`] per pad-to-pad link of the pads it joins.
+/// Finer than the board checker's [`via_budget`] (a reroute of one link moves it) and
+/// kept so that routing decides as it did before the report followed the checker.
+fn link_via_budgets(board: &Board, nets: &NetTracks) -> Vec<Violation> {
     let mut by_net: BTreeMap<NetId, (Vec<TrackId>, Vec<crate::ids::ViaId>)> = BTreeMap::new();
     for (&(net, _), ids) in &nets.groups {
         by_net.entry(net).or_default().0.extend(ids);
     }
-    for (vid, v) in board.vias() {
+    for (vid, v) in board.vias().filter(|(_, v)| nets.only.is_none_or(|n| n == v.net)) {
         by_net.entry(v.net).or_default().1.push(vid);
     }
     let mut out = Vec::new();
@@ -1025,6 +1306,38 @@ fn via_budgets(board: &Board, nets: &NetTracks) -> Vec<Violation> {
     out
 }
 
+/// `ViaBudget`: a low-speed signal net with more vias than [`via_budget`] allows.
+fn via_budgets(board: &Board, nets: &NetTracks) -> Vec<Violation> {
+    let mut by_net: BTreeMap<NetId, Vec<crate::ids::ViaId>> = BTreeMap::new();
+    for (vid, v) in board.vias().filter(|(_, v)| nets.only.is_none_or(|n| n == v.net)) {
+        by_net.entry(v.net).or_default().push(vid);
+    }
+    let mut out = Vec::new();
+    for (net, vias) in by_net {
+        let Some(budget) = via_budget(board, net) else { continue };
+        if vias.len() <= budget {
+            continue;
+        }
+        let at = board.via(vias[0]).position;
+        out.push(warn(
+            board,
+            ViolationKind::ViaBudget,
+            None,
+            ItemRef::Via(vias[0]),
+            None,
+            at,
+            vias.len() as f64,
+            format!(
+                "{} uses {} vias for {} pads ({budget} allowed)",
+                net_name(board, net),
+                vias.len(),
+                copper_pads(board, net)
+            ),
+        ));
+    }
+    out
+}
+
 /// `Dangling`: track ends and vias that connect to nothing more.
 fn dangling(board: &Board, nets: &NetTracks) -> Vec<Violation> {
     let mut areas: HashMap<NetId, Vec<crate::board::CopperArea>> = HashMap::new();
@@ -1095,95 +1408,202 @@ fn dangling(board: &Board, nets: &NetTracks) -> Vec<Violation> {
 
 /// `PourEdgeWrap` (supply zones) and `PourSliver` (every zone).
 fn pours(board: &Board) -> Vec<Violation> {
+    pours_where(board, |_| true)
+}
+
+/// The pour rules (`PourSliver`, `PourEdgeWrap`) over the zones' copper areas on `layer`
+/// whose outline's bounding box meets `rect`: what moving copper inside `rect` can change.
+pub fn pours_near(board: &Board, layer: LayerId, rect: Rect) -> Vec<Violation> {
+    pours_where(board, |a| a.layer == layer && a.outline.bbox().intersects(&rect))
+}
+
+fn pours_where(board: &Board, pick: impl Fn(&crate::board::CopperArea) -> bool) -> Vec<Violation> {
+    let areas: Vec<_> = board.copper_areas().into_iter().filter(|a| a.zone.is_some() && pick(a)).collect();
+    let found = crate::memo::par_map(&areas, |area| {
+        crate::memo::pours(board, area, POUR_EDGE_MARGIN * 4, || {
+            pours_of(board, area, &crate::fill::Fill::shared(board, area))
+        })
+    });
+    found.iter().flat_map(|f| f.iter().cloned()).collect()
+}
+
+/// The pour rules (`PourSliver`, `PourEdgeWrap`) of one zone's copper area, poured as
+/// `fill` (`Fill::of(board, area)`, or the same raster built another way); none for an
+/// area that is not a zone's.
+pub fn pours_of(board: &Board, area: &crate::board::CopperArea, fill: &crate::fill::Fill) -> Vec<Violation> {
     let mut out = Vec::new();
-    for area in board.copper_areas() {
-        let Some(zone) = area.zone else { continue };
-        let fill = crate::fill::Fill::of(board, &area);
-        let name = net_name(board, area.net).to_owned();
-        let zone = board.zone(zone);
-        // Zones are not indexed items: name a pad of the net.
-        let Some(&pad) = board.net(area.net).pads.first() else { continue };
-        let item = ItemRef::Pad(pad);
-        // Judged as the EDA tool's refill leaves the pour: pieces under its minimum width
-        // vanish there (narrower than `min_thickness` everywhere), and so do islands when
-        // it removes them.
-        let vanish: HashSet<u32> = zone.min_thickness.map_or_else(HashSet::new, |t| {
-            fill.slivers(t / 2).into_iter().filter(|&(_, parts, _)| parts == 0).map(|(id, _, _)| id).collect()
-        });
-        for (id, parts, at) in fill.slivers(POUR_MIN_WIDTH / 2) {
-            if parts == 0 && vanish.contains(&id) {
-                continue;
-            }
-            let what = if parts == 0 {
-                format!("a piece of {name}'s pour is narrower than {:.1} mm", POUR_MIN_WIDTH as f64 / 1e6)
-            } else {
-                format!("{name}'s pour necks under {:.1} mm ({parts} parts)", POUR_MIN_WIDTH as f64 / 1e6)
-            };
-            out.push(warn(board, ViolationKind::PourSliver, Some(area.layer), item, None, at, parts as f64, what));
-        }
-        // Islands: pieces nothing of the net touches (unless the refill removes them).
-        let mut reached: HashSet<u32> = HashSet::new();
-        if zone.remove_islands == Some(true) {
-            reached.extend(1..=fill.pieces() as u32);
-        }
-        for it in board.query_rect(area.layer, area.outline.bbox()) {
-            if board.item_net(it) != Some(area.net) {
-                continue;
-            }
-            if let Some(sh) = board.item_shape(it, area.layer) {
-                reached.extend(fill.pieces_touching(&sh));
-            }
-        }
-        for id in 1..=fill.pieces() as u32 {
-            if !reached.contains(&id) {
-                if let Some(at) = fill.anchor(id) {
-                    out.push(warn(
-                        board,
-                        ViolationKind::PourSliver,
-                        Some(area.layer),
-                        item,
-                        None,
-                        at,
-                        0.0,
-                        format!("an island of {name}'s pour touches nothing of its net"),
-                    ));
+    pours_scan(board, area, fill, Some(&mut out));
+    out
+}
+
+/// How many warnings [`pours_of`] gives, without placing them (for judges that compare
+/// counts: every warning it gives has a place, so the counts are equal).
+pub fn pours_count(board: &Board, area: &crate::board::CopperArea, fill: &crate::fill::Fill) -> usize {
+    pours_scan(board, area, fill, None)
+}
+
+/// [`pours_of`] into `out`, or only counted when `out` is `None`; the count either way.
+fn pours_scan(
+    board: &Board,
+    area: &crate::board::CopperArea,
+    fill: &crate::fill::Fill,
+    mut out: Option<&mut Vec<Violation>>,
+) -> usize {
+    let mut count = 0;
+    let Some(zone) = area.zone else { return count };
+    let name = net_name(board, area.net).to_owned();
+    let zone = board.zone(zone);
+    // Zones are not indexed items: name a pad of the net.
+    let Some(&pad) = board.net(area.net).pads.first() else { return count };
+    let item = ItemRef::Pad(pad);
+    // Judged as the EDA tool's refill leaves the pour: pieces under its minimum width
+    // vanish there (narrower than `min_thickness` everywhere), and so do islands when
+    // it removes them.
+    let vanish: HashSet<u32> = zone.min_thickness.map_or_else(HashSet::new, |t| {
+        fill.sliver_parts(t / 2).into_iter().filter(|&(_, parts)| parts == 0).map(|(id, _)| id).collect()
+    });
+    match out.as_deref_mut() {
+        Some(out) => {
+            for (id, parts, at) in fill.slivers(POUR_MIN_WIDTH / 2) {
+                if parts == 0 && vanish.contains(&id) {
+                    continue;
                 }
+                let what = if parts == 0 {
+                    format!("a piece of {name}'s pour is narrower than {:.1} mm", POUR_MIN_WIDTH as f64 / 1e6)
+                } else {
+                    format!("{name}'s pour necks under {:.1} mm ({parts} parts)", POUR_MIN_WIDTH as f64 / 1e6)
+                };
+                out.push(warn(board, ViolationKind::PourSliver, Some(area.layer), item, None, at, parts as f64, what));
+                count += 1;
             }
         }
-        if !board.net(area.net).kind.is_supply() {
+        None => {
+            count += fill
+                .sliver_parts(POUR_MIN_WIDTH / 2)
+                .into_iter()
+                .filter(|&(id, parts)| !(parts == 0 && vanish.contains(&id)))
+                .count();
+        }
+    }
+    // Islands: pieces nothing of the net touches (unless the refill removes them).
+    let mut reached: HashSet<u32> = HashSet::new();
+    for it in board.query_rect(area.layer, area.outline.bbox()) {
+        if board.item_net(it) != Some(area.net) {
             continue;
         }
-        // The outline the designer drew (and its cut-outs), not the fill's boundary: the
-        // fill is voided round every other net's track, so its edge passes near any via.
-        let edges: Vec<crate::geom::Segment> = std::iter::once(&zone.outline)
-            .chain(zone.holes.iter())
-            .flat_map(|poly| {
-                let v = poly.points();
-                (0..v.len()).map(move |i| crate::geom::Segment::new(v[i], v[(i + 1) % v.len()]))
-            })
-            .collect();
-        let bb = area.outline.bbox().inflate(POUR_EDGE_MARGIN * 4);
-        for (vid, v) in board.vias() {
-            if v.net == area.net || !v.layers.contains(area.layer) || !bb.contains(v.position) {
-                continue;
-            }
-            let Some(sh) = board.item_shape(ItemRef::Via(vid), area.layer) else { continue };
-            let r = sh.bbox().width() / 2 + POUR_EDGE_MARGIN;
-            if edges.iter().any(|e| e.dist_to_point(v.position) < r as f64) {
+        if let Some(sh) = board.item_shape(it, area.layer) {
+            reached.extend(fill.pieces_touching(&sh));
+        }
+    }
+    // Islands the refill removes are gone (neither reported nor judged below).
+    let removed: HashSet<u32> = if zone.remove_islands == Some(true) {
+        (1..=fill.pieces() as u32).filter(|id| !reached.contains(id)).collect()
+    } else {
+        HashSet::new()
+    };
+    let islands: Vec<u32> =
+        (1..=fill.pieces() as u32).filter(|id| !reached.contains(id) && !removed.contains(id)).collect();
+    match out.as_deref_mut() {
+        Some(out) => {
+            for at in fill.anchors(&islands).into_iter().flatten() {
                 out.push(warn(
                     board,
-                    ViolationKind::PourEdgeWrap,
+                    ViolationKind::PourSliver,
                     Some(area.layer),
-                    ItemRef::Via(vid),
-                    Some(item),
-                    v.position,
+                    item,
+                    None,
+                    at,
                     0.0,
-                    format!("{name}'s pour edge wraps around a via of {}", net_name(board, v.net)),
+                    format!("an island of {name}'s pour touches nothing of its net"),
                 ));
+                count += 1;
             }
+        }
+        // Every piece has cells, so an anchor.
+        None => count += islands.len(),
+    }
+    // The board checker's `POUR_EDGE_WRAP`: on every zone but ground's, each refilled
+    // piece's outer outline (a closed outline: a point inside it, holes included, is at
+    // distance 0) passing within a ground via's radius plus `POUR_EDGE_MARGIN` of its
+    // centre, whatever layers the via spans; one per piece and via.
+    if board.net(area.net).kind == NetKind::Ground {
+        return count;
+    }
+    let bb = area.outline.bbox().inflate(POUR_EDGE_MARGIN * 4);
+    let half = board.rules.limits.min_trace_width / 2;
+    let vias: Vec<(crate::ids::ViaId, Point, Coord)> = board
+        .vias()
+        .filter(|(_, v)| v.net != area.net && board.net(v.net).kind == NetKind::Ground && bb.contains(v.position))
+        .map(|(vid, v)| (vid, v.position, via_radius(board, vid)))
+        .collect();
+    if vias.is_empty() {
+        return count;
+    }
+    // Pieces the refill keeps (as the checker reads the saved fills) of at least its
+    // 0.05 mm²; the raster's copper reaches half the minimum width past its cells.
+    let keep = |id: u32| {
+        fill.size(id) as i128 * (crate::fill::CELL as i128).pow(2) >= POUR_WRAP_MIN_AREA
+            && !vanish.contains(&id)
+            && !removed.contains(&id)
+    };
+    let points: Vec<(Point, Coord)> = vias.iter().map(|&(_, p, r)| (p, r + POUR_EDGE_MARGIN + half)).collect();
+    for (_, n) in fill.outer_near(&points, &keep) {
+        count += 1;
+        if let Some(out) = out.as_deref_mut() {
+            let (vid, at, _) = vias[n];
+            out.push(warn(
+                board,
+                ViolationKind::PourEdgeWrap,
+                Some(area.layer),
+                ItemRef::Via(vid),
+                Some(item),
+                at,
+                0.0,
+                format!("{name}'s pour edge wraps around a via of {}", net_name(board, board.via(vid).net)),
+            ));
+        }
+    }
+    count
+}
+
+/// The outlines of zones of nets other than ground, on any layer (one per distinct
+/// outline), with their boxes: where a ground via makes a supply pour's edge wrap round
+/// it (`PourEdgeWrap`), as [`wraps_outline`] tests a site against them.
+pub fn wrap_outlines(board: &Board) -> Vec<(&crate::geom::Polygon, Rect)> {
+    let mut out: Vec<(&crate::geom::Polygon, Rect)> = Vec::new();
+    for (_, z) in board.zones() {
+        if board.net(z.net).kind != NetKind::Ground && !out.iter().any(|(o, _)| *o == &z.outline) {
+            out.push((&z.outline, z.outline.bbox()));
         }
     }
     out
+}
+
+/// `true` when a ground via of pad radius `r` at `p` lies inside one of `outlines`
+/// ([`wrap_outlines`]) or within `r` plus [`POUR_EDGE_MARGIN`] of one: a pour drawn there
+/// wraps round it, or stands round it (the board checker counts both).
+pub fn wraps_outline(outlines: &[(&crate::geom::Polygon, Rect)], p: Point, r: Coord) -> bool {
+    let reach = r + POUR_EDGE_MARGIN;
+    outlines.iter().any(|(o, bb)| {
+        bb.inflate(reach).contains(p) && (o.contains(p) || o.edges().any(|e| e.dist_to_point(p) < reach as f64))
+    })
+}
+
+/// A padstack's pad radius as [`wraps_outline`] takes it (its widest pad).
+pub fn padstack_radius(board: &Board, ps: crate::ids::PadstackId) -> Coord {
+    board.padstack(ps).shapes.iter().map(|(_, s)| s.bbox().width().max(s.bbox().height()) / 2).max().unwrap_or(0)
+}
+
+/// A via's pad radius as the board checker reads it (its widest pad; the drill's radius
+/// where it has none).
+fn via_radius(board: &Board, vid: crate::ids::ViaId) -> Coord {
+    let v = board.via(vid);
+    v.shapes
+        .iter()
+        .map(|(_, s)| s.bbox().width().max(s.bbox().height()) / 2)
+        .max()
+        .or(v.drill.map(|d| d / 2))
+        .unwrap_or(0)
 }
 
 /// `PourEdgeAngle`: zone outline and cut-out edges off the octilinear directions. Edges
@@ -1312,6 +1732,426 @@ fn off_grid_edges(pts: &[Point]) -> Vec<(Point, Point)> {
     (0..n).filter(|&i| !exempt[i] && off_grid_deg(dir(i)) > ANGLE_TOLERANCE_DEG).map(edge).collect()
 }
 
+/// Track ends closer than this are one node of a net's track graph (the board checker's
+/// 1 µm rounding).
+const NODE_GRID: Coord = 1_000;
+/// An end within this of another track's inside splits it there (a tee is a join).
+const TEE_SNAP: f64 = 10_000.0;
+/// Copper touches when the centre lines are closer than the half widths by this much.
+const TOUCH_SLACK: f64 = 100.0;
+/// Two tracks leaving a shared end less than this apart fold back over each other (deg).
+pub const FOLD_BACK_DEG: f64 = 30.0;
+/// Touching copper whose on-layer route is longer than this (or [`MERGE_TOUCHES`]
+/// touch distances) is a second copy, not a join.
+pub const MERGE_MIN_PATH: Coord = 600_000;
+/// Multiple of the touch distance an on-layer route between touching tracks may take.
+pub const MERGE_TOUCHES: f64 = 4.0;
+/// Step at which touching copper is sampled along a track.
+const TOUCH_STEP: f64 = 50_000.0;
+
+/// How a net's copper overlaps itself (`SelfOverlap`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum OverlapKind {
+    /// Two tracks with the same two ends.
+    Duplicate,
+    /// A track with both ends on one point.
+    ZeroLength,
+    /// Two tracks leaving one shared end less than [`FOLD_BACK_DEG`] apart.
+    FoldBack,
+    /// Two tracks whose copper touches where the on-layer route between them is long or
+    /// missing: a second copy of a run, a branch lying on another.
+    Merge,
+}
+
+impl OverlapKind {
+    /// The board checker's name.
+    pub fn name(self) -> &'static str {
+        match self {
+            OverlapKind::Duplicate => "duplicate",
+            OverlapKind::ZeroLength => "zero-length",
+            OverlapKind::FoldBack => "fold-back",
+            OverlapKind::Merge => "merge",
+        }
+    }
+}
+
+/// One place a net's tracks on a layer overlap each other other than at a join.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelfOverlap {
+    pub kind: OverlapKind,
+    pub at: Point,
+    pub a: TrackId,
+    /// The other track (`a` again for a zero-length track).
+    pub b: TrackId,
+}
+
+/// A node of a net's track graph: a point on the [`NODE_GRID`].
+type Node = (Coord, Coord);
+
+fn node_key(p: Point) -> Node {
+    let r = |v: Coord| (v as f64 / NODE_GRID as f64).round() as Coord;
+    (r(p.x), r(p.y))
+}
+
+/// Closest points between two segments (approximate).
+fn closest_points(s: &crate::geom::Segment, t: &crate::geom::Segment) -> (Point, Point) {
+    let rp = |(x, y): (f64, f64)| Point::new(x.round() as Coord, y.round() as Coord);
+    if s.intersects(t) && s.vector().cross(t.vector()) != 0 {
+        let (u, v) = (s.vector(), t.vector());
+        let k = (t.a - s.a).cross(v) as f64 / u.cross(v) as f64;
+        let p = rp((s.a.x as f64 + u.x as f64 * k, s.a.y as f64 + u.y as f64 * k));
+        return (p, p);
+    }
+    let cands = [
+        (t.a, rp(s.closest_point_f64(t.a))),
+        (t.b, rp(s.closest_point_f64(t.b))),
+        (rp(t.closest_point_f64(s.a)), s.a),
+        (rp(t.closest_point_f64(s.b)), s.b),
+    ];
+    let (q, p) = cands.into_iter().min_by(|x, y| x.0.dist(x.1).total_cmp(&y.0.dist(y.1))).unwrap();
+    (p, q)
+}
+
+/// Places where the tracks `ids` (one net, one layer) overlap each other other than at
+/// an ordinary join: the board checker's `TRACK_SELF_OVERLAP` (`self_overlaps`). Tracks
+/// are split at tees first (a tee is a join); touches inside a pad or via of the net
+/// are its copper, not the tracks'.
+pub fn self_overlaps_of(board: &Board, net: NetId, layer: LayerId, ids: &[TrackId]) -> Vec<SelfOverlap> {
+    use crate::geom::Segment;
+    let segs: Vec<(Segment, Coord)> = ids.iter().map(|&t| (board.track(t).seg, board.track(t).width)).collect();
+    let short = |s: &Segment| s.length() <= NODE_GRID as f64;
+    let ends: Vec<Point> = segs.iter().flat_map(|(s, _)| [s.a, s.b]).collect();
+    // Each track's nodes in order along it, split where an end lies on its inside.
+    let nodes: Vec<Vec<Node>> = segs
+        .iter()
+        .map(|(s, _)| {
+            let mut pts = vec![(0.0, s.a)];
+            if !short(s) {
+                let (len2, v) = (s.len2() as f64, s.vector());
+                let bb = s.bbox().inflate(TEE_SNAP as Coord + 1);
+                for &p in ends.iter().filter(|&&p| bb.contains(p)) {
+                    let u = (p - s.a).dot(v) as f64 / len2;
+                    if u > 1e-3 && u < 1.0 - 1e-3 && s.dist_to_point(p) < TEE_SNAP {
+                        pts.push((u, p));
+                    }
+                }
+            }
+            pts.push((1.0, s.b));
+            pts.sort_by(|x, y| x.0.total_cmp(&y.0));
+            pts.into_iter().map(|(_, p)| node_key(p)).collect()
+        })
+        .collect();
+    let mut adj: HashMap<Node, Vec<(Node, f64)>> = HashMap::new();
+    for ks in &nodes {
+        for w in ks.windows(2) {
+            let l = (((w[0].0 - w[1].0) as f64).hypot((w[0].1 - w[1].1) as f64)) * NODE_GRID as f64;
+            adj.entry(w[0]).or_default().push((w[1], l));
+            adj.entry(w[1]).or_default().push((w[0], l));
+        }
+    }
+    // Shortest on-layer route from any node of `src` to any of `dst`, if within `cap`.
+    let path_within = |src: &[Node], dst: &HashSet<Node>, cap: f64| -> bool {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+        let mut best: HashMap<Node, f64> = HashMap::new();
+        let mut heap = BinaryHeap::new();
+        for &s in src {
+            best.insert(s, 0.0);
+            heap.push((Reverse(0u64), s));
+        }
+        while let Some((Reverse(d), u)) = heap.pop() {
+            let d = f64::from_bits(d);
+            if dst.contains(&u) {
+                return d <= cap;
+            }
+            if d > cap || best.get(&u).is_some_and(|&b| b < d) {
+                continue;
+            }
+            for &(v, l) in adj.get(&u).map(Vec::as_slice).unwrap_or(&[]) {
+                let nd = d + l;
+                if nd < best.get(&v).copied().unwrap_or(f64::INFINITY) {
+                    best.insert(v, nd);
+                    // Non-negative floats order like their bits.
+                    heap.push((Reverse(nd.to_bits()), v));
+                }
+            }
+        }
+        false
+    };
+    let anchored = |p: Point| {
+        board.query_rect(layer, Rect::from_center(p, 2 * NODE_GRID, 2 * NODE_GRID)).any(|it| {
+            matches!(it, ItemRef::Pad(_) | ItemRef::Via(_))
+                && board.item_net(it) == Some(net)
+                && board.item_shape(it, layer).is_some_and(|sh| sh.intersects(&Shape::circle(p, NODE_GRID)))
+        })
+    };
+    let mut out = Vec::new();
+    for (i, (s, _)) in segs.iter().enumerate() {
+        if short(s) {
+            out.push(SelfOverlap { kind: OverlapKind::ZeroLength, at: s.a, a: ids[i], b: ids[i] });
+        }
+    }
+    for i in 0..segs.len() {
+        let (s, ws) = segs[i];
+        if short(&s) {
+            continue;
+        }
+        for j in i + 1..segs.len() {
+            let (t, wt) = segs[j];
+            if short(&t) {
+                continue;
+            }
+            let touch = (ws + wt) as f64 / 2.0;
+            if !s.bbox().inflate(touch as Coord + 1).intersects(&t.bbox()) {
+                continue;
+            }
+            if s.dist_to_segment(&t) >= touch - TOUCH_SLACK {
+                continue;
+            }
+            let (ka, kb) = ([node_key(s.a), node_key(s.b)], [node_key(t.a), node_key(t.b)]);
+            let ea: HashSet<_> = ka.into_iter().collect();
+            let eb: HashSet<_> = kb.into_iter().collect();
+            if ea == eb {
+                let at = s.a.midpoint(s.b);
+                out.push(SelfOverlap { kind: OverlapKind::Duplicate, at, a: ids[i], b: ids[j] });
+                continue;
+            }
+            if let Some(&c) = ea.intersection(&eb).next() {
+                let far = |x: &Segment| if node_key(x.a) == c { (x.a, x.b) } else { (x.b, x.a) };
+                let ((cs, u), (_, v)) = (far(&s), far(&t));
+                if angle_deg(u - cs, v - cs) < FOLD_BACK_DEG {
+                    out.push(SelfOverlap { kind: OverlapKind::FoldBack, at: cs, a: ids[i], b: ids[j] });
+                }
+                continue;
+            }
+            let ni: HashSet<_> = nodes[i].iter().copied().collect();
+            let nj: HashSet<_> = nodes[j].iter().copied().collect();
+            if !ni.is_disjoint(&nj) {
+                continue;
+            }
+            // Where the copper touches, sampled along both tracks; off the net's pads
+            // and vias.
+            let (p, q) = closest_points(&s, &t);
+            let mut pts = vec![p, q];
+            for (x, o) in [(&s, &t), (&t, &s)] {
+                let n = ((x.length() / TOUCH_STEP).ceil() as usize).max(2);
+                let v = x.vector();
+                for k in 0..=n {
+                    let f = k as f64 / n as f64;
+                    let sp = Point::new(
+                        x.a.x + (v.x as f64 * f).round() as Coord,
+                        x.a.y + (v.y as f64 * f).round() as Coord,
+                    );
+                    if o.dist_to_point(sp) < touch - TOUCH_SLACK {
+                        pts.push(sp);
+                    }
+                }
+            }
+            pts.retain(|&x| !anchored(x));
+            if pts.is_empty() {
+                continue;
+            }
+            let at = pts[pts.len() / 2];
+            let cap = (MERGE_TOUCHES * touch).max(MERGE_MIN_PATH as f64);
+            if !path_within(&nodes[i], &nj, cap) {
+                out.push(SelfOverlap { kind: OverlapKind::Merge, at, a: ids[i], b: ids[j] });
+            }
+        }
+    }
+    out
+}
+
+/// `SelfOverlap`: a net's tracks on one layer overlapping each other other than at a
+/// join (the board checker's `TRACK_SELF_OVERLAP`, an error there): duplicates,
+/// zero-length tracks, fold-backs and merges ([`self_overlaps_of`]); one warning each.
+pub fn self_overlaps(board: &Board) -> Vec<Violation> {
+    let nets = NetTracks::new(board);
+    self_overlap_warnings(board, &nets)
+}
+
+fn self_overlap_warnings(board: &Board, nets: &NetTracks) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for (&(net, layer), ids) in &nets.groups {
+        for o in self_overlaps_of(board, net, layer, ids) {
+            out.push(warn(
+                board,
+                ViolationKind::SelfOverlap,
+                Some(layer),
+                ItemRef::Track(o.a),
+                (o.a != o.b).then_some(ItemRef::Track(o.b)),
+                o.at,
+                0.0,
+                format!(
+                    "tracks of {} overlap ({}, {:.3} / {:.3} mm wide)",
+                    net_name(board, net),
+                    o.kind.name(),
+                    board.track(o.a).width as f64 / 1e6,
+                    board.track(o.b).width as f64 / 1e6
+                ),
+            ));
+        }
+    }
+    out
+}
+
+/// Smallest angle between split directions under which a split is acute (`StrictTee`).
+pub const STRICT_SPLIT_DEG: f64 = 45.0;
+
+/// `StrictTee` (see the module notes): the strict tee rule over the whole board.
+pub fn strict_tees(board: &Board) -> Vec<Violation> {
+    strict_tees_of(board, &NetTracks::new(board))
+}
+
+/// `StrictTee` over one net's copper only.
+pub fn net_strict_tees(board: &Board, net: NetId) -> Vec<Violation> {
+    strict_tees_of(board, &NetTracks::of(board, Some(net)))
+}
+
+/// A supply net as the board checker's tee rule sees one: a supply net kind, a class
+/// named like power, or a base name (after the last `/` of a hierarchical name) of a
+/// rail: `+…`, `V` and a digit, or holding `VCC`, `VDD`, `VBUS`, `VIN` or `VSYS`.
+pub fn strict_power(board: &Board, net: NetId) -> bool {
+    let n = board.net(net);
+    if n.kind.is_supply() {
+        return true;
+    }
+    let class = board.rules.class(n.class).name.to_ascii_uppercase();
+    if class.contains("POWER") || class.contains("PWR") {
+        return true;
+    }
+    let name = n.name.to_ascii_uppercase();
+    let base = name.rsplit('/').next().unwrap_or(&name);
+    let b = base.as_bytes();
+    base.starts_with('+')
+        || (b.first() == Some(&b'V') && b.get(1).is_some_and(u8::is_ascii_digit))
+        || ["VCC", "VDD", "VBUS", "VIN", "VSYS"].iter().any(|k| base.contains(k))
+        || NetKind::classify(base).is_supply()
+}
+
+/// Track ends of `ids` inside `shape` (both ends of a track lying wholly inside count).
+fn ends_inside(board: &Board, ids: &[TrackId], shape: &Shape) -> usize {
+    let bb = shape.bbox();
+    ids.iter()
+        .flat_map(|&t| {
+            let s = board.track(t).seg;
+            if s.a == s.b { vec![] } else { vec![s.a, s.b] }
+        })
+        .filter(|&p| bb.contains(p) && shape.intersects(&Shape::circle(p, 0)))
+        .count()
+}
+
+fn strict_tees_of(board: &Board, nets: &NetTracks) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for (&(net, layer), ids) in &nets.groups {
+        let mut ends: BTreeMap<(Coord, Coord), usize> = BTreeMap::new();
+        for &t in ids {
+            let s = board.track(t).seg;
+            if s.a != s.b {
+                *ends.entry((s.a.x, s.a.y)).or_default() += 1;
+                *ends.entry((s.b.x, s.b.y)).or_default() += 1;
+            }
+        }
+        for (&(x, y), &n) in &ends {
+            let p = Point::new(x, y);
+            let mid = ids.iter().filter(|&&t| inside(&board.track(t).seg, p)).count();
+            let k = n + 2 * mid;
+            if k < 3 {
+                continue;
+            }
+            let r = rays(board, ids, p);
+            if covered(board, net, layer, p).is_none() {
+                out.push(warn(
+                    board,
+                    ViolationKind::StrictTee,
+                    Some(layer),
+                    ItemRef::Track(r[0].0),
+                    r.get(1).map(|x| ItemRef::Track(x.0)),
+                    p,
+                    k as f64,
+                    format!("tee: {} meets {k} ways off its pads and vias", net_name(board, net)),
+                ));
+            }
+            let mut deg: Vec<f64> = r.iter().map(|(_, v)| (v.y as f64).atan2(v.x as f64).to_degrees()).collect();
+            deg.sort_by(f64::total_cmp);
+            let gap = (0..deg.len())
+                .map(|i| (deg[(i + 1) % deg.len()] - deg[i]).rem_euclid(360.0))
+                .fold(f64::INFINITY, f64::min);
+            if deg.len() >= 3 && gap < STRICT_SPLIT_DEG - 1e-6 {
+                out.push(warn(
+                    board,
+                    ViolationKind::StrictTee,
+                    Some(layer),
+                    ItemRef::Track(r[0].0),
+                    r.get(1).map(|x| ItemRef::Track(x.0)),
+                    p,
+                    gap,
+                    format!("acute split: {} splits {} ways, two {gap:.0}° apart", net_name(board, net), deg.len()),
+                ));
+            }
+        }
+    }
+    // Anchor branches: a signal net is a daisy chain, each pad and via entered and left once.
+    let judged = |net: NetId| nets.only.is_none_or(|o| o == net) && !strict_power(board, net);
+    for (vid, v) in board.vias() {
+        if !judged(v.net) {
+            continue;
+        }
+        let mut n = 0;
+        for l in v.layers.iter() {
+            let (Some(shape), Some(ids)) = (board.item_shape(ItemRef::Via(vid), l), nets.groups.get(&(v.net, l)))
+            else {
+                continue;
+            };
+            n += ends_inside(board, ids, &shape);
+        }
+        if n >= 3 {
+            out.push(warn(
+                board,
+                ViolationKind::StrictTee,
+                None,
+                ItemRef::Via(vid),
+                None,
+                v.position,
+                n as f64,
+                format!("anchor: {} branches {n} ways at a via", net_name(board, v.net)),
+            ));
+        }
+    }
+    for (pid, pad) in board.pads() {
+        let Some(net) = pad.net.filter(|&n| judged(n)) else { continue };
+        let mut n = 0;
+        let mut vias: HashSet<crate::ids::ViaId> = HashSet::new();
+        for (l, _) in &pad.shapes {
+            let Some(shape) = board.item_shape(ItemRef::Pad(pid), *l) else { continue };
+            if let Some(ids) = nets.groups.get(&(net, *l)) {
+                n += ends_inside(board, ids, &shape);
+            }
+            for it in board.query_rect(*l, shape.bbox()) {
+                if let ItemRef::Via(vid) = it
+                    && board.via(vid).net == net
+                    && shape.intersects(&Shape::circle(board.via(vid).position, 0))
+                {
+                    vias.insert(vid);
+                }
+            }
+        }
+        n += vias.len();
+        if n >= 3 {
+            out.push(warn(
+                board,
+                ViolationKind::StrictTee,
+                None,
+                ItemRef::Pad(pid),
+                None,
+                pad.position,
+                n as f64,
+                format!("anchor: {} branches {n} ways at pad {}", net_name(board, net), board.pad_label(pid)),
+            ));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1345,6 +2185,27 @@ mod tests {
         layout_rules(&b).iter().filter(|v| v.kind == kind).count()
     }
 
+    /// A route ending on a via's centre may not turn inside the via's pad on a signal net
+    /// (its short piece would put a third track end on the via); a supply net may.
+    #[test]
+    fn routes_do_not_turn_inside_a_via() {
+        let (mut b, n) = board();
+        let all = b.stackup().all();
+        let ps =
+            b.add_padstack(crate::board::Padstack::through("v", all, Shape::circle(Point::ORIGIN, 225 * UM), 200 * UM));
+        b.add_via(n, pt(6.0, 6.0), ps, None, FixedState::Unfixed).unwrap();
+        let into = [pt(2.0, 2.2), pt(5.8, 6.0), pt(6.0, 6.0)];
+        let outside = [pt(2.0, 2.2), pt(2.2, 2.2), pt(6.0, 6.0)];
+        assert!(turns_in_via(&b, n, LayerId(0), &into));
+        assert!(!route_legal(&b, n, LayerId(0), 100 * UM, &[], &into));
+        assert!(!turns_in_via(&b, n, LayerId(0), &outside));
+        assert!(route_legal(&b, n, LayerId(0), 100 * UM, &[], &outside));
+        let vcc = b.add_net("VCC", None).unwrap();
+        b.add_via(vcc, pt(12.0, 6.0), ps, None, FixedState::Unfixed).unwrap();
+        let into_vcc = [pt(8.0, 2.2), pt(11.8, 6.0), pt(12.0, 6.0)];
+        assert!(!turns_in_via(&b, vcc, LayerId(0), &into_vcc), "a supply may branch at its vias");
+    }
+
     #[test]
     fn track_shapes() {
         use ViolationKind::*;
@@ -1372,6 +2233,50 @@ mod tests {
             assert_eq!(count(straight, k), 0, "{k:?}");
         }
         assert_eq!(count(straight, Dangling), 2, "both ends lead nowhere");
+    }
+
+    /// `ViaBudget` follows the board checker's `SIGNAL_VIA_BUDGET`: all the net's vias
+    /// against two plus one per pad past the second; supplies are exempt.
+    #[test]
+    fn via_budget_is_two_plus_one_per_pad_past_the_second() {
+        use crate::board::{Footprint, FootprintPin, NetKind, Padstack, Placement};
+        let warned = |pads: usize, vias: usize, kind: NetKind| {
+            let (mut b, n) = board();
+            b.set_net_kind(n, kind);
+            let smd = b.add_padstack(Padstack::smd("P", LayerId(0), Shape::circle(Point::ORIGIN, 200 * UM)));
+            let fp = b.add_footprint(Footprint {
+                name: "P".into(),
+                pins: vec![FootprintPin { name: "1".into(), padstack: smd, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+                courtyard: None,
+            });
+            for k in 0..pads {
+                let r = format!("J{k}");
+                b.place_component(&r, fp, Placement::front(pt(2.0 + 2.0 * k as f64, 2.0), 0)).unwrap();
+                let pad = b.pad_by_pin(&r, "1").unwrap();
+                b.connect_pad(pad, n).unwrap();
+            }
+            let all = b.stackup().all();
+            let ps = b.add_padstack(Padstack::through("V", all, Shape::circle(Point::ORIGIN, 150 * UM), 150 * UM));
+            for k in 0..vias {
+                b.add_via(n, pt(2.0 + 2.0 * k as f64, 10.0), ps, None, FixedState::Unfixed).unwrap();
+            }
+            assert_eq!(via_budget(&b, n), (!kind.is_supply()).then_some(pads.max(2)));
+            layout_rules(&b).iter().filter(|v| v.kind == ViolationKind::ViaBudget).count()
+        };
+        assert_eq!(warned(2, 2, NetKind::Signal), 0);
+        assert_eq!(warned(2, 3, NetKind::Signal), 1);
+        assert_eq!(warned(3, 3, NetKind::Signal), 0);
+        assert_eq!(warned(3, 4, NetKind::Signal), 1, "the old per-link rule allowed 4");
+        assert_eq!(warned(6, 7, NetKind::Signal), 1);
+        assert_eq!(warned(1, 3, NetKind::Signal), 1);
+        assert_eq!(warned(3, 12, NetKind::Power), 0);
+        // Rail names the net kind does not catch are exempt too, as in the checker.
+        let (mut b, sig) = board();
+        for name in ["/power/VIN_JACK", "/power_5v/VCC5V0_BUCK", "+5V_USB", "V1P8_X", "/vdd_cpu/EN"] {
+            let v = b.add_net(name, None).unwrap();
+            assert_eq!(via_budget(&b, v), None, "{name}");
+        }
+        assert_eq!(via_budget(&b, sig), Some(2));
     }
 
     #[test]
@@ -1439,6 +2344,7 @@ mod tests {
                 remove_islands,
             })
             .unwrap();
+            counted_as_reported(&b);
             pours(&b).iter().filter(|v| v.kind == ViolationKind::PourSliver).count()
         };
         assert_eq!(slivers(None, None), 2, "settings unknown: sliver and island");
@@ -1447,26 +2353,23 @@ mod tests {
         assert_eq!(slivers(Some(0.2), Some(false)), 2, "islands kept");
     }
 
-    /// `PourEdgeWrap` measures to the zone outline the designer drew, not to the fill's
-    /// voids: a via beside the outline counts, one deep inside the pour does not.
+    /// `pours_count` counts what `pours_of` reports, zone by zone.
+    fn counted_as_reported(b: &Board) {
+        for area in b.copper_areas() {
+            let fill = crate::fill::Fill::of(b, &area);
+            assert_eq!(pours_count(b, &area, &fill), pours_of(b, &area, &fill).len());
+        }
+    }
+
+    /// `PourEdgeWrap` mirrors the board checker: a ground via within its radius plus
+    /// 0.45 mm of a supply pour piece's outer outline, or inside it (a closed outline is at
+    /// distance 0 there, holes included), counts once per piece; signal vias, vias far
+    /// outside and ground zones do not.
     #[test]
-    fn pour_edge_wrap_follows_the_zone_outline() {
+    fn pour_edge_wrap_counts_ground_vias_by_the_pieces_outer_outline() {
         let (mut b, sig) = board();
+        let vcc = b.add_net("VCC", None).unwrap();
         let gnd = b.add_net("GND", None).unwrap();
-        b.add_zone(crate::board::Zone {
-            name: None,
-            net: gnd,
-            layer: LayerId(0),
-            outline: Polygon::new(vec![pt(1.0, 1.0), pt(9.0, 1.0), pt(9.0, 9.0), pt(1.0, 9.0)]),
-            priority: 0,
-            holes: vec![],
-            thermal: None,
-            hatched: false,
-            clearance: None,
-            min_thickness: None,
-            remove_islands: Some(true),
-        })
-        .unwrap();
         use crate::board::{Footprint, FootprintPin, Padstack, Placement};
         let smd = b.add_padstack(Padstack::smd("P", LayerId(0), Shape::circle(Point::ORIGIN, 200 * UM)));
         let fp = b.add_footprint(Footprint {
@@ -1474,16 +2377,40 @@ mod tests {
             pins: vec![FootprintPin { name: "1".into(), padstack: smd, offset: Point::ORIGIN, rotation_mdeg: 0 }],
             courtyard: None,
         });
-        b.place_component("J1", fp, Placement::front(pt(5.0, 3.0), 0)).unwrap();
-        let pad = b.pad_by_pin("J1", "1").unwrap();
-        b.connect_pad(pad, gnd).unwrap();
+        for (r, at, net) in [("J1", pt(5.0, 3.0), vcc), ("J2", pt(15.0, 3.0), gnd)] {
+            b.place_component(r, fp, Placement::front(at, 0)).unwrap();
+            let pad = b.pad_by_pin(r, "1").unwrap();
+            b.connect_pad(pad, net).unwrap();
+        }
+        let zone = |net, x0: f64, x1: f64| crate::board::Zone {
+            name: None,
+            net,
+            layer: LayerId(0),
+            outline: Polygon::new(vec![pt(x0, 1.0), pt(x1, 1.0), pt(x1, 9.0), pt(x0, 9.0)]),
+            priority: 0,
+            holes: vec![],
+            thermal: None,
+            hatched: false,
+            clearance: None,
+            min_thickness: None,
+            remove_islands: Some(true),
+        };
+        b.add_zone(zone(vcc, 1.0, 9.0)).unwrap();
+        b.add_zone(zone(gnd, 11.0, 19.0)).unwrap();
         let all = b.stackup().all();
         let ps = b.add_padstack(Padstack::through("V", all, Shape::circle(Point::ORIGIN, 150 * UM), 150 * UM));
-        b.add_via(sig, pt(8.6, 5.0), ps, None, FixedState::Unfixed).unwrap();
-        b.add_via(sig, pt(5.0, 6.0), ps, None, FixedState::Unfixed).unwrap();
-        let wraps: Vec<_> = pours(&b).into_iter().filter(|v| v.kind == ViolationKind::PourEdgeWrap).collect();
-        assert_eq!(wraps.len(), 1, "{wraps:?}");
-        assert_eq!(wraps[0].location, pt(8.6, 5.0));
+        // Beside the outline (outside it), deep inside the pour, far outside it.
+        b.add_via(gnd, pt(9.4, 5.0), ps, None, FixedState::Unfixed).unwrap();
+        b.add_via(gnd, pt(5.0, 6.0), ps, None, FixedState::Unfixed).unwrap();
+        b.add_via(gnd, pt(10.3, 7.0), ps, None, FixedState::Unfixed).unwrap();
+        // A signal via (reported by the checker, never gated) and one in the ground pour.
+        b.add_via(sig, pt(8.6, 3.0), ps, None, FixedState::Unfixed).unwrap();
+        b.add_via(sig, pt(11.2, 5.0), ps, None, FixedState::Unfixed).unwrap();
+        let mut wraps: Vec<_> =
+            pours(&b).into_iter().filter(|v| v.kind == ViolationKind::PourEdgeWrap).map(|v| v.location).collect();
+        wraps.sort_by_key(|p| (p.x, p.y));
+        assert_eq!(wraps, vec![pt(5.0, 6.0), pt(9.4, 5.0)]);
+        counted_as_reported(&b);
     }
     /// `PourEdgeAngle` over a zone with `outline` and `holes` (mm), on a net with a pad.
     fn pour_edge_angle_count(outline: &[(f64, f64)], holes: &[&[(f64, f64)]]) -> usize {
@@ -1552,5 +2479,112 @@ mod tests {
         // A cut-out with one slanted edge.
         let hole: &[(f64, f64)] = &[(3.0, 3.0), (6.0, 3.0), (5.0, 6.0), (3.0, 6.0)];
         assert_eq!(pour_edge_angle_count(square, &[hole]), 1, "a slanted cut-out edge");
+    }
+
+    /// `SelfOverlap` kinds for a net drawn as the given (polyline, width mm) on layer 0,
+    /// with through vias of the net at `vias`.
+    fn overlap_kinds(lines: &[(&[(f64, f64)], f64)], vias: &[(f64, f64)]) -> Vec<OverlapKind> {
+        let (mut b, n) = board();
+        for (line, w) in lines {
+            for s in line.windows(2) {
+                let width = (w * MM as f64) as Coord;
+                b.add_track(n, LayerId(0), pt(s[0].0, s[0].1), pt(s[1].0, s[1].1), width, FixedState::Unfixed).unwrap();
+            }
+        }
+        if !vias.is_empty() {
+            use crate::board::Padstack;
+            let all = b.stackup().all();
+            let ps = b.add_padstack(Padstack::through("V", all, Shape::circle(Point::ORIGIN, 300 * UM), 150 * UM));
+            for &(x, y) in vias {
+                b.add_via(n, pt(x, y), ps, None, FixedState::Unfixed).unwrap();
+            }
+        }
+        let ids: Vec<TrackId> = b.tracks().map(|(id, _)| id).collect();
+        let mut k: Vec<OverlapKind> = self_overlaps_of(&b, n, LayerId(0), &ids).into_iter().map(|o| o.kind).collect();
+        assert_eq!(self_overlaps(&b).len(), k.len());
+        k.sort();
+        k
+    }
+
+    #[test]
+    fn self_overlaps_follow_the_checker() {
+        use OverlapKind::*;
+        // A second copy beside a run, 0.2 mm off with 0.3 mm tracks, joined only far away.
+        let copy: &[(&[(f64, f64)], f64)] =
+            &[(&[(1.0, 1.0), (9.0, 1.0)], 0.3), (&[(1.0, 1.0), (1.0, 3.0), (3.0, 3.0), (3.0, 1.2), (8.0, 1.2)], 0.3)];
+        assert_eq!(overlap_kinds(copy, &[]), vec![Merge, Merge]);
+        // A plain polyline, a tee and a 90° corner are joins.
+        let plain: &[(&[(f64, f64)], f64)] =
+            &[(&[(1.0, 1.0), (5.0, 1.0), (5.0, 5.0)], 0.3), (&[(3.0, 1.0), (3.0, 4.0)], 0.3)];
+        assert_eq!(overlap_kinds(plain, &[]), vec![]);
+        // Drawn twice, a zero-length piece and a fold-back under 30°.
+        let twice: &[(&[(f64, f64)], f64)] = &[(&[(1.0, 1.0), (5.0, 1.0)], 0.3), (&[(5.0, 1.0), (1.0, 1.0)], 0.3)];
+        assert_eq!(overlap_kinds(twice, &[]), vec![Duplicate]);
+        let dot: &[(&[(f64, f64)], f64)] = &[(&[(1.0, 1.0), (1.0, 1.0)], 0.3)];
+        assert_eq!(overlap_kinds(dot, &[]), vec![ZeroLength]);
+        let fold: &[(&[(f64, f64)], f64)] = &[(&[(1.0, 1.0), (5.0, 1.0)], 0.3), (&[(1.0, 1.0), (5.0, 2.0)], 0.3)];
+        assert_eq!(overlap_kinds(fold, &[]), vec![FoldBack]);
+        // Two tracks meeting at a shared end almost straight on are a join, not a fold-back.
+        let at_via: &[(&[(f64, f64)], f64)] = &[(&[(1.0, 1.0), (5.0, 1.0)], 0.3), (&[(5.0, 1.0), (9.0, 1.1)], 0.3)];
+        assert_eq!(overlap_kinds(at_via, &[]), vec![]);
+        let near: &[(&[(f64, f64)], f64)] =
+            &[(&[(1.0, 1.0), (5.0, 1.0)], 0.3), (&[(5.2, 1.0), (5.2, 4.0), (9.0, 4.0)], 0.3)];
+        assert_eq!(overlap_kinds(near, &[]), vec![Merge], "ends 0.2 mm apart, not joined");
+        assert_eq!(overlap_kinds(near, &[(5.1, 1.0)]), vec![], "a via of the net covers the touch");
+        // Touching close to a join along the tracks is the join's copper.
+        let u_turn: &[(&[(f64, f64)], f64)] = &[(&[(1.0, 1.0), (5.0, 1.0), (5.0, 1.2), (1.5, 1.2)], 0.3)];
+        assert_eq!(overlap_kinds(u_turn, &[]), vec![], "0.2 mm round the turn");
+        let back: &[(&[(f64, f64)], f64)] =
+            &[(&[(1.0, 1.0), (5.0, 1.0), (6.0, 2.0), (6.0, 4.0), (4.0, 4.0), (4.0, 1.2), (2.0, 1.2)], 0.3)];
+        assert_eq!(overlap_kinds(back, &[]), vec![Merge, Merge], "a loop run back beside itself");
+    }
+
+    /// `StrictTee`: off-pad tees on any net, a signal net branching at a pad or via, and
+    /// splits under 45°; a daisy chain through a pad passes.
+    #[test]
+    fn strict_tees_mirror_the_checker() {
+        use crate::board::{Footprint, FootprintPin, Padstack, Placement};
+        let (mut b, sig) = board();
+        let gnd = b.add_net("GND", None).unwrap();
+        let smd = b.add_padstack(Padstack::smd("P", LayerId(0), Shape::circle(Point::ORIGIN, 300 * UM)));
+        let fp = b.add_footprint(Footprint {
+            name: "P".into(),
+            pins: vec![FootprintPin { name: "1".into(), padstack: smd, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+            courtyard: None,
+        });
+        for (r, x, y, n) in [("J1", 3.0, 3.0, sig), ("J2", 3.0, 12.0, gnd)] {
+            b.place_component(r, fp, Placement::front(pt(x, y), 0)).unwrap();
+            let pad = b.pad_by_pin(r, "1").unwrap();
+            b.connect_pad(pad, n).unwrap();
+        }
+        let tr = |b: &mut Board, n, a: (f64, f64), c: (f64, f64)| {
+            b.add_track(n, LayerId(0), pt(a.0, a.1), pt(c.0, c.1), 100 * UM, FixedState::Unfixed).unwrap();
+        };
+        let strict =
+            |b: &Board| strict_tees(b).into_iter().filter(|v| v.kind == ViolationKind::StrictTee).collect::<Vec<_>>();
+        // A daisy chain through J1: two ends on the pad.
+        tr(&mut b, sig, (3.0, 3.0), (6.0, 3.0));
+        tr(&mut b, sig, (3.0, 3.0), (0.5, 3.0));
+        assert!(strict(&b).is_empty(), "{:?}", strict(&b));
+        // A third leg on the pad: an anchor branch (a signal net).
+        tr(&mut b, sig, (3.0, 3.0), (3.0, 6.0));
+        let v = strict(&b);
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert!(v[0].message.contains("anchor"), "{}", v[0].message);
+        // The supply net may branch at its pad, but not off it.
+        for c in [(6.0, 12.0), (0.5, 12.0), (3.0, 15.0)] {
+            tr(&mut b, gnd, (3.0, 12.0), c);
+        }
+        assert_eq!(strict(&b).len(), 1);
+        tr(&mut b, gnd, (5.0, 12.0), (5.0, 15.0));
+        let v = strict(&b);
+        assert_eq!(v.len(), 2, "{v:?}");
+        assert!(v.iter().any(|v| v.message.contains("tee:") && v.location == pt(5.0, 12.0)));
+        // Three ends at a free point, two 45° apart: a tee; at 26.6° also an acute split.
+        tr(&mut b, sig, (6.0, 3.0), (9.0, 3.0));
+        tr(&mut b, sig, (6.0, 3.0), (8.0, 4.0));
+        let v = strict(&b);
+        assert_eq!(v.iter().filter(|v| v.location == pt(6.0, 3.0)).count(), 2, "{v:?}");
+        assert!(v.iter().any(|v| v.message.contains("acute split")));
     }
 }

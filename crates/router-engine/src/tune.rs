@@ -774,11 +774,17 @@ fn split_to_partner(board: &mut Board, class: router_core::ids::NetClassId, a: N
         }
         let pt = |s: Coord| Point::new(t.seg.a.x + ux * s, t.seg.a.y + uy * s);
         board.remove_track(tid);
+        // Pieces of a tagged meander (phase bumps, earlier accordions) stay tagged.
+        let tagged = board.meander_tracks.remove(&tid);
         let mut prev = t.seg.a;
         for s in cuts.into_iter().chain(std::iter::once(total)) {
             let q = if s == total { t.seg.b } else { pt(s) };
             if q != prev {
-                let _ = board.add_track(a, t.layer, prev, q, t.width, FixedState::Unfixed);
+                if let Ok(id) = board.add_track(a, t.layer, prev, q, t.width, FixedState::Unfixed)
+                    && tagged
+                {
+                    board.meander_tracks.insert(id);
+                }
                 prev = q;
             }
         }
@@ -787,7 +793,16 @@ fn split_to_partner(board: &mut Board, class: router_core::ids::NetClassId, a: N
 
 /// Lengthens a differential pair by about `need_ps` with coupled accordions on its
 /// coupled straight sections. Returns (ps added to the P leg, cycles).
-fn tune_pair(board: &mut Board, cx: &Ctx<'_>, p: NetId, n: NetId, mut need_ps: f64, tol: f64) -> (f64, usize) {
+/// With `spend` a pair may go past its uncoupled limit.
+fn tune_pair(
+    board: &mut Board,
+    cx: &Ctx<'_>,
+    p: NetId,
+    n: NetId,
+    mut need_ps: f64,
+    tol: f64,
+    spend: bool,
+) -> (f64, usize) {
     let (mut added, mut cycles) = (0.0, 0);
     let mut tried: Vec<(Point, Point)> = Vec::new();
     let class = board.diff_pair_of(p).and_then(|id| board.diff_pair(id).class).unwrap_or(board.net(p).class);
@@ -796,6 +811,17 @@ fn tune_pair(board: &mut Board, cx: &Ctx<'_>, p: NetId, n: NetId, mut need_ps: f
     // where both legs run straight is a coupled section of matching segments.
     split_to_partner(board, class, p, n, cx.snap);
     split_to_partner(board, class, n, p, cx.snap);
+    // Every bump's turns cost coupled length (the inner leg's corners are shorter): a bump
+    // that would take a pair within its uncoupled limit (KiCad's `diff_pair_uncoupled`,
+    // DRC `PairUncoupled`) past it is taken back. A pair already past it fails that rule
+    // whatever its bumps cost, so it is tuned as before.
+    let unc_limit = board
+        .rules
+        .class(class)
+        .max_uncoupled_length
+        .map(|m| (2 * m) as f64 + 500.0)
+        .filter(|_| !spend)
+        .filter(|&lim| router_core::drc::uncoupled_length(board, p, n).0 <= lim);
     loop {
         if need_ps <= 0.02 {
             break;
@@ -805,24 +831,60 @@ fn tune_pair(board: &mut Board, cx: &Ctx<'_>, p: NetId, n: NetId, mut need_ps: f
         tried.push((pt.seg.a, pt.seg.b));
         let w = pt.width;
         let ps_per_nm = board.stackup().layer(pt.layer).ps_per_mm() / MM as f64;
-        let placed = pair_bump(board, cx, p, n, pid, nid, need_ps, tol);
-        if let Some((lp, ln, k)) = placed {
+        // The whole need first; where that bump would take the pair past its uncoupled
+        // limit, the least that brings it within tolerance (a lower bump on fewer turns),
+        // then both as a hump, which turns half as often.
+        let mut tries = vec![(need_ps, false)];
+        let least = need_ps - 0.9 * tol;
+        if unc_limit.is_some() {
+            let low = (least > 0.02 && least < need_ps).then_some(least);
+            tries.extend(low.map(|x| (x, false)));
+            tries.push((need_ps, true));
+            tries.extend(low.map(|x| (x, true)));
+        }
+        let (mut pid, mut nid) = (pid, nid);
+        for (want, hump) in tries {
+            let Some((lp, ln, k)) = pair_bump(board, cx, p, n, pid, nid, want, tol, hump) else { continue };
             board.remove_track(pid);
             board.remove_track(nid);
+            let (p_tagged, n_tagged) = (board.meander_tracks.remove(&pid), board.meander_tracks.remove(&nid));
+            let mut added_ids = Vec::new();
             for seg in lp.windows(2).filter(|s| s[0] != s[1]) {
                 if let Ok(id) = board.add_track(p, pt.layer, seg[0], seg[1], w, FixedState::Unfixed) {
                     board.meander_tracks.insert(id);
+                    added_ids.push(id);
                 }
             }
             for seg in ln.windows(2).filter(|s| s[0] != s[1]) {
                 if let Ok(id) = board.add_track(n, pt.layer, seg[0], seg[1], nt.width, FixedState::Unfixed) {
                     board.meander_tracks.insert(id);
+                    added_ids.push(id);
                 }
+            }
+            if unc_limit.is_some_and(|lim| router_core::drc::uncoupled_length(board, p, n).0 > lim) {
+                for id in added_ids {
+                    board.meander_tracks.remove(&id);
+                    board.remove_track(id);
+                }
+                let (Ok(a), Ok(b)) = (
+                    board.add_track(p, pt.layer, pt.seg.a, pt.seg.b, w, FixedState::Unfixed),
+                    board.add_track(n, nt.layer, nt.seg.a, nt.seg.b, nt.width, FixedState::Unfixed),
+                ) else {
+                    break;
+                };
+                for (id, was) in [(a, p_tagged), (b, n_tagged)] {
+                    if was {
+                        board.meander_tracks.insert(id);
+                    }
+                }
+                (pid, nid) = (a, b);
+                continue;
             }
             let ps = (poly_len(&lp) - (pt.seg.b - pt.seg.a).length()) * ps_per_nm;
             added += ps;
             need_ps -= ps;
             cycles += k;
+            break;
         }
     }
     (added, cycles)
@@ -877,7 +939,9 @@ fn coupled_section(
 
 /// A coupled accordion on one coupled section (`pid` beside `nid`): variable-height bumps
 /// on the pair's centre-line first, else uniform accordions, both legs offset from the
-/// centre-line and probed clear. The new P and N legs and the cycles, or `None`.
+/// centre-line and probed clear. With `hump`, one 45° trapezoid instead: it adds only
+/// 0.83 of its height, but at half a bump's turns, which are what costs coupled length.
+/// The new P and N legs and the cycles, or `None`.
 #[allow(clippy::too_many_arguments)]
 fn pair_bump(
     board: &Board,
@@ -888,6 +952,7 @@ fn pair_bump(
     nid: TrackId,
     need_ps: f64,
     tol: f64,
+    hump: bool,
 ) -> Option<(Vec<Point>, Vec<Point>, usize)> {
     let (pt, nt) = (board.track(pid).clone(), board.track(nid).clone());
     // Orient N like P.
@@ -963,6 +1028,27 @@ fn pair_bump(
             && poly_clear(board, n, pt.layer, nt.width, &ln, &skip, gap, &[p, n], &anchors))
         .then_some((lp, ln))
     };
+    if hump {
+        let h = cx.up((need_steps / (2.0 * (std::f64::consts::SQRT_2 - 1.0))).ceil() as Coord).max(c);
+        let run = 2 * h + lead;
+        let (lo, spare) = (f0 + lead, f1 - f0 - 2 * lead - run);
+        if h > h_max || spare < 0 {
+            return None;
+        }
+        let mut leads = vec![lo + cx.down(spare / 2), lo, lo + cx.down(spare)];
+        leads.dedup();
+        for left in [true, false] {
+            let Some((u, o)) = frame(ca, cb, left) else { continue };
+            for &at in &leads {
+                let up = ca + u * at;
+                let centre = [ca, up, up + (u + o) * h, up + (u + o) * h + u * lead, up + u * run, cb];
+                if let Some((lp, ln)) = legs(&centre, 0.5 * tol) {
+                    return Some((lp, ln, 1));
+                }
+            }
+        }
+        return None;
+    }
     // Variable-height bumps on the centre-line first (the probe covers both legs).
     let comb = Comb { s, h_min, h_max, gap, corner };
     let run = Run {
@@ -1008,6 +1094,12 @@ fn pair_bump(
 
 /// Lengthens every match group's members to the group's slowest member.
 pub fn tune_match_groups(board: &mut Board, opts: &TuneOptions) -> TuneReport {
+    tune_match_groups_spending(board, opts, &[])
+}
+
+/// [`tune_match_groups`], the pairs whose P net is in `spend` free to go past their
+/// uncoupled limit.
+pub(crate) fn tune_match_groups_spending(board: &mut Board, opts: &TuneOptions, spend: &[NetId]) -> TuneReport {
     let mut report = TuneReport::default();
     let groups = board.match_groups.clone();
     for g in groups {
@@ -1076,7 +1168,9 @@ pub fn tune_match_groups(board: &mut Board, opts: &TuneOptions) -> TuneReport {
                     .collect();
                 let c = match u {
                     Unit::Single(n) => tune_single(board, &cx, n, need, &guard, None).1,
-                    Unit::Pair(p, n) => tune_pair(board, &cx, p, n, need, g.tolerance_ps.max(0.0)).1,
+                    Unit::Pair(p, n) => {
+                        tune_pair(board, &cx, p, n, need, g.tolerance_ps.max(0.0), spend.contains(&p)).1
+                    }
                 };
                 cycles[k] += c;
                 progressed |= c > 0;
@@ -1227,7 +1321,7 @@ pub fn tune_length_windows(board: &mut Board, opts: &TuneOptions) -> Vec<WindowT
                             .and_then(|id| trial.diff_pair(id).class)
                             .unwrap_or(trial.net(p).class);
                         let tol = trial.rules.class(class).intra_pair_skew_tolerance_ps.unwrap_or(1.0);
-                        tune_pair(&mut trial, &cx, p, n, need_mm * ps_mm, tol).1
+                        tune_pair(&mut trial, &cx, p, n, need_mm * ps_mm, tol, false).1
                     }
                 };
                 let longest = {
@@ -1320,5 +1414,84 @@ mod tests {
         // Parallel legs (the vertical runs) are `s` apart.
         let xs: Vec<i64> = pts.windows(2).filter(|w| w[0].x == w[1].x).map(|w| w[0].x).collect();
         assert_eq!(xs, [1_000, 1_800, 2_600, 3_400]);
+    }
+
+    /// A coupled bump costs coupled length at its turns: a pair within its uncoupled limit
+    /// is not tuned past it; without a limit the same pair is tuned.
+    #[test]
+    fn pair_bumps_keep_a_pair_within_its_uncoupled_limit() {
+        use router_core::board::MatchGroup;
+        use router_core::rules::{LayerRule, NetClass, Rules};
+        use router_core::{Polygon, Rect, Stackup};
+        let run = |per_end: Option<Coord>| {
+            let mut class = NetClass::new("default", LayerRule::diff(100_000, 200_000, 100_000));
+            class.max_uncoupled_length = per_end;
+            let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(40 * MM, 40 * MM)));
+            let mut b = Board::new("t", Stackup::kicad_signal(2), Rules::new(class), outline);
+            let (a, p, n) =
+                (b.add_net("A", None).unwrap(), b.add_net("D_P", None).unwrap(), b.add_net("D_N", None).unwrap());
+            b.add_diff_pair("D", p, n, None).unwrap();
+            let mut track = |net, y, x1| {
+                b.add_track(net, LayerId(0), Point::new(5 * MM, y), Point::new(x1, y), 100_000, FixedState::Unfixed)
+                    .unwrap();
+            };
+            track(a, 4 * MM, 37 * MM);
+            track(p, 20 * MM, 33 * MM);
+            track(n, 20 * MM + 300_000, 33 * MM);
+            b.match_groups.push(MatchGroup {
+                name: "g".into(),
+                reference: None,
+                nets: vec![a, p, n],
+                tolerance_ps: 1.0,
+                meander_gap_multiplier: 3.0,
+                by_length: false,
+            });
+            let r = tune_match_groups(&mut b, &TuneOptions { snap: 1000, ..TuneOptions::default() });
+            let pair = r.groups[0].nets.iter().find(|t| t.pair).expect("pair").clone();
+            (pair.meanders, router_core::drc::uncoupled_length(&b, p, n).0)
+        };
+        let (free, unc_free) = run(None);
+        assert!(free > 0 && unc_free > 600_000.0, "{free} cycles, {unc_free} nm uncoupled");
+        let (held, unc) = run(Some(300_000));
+        assert!(held == 0 && unc <= 600_000.0, "{held} cycles, {unc} nm uncoupled");
+    }
+
+    /// Where a bump's four turns would take a pair past its uncoupled limit, one trapezoid
+    /// (two) that lands within tolerance is laid instead.
+    #[test]
+    fn a_pair_short_of_coupled_length_gets_a_hump() {
+        use router_core::rules::{LayerRule, NetClass, Rules};
+        use router_core::{Polygon, Rect, Stackup};
+        let run = |per_end: Option<Coord>, spend: bool| {
+            let mut class = NetClass::new("default", LayerRule::diff(100_000, 200_000, 100_000));
+            class.max_uncoupled_length = per_end;
+            let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(40 * MM, 40 * MM)));
+            let mut b = Board::new("t", Stackup::kicad_signal(2), Rules::new(class), outline);
+            let (p, n) = (b.add_net("D_P", None).unwrap(), b.add_net("D_N", None).unwrap());
+            b.add_diff_pair("D", p, n, None).unwrap();
+            for (net, y) in [(p, 20 * MM), (n, 20 * MM + 300_000)] {
+                let (from, to) = (Point::new(5 * MM, y), Point::new(33 * MM, y));
+                b.add_track(net, LayerId(0), from, to, 100_000, FixedState::Unfixed).unwrap();
+            }
+            let cx = Ctx {
+                snap: 1000,
+                max_amp: TuneOptions::default().max_amplitude,
+                gap_mult: 3.0,
+                shove: true,
+                fine: false,
+                _board: std::marker::PhantomData,
+            };
+            let added = tune_pair(&mut b, &cx, p, n, 12.0, 1.0, spend).0;
+            (added, router_core::drc::uncoupled_length(&b, p, n).0, b)
+        };
+        let (free, bump, _) = run(None, false);
+        assert!((free - 12.0).abs() <= 1.0 && bump > 0.0, "{free} ps, {bump} nm");
+        // Half a bump's coupled length and a little more to spend: the hump.
+        let limit = Some((0.35 * bump) as Coord);
+        let (held, unc, b) = run(limit, false);
+        assert!((held - 12.0).abs() <= 1.0 && unc < 0.7 * bump, "{held} ps, {unc} of {bump} nm");
+        assert!(router_core::drc::check(&b).is_clean());
+        // Free to spend, the bump again.
+        assert_eq!(run(limit, true).1, bump);
     }
 }

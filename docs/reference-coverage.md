@@ -173,7 +173,16 @@ centre-to-centre).** — **Done.**
 
 **Intra-pair skew budget (5 mil to 20 % of t_r or UI; books differ).** — **Done.**
 - Sources: TI pp 16–18; SC 10 p 42; Bogatin SI/PI p 623; EMA PCIe p 13.
-- Implementation: pin-to-pin skew in ps, `intra_pair_skew_tolerance_ps`.
+- Implementation: pin-to-pin skew in ps, `intra_pair_skew_tolerance_ps`; a KiCad mm
+  `skew (within_diff_pairs)` is matched as KiCad measures it, in length
+  (`intra_pair_skew_nm`, `drc::kicad_lengths`), and DRC `SkewOutOfRange` checks every
+  KiCad skew rule (pairs and lane groups) as KiCad's `skew_out_of_range` does. The
+  rules are met by default on the finished board (`router_engine::match_skew_rules`,
+  after optimise and tune): pairs re-phased, failing lane groups tuned, within the
+  pairs' uncoupled limits, after redrawing those groups' pairs and pairs past their
+  uncoupled limit with fewer turns (`router_engine::respan`, also from ends drawn anew out
+  of their vias and pads); pairs a later lane-group rule takes are matched in length
+  for the group (KiCad's precedence).
 
 **Pair vias: both legs, same padstack, symmetric.** — **Done.**
 - Sources: TI p 12; SC 20 pp 54–55.
@@ -288,12 +297,31 @@ centre-to-centre).** — **Done.**
 - The router plans a net of a class with a rise time (and no copper areas) as a daisy
   chain (`access::net_connections`): each island joins an end of the chain so far, the
   nearest, instead of the spanning tree's nearest point.
+- Plain signal nets (no supply, areas, pair, delay or length goal) left with a strict tee
+  (`StrictTee`: a pad or via with a third track end) are routed again after negotiation
+  as one open chain of their pads (`pathfinder::chain_reroute`, `access::chain_order`),
+  kept only where the chain is better; `--no-daisy-chains` turns it off. A chain's last
+  grid step into a via (a turn inside the via's pad: a third track end) is rebuilt by the
+  optimiser (`optimize::trim_anchor_stubs`, moving the via onto the step where no route
+  fits), and no optimiser route turns inside a via it ends on (`layout::route_legal`).
+  Coupled pairs' legs have such turns slid out of their vias and pads before phase
+  matching (`pair_anchors`), within the pair's uncoupled limit.
+  Steps and jogs those leave are routed again piece by piece with straight joins
+  (`clean::clean_reroute`, the pipeline's last copper stage), at another pad or via of the net
+  where a third run ends on one, kept only where no DRC kind grows. A supply's tees off its
+  pads and vias are moved onto one (`clean::stars`), never behind thinner copper.
 
 ## 5. Vias
 
 **Maximum vias per connection, by interface.** — **Done.**
 - Source: TI pp 16–19.
 - Implementation: `NetClass::max_vias` is a hard limit in the search, detours and pair legs.
+  Low-speed signals also get the board checker's whole-net via budget (2 + 1 per pad past
+  the second, DRC `ViaBudget`) as a soft goal: by default `budget_reroute` routes nets
+  over it again alone once routing is settled (first within it, then with fewer vias),
+  never cutting another net's pour nor adding pour, jog or bend warnings near it;
+  `--via-budgets` also prices it while negotiating, `--budget-ripup` also moves the
+  few nets walling a net in.
 
 **Via stub limit (below about 10–15 mil above a few Gbps), or backdrill.** — **Done.**
 - Sources: TI p 11; Bogatin SI/PI p 482; SC 20 p 49; SC 03 pp 23–24.
@@ -454,6 +482,35 @@ or 10H (Russ).** — **Done.**
   longer run of the perimeter is reported. At 1 GHz the KVM bridge (planes kept) has 5
   such runs, the caliper slider 7. The router does not place fences.
 
+**Ground stitching vias off supply pour edges (a pour's edge does not scallop round
+them).** — **Done (board review rule).**
+- Source: the board checker's `POUR_EDGE_WRAP` (layout review), no cited reference.
+- Implementation: DRC warning `PourEdgeWrap` mirrors it: each ground via (any span)
+  inside, or within its radius plus 0.45 mm of, the outer outline of a kept fill piece of
+  a non-ground zone, once per piece (`Fill::outer_near`). The optimiser slides router
+  ground drops off non-ground zone outlines where a legal site is near and DRC is no
+  worse (`wrap::slide_wrapped_drops`); pricing such via sites in the search is opt-in
+  (`--wrap-vias`). Vias of held copper are the design's.
+
+**Other nets' traces do not slot a supply pour (its current keeps a way as wide as it
+needs).** — **Partial (board review request).**
+- Source: no cited reference and no rule of the board checker's own: its
+  `RAIL_DISTRIBUTION` asks that a rail of 2 A or more is carried by its pour, its power
+  check names a pour's narrowest cut as the limit, and its via-row rule flags slots in a
+  plane. This is the same concern for traces.
+- Implementation: DRC warning `TraceInPour` (`drc::traces_in_pours`), per supply zone and
+  foreign net, with the millimetres in the pour and the place: a neck between the pour's own
+  pads and vias narrowed under the rail's class width (1 mm, the IPC-2221 width of 2 A in
+  1 oz outer copper, where the class has none of its own; at most what the pads and vias it
+  leads to are wide), or a run of 10 mm or more. Escapes of a net's own pads in the zone
+  are left out, and so are ground pours, which flow round traces by design and have the
+  planes beside them. `router_engine::leave_pours` routes flagged plain nets again round
+  the pours, transactionally; what it moves may not cut another pour, ground's included, into
+  substantial parts or shrink it materially (`router_core::pieces`).
+- Missing: the width asked for is the class's, not the current each way really takes; pairs,
+  tuned nets and held copper are only reported; the router does not price supply pours
+  while it negotiates.
+
 **Clocks and fast nets away from the board edge and I/O.** — **Done.**
 - Sources: Ott p 679; Russ p 167; SC 10 p 80.
 - Implementation: sidecar `edge_margin_nm` per class. The router prices moves ending inside
@@ -540,6 +597,25 @@ capacitors.** — **Partial.**
   class with `current_a` that joins its pour through spokes needs four spokes as wide in
   all as the class's current width on that layer. Vias always join solid. Pours are still
   rastered without spokes for connectivity.
+- Spoke count (KiCad `min_resolved_spokes`, `starved_thermal`): DRC warning
+  `StarvedThermal` (`drc::thermal_pads`) builds and keeps spokes as KiCad's filler does and
+  counts joined tracks and vias as its DRC does; on request routed copper that starves a
+  pad is routed again with the spokes kept clear (`--thermal-relief`,
+  `router_engine::relieve_starved_thermals`) and the search prices spokes a pad cannot
+  spare (`--price-spokes`, `drc::SpokeGuard`). By default the pipeline's thermals stage
+  repairs the finished board: the blocking nets routed again and optimised
+  (`relieve_settled`, transactional), then a stub of the pour's net from each pad the
+  run's copper still starves across its relief onto the pour (`stub_starved_thermals`),
+  which KiCad counts as a spoke. Pads walled in by copper the stage may not move stay
+  starved, so the gate is not yet 0 on every board.
+
+**No tracks inside their own net's pour (redundant copper, tees and jogs on a supply).** —
+**Done.**
+- Source: layout review.
+- Implementation: DRC warning `TrackInOwnPour` (`drc::own_pour_tracks`) reports each track
+  one zone's fill covers whole; the pipeline's own-pour stage removes the unlocked
+  ones, held copper included, where nothing gets worse (`router_engine::remove_own_pour_tracks`). Covered parts of a
+  track that leaves the pour are not reported.
 
 ## 8. Manufacturing
 

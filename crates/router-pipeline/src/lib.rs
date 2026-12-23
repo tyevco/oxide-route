@@ -34,7 +34,7 @@ use router_bga::{ArrayFanout, DetectOptions, Detection, FanoutOptions};
 use router_core::ids::NetId;
 use router_core::units::Coord;
 use router_core::{Board, Point};
-use router_engine::{OptimizeReport, RouteOptions, RouteReport, TuneOptions, TuneReport, WindowTune};
+use router_engine::{OptimizeReport, RouteOptions, RouteReport, SkewReport, TuneOptions, TuneReport, WindowTune};
 
 /// The lattice the board is routed on. The fanout asks for it before the router does, so
 /// escapes end where the router can pick them up.
@@ -72,12 +72,18 @@ pub struct Context {
 }
 
 /// One step of the pipeline. Built-in stages are [`Fanout`], [`Route`], [`Optimize`],
-/// [`Tune`] and [`RemoveUnusedPads`]; anything else implementing this runs the same way.
+/// [`Tune`], [`SkewRules`], [`Thermals`], [`CleanJoins`], [`LeavePours`], [`OwnPour`] and [`RemoveUnusedPads`] (in that order when
+/// built by the CLI or `bench`); anything else implementing this runs the same way.
 pub trait Stage: Send {
     /// Short name for reports and logs.
     fn name(&self) -> &str;
     /// Runs the stage over the board.
     fn run(&mut self, board: &mut Board, ctx: &Context) -> Result<StageReport, StageError>;
+    /// Whether the stage may change the copper the run holds ([`Pipeline::hold`]): it then
+    /// sees that copper unlocked. Copper the design itself locks stays locked.
+    fn takes_held(&self) -> bool {
+        false
+    }
 }
 
 /// An error a stage reports; the pipeline stops there.
@@ -98,8 +104,18 @@ pub enum StageReport {
     Route(RouteReport),
     Optimize(OptimizeReport),
     Tune(TuneRun),
+    /// KiCad skew rules met where they still failed.
+    Skew(SkewReport),
     /// Non-functional via pads removed.
     UnusedPads(usize),
+    /// Starved thermal pads relieved: nets routed again, stubs laid.
+    Thermals(ThermalsRun),
+    /// Nets routed again out of other nets' supply pours.
+    LeavePours(usize),
+    /// Pieces of nets routed again without strict tees or jogs.
+    CleanJoins(usize),
+    /// Tracks inside their own net's pour removed.
+    OwnPour(usize),
     /// A custom stage's own report.
     Custom(Box<dyn Any + Send>),
 }
@@ -110,6 +126,15 @@ pub struct FanoutRun {
     pub detection: Detection,
     /// One per `detection.arrays`, in the same order.
     pub arrays: Vec<ArrayFanout>,
+}
+
+/// What the thermals stage did.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ThermalsRun {
+    /// Reroutes kept (`router_engine::relieve_settled`).
+    pub relieved: usize,
+    /// Stubs laid (`router_engine::stub_starved_thermals`).
+    pub stubs: usize,
 }
 
 /// Delay matching: match groups, then length windows.
@@ -152,6 +177,10 @@ impl PipelineReport {
     pub fn tune(&self) -> Option<&TuneRun> {
         self.find(|r| if let StageReport::Tune(x) = r { Some(x) } else { None })
     }
+
+    pub fn skew(&self) -> Option<&SkewReport> {
+        self.find(|r| if let StageReport::Skew(x) = r { Some(x) } else { None })
+    }
     /// How long the named stage took (the last one of that name).
     pub fn elapsed(&self, name: &str) -> Option<Duration> {
         self.stages.iter().rev().find(|s| s.name == name).map(|s| s.elapsed)
@@ -189,7 +218,7 @@ impl Pipeline {
     /// unlocked track and via whose net is not in `nets` (empty: every one) is locked
     /// ([`router_engine::hold_other_nets`]) before the next stage runs, so no stage moves,
     /// reshapes or deletes it, and unlocked again when the run ends (also when a stage
-    /// fails). Routing only some nets, or only what is still open, keeps the rest as it
+    /// fails) and for a stage that takes held copper ([`Stage::takes_held`]). Routing only some nets, or only what is still open, keeps the rest as it
     /// is this way.
     pub fn hold(mut self, nets: Vec<NetId>) -> Self {
         self.hold = Some((self.stages.len(), nets));
@@ -229,6 +258,31 @@ impl Pipeline {
         self.stage(t)
     }
 
+    /// Appends the KiCad skew rules stage ([`SkewRules`]).
+    pub fn skew_rules(self, s: SkewRules) -> Self {
+        self.stage(s)
+    }
+
+    /// Appends the starved-thermal fixes ([`Thermals`]).
+    pub fn thermals(self, t: Thermals) -> Self {
+        self.stage(t)
+    }
+
+    /// Appends the reroute of nets that hurt other nets' supply pours ([`LeavePours`]).
+    pub fn leave_pours(self, l: LeavePours) -> Self {
+        self.stage(l)
+    }
+
+    /// Appends the last clean-up of strict tees and jogs over every net ([`CleanJoins`]).
+    pub fn clean_joins(self) -> Self {
+        self.stage(CleanJoins)
+    }
+
+    /// Appends the removal of tracks lying inside their own net's pour ([`OwnPour`]).
+    pub fn own_pour(self, o: OwnPour) -> Self {
+        self.stage(o)
+    }
+
     /// Appends removal of vias' non-functional inner pads.
     pub fn remove_unused_pads(self) -> Self {
         self.stage(RemoveUnusedPads)
@@ -261,7 +315,11 @@ impl Pipeline {
             let name = stage.name().to_owned();
             observer.stage_started(&name, board);
             let t = Instant::now();
-            let r = match stage.run(board, &self.ctx) {
+            let ran = match &held {
+                Some(h) if stage.takes_held() => h.unlocked(board, |b| stage.run(b, &self.ctx)),
+                _ => stage.run(board, &self.ctx),
+            };
+            let r = match ran {
                 Ok(r) => r,
                 Err(source) => {
                     if let Some(h) = held {
@@ -365,6 +423,139 @@ impl Stage for Tune {
         let groups = router_engine::tune_match_groups(board, &opts);
         let windows = router_engine::tune_length_windows(board, &opts);
         Ok(StageReport::Tune(TuneRun { groups, windows }))
+    }
+}
+
+/// The design's own KiCad `skew` rules (`Board::skew_rules`) met where they still fail
+/// after the other stages (`router_engine::match_skew_rules`): pairs re-phased to their
+/// `within_diff_pairs` rule, and, with `groups`, failing lane groups tuned. A no-op on
+/// boards without skew rules or whose rules all pass. Runs after optimise and tune, before
+/// [`Thermals`] (which relieves what its meanders starve).
+#[derive(Clone, Debug)]
+pub struct SkewRules {
+    pub options: TuneOptions,
+    pub groups: bool,
+}
+
+impl Default for SkewRules {
+    fn default() -> Self {
+        SkewRules { options: TuneOptions::default(), groups: true }
+    }
+}
+
+impl Stage for SkewRules {
+    fn name(&self) -> &str {
+        "skew"
+    }
+
+    fn run(&mut self, board: &mut Board, ctx: &Context) -> Result<StageReport, StageError> {
+        let opts = TuneOptions { snap: ctx.snap, ..self.options.clone() };
+        // Judged by whole-board DRC runs on copies that differ in a few nets.
+        let report = router_core::memo::with_memo(|| router_engine::match_skew_rules(board, &opts, self.groups));
+        Ok(StageReport::Skew(report))
+    }
+}
+
+/// Starved thermal pads on the finished board: with `relieve`, the run's nets whose
+/// copper blocks a pad's spokes are routed again clear of them and re-optimised
+/// (`router_engine::relieve_settled`, transactional); with `stubs`, each pad still
+/// starved by the run's own copper gets a
+/// track from its centre across the relief onto the pour
+/// (`router_engine::stub_starved_thermals`), which KiCad counts as a spoke.
+/// `options.pitch`, `grid_origin` and `snap` are taken from the pipeline.
+#[derive(Clone, Debug, Default)]
+pub struct Thermals {
+    pub options: RouteOptions,
+    pub relieve: bool,
+    pub stubs: bool,
+}
+
+impl Stage for Thermals {
+    fn name(&self) -> &str {
+        "thermals"
+    }
+
+    fn run(&mut self, board: &mut Board, ctx: &Context) -> Result<StageReport, StageError> {
+        let (pitch, grid_origin) = ctx.lattice.resolve(board, ctx.snap);
+        let opts = RouteOptions { pitch, grid_origin, snap: ctx.snap, ..self.options.clone() };
+        // Judged by whole-board DRC runs on copies that differ in a few nets.
+        let run = router_core::memo::with_memo(|| ThermalsRun {
+            relieved: if self.relieve { router_engine::relieve_settled(board, &opts) } else { 0 },
+            stubs: if self.stubs { router_engine::stub_starved_thermals(board, ctx.snap) } else { 0 },
+        });
+        Ok(StageReport::Thermals(run))
+    }
+}
+
+/// Plain nets whose traces hurt another net's supply pour (`router_core::drc::traces_in_pours`)
+/// routed again alone round the pours (`router_engine::leave_pours`, transactional: no DRC
+/// kind grows and no pour, ground's included, is cut apart). After [`CleanJoins`],
+/// so the board it judges is the one every other stage has finished and none of their work is
+/// undone. `options.pitch`, `grid_origin` and `snap` are taken from the pipeline.
+#[derive(Clone, Debug, Default)]
+pub struct LeavePours {
+    pub options: RouteOptions,
+}
+
+impl Stage for LeavePours {
+    fn name(&self) -> &str {
+        "leave_pours"
+    }
+
+    fn run(&mut self, board: &mut Board, ctx: &Context) -> Result<StageReport, StageError> {
+        let (pitch, grid_origin) = ctx.lattice.resolve(board, ctx.snap);
+        let opts = RouteOptions { pitch, grid_origin, snap: ctx.snap, ..self.options.clone() };
+        Ok(StageReport::LeavePours(router_engine::leave_pours(board, &opts)))
+    }
+}
+
+/// Strict tees and jogs left on plain signal nets of the finished board, routed again
+/// piece by piece (`router_engine::clean_reroute`, transactional: no DRC kind grows).
+/// After [`Thermals`], so what it keeps is judged on the board as it is written.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CleanJoins;
+
+impl Stage for CleanJoins {
+    fn name(&self) -> &str {
+        "clean_joins"
+    }
+
+    fn run(&mut self, board: &mut Board, ctx: &Context) -> Result<StageReport, StageError> {
+        let (pitch, origin) = ctx.lattice.resolve(board, ctx.snap);
+        let nets: Vec<NetId> = board.nets().map(|(id, _)| id).collect();
+        Ok(StageReport::CleanJoins(router_engine::clean_reroute(board, &nets, ctx.snap, pitch, origin)))
+    }
+}
+
+/// Unlocked tracks that lie wholly inside their own net's pour, taken off the finished
+/// board (`router_engine::remove_own_pour_tracks`, transactional: no net falls apart, no
+/// DRC kind grows). After every stage that lays copper, so the pours are as they will be.
+#[derive(Clone, Copy, Debug)]
+pub struct OwnPour {
+    /// The design's own unlocked tracks too, where the run holds them ([`Pipeline::hold`]):
+    /// their pour carries what they did. Off, only tracks the run laid go.
+    pub held: bool,
+}
+
+impl Default for OwnPour {
+    fn default() -> Self {
+        OwnPour { held: true }
+    }
+}
+
+impl Stage for OwnPour {
+    fn name(&self) -> &str {
+        "own_pour"
+    }
+
+    fn run(&mut self, board: &mut Board, _ctx: &Context) -> Result<StageReport, StageError> {
+        // Judged by whole-board DRC runs on copies that differ in a few nets.
+        let removed = router_core::memo::with_memo(|| router_engine::remove_own_pour_tracks(board));
+        Ok(StageReport::OwnPour(removed))
+    }
+
+    fn takes_held(&self) -> bool {
+        self.held
     }
 }
 

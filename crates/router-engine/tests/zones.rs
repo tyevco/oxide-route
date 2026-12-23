@@ -161,12 +161,16 @@ fn a_pour_cut_by_a_route_is_repaired() {
     assert!(b.tracks().any(|(_, t)| t.net == gnd) || b.vias().any(|(_, v)| v.net == gnd));
 
     // By default the pour is not counted on in the first place: ground gets its own
-    // connection in the main negotiation, where everything can still move.
-    let (mut b, _) = build();
-    let rep = route_board(&mut b, &RouteOptions { pour_repairs: 0, ..RouteOptions::default() });
-    assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
-    assert_eq!(ratsnest(&b).incomplete_nets, 0);
-    assert!(drc::check(&b).is_clean());
+    // connection in the main negotiation, where everything can still move. So it does
+    // with rails planned on their pours (`plan_on_supply_pours`): ground is no rail.
+    for fed in [false, true] {
+        let (mut b, _) = build();
+        let opts = RouteOptions { pour_repairs: 0, plan_on_supply_pours: fed, ..RouteOptions::default() };
+        let rep = route_board(&mut b, &opts);
+        assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
+        assert_eq!(ratsnest(&b).incomplete_nets, 0, "fed: {fed}");
+        assert!(drc::check(&b).is_clean());
+    }
 }
 
 #[test]
@@ -291,6 +295,19 @@ fn pads_reach_a_pour_on_a_routing_layer() {
 /// each drops its ground pad to the pour by its own via instead of sharing one.
 #[test]
 fn decoupling_capacitors_over_a_pour_drop_by_their_own_vias() {
+    decap_drops(RouteOptions::default(), false);
+}
+
+/// The same with the pour a power rail's and rails planned on their pours as poured
+/// (`plan_on_supply_pours`): the capacitors still drop to it by vias of their own.
+#[test]
+fn decoupling_drops_with_pour_fed_planning() {
+    decap_drops(RouteOptions { plan_on_supply_pours: true, ..RouteOptions::default() }, true);
+    decap_drops(RouteOptions { plan_on_supply_pours: true, ..RouteOptions::default() }, false);
+}
+
+/// Two capacitors over a pour on B.Cu: of ground, or of the rail (`power_pour`).
+fn decap_drops(opts: RouteOptions, power_pour: bool) {
     let mut rules = Rules::new(NetClass::new("default", LayerRule::new(150 * UM, 150 * UM)));
     let st = Stackup::new(vec![Layer::signal("F.Cu"), Layer::signal("B.Cu")]);
     let rect = |a: Point, c: Point| Polygon::from_rect(&Rect::new(a, c));
@@ -329,8 +346,8 @@ fn decoupling_capacitors_over_a_pour_drop_by_their_own_vias() {
     smd(&mut b, "U1", mm(5.0, 11.0), LayerId(0), vcc);
     smd(&mut b, "U2", mm(25.0, 5.0), LayerId(0), gnd);
     b.add_zone(Zone {
-        name: Some("GND_BOTTOM".into()),
-        net: gnd,
+        name: Some("BOTTOM".into()),
+        net: if power_pour { vcc } else { gnd },
         layer: LayerId(1),
         outline: rect(mm(1.0, 1.0), mm(29.0, 19.0)),
         priority: 0,
@@ -342,18 +359,329 @@ fn decoupling_capacitors_over_a_pour_drop_by_their_own_vias() {
         remove_islands: None,
     })
     .unwrap();
-    let rep = route_board(&mut b, &RouteOptions::default());
+    let rep = route_board(&mut b, &opts);
     assert!(rep.failed.is_empty(), "{:?}", rep.failed);
     assert_eq!(ratsnest(&b).incomplete_nets, 0);
     let report = drc::check(&b);
     assert!(report.is_clean(), "{report:?}");
     assert!(drc::shared_decoupling_vias(&b).is_empty(), "{:?}", drc::shared_decoupling_vias(&b));
-    // Each capacitor's ground pad reaches a via of its own.
+    // Each capacitor's pad on the pour's net reaches a via of its own.
     let drops: Vec<_> = b
         .components()
         .filter(|(c, _)| drc::is_capacitor(&b, *c))
-        .map(|(_, comp)| drc::pad_drop_vias(&b, comp.pads[1]))
+        .map(|(_, comp)| drc::pad_drop_vias(&b, comp.pads[if power_pour { 0 } else { 1 }]))
         .collect();
     assert!(drops.iter().all(|d| !d.is_empty()), "{drops:?}");
     assert_ne!(drops[0][0].0, drops[1][0].0);
+}
+
+/// A run that routes only the signal holds the ground net, whose pour joins its two pads:
+/// the signal's straight way across the pour would cut it in two, and nothing may add
+/// copper to a held net. The run is routed again with the pour's cut cells priced, and
+/// the signal goes under the pour on another layer, so ground stays joined.
+#[test]
+fn a_partial_route_spares_a_held_pour() {
+    let build = || {
+        let mut b = board();
+        let (gnd, sig) = (b.add_net("GND", None).unwrap(), b.add_net("S", None).unwrap());
+        smd(&mut b, "A", mm(5.0, 10.0), LayerId(0), gnd);
+        smd(&mut b, "B", mm(25.0, 10.0), LayerId(0), gnd);
+        smd(&mut b, "S1", mm(15.0, 1.3), LayerId(0), sig);
+        smd(&mut b, "S2", mm(15.0, 18.7), LayerId(0), sig);
+        b.add_zone(Zone {
+            name: Some("GND_TOP".into()),
+            net: gnd,
+            layer: LayerId(0),
+            outline: Polygon::from_rect(&Rect::new(mm(1.0, 1.0), mm(29.0, 19.0))),
+            priority: 0,
+            holes: Vec::new(),
+            thermal: None,
+            hatched: false,
+            clearance: None,
+            min_thickness: None,
+            remove_islands: None,
+        })
+        .unwrap();
+        (b, gnd, sig)
+    };
+    // Without the check (no pour repairs), the signal cuts the held pour.
+    let (mut b, gnd, sig) = build();
+    let rep = route_board(&mut b, &RouteOptions { nets: Some(vec![sig]), pour_repairs: 0, ..RouteOptions::default() });
+    assert!(rep.failed.is_empty(), "{rep:#?}");
+    assert!(ratsnest(&b).airwires.iter().any(|a| a.net == gnd), "the straight track cuts the pour");
+
+    let (mut b, gnd, sig) = build();
+    let rep = route_board(&mut b, &RouteOptions { nets: Some(vec![sig]), ..RouteOptions::default() });
+    assert!(rep.converged && rep.failed.is_empty(), "{rep:#?}");
+    assert_eq!(ratsnest(&b).incomplete_nets, 0, "{:?}", ratsnest(&b).airwires);
+    assert!(drc::check(&b).is_clean());
+    // Ground is joined by its pour alone, as before: the held net got no copper.
+    assert!(!b.tracks().any(|(_, t)| t.net == gnd) && !b.vias().any(|(_, v)| v.net == gnd));
+    assert!(b.vias().any(|(_, v)| v.net == sig), "the signal crosses under the pour");
+}
+
+/// A thermal pad whose spokes along x end on pads of other nets, so it reaches its pour
+/// through two spokes (±y), and a signal net S whose pads sit either side of it 0.9 mm up:
+/// the straight route between them runs across the +y spoke's end.
+fn starving_board() -> (Board, NetId) {
+    thermal_pad_board(true)
+}
+
+/// [`starving_board`], with or without the pads of other nets along x.
+fn thermal_pad_board(others: bool) -> (Board, NetId) {
+    use router_core::board::{ThermalRelief, ZoneConnection};
+    let mut b = board();
+    let gnd = b.add_net("GND", None).unwrap();
+    let sig = b.add_net("S", None).unwrap();
+    let square = b.add_padstack(Padstack::smd(
+        "sq350",
+        LayerId(0),
+        Shape::rect(Rect::from_center(Point::ORIGIN, 350 * UM, 350 * UM)),
+    ));
+    let place = |b: &mut Board, name: &str, at: Point, net: NetId| {
+        let fp = b.add_footprint(Footprint {
+            name: name.into(),
+            pins: vec![FootprintPin { name: "1".into(), padstack: square, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+            courtyard: None,
+        });
+        let c = b.place_component(name, fp, Placement::front(at, 0)).unwrap();
+        let pad = b.component(c).pads[0];
+        b.connect_pad(pad, net).unwrap();
+    };
+    place(&mut b, "G", mm(15.0, 10.0), gnd);
+    // Pads of two unrouted nets 1 mm either side take the spokes along x.
+    for (k, x) in [14.0, 16.0].into_iter().enumerate().filter(|_| others) {
+        let n = b.add_net(format!("X{k}"), None).unwrap();
+        place(&mut b, &format!("X{k}"), mm(x, 10.0), n);
+    }
+    smd(&mut b, "S1", mm(5.0, 10.9), LayerId(0), sig);
+    smd(&mut b, "S2", mm(25.0, 10.9), LayerId(0), sig);
+    b.add_zone(Zone {
+        name: Some("GND_TOP".into()),
+        net: gnd,
+        layer: LayerId(0),
+        outline: Polygon::from_rect(&Rect::new(mm(8.0, 6.0), mm(22.0, 14.0))),
+        priority: 0,
+        holes: Vec::new(),
+        thermal: Some(ThermalRelief { connection: ZoneConnection::Thermal, spoke_width: 300 * UM, gap: 300 * UM }),
+        hatched: false,
+        clearance: None,
+        min_thickness: Some(200 * UM),
+        remove_islands: None,
+    })
+    .unwrap();
+    (b, sig)
+}
+
+fn net_items(b: &Board, net: NetId) -> Vec<router_core::ItemRef> {
+    b.net(net)
+        .pads
+        .iter()
+        .map(|&p| router_core::ItemRef::Pad(p))
+        .chain(b.tracks().filter(|(_, t)| t.net == net).map(|(id, _)| router_core::ItemRef::Track(id)))
+        .chain(b.vias().filter(|(_, v)| v.net == net).map(|(id, _)| router_core::ItemRef::Via(id)))
+        .collect()
+}
+
+/// With `price_spokes` the search prices a spoke a thermal pad cannot spare: S is routed
+/// round the +y spoke's end, so the pad keeps both spokes; unpriced and unrepaired, the
+/// straight route starves it.
+#[test]
+fn routes_keep_off_spokes_a_thermal_pad_needs() {
+    let (mut b, sig) = starving_board();
+    assert!(drc::starved_thermals(&b).is_empty());
+    let plain = RouteOptions { price_spokes: false, thermal_relief: false, ..RouteOptions::default() };
+    let mut unpriced = b.clone();
+    let r = route_board(&mut unpriced, &plain);
+    assert!(r.failed.is_empty());
+    assert_eq!(drc::starved_thermals(&unpriced).len(), 1, "{:#?}", drc::thermal_pads(&unpriced));
+    let r = route_board(&mut b, &RouteOptions { price_spokes: true, thermal_relief: false, ..RouteOptions::default() });
+    assert!(r.failed.is_empty());
+    assert!(drc::starved_thermals(&b).is_empty(), "{:#?}", drc::thermal_pads(&b));
+    assert_eq!(net_islands(&b, &net_items(&b, sig)).len(), 1, "S stays connected");
+}
+
+/// A routed track across the one free spoke of a thermal pad (its other spokes end on
+/// pads of other nets) starves it; the relief pass routes that net again clear of the
+/// spoke and the pad reaches its pour through two.
+#[test]
+fn routed_copper_does_not_starve_a_thermal_pad() {
+    use router_core::board::FixedState;
+    let (mut b, sig) = starving_board();
+    // A route dipping to a run 0.9 mm off the pad's centre: across its +y spoke.
+    let path = [mm(5.0, 10.9), mm(25.0, 10.9)];
+    for w in path.windows(2) {
+        b.add_track(sig, LayerId(0), w[0], w[1], 150 * UM, FixedState::Unfixed).unwrap();
+    }
+    // Only -y is free: one spoke, starved.
+    assert_eq!(drc::starved_thermals(&b).len(), 1, "{:#?}", drc::thermal_pads(&b));
+    let kept = router_engine::relieve_starved_thermals(
+        &mut b,
+        &RouteOptions { thermal_relief: true, ..RouteOptions::default() },
+    );
+    assert_eq!(kept, 1);
+    assert!(drc::starved_thermals(&b).is_empty(), "{:#?}", drc::thermal_pads(&b));
+    assert_eq!(net_islands(&b, &net_items(&b, sig)).len(), 1, "S stays connected");
+    assert!(drc::check(&b).is_clean());
+}
+
+/// A ground pad near the edge of a supply zone (on another layer) drops to its plane
+/// outside the zone and its wrap margin, where there is room, so the supply pour's edge
+/// does not wrap round the via (`PourEdgeWrap`): priced in the search on request
+/// (`RouteOptions::wrap_vias`), and slid there by the optimiser otherwise. Without either
+/// the via sits by the pad.
+#[test]
+fn ground_drops_keep_off_supply_pour_edges() {
+    let run = |wrap_vias: bool, optimise: bool| {
+        let mut b = board();
+        let gnd = b.add_net("GND", None).unwrap();
+        let vcc = b.add_net("VCC", None).unwrap();
+        smd(&mut b, "G1", mm(6.0, 10.0), LayerId(0), gnd);
+        smd(&mut b, "G2", mm(25.0, 10.0), LayerId(0), gnd);
+        smd(&mut b, "V1", mm(2.0, 10.0), LayerId(0), vcc);
+        let zone = |net, layer, r: Rect| Zone {
+            name: None,
+            net,
+            layer: LayerId(layer),
+            outline: Polygon::from_rect(&r),
+            priority: 0,
+            holes: Vec::new(),
+            thermal: None,
+            hatched: false,
+            clearance: None,
+            min_thickness: None,
+            remove_islands: Some(false),
+        };
+        b.add_zone(zone(gnd, 1, Rect::new(mm(0.5, 0.5), mm(29.5, 19.5)))).unwrap();
+        b.add_zone(zone(vcc, 2, Rect::new(mm(0.5, 0.5), mm(6.8, 19.5)))).unwrap();
+        let rep = route_board(&mut b, &RouteOptions { wrap_vias, ..RouteOptions::default() });
+        assert!(rep.converged && rep.failed.is_empty(), "{:#?}", rep.failed);
+        if optimise {
+            let o = router_engine::optimize(&mut b, None, 100);
+            assert_eq!(o.drops_slid, 1, "{o:?}");
+        }
+        assert!(drc::check(&b).is_clean());
+        assert_eq!(ratsnest(&b).incomplete_nets, 0);
+        // G1's drop: the GND via nearest it.
+        let x = b
+            .vias()
+            .filter(|(_, v)| v.net == gnd)
+            .map(|(_, v)| v.position)
+            .min_by_key(|p| (*p - mm(6.0, 10.0)).norm2())
+            .expect("a GND via")
+            .x;
+        let wraps = drc::check(&b).warnings.iter().filter(|w| w.kind == drc::ViolationKind::PourEdgeWrap).count();
+        (x, wraps)
+    };
+    for (priced, optimise) in [(true, false), (false, true)] {
+        let (x, wraps) = run(priced, optimise);
+        assert!(x >= mm(7.55, 0.0).x, "GND via at x = {x}");
+        assert_eq!(wraps, 0);
+    }
+    let (x, wraps) = run(false, false);
+    assert!(x < mm(7.55, 0.0).x, "unpriced GND via at x = {x}");
+    assert_eq!(wraps, 1);
+}
+
+/// A ground via standing in its pad with a track leaving it to another pad is that pad's
+/// link to the track too: the optimiser's slide (`PourEdgeWrap`) leaves it alone rather
+/// than move it, with the track, beside the other pad and cut the first pad off.
+#[test]
+fn ground_via_in_a_linked_pad_is_not_slid() {
+    use router_core::FixedState;
+    use router_core::ids::ItemRef;
+    let mut b = board();
+    let gnd = b.add_net("GND", None).unwrap();
+    let vcc = b.add_net("VCC", None).unwrap();
+    smd(&mut b, "A", mm(6.0, 10.0), LayerId(0), gnd);
+    smd(&mut b, "B", mm(9.0, 10.0), LayerId(0), gnd);
+    smd(&mut b, "V1", mm(2.0, 10.0), LayerId(0), vcc);
+    let zone = |net, layer, r: Rect| Zone {
+        name: None,
+        net,
+        layer: LayerId(layer),
+        outline: Polygon::from_rect(&r),
+        priority: 0,
+        holes: Vec::new(),
+        thermal: None,
+        hatched: false,
+        clearance: None,
+        min_thickness: None,
+        remove_islands: Some(false),
+    };
+    b.add_zone(zone(gnd, 1, Rect::new(mm(0.5, 0.5), mm(29.5, 19.5)))).unwrap();
+    b.add_zone(zone(vcc, 2, Rect::new(mm(0.5, 0.5), mm(6.8, 19.5)))).unwrap();
+    let ps = b.padstack_by_name("via600").unwrap();
+    b.add_via(gnd, mm(6.0, 10.0), ps, None, FixedState::Unfixed).unwrap();
+    b.add_track(gnd, LayerId(0), mm(6.0, 10.0), mm(9.0, 10.0), 150 * UM, FixedState::Unfixed).unwrap();
+    let items = |b: &Board| -> Vec<ItemRef> {
+        b.net(gnd)
+            .pads
+            .iter()
+            .map(|&p| ItemRef::Pad(p))
+            .chain(b.tracks().filter(|(_, t)| t.net == gnd).map(|(id, _)| ItemRef::Track(id)))
+            .chain(b.vias().filter(|(_, v)| v.net == gnd).map(|(id, _)| ItemRef::Via(id)))
+            .collect()
+    };
+    assert_eq!(net_islands(&b, &items(&b)).len(), 1);
+    let o = router_engine::optimize(&mut b, None, 100);
+    assert_eq!(net_islands(&b, &items(&b)).len(), 1, "A stays joined");
+    assert_eq!(o.drops_slid, 0, "{o:?}");
+    assert!(b.vias().any(|(_, v)| v.net == gnd && v.position == mm(6.0, 10.0)));
+}
+
+/// A starved thermal pad gets a stub of its pour's net from its centre across the relief
+/// onto the pour (a second path, not along the spoke it keeps): it is no longer starved
+/// and the board stays clean. A pad starved by locked copper (the design's) gets none.
+#[test]
+fn starved_thermal_pads_get_a_stub_onto_the_pour() {
+    use router_core::board::FixedState;
+    let starve = |fixed: FixedState| {
+        let (mut b, sig) = thermal_pad_board(false);
+        // Short runs of S across the +x, -x and +y spokes' ends; the diagonals stay open.
+        for (a, z) in [((0.85, -0.25), (0.85, 0.25)), ((-0.85, -0.25), (-0.85, 0.25)), ((-0.25, 0.85), (0.25, 0.85))] {
+            let p = |(x, y): (f64, f64)| mm(15.0 + x, 10.0 + y);
+            b.add_track(sig, LayerId(0), p(a), p(z), 150 * UM, fixed).unwrap();
+        }
+        assert_eq!(drc::starved_thermals(&b).len(), 1, "{:#?}", drc::thermal_pads(&b));
+        b
+    };
+    let c = mm(15.0, 10.0);
+    let mut held = starve(FixedState::UserFixed);
+    assert_eq!(router_engine::stub_starved_thermals(&mut held, 10), 0);
+    assert_eq!(drc::starved_thermals(&held).len(), 1);
+    let mut b = starve(FixedState::Unfixed);
+    let gnd = b.net_by_name("GND").unwrap();
+    assert_eq!(router_engine::stub_starved_thermals(&mut b, 10), 1);
+    assert!(drc::starved_thermals(&b).is_empty(), "{:#?}", drc::thermal_pads(&b));
+    let stubs: Vec<_> = b.tracks().filter(|(_, t)| t.net == gnd).map(|(_, t)| t.seg).collect();
+    assert_eq!(stubs.len(), 1);
+    assert!(stubs[0].a == c || stubs[0].b == c, "{stubs:?}");
+    // Not along the kept -y spoke.
+    let other = if stubs[0].a == c { stubs[0].b } else { stubs[0].a };
+    assert!(other.x != c.x, "{other:?}");
+    assert!(drc::check(&b).is_clean());
+}
+
+/// A starved thermal pad with a via of its net off its centre gets its stub from the via's
+/// centre (a track ending inside a via off its centre is flagged by the EDA tool), judged
+/// on the pad itself.
+#[test]
+fn a_thermal_stub_leaves_from_a_via_in_the_pad() {
+    use router_core::board::FixedState;
+    let (mut b, sig) = thermal_pad_board(false);
+    for (a, z) in [((0.85, -0.25), (0.85, 0.25)), ((-0.85, -0.25), (-0.85, 0.25)), ((-0.25, 0.85), (0.25, 0.85))] {
+        let p = |(x, y): (f64, f64)| mm(15.0 + x, 10.0 + y);
+        b.add_track(sig, LayerId(0), p(a), p(z), 150 * UM, FixedState::Unfixed).unwrap();
+    }
+    let gnd = b.net_by_name("GND").unwrap();
+    let via = b.rules.class(b.rules.default_class()).via_padstack.unwrap();
+    let at = mm(15.05, 10.05);
+    b.add_via(gnd, at, via, None, FixedState::UserFixed).unwrap();
+    assert_eq!(drc::starved_thermals(&b).len(), 1, "{:#?}", drc::thermal_pads(&b));
+    assert_eq!(router_engine::stub_starved_thermals(&mut b, 10), 1);
+    assert!(drc::starved_thermals(&b).is_empty(), "{:#?}", drc::thermal_pads(&b));
+    let stubs: Vec<_> = b.tracks().filter(|(_, t)| t.net == gnd).map(|(_, t)| t.seg).collect();
+    assert_eq!(stubs.len(), 1);
+    assert!(stubs[0].a == at || stubs[0].b == at, "{stubs:?}");
 }

@@ -9,6 +9,7 @@ use rstar::{AABB, PointDistance, RTree, RTreeObject};
 use crate::geom::{Point, Rect};
 use crate::ids::ItemRef;
 use crate::layer::LayerId;
+use crate::shared::Shared;
 use crate::units::Coord;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -36,13 +37,14 @@ impl PointDistance for Entry {
 /// Spatial index with one R*-tree per copper layer.
 #[derive(Clone, Debug, Default)]
 pub struct SpatialIndex {
-    trees: Vec<RTree<Entry>>,
+    /// Shared by clones until one changes a layer.
+    trees: Vec<Shared<RTree<Entry>>>,
 }
 
 impl SpatialIndex {
     /// Creates an empty index for `layer_count` layers.
     pub fn new(layer_count: usize) -> Self {
-        SpatialIndex { trees: (0..layer_count).map(|_| RTree::new()).collect() }
+        SpatialIndex { trees: (0..layer_count).map(|_| Shared::default()).collect() }
     }
 
     /// Builds an index in one pass using R*-tree bulk loading (much faster than repeated
@@ -52,7 +54,7 @@ impl SpatialIndex {
         for (layer, bbox, item) in entries {
             per_layer[layer.idx()].push(Entry { env: bbox.to_aabb(), item });
         }
-        SpatialIndex { trees: per_layer.into_iter().map(RTree::bulk_load).collect() }
+        SpatialIndex { trees: per_layer.into_iter().map(|e| Shared::new(RTree::bulk_load(e))).collect() }
     }
 
     /// Number of layers covered.
@@ -91,7 +93,7 @@ impl SpatialIndex {
 
     /// Total number of entries over all layers.
     pub fn total_len(&self) -> usize {
-        self.trees.iter().map(RTree::size).sum()
+        self.trees.iter().map(|t| t.size()).sum()
     }
 
     /// `true` if no layer holds any entry.

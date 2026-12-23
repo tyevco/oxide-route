@@ -16,27 +16,44 @@
 mod access;
 mod astar;
 mod branches;
+mod clean;
 mod delay;
 mod elongate;
 mod fx;
 mod grid;
 mod guide;
+mod held;
 mod optimize;
+mod overlaps;
+mod own_pour;
 mod pair;
+mod pair_anchors;
 mod pathfinder;
+mod pours;
 mod prefs;
+mod respan;
 mod shove;
+mod skew;
 mod soft;
 mod stitch;
+mod thermals;
 mod tune;
 mod via_array;
+mod widen;
+mod wrap;
 
+pub use clean::{clean_reroute, leave_pours};
 pub use delay::{NetDelay, WindowNet, WindowReport, length_windows, net_delay, net_delays};
 pub use elongate::DetourReport;
 pub use optimize::{OptimizeReport, optimize, optimize_on};
+pub use overlaps::merge_overlaps;
+pub use own_pour::remove_own_pour_tracks;
 pub use pathfinder::{
-    ConnReport, IterationReport, PairReport, RouteOptions, RouteReport, cleanup_reroute, route_board,
+    ConnReport, IterationReport, PairReport, RouteOptions, RouteReport, budget_reroute, chain_reroute, cleanup_reroute,
+    route_board,
 };
+pub use skew::{PairRedraw, PairSkewFix, SkewReport, match_skew_rules};
+pub use thermals::{relieve_settled, relieve_starved_thermals, stub_starved_thermals};
 
 /// Unlocked copper of the nets a run does not route, locked for the run
 /// ([`hold_other_nets`]) so routing, shove, optimiser and tuner leave it exactly as it is.
@@ -84,15 +101,26 @@ impl Held {
 
     /// Unlocks the held copper (as it was before [`hold_other_nets`]).
     pub fn release(self, board: &mut router_core::Board) {
-        use router_core::board::FixedState;
-        for t in self.tracks {
+        self.set(board, router_core::board::FixedState::Unfixed);
+    }
+
+    /// Runs `f` with the held copper unlocked, then locks what is left of it again.
+    pub fn unlocked<T>(&self, board: &mut router_core::Board, f: impl FnOnce(&mut router_core::Board) -> T) -> T {
+        self.set(board, router_core::board::FixedState::Unfixed);
+        let out = f(board);
+        self.set(board, router_core::board::FixedState::UserFixed);
+        out
+    }
+
+    fn set(&self, board: &mut router_core::Board, state: router_core::board::FixedState) {
+        for &t in &self.tracks {
             if board.get_track(t).is_some() {
-                board.set_track_fixed(t, FixedState::Unfixed);
+                board.set_track_fixed(t, state);
             }
         }
-        for v in self.vias {
+        for &v in &self.vias {
             if board.get_via(v).is_some() {
-                board.set_via_fixed(v, FixedState::Unfixed);
+                board.set_via_fixed(v, state);
             }
         }
     }
@@ -111,4 +139,11 @@ pub fn shove_track(
     snap: router_core::units::Coord,
 ) -> bool {
     shove::try_shove(board, id, side, need, depth, snap)
+}
+
+/// The warnings a stage's "no kind may grow" judge goes by: all but `TraceInPour`, which
+/// [`leave_pours`] works off at the very end. A stage that held back for it would give up
+/// what it is there for (a pair's skew, a starved pad) for a trace that moves later anyway.
+pub(crate) fn judged(r: &router_core::drc::DrcReport) -> impl Iterator<Item = &router_core::drc::Violation> {
+    r.warnings.iter().filter(|v| v.kind != router_core::drc::ViolationKind::TraceInPour)
 }

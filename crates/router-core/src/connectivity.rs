@@ -100,6 +100,16 @@ pub fn net_islands(board: &Board, items: &[ItemRef]) -> Vec<Island> {
     islands_where(board, items, &|_| true)
 }
 
+/// [`net_islands`] with the zones poured by `fill_of` (e.g. from a cached
+/// [`crate::fill::FillMask`]) instead of [`crate::fill::Fill::of`].
+pub fn net_islands_filled(
+    board: &Board,
+    items: &[ItemRef],
+    fill_of: &dyn Fn(&CopperArea) -> std::sync::Arc<crate::fill::Fill>,
+) -> Vec<Island> {
+    islands_poured(board, items, &|_| true, fill_of)
+}
+
 /// [`islands`] without zone pours: only plane layers join items through copper areas.
 /// For stages that must not rely on a pour's modelled fill reaching a spot (KiCad's fill
 /// may leave it out after clearances).
@@ -121,6 +131,15 @@ pub fn planning_islands(board: &Board, items: &[ItemRef]) -> Vec<Island> {
 }
 
 fn islands_where(board: &Board, items: &[ItemRef], keep: &dyn Fn(&CopperArea) -> bool) -> Vec<Island> {
+    islands_poured(board, items, keep, &|area| crate::fill::Fill::shared(board, area))
+}
+
+fn islands_poured(
+    board: &Board,
+    items: &[ItemRef],
+    keep: &dyn Fn(&CopperArea) -> bool,
+    fill_of: &dyn Fn(&CopperArea) -> std::sync::Arc<crate::fill::Fill>,
+) -> Vec<Island> {
     let local: HashMap<ItemRef, usize> = items.iter().enumerate().map(|(i, &it)| (it, i)).collect();
     let mut uf = UnionFind::new(items.len());
     // Pads connected inside their component.
@@ -136,43 +155,49 @@ fn islands_where(board: &Board, items: &[ItemRef], keep: &dyn Fn(&CopperArea) ->
     // removes, and are left out.
     let net = items.first().and_then(|&it| board.item_net(it));
     let mut areas: Vec<CopperArea> = Vec::new();
+    // Per area: the items touching it, in query order, where the pour already found them.
+    let mut reached: Vec<Option<Vec<usize>>> = Vec::new();
     for area in net.map(|n| board.areas_of(n)).unwrap_or_default().into_iter().filter(|a| keep(a)) {
         if area.zone.is_none() {
             areas.push(area);
+            reached.push(None);
             continue;
         }
-        let fill = std::sync::Arc::new(crate::fill::Fill::of(board, &area));
-        let mut touched: Vec<u32> = Vec::new();
+        let fill = fill_of(&area);
+        let mut by_piece: std::collections::BTreeMap<u32, Vec<usize>> = std::collections::BTreeMap::new();
         for other in board.query_rect(area.layer, area.outline.bbox()) {
-            if !local.contains_key(&other) {
-                continue;
-            }
+            let Some(&j) = local.get(&other) else { continue };
             if let Some(os) = board.item_shape(other, area.layer) {
                 for id in fill.pieces_touching(&os) {
-                    if !touched.contains(&id) {
-                        touched.push(id);
-                    }
+                    by_piece.entry(id).or_default().push(j);
                 }
             }
         }
-        touched.sort_unstable();
-        if touched.is_empty() {
-            touched.extend(fill.largest());
+        if by_piece.is_empty() {
+            by_piece.extend(fill.largest().map(|id| (id, Vec::new())));
         }
-        for id in touched {
+        for (id, js) in by_piece {
             areas.push(CopperArea { piece: Some(crate::fill::Piece { fill: fill.clone(), id }), ..area.clone() });
+            reached.push(Some(js));
         }
     }
     // Item each area attaches to (all items touching an area join one island).
     let mut area_item: Vec<Option<usize>> = vec![None; areas.len()];
     for (a, area) in areas.iter().enumerate() {
-        for other in board.query_rect(area.layer, area.outline.bbox()) {
-            let Some(&j) = local.get(&other) else { continue };
-            if board.item_shape(other, area.layer).is_some_and(|os| area.touches(&os)) {
-                match area_item[a] {
-                    None => area_item[a] = Some(j),
-                    Some(f) => uf.union(f, j),
-                }
+        let touching: Vec<usize> = match &reached[a] {
+            Some(js) => js.clone(),
+            None => board
+                .query_rect(area.layer, area.outline.bbox())
+                .filter_map(|other| {
+                    let &j = local.get(&other)?;
+                    board.item_shape(other, area.layer).is_some_and(|os| area.touches(&os)).then_some(j)
+                })
+                .collect(),
+        };
+        for j in touching {
+            match area_item[a] {
+                None => area_item[a] = Some(j),
+                Some(f) => uf.union(f, j),
             }
         }
     }

@@ -112,6 +112,10 @@ impl Polygon {
         }
         let mut winding = 0i32;
         for e in self.edges() {
+            // Edges wholly above or below neither hold the point nor wind round it.
+            if (e.a.y > p.y && e.b.y > p.y) || (e.a.y < p.y && e.b.y < p.y) {
+                continue;
+            }
             if e.contains_point(p) {
                 return true;
             }
@@ -124,6 +128,51 @@ impl Polygon {
             }
         }
         winding != 0
+    }
+
+    /// [`Polygon::contains`] for the points `(x0 + i·step, y)`, `i < out.len()`, at once: sets
+    /// `out[i]` where it holds.
+    pub fn contains_row(&self, x0: Coord, step: Coord, y: Coord, out: &mut [bool]) {
+        if y < self.bbox.min.y || y > self.bbox.max.y || out.is_empty() {
+            return;
+        }
+        let n = out.len() as i128;
+        // First index at or past `x` (a fraction `num / den`, `den` > 0), at most `n`.
+        let from = |num: i128, den: i128| -> usize {
+            let (num, den) = (num - i128::from(x0) * den, den * i128::from(step));
+            (-(-num).div_euclid(den)).clamp(0, n) as usize
+        };
+        // Change of the winding number at each index: an edge winds round the points on its left.
+        let mut turns = vec![0i32; out.len() + 1];
+        for e in self.edges() {
+            let (a, b) = (e.a, e.b);
+            if (a.y > y && b.y > y) || (a.y < y && b.y < y) {
+                continue;
+            }
+            if a.y == b.y {
+                let (lo, hi) = (i128::from(a.x.min(b.x)), i128::from(a.x.max(b.x)));
+                out[from(lo, 1)..from(hi + 1, 1).max(from(lo, 1))].fill(true);
+                continue;
+            }
+            // Where the edge crosses the row: num / den.
+            let (dy, sign) = (i128::from(b.y - a.y), if b.y > a.y { 1 } else { -1 });
+            let den = dy * sign;
+            let num = i128::from(a.x) * den + i128::from(y - a.y) * i128::from(b.x - a.x) * sign;
+            let k = from(num, den);
+            if k < out.len() && (i128::from(x0) + k as i128 * i128::from(step)) * den == num {
+                out[k] = true; // on the edge
+            }
+            // Half-open, as `contains`: the lower end counts, the upper does not.
+            if a.y.min(b.y) <= y && a.y.max(b.y) > y {
+                turns[0] += sign as i32;
+                turns[k] -= sign as i32;
+            }
+        }
+        let mut winding = 0;
+        for (o, t) in out.iter_mut().zip(&turns) {
+            winding += t;
+            *o |= winding != 0;
+        }
     }
 
     /// Translated copy.
@@ -191,5 +240,30 @@ mod tests {
         assert!(!c.contains(p(1, 1)));
         assert!(c.contains(p(10, 1)));
         assert_eq!(c.signed_area2(), 2 * (100 * 50 - 4 * 50));
+    }
+
+    /// A row at once is the points one by one, on edges and corners too.
+    #[test]
+    fn a_row_is_its_points() {
+        let shapes = [
+            vec![p(0, 0), p(100, 0), p(100, 60), p(70, 60), p(70, 20), p(30, 20), p(30, 60), p(0, 60)],
+            vec![p(0, 0), p(50, 90), p(100, 10), p(20, 40), p(90, 70)],
+            vec![p(10, 10), p(47, 31), p(90, 10), p(64, 53), p(90, 97), p(41, 71), p(10, 90), p(29, 50)],
+        ];
+        for pts in shapes {
+            for pts in [pts.clone(), pts.into_iter().rev().collect()] {
+                let poly = Polygon::new(pts);
+                for step in [1, 7, 10] {
+                    for y in -3..=100 {
+                        let mut row = vec![false; 120 / step as usize + 1];
+                        poly.contains_row(-5, step, y, &mut row);
+                        for (i, &on) in row.iter().enumerate() {
+                            let q = p(-5 + i as i64 * step, y);
+                            assert_eq!(on, poly.contains(q), "{q:?} step {step}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }

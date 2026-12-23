@@ -1121,6 +1121,375 @@ fn thermal_spokes_blocked_by_other_copper_starve_a_pad() {
     assert!(build(&[(1, 0), (-1, 0), (0, 1)], true).is_empty(), "a joined track counts as a spoke");
 }
 
+/// A 0.7 mm GND pad in a GND pour (0.3 mm relief and spokes, 0.2 mm minimum width): the
+/// board, the pad, the GND net and a signal net.
+fn thermal_board(zone_clearance: Option<Coord>) -> (Board, crate::ids::PadId, crate::ids::NetId, crate::ids::NetId) {
+    use crate::board::{ThermalRelief, Zone, ZoneConnection};
+    let mut b = board();
+    let smd = b.add_padstack(Padstack::smd(
+        "P",
+        LayerId(0),
+        Shape::rect(Rect::from_center(Point::ORIGIN, 350 * UM, 350 * UM)),
+    ));
+    let fp = b.add_footprint(Footprint {
+        name: "C".into(),
+        pins: vec![FootprintPin { name: "1".into(), padstack: smd, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+        courtyard: None,
+    });
+    b.place_component("C1", fp, Placement::front(Point::new(10 * MM, 10 * MM), 0)).unwrap();
+    let gnd = b.add_net("GND", None).unwrap();
+    let sig = b.add_net("S", None).unwrap();
+    let pad = b.pad_by_pin("C1", "1").unwrap();
+    b.connect_pad(pad, gnd).unwrap();
+    let relief = ThermalRelief { connection: ZoneConnection::Thermal, spoke_width: 300 * UM, gap: 300 * UM };
+    b.add_zone(Zone {
+        name: None,
+        net: gnd,
+        layer: LayerId(0),
+        outline: Polygon::from_rect(&Rect::new(Point::new(5 * MM, 5 * MM), Point::new(15 * MM, 15 * MM))),
+        priority: 0,
+        holes: Vec::new(),
+        thermal: Some(relief),
+        hatched: false,
+        clearance: zone_clearance,
+        min_thickness: Some(200 * UM),
+        remove_islands: None,
+    })
+    .unwrap();
+    (b, pad, gnd, sig)
+}
+
+/// Inside `memo::with_memo` thermal pads follow every change of the board as if judged
+/// afresh: tracks of other nets that take spokes, added and removed, and the pad's own.
+#[test]
+fn remembered_thermal_pads_follow_the_board() {
+    let (mut b, _, gnd, sig) = thermal_board(None);
+    let c = Point::new(10 * MM, 10 * MM);
+    let judge = |b: &Board| {
+        let pads: Vec<_> = thermal_pads(b).into_iter().map(|t| (t.pad, t.resolved, t.tracks)).collect();
+        (pads, starved_thermals(b), SpokeGuard::new(b))
+    };
+    let mut seen = Vec::new();
+    let mut step = |b: &Board| {
+        let fresh = std::thread::scope(|s| s.spawn(|| judge(b)).join().unwrap());
+        assert_eq!(judge(b), fresh);
+        assert_eq!(judge(b), fresh, "remembered");
+        seen.push(fresh.0[0].1.iter().filter(|&&r| r).count() + fresh.0[0].2);
+    };
+    crate::memo::with_memo(|| {
+        step(&b);
+        let mut walls = Vec::new();
+        for (dx, dy) in [(1, 0), (-1, 0), (0, 1)] {
+            let mid = c + Point::new(dx * 800 * UM, dy * 800 * UM);
+            let along = Point::new(dy * 2 * MM, dx * 2 * MM);
+            walls.push(b.add_track(sig, LayerId(0), mid - along, mid + along, 150 * UM, FixedState::Unfixed).unwrap());
+            step(&b);
+        }
+        b.add_track(gnd, LayerId(0), c, c - Point::new(0, 2 * MM), 200 * UM, FixedState::Unfixed).unwrap();
+        step(&b);
+        for w in walls {
+            b.remove_track(w);
+            step(&b);
+        }
+    });
+    assert_eq!(seen, [4, 3, 2, 1, 2, 3, 4, 5]);
+}
+
+/// Remembered thermal pads also follow tracks on the other layers of a through pad: KiCad
+/// counts one that runs from the pad to over the pour.
+#[test]
+fn remembered_thermal_pads_follow_the_pads_other_layers() {
+    let (mut b, _, gnd, _) = thermal_board(None);
+    let all: LayerSet = (0..b.stackup().len()).map(|l| LayerId(l as u8)).collect();
+    let th = b.add_padstack(Padstack::through("T", all, Shape::circle(Point::ORIGIN, 400 * UM), 400 * UM));
+    let fp = b.add_footprint(Footprint {
+        name: "T".into(),
+        pins: vec![FootprintPin { name: "1".into(), padstack: th, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+        courtyard: None,
+    });
+    let c = Point::new(7 * MM, 7 * MM);
+    b.place_component("T1", fp, Placement::front(c, 0)).unwrap();
+    let pin = b.pad_by_pin("T1", "1").unwrap();
+    b.connect_pad(pin, gnd).unwrap();
+    let joined = |b: &Board| thermal_pads(b).iter().find(|t| t.pad == pin).map(|t| t.tracks);
+    let below = LayerId((b.stackup().len() - 1) as u8);
+    crate::memo::with_memo(|| {
+        assert_eq!(joined(&b), Some(0));
+        let t = b.add_track(gnd, below, c, c + Point::new(2 * MM, 0), 200 * UM, FixedState::Unfixed).unwrap();
+        assert_eq!(joined(&b), Some(1));
+        b.remove_track(t);
+        assert_eq!(joined(&b), Some(0));
+    });
+}
+
+/// KiCad counts a via in the pad's centre on a kept spoke, and a track from the pad to
+/// the pour, as spokes; a track ending inside the relief gap reaches no pour.
+#[test]
+fn thermal_spokes_count_vias_and_tracks_as_kicad_does() {
+    let c = Point::new(10 * MM, 10 * MM);
+    let blocked = |b: &mut Board, sig| {
+        for (dx, dy) in [(1, 0), (-1, 0), (0, 1)] {
+            let mid = c + Point::new(dx * 800 * UM, dy * 800 * UM);
+            let along = Point::new(dy * 2 * MM, dx * 2 * MM);
+            b.add_track(sig, LayerId(0), mid - along, mid + along, 150 * UM, FixedState::Unfixed).unwrap();
+        }
+    };
+    let (mut b, _, gnd, sig) = thermal_board(None);
+    blocked(&mut b, sig);
+    assert_eq!(starved_thermals(&b).len(), 1, "one spoke left");
+    // A track that stops inside the relief gap does not reach the pour.
+    b.add_track(gnd, LayerId(0), c, c + Point::new(500 * UM, 0), 200 * UM, FixedState::Unfixed).unwrap();
+    assert_eq!(starved_thermals(&b).len(), 1, "a track ending in the gap is no spoke");
+    // A via in the pad's centre sits on the kept spoke: KiCad counts it.
+    let (mut b, _, gnd, sig) = thermal_board(None);
+    blocked(&mut b, sig);
+    let vs = b.add_padstack(Padstack::through("V", LayerSet::all(2), Shape::circle(Point::ORIGIN, 200 * UM), 200 * UM));
+    b.add_via(gnd, c, vs, None, FixedState::Unfixed).unwrap();
+    assert!(starved_thermals(&b).is_empty(), "{:#?}", starved_thermals(&b));
+}
+
+/// A spoke whose end lands where the pour is narrower than the zone's minimum width (a
+/// channel between the relief and another net's void) is not built, and a zone of
+/// another net that fills first takes the spoke's end too.
+#[test]
+fn thermal_spokes_need_room_for_the_minimum_width_and_lose_to_higher_priority_zones() {
+    use crate::board::Zone;
+    let c = Point::new(10 * MM, 10 * MM);
+    // Three sides blocked; the fourth (+y) has a track across it whose void leaves a
+    // 0.15 mm channel past the relief (the zone's minimum width is 0.2 mm).
+    let (mut b, _, _, sig) = thermal_board(None);
+    for (dx, dy) in [(1, 0), (-1, 0), (0, -1)] {
+        let mid = c + Point::new(dx * 800 * UM, dy * 800 * UM);
+        let along = Point::new(dy * 2 * MM, dx * 2 * MM);
+        b.add_track(sig, LayerId(0), mid - along, mid + along, 150 * UM, FixedState::Unfixed).unwrap();
+    }
+    assert_eq!(thermal_pads(&b)[0].fill_spokes(), 1);
+    let far = 350 + 300 + 150 + 100 + 75; // relief edge + channel + void (clearance 100) + half width
+    let y = c.y + far as Coord * UM;
+    b.add_track(
+        sig,
+        LayerId(0),
+        Point::new(c.x - 2 * MM, y),
+        Point::new(c.x + 2 * MM, y),
+        150 * UM,
+        FixedState::Unfixed,
+    )
+    .unwrap();
+    let tp = thermal_pads(&b);
+    assert_eq!(tp[0].fill_spokes(), 0, "{tp:#?}");
+    // Higher-priority zone of another net over the +y side.
+    let (mut b, _, _, sig) = thermal_board(None);
+    for (dx, dy) in [(1, 0), (-1, 0), (0, -1)] {
+        let mid = c + Point::new(dx * 800 * UM, dy * 800 * UM);
+        let along = Point::new(dy * 2 * MM, dx * 2 * MM);
+        b.add_track(sig, LayerId(0), mid - along, mid + along, 150 * UM, FixedState::Unfixed).unwrap();
+    }
+    let vsys = b.add_net("VSYS", None).unwrap();
+    let mut z = b.zone(b.zones().next().unwrap().0).clone();
+    z.net = vsys;
+    z.priority = 10;
+    z.thermal = None;
+    z.outline = Polygon::from_rect(&Rect::new(Point::new(8 * MM, c.y + 600 * UM), Point::new(12 * MM, 13 * MM)));
+    b.add_zone(z.clone()).unwrap();
+    // Copper of its net in it (an unconnected zone is an island the refill removes).
+    let feed = |b: &mut Board, net| {
+        b.add_track(
+            net,
+            LayerId(0),
+            c + Point::new(-MM, 2 * MM),
+            c + Point::new(MM, 2 * MM),
+            300 * UM,
+            FixedState::Unfixed,
+        )
+        .unwrap();
+    };
+    feed(&mut b, vsys);
+    assert_eq!(thermal_pads(&b).iter().find(|t| t.net != vsys).unwrap().fill_spokes(), 0);
+    // The same zone at a lower priority than the pour does not cut it.
+    let (mut b2, _, _, sig) = thermal_board(None);
+    for (dx, dy) in [(1, 0), (-1, 0), (0, -1)] {
+        let mid = c + Point::new(dx * 800 * UM, dy * 800 * UM);
+        let along = Point::new(dy * 2 * MM, dx * 2 * MM);
+        b2.add_track(sig, LayerId(0), mid - along, mid + along, 150 * UM, FixedState::Unfixed).unwrap();
+    }
+    let vsys = b2.add_net("VSYS", None).unwrap();
+    let mut z: Zone = z;
+    z.net = vsys;
+    z.priority = 0;
+    b2.add_zone(z).unwrap();
+    feed(&mut b2, vsys);
+    assert_eq!(thermal_pads(&b2).iter().find(|t| t.net != vsys).unwrap().fill_spokes(), 1);
+}
+
+/// Another net's tracks 0.8 mm off `c` across the given sides (`thermal_board`'s pad).
+fn block_sides(b: &mut Board, sig: crate::ids::NetId, c: Point, sides: &[(i64, i64)]) {
+    for &(dx, dy) in sides {
+        let mid = c + Point::new(dx * 800 * UM, dy * 800 * UM);
+        let along = Point::new(dy * 2 * MM, dx * 2 * MM);
+        b.add_track(sig, LayerId(0), mid - along, mid + along, 150 * UM, FixedState::Unfixed).unwrap();
+    }
+}
+
+/// A second 0.35 mm GND pad (part `C2`) at `at` on `thermal_board`'s board.
+fn second_pad(b: &mut Board, gnd: crate::ids::NetId, at: Point) -> crate::ids::PadId {
+    let smd = b.add_padstack(Padstack::smd(
+        "P2",
+        LayerId(0),
+        Shape::rect(Rect::from_center(Point::ORIGIN, 350 * UM, 350 * UM)),
+    ));
+    let fp = b.add_footprint(Footprint {
+        name: "C2".into(),
+        pins: vec![FootprintPin { name: "1".into(), padstack: smd, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+        courtyard: None,
+    });
+    b.place_component("C2", fp, Placement::front(at, 0)).unwrap();
+    let pad = b.pad_by_pin("C2", "1").unwrap();
+    b.connect_pad(pad, gnd).unwrap();
+    pad
+}
+
+/// KiCad's spoke is a square-ended strip from the pad's centre: a via of the net off the
+/// centre counts only on the strip of a kept spoke, not behind the centre.
+#[test]
+fn a_via_counts_as_a_spoke_only_on_a_kept_spoke() {
+    let c = Point::new(10 * MM, 10 * MM);
+    let vs = |b: &mut Board| {
+        b.add_padstack(Padstack::through("V", LayerSet::all(2), Shape::circle(Point::ORIGIN, 150 * UM), 150 * UM))
+    };
+    // Three sides blocked: the spoke towards -y is the one kept.
+    let (mut b, _, gnd, sig) = thermal_board(None);
+    block_sides(&mut b, sig, c, &[(1, 0), (-1, 0), (0, 1)]);
+    let v = vs(&mut b);
+    b.add_via(gnd, c + Point::new(0, 100 * UM), v, None, FixedState::Unfixed).unwrap();
+    assert_eq!(starved_thermals(&b).len(), 1, "a via behind the centre is off the kept spoke");
+    let (mut b, _, gnd, sig) = thermal_board(None);
+    block_sides(&mut b, sig, c, &[(1, 0), (-1, 0), (0, 1)]);
+    let v = vs(&mut b);
+    b.add_via(gnd, c - Point::new(0, 100 * UM), v, None, FixedState::Unfixed).unwrap();
+    assert!(starved_thermals(&b).is_empty(), "a via on the kept spoke counts");
+}
+
+/// A pad of the pour's own net that the zone does not connect (zone connection "none")
+/// is knocked out of the pour at the zone's clearance, so it can take a spoke's end; a
+/// solidly connected one cannot.
+#[test]
+fn an_unconnected_pad_of_the_pours_net_voids_the_pour() {
+    use crate::board::{PadThermal, ZoneConnection};
+    let c = Point::new(10 * MM, 10 * MM);
+    let build = |conn| {
+        let (mut b, _, gnd, sig) = thermal_board(Some(250 * UM));
+        block_sides(&mut b, sig, c, &[(1, 0), (-1, 0)]);
+        let p2 = second_pad(&mut b, gnd, c + Point::new(0, MM));
+        b.set_pad_thermal(p2, PadThermal { connection: Some(conn), spoke_width: None });
+        starved_thermals(&b).len()
+    };
+    assert_eq!(build(ZoneConnection::Solid), 0, "the pour flows over a solid pad");
+    assert_eq!(build(ZoneConnection::None), 1, "an unconnected pad's void takes the +y spoke");
+}
+
+/// Two pads' spokes hold each other only when each one's end lies on the other's strip:
+/// coincident pads (stacked pins) or pads whose spokes stop at each other's centre do
+/// not, and a spoke between two pads under another net's zone is cut by it.
+#[test]
+fn spokes_between_pads_hold_only_inside_each_other() {
+    let c = Point::new(10 * MM, 10 * MM);
+    // Coincident pads boxed in by another net on all sides: no spoke reaches the pour.
+    let (mut b, _, gnd, sig) = thermal_board(None);
+    block_sides(&mut b, sig, c, &[(1, 0), (-1, 0), (0, 1), (0, -1)]);
+    second_pad(&mut b, gnd, c);
+    let tp = thermal_pads(&b);
+    assert!(tp.iter().all(|t| t.fill_spokes() == 0), "{tp:#?}");
+    // Two pads 1.2 mm apart along x, boxed in, hold each other across the gap.
+    let pair = |under: bool| {
+        let (mut b, _, gnd, sig) = thermal_board(None);
+        let d = Point::new(1200 * UM, 0);
+        for y in [-800 * UM, 800 * UM] {
+            b.add_track(
+                sig,
+                LayerId(0),
+                c + Point::new(-2 * MM, y),
+                c + Point::new(4 * MM, y),
+                150 * UM,
+                FixedState::Unfixed,
+            )
+            .unwrap();
+        }
+        for x in [-800 * UM, 2000 * UM] {
+            b.add_track(
+                sig,
+                LayerId(0),
+                c + Point::new(x, -2 * MM),
+                c + Point::new(x, 2 * MM),
+                150 * UM,
+                FixedState::Unfixed,
+            )
+            .unwrap();
+        }
+        second_pad(&mut b, gnd, c + d);
+        if under {
+            let vsys = b.add_net("VSYS", None).unwrap();
+            let mut z = b.zone(b.zones().next().unwrap().0).clone();
+            z.net = vsys;
+            z.priority = 10;
+            z.thermal = None;
+            z.outline = Polygon::from_rect(&Rect::new(Point::new(8 * MM, 8 * MM), Point::new(12 * MM, 12 * MM)));
+            b.add_zone(z).unwrap();
+        }
+        thermal_pads(&b).iter().map(|t| t.fill_spokes()).sum::<usize>()
+    };
+    assert_eq!(pair(false), 2, "each pad's spoke towards the other");
+    assert_eq!(pair(true), 0, "another net's zone over them cuts the spokes between");
+}
+
+/// KiCad tests spoke ends against higher-priority zones of other nets as they fill,
+/// before their islands are removed: a zone with no copper of its net still takes them.
+#[test]
+fn higher_priority_islands_still_take_spokes() {
+    let c = Point::new(10 * MM, 10 * MM);
+    let (mut b, _, _, sig) = thermal_board(None);
+    block_sides(&mut b, sig, c, &[(1, 0), (-1, 0), (0, -1)]);
+    let vsys = b.add_net("VSYS", None).unwrap();
+    let mut z = b.zone(b.zones().next().unwrap().0).clone();
+    z.net = vsys;
+    z.priority = 10;
+    z.thermal = None;
+    z.outline = Polygon::from_rect(&Rect::new(Point::new(8 * MM, c.y + 600 * UM), Point::new(12 * MM, 13 * MM)));
+    b.add_zone(z).unwrap();
+    let tp = thermal_pads(&b);
+    assert_eq!(tp.iter().find(|t| t.net != vsys).unwrap().fill_spokes(), 0, "{tp:#?}");
+}
+
+/// A zone rule (`Rules::pour_clearances`) replaces the zone's own clearance as the void
+/// around the items it matches (KiCad: custom rules override a zone's clearance); items
+/// it does not match keep the larger of the zone's and the nets' clearance.
+#[test]
+fn zone_rules_replace_the_zone_clearance_in_pour_voids() {
+    use crate::rules::PourClearance;
+    let (mut b, _, gnd, sig) = thermal_board(Some(250 * UM));
+    b.rules.limits.min_clearance = 50 * UM;
+    let t = b
+        .add_track(
+            sig,
+            LayerId(0),
+            Point::new(6 * MM, 6 * MM),
+            Point::new(8 * MM, 6 * MM),
+            150 * UM,
+            FixedState::Unfixed,
+        )
+        .unwrap();
+    let area = b.copper_areas().into_iter().find(|a| a.net == gnd).unwrap();
+    assert_eq!(b.plane_void(&area, ItemRef::Track(t)), 250 * UM);
+    b.rules.pour_clearances.push(PourClearance {
+        zone_nets: Some(vec![gnd]),
+        components: None,
+        layers: None,
+        item_classes: None,
+        item_conds: None,
+        clearance: 90 * UM,
+    });
+    assert_eq!(b.plane_void(&area, ItemRef::Track(t)), 90 * UM);
+}
+
 #[test]
 fn solder_mask_webs_and_bare_copper_are_warnings() {
     use crate::board::PadMask;
@@ -2044,4 +2413,379 @@ fn breakouts_start_where_the_locked_escape_ends() {
     }
     assert!(pair_breakout_lengths(&locked).is_empty(), "{:#?}", pair_breakout_lengths(&locked));
     assert!(pair_breakout_asymmetry(&locked).is_empty(), "{:#?}", pair_breakout_asymmetry(&locked));
+}
+
+#[test]
+fn kicad_skew_counts_tracks_and_used_barrels_and_reports_the_shorter_leg() {
+    use crate::board::SkewRule;
+    let mut b = board();
+    let (p, n) = (b.add_net("D_P", None).unwrap(), b.add_net("D_N", None).unwrap());
+    let pt = |x: f64, y: f64| Point::new((x * MM as f64) as Coord, (y * MM as f64) as Coord);
+    let smd =
+        b.add_padstack(Padstack::smd("P", LayerId(0), Shape::rect(Rect::from_center(Point::ORIGIN, MM / 2, MM / 2))));
+    let fp = b.add_footprint(Footprint {
+        name: "P".into(),
+        pins: vec![FootprintPin { name: "1".into(), padstack: smd, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+        courtyard: None,
+    });
+    for (refdes, at, net) in [("U1", pt(2.0, 5.0), p), ("U2", pt(2.0, 7.0), n)] {
+        b.place_component(refdes, fp, Placement::front(at, 0)).unwrap();
+        let pad = b.pad_by_pin(refdes, "1").unwrap();
+        b.connect_pad(pad, net).unwrap();
+    }
+    let (w, f) = (100 * UM, FixedState::Unfixed);
+    // P leaves its pad's anchor in two steps: all of it counts, the part inside the pad
+    // too (KiCad does not clip it). N starts on the pad's edge and changes layer through a
+    // via whose barrel (F.Cu to B.Cu) counts.
+    b.add_track(p, LayerId(0), pt(2.0, 5.0), pt(2.2, 5.0), w, f).unwrap();
+    b.add_track(p, LayerId(0), pt(2.2, 5.0), pt(12.0, 5.0), w, f).unwrap();
+    b.add_track(n, LayerId(0), pt(2.5, 7.0), pt(6.0, 7.0), w, f).unwrap();
+    b.add_track(n, LayerId(1), pt(6.0, 7.0), pt(11.5, 7.0), w, f).unwrap();
+    let all = b.stackup().all();
+    let ps = b.add_padstack(Padstack::through("V", all, Shape::circle(Point::ORIGIN, 150 * UM), 150 * UM));
+    b.add_via(n, pt(6.0, 7.0), ps, None, f).unwrap();
+    let barrel = (b.stackup().layer_z(LayerId(1)) - b.stackup().layer_z(LayerId(0))).abs() as f64;
+    let l = kicad_lengths(&b, &[p, n]);
+    assert!((l[&p] - 10.0 * MM as f64).abs() < 2.0, "{}", l[&p]);
+    assert!((l[&n] - (9.0 * MM as f64 + barrel)).abs() < 2.0, "{}", l[&n]);
+    // Within pairs: the shorter leg is reported when the difference exceeds the rule.
+    b.add_diff_pair("D", p, n, None).unwrap();
+    let diff = (l[&p] - l[&n]).abs();
+    let rule = |max: f64| SkewRule {
+        name: "pairs".into(),
+        nets: vec![p, n],
+        max: (max * MM as f64) as Coord,
+        within_diff_pairs: true,
+    };
+    b.skew_rules = vec![rule(diff / MM as f64 + 0.01)];
+    assert!(skew_out_of_range(&b).is_empty());
+    b.skew_rules = vec![rule(diff / MM as f64 - 0.01)];
+    let v = skew_out_of_range(&b);
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].kind, ViolationKind::SkewOutOfRange);
+    assert!(v[0].message.contains(if l[&p] < l[&n] { "D_P" } else { "D_N" }), "{}", v[0].message);
+}
+
+/// A pad left on two spokes (two sides blocked) has both guarded: a track of another net
+/// across either spoke's end, or a via beside it, hits the guard; one clear of them, or of
+/// the pad's own net, does not. A pad with four spokes has none guarded.
+#[test]
+fn spokes_a_pad_cannot_spare_are_guarded() {
+    let c = Point::new(10 * MM, 10 * MM);
+    let (b, _, gnd, sig) = thermal_board(None);
+    assert!(SpokeGuard::new(&b).is_empty(), "four spokes: any one can go");
+    let (mut b, _, gnd2, sig2) = thermal_board(None);
+    assert_eq!((gnd, sig), (gnd2, sig2));
+    for dx in [1, -1] {
+        let mid = c + Point::new(dx * 800 * UM, 0);
+        let along = Point::new(0, 2 * MM);
+        b.add_track(sig, LayerId(0), mid - along, mid + along, 150 * UM, FixedState::Unfixed).unwrap();
+    }
+    let g = SpokeGuard::new(&b);
+    assert_eq!(g.len(), 2, "the ±y spokes");
+    let across = |y: Coord| (Point::new(8 * MM, y), Point::new(12 * MM, y));
+    let (a, z) = across(10 * MM + 700 * UM);
+    assert!(g.hits(LayerId(0), a, z, 0, &[sig]), "across the +y spoke's end");
+    assert!(!g.hits(LayerId(0), a, z, 0, &[gnd]), "the pad's own net may cross");
+    let (a, z) = across(10 * MM - 700 * UM);
+    assert!(g.hits(LayerId(0), a, z, 0, &[sig]), "across the -y spoke's end");
+    let (a, z) = across(10 * MM + 1_500 * UM);
+    assert!(!g.hits(LayerId(0), a, z, 0, &[sig]), "well clear");
+    let v = Point::new(10 * MM, 10 * MM + 1_100 * UM);
+    assert!(!g.hits(LayerId(0), v, v, 0, &[sig]) && g.hits(LayerId(0), v, v, 250 * UM, &[sig]), "a via pad's radius");
+    assert!(!g.hits(LayerId(1), a, z, 0, &[sig]), "other layers are free");
+}
+
+/// A whole-board DRC inside `memo::with_memo` reports exactly what a fresh one does, over
+/// many random edits: tracks and vias of the pours' nets and of others, added, moved and
+/// removed, on copies that are kept or dropped, on a board with nested pours of three nets,
+/// thermal pads and a through pad.
+#[test]
+fn remembered_checks_follow_random_edits() {
+    use crate::board::{ThermalRelief, Zone, ZoneConnection};
+    let mut b = board();
+    let pt = |x: f64, y: f64| Point::new((x * MM as f64) as Coord, (y * MM as f64) as Coord);
+    let all = LayerSet::all(2);
+    let smd = Padstack::smd("P", LayerId(0), Shape::rect(Rect::from_center(Point::ORIGIN, 400 * UM, 300 * UM)));
+    let smd = b.add_padstack(smd);
+    let th = b.add_padstack(Padstack::through("T", all, Shape::circle(Point::ORIGIN, 500 * UM), 500 * UM));
+    let vs = b.add_padstack(Padstack::through("V", all, Shape::circle(Point::ORIGIN, 250 * UM), 250 * UM));
+    let pin = |name: &str, padstack, x: Coord| FootprintPin {
+        name: name.into(),
+        padstack,
+        offset: Point::new(x, 0),
+        rotation_mdeg: 0,
+    };
+    let fp = b.add_footprint(Footprint {
+        name: "R".into(),
+        pins: vec![pin("1", smd, -MM), pin("2", smd, MM), pin("3", th, 3 * MM)],
+        courtyard: None,
+    });
+    let names = ["GND", "VCC", "A", "B", "C"];
+    let nets: Vec<_> = names.iter().map(|n| b.add_net(*n, None).unwrap()).collect();
+    for k in 0..8usize {
+        let at = pt(3.0 + 4.0 * (k % 4) as f64, if k < 4 { 6.0 } else { 14.0 });
+        let part = format!("R{k}");
+        b.place_component(&part, fp, Placement::front(at, 0)).unwrap();
+        for (n, net) in [("1", nets[k % 2]), ("2", nets[2 + k % 3]), ("3", nets[(k + 1) % 2])] {
+            let pad = b.pad_by_pin(&part, n).unwrap();
+            b.connect_pad(pad, net).unwrap();
+        }
+    }
+    let relief = ThermalRelief { connection: ZoneConnection::Thermal, spoke_width: 250 * UM, gap: 250 * UM };
+    for (net, layer, priority, (x0, y0, x1, y1)) in [
+        (0, 0, 0, (1.0, 1.0, 19.0, 19.0)),
+        (1, 0, 1, (2.0, 10.0, 12.0, 17.0)),
+        (0, 1, 0, (0.5, 0.5, 19.5, 12.0)),
+        (1, 1, 0, (0.5, 12.5, 19.5, 19.5)),
+    ] {
+        b.add_zone(Zone {
+            name: None,
+            net: nets[net],
+            layer: LayerId(layer),
+            outline: Polygon::from_rect(&Rect::new(pt(x0, y0), pt(x1, y1))),
+            priority,
+            holes: Vec::new(),
+            thermal: Some(relief),
+            hatched: false,
+            clearance: (net == 1).then_some(200 * UM),
+            min_thickness: Some(200 * UM),
+            remove_islands: None,
+        })
+        .unwrap();
+    }
+    let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut rnd = |n: usize| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as usize % n
+    };
+    let mut kinds = std::collections::BTreeMap::<String, std::collections::BTreeSet<usize>>::new();
+    crate::memo::with_memo(|| {
+        for step in 0..50 {
+            let mut c = b.clone();
+            for _ in 0..1 + rnd(3) {
+                let tracks: Vec<_> = c.tracks().map(|(id, _)| id).collect();
+                let vias: Vec<_> = c.vias().map(|(id, _)| id).collect();
+                if tracks.len() > 12 {
+                    c.remove_track(tracks[rnd(tracks.len())]);
+                }
+                if vias.len() > 6 {
+                    c.remove_via(vias[rnd(vias.len())]);
+                }
+                let net = nets[rnd(nets.len())];
+                let at = Point::new(rnd(200) as Coord * 100 * UM, rnd(200) as Coord * 100 * UM);
+                let (dx, dy) = [(1, 0), (1, 1), (0, 1), (1, -1), (2, 1)][rnd(5)];
+                let far = at + Point::new(dx, dy) * ((1 + rnd(60) as Coord) * 100 * UM);
+                let width = [100, 150, 400][rnd(3)] * UM;
+                let _ = c.add_track(net, LayerId(rnd(2) as u8), at, far, width, FixedState::Unfixed);
+                if rnd(2) == 0 {
+                    let _ = c.add_via(net, far, vs, None, FixedState::Unfixed);
+                }
+            }
+            let fresh = std::thread::scope(|s| s.spawn(|| check(&c)).join().unwrap());
+            for again in [false, true] {
+                let r = check(&c);
+                assert_eq!(r.violations, fresh.violations, "step {step}, again {again}");
+                assert_eq!(r.warnings, fresh.warnings, "step {step}, again {again}");
+            }
+            let mut n = std::collections::BTreeMap::<String, usize>::new();
+            for v in fresh.violations.iter().chain(&fresh.warnings) {
+                *n.entry(format!("{:?}", v.kind)).or_default() += 1;
+            }
+            for (k, n) in n {
+                kinds.entry(k).or_default().insert(n);
+            }
+            if rnd(3) > 0 {
+                b = c;
+            }
+        }
+    });
+    // The edits move what reads the pours.
+    for k in ["PourSliver", "PourEdgeWrap", "StarvedThermal", "Clearance"] {
+        assert!(kinds.get(k).is_some_and(|n| n.len() > 1), "{k}: {kinds:?}");
+    }
+}
+
+/// Temporary keepouts taken off a copy leave it as it was: the same report, and none left.
+#[test]
+fn restored_keepouts_leave_the_board_as_it_was() {
+    use crate::board::{Keepout, KeepoutKind};
+    let (mut b, _, _, sig) = thermal_board(None);
+    let c = Point::new(10 * MM, 10 * MM);
+    let keepout = |at: Point| Keepout {
+        name: None,
+        shape: Shape::circle(at, 500 * UM),
+        layers: LayerSet::single(LayerId(0)),
+        kind: KeepoutKind::All,
+        holes: Vec::new(),
+        net: None,
+    };
+    let own = b.add_keepout(keepout(c + Point::new(4 * MM, 0))).unwrap();
+    crate::memo::with_memo(|| {
+        let mut d = b.clone();
+        d.add_keepout(keepout(c + Point::new(MM, 0))).unwrap();
+        assert_ne!(thermal_pads(&d)[0].resolved, thermal_pads(&b)[0].resolved);
+        d.add_track(sig, LayerId(0), c + Point::new(MM, 0), c + Point::new(2 * MM, 0), 150 * UM, FixedState::Unfixed)
+            .unwrap();
+        d.restore_keepouts(&b);
+        assert_eq!(d.keepouts().map(|k| k.0).collect::<Vec<_>>(), [own]);
+        let near = Rect::from_center(c, 3 * MM, 3 * MM);
+        assert!(!d.query_rect(LayerId(0), near).any(|i| matches!(i, ItemRef::Keepout(_))));
+        b.add_track(sig, LayerId(0), c + Point::new(MM, 0), c + Point::new(2 * MM, 0), 150 * UM, FixedState::Unfixed)
+            .unwrap();
+        assert_eq!(check(&d).warnings, check(&b).warnings);
+    });
+}
+
+/// `TrackInOwnPour`: a track the net's own fill covers is reported once with its net, layer
+/// and length; one that leaves the pour, crosses another net's void or lies where no pour
+/// may go is not.
+#[test]
+fn tracks_wholly_inside_their_own_pour_are_reported() {
+    use crate::board::{Keepout, KeepoutKind, Zone};
+    let at = |x: i64, y: i64| Point::new(x * 100 * UM, y * 100 * UM);
+    let lay = |b: &mut Board, net, p: Point, q: Point| {
+        b.add_track(net, LayerId(0), p, q, 150 * UM, FixedState::Unfixed).unwrap()
+    };
+    let (b0, _, gnd, sig) = thermal_board(None);
+    let mut b = b0.clone();
+    let covered = lay(&mut b, gnd, at(70, 70), at(70, 90));
+    lay(&mut b, gnd, at(140, 70), at(160, 70)); // out of the zone
+    lay(&mut b, sig, at(70, 120), at(90, 120)); // another net's
+    assert_eq!(tracks_in_own_pour(&b, 0), [covered]);
+    let w = own_pour_tracks(&b);
+    assert_eq!(w.len(), 1);
+    assert_eq!((w[0].kind, w[0].layer, w[0].location), (ViolationKind::TrackInOwnPour, Some(LayerId(0)), at(70, 80)));
+    assert!(w[0].message.contains("2.000 mm track of GND on"), "{}", w[0].message);
+    // A stage's judge does not count it; the report does.
+    let has = |r: DrcReport| r.warnings.iter().any(|v| v.kind == ViolationKind::TrackInOwnPour);
+    assert!(has(check(&b)) && !has(judge(&b)));
+
+    // Each of these takes the pour off part of it.
+    let other = |x: i64| {
+        let mut b = b.clone();
+        lay(&mut b, sig, at(x, 75), at(x, 85));
+        b
+    };
+    assert!(tracks_in_own_pour(&other(72), 0).is_empty(), "another net's void");
+    assert_eq!(tracks_in_own_pour(&other(80), 0), [covered], "its void ends before the track");
+    let mut c = b.clone();
+    c.pour_keepouts.push(Keepout {
+        name: None,
+        shape: Shape::circle(at(70, 80), 200 * UM),
+        layers: LayerSet::single(LayerId(0)),
+        kind: KeepoutKind::All,
+        holes: Vec::new(),
+        net: None,
+    });
+    assert!(tracks_in_own_pour(&c, 0).is_empty(), "an area without pours");
+    // Another net's zone that fills first keeps off the track, and would not without it.
+    let over = |priority: u32| {
+        let mut b = b.clone();
+        let z = b.zones().next().unwrap().1.clone();
+        let outline = Polygon::from_rect(&Rect::new(at(60, 60), at(80, 100)));
+        b.add_zone(Zone { net: sig, priority, outline, ..z }).unwrap();
+        b
+    };
+    assert!(tracks_in_own_pour(&over(1), 0).is_empty());
+}
+
+/// A zone whose source gives no fill settings (every Specctra one) covers nothing: how its
+/// tool will relieve pads and prune the pour is not known.
+#[test]
+fn a_pour_without_fill_settings_covers_no_track() {
+    use crate::board::Zone;
+    let (b0, _, gnd, sig) = thermal_board(None);
+    let model = b0.zones().next().unwrap().1.clone();
+    let found = |change: &dyn Fn(&mut Zone)| {
+        let mut b = b0.clone();
+        let mut z = Zone { net: sig, layer: LayerId(1), ..model.clone() };
+        change(&mut z);
+        b.add_zone(z).unwrap();
+        let at = |y: i64| Point::new(7 * MM, y * MM);
+        b.add_track(sig, LayerId(1), at(7), at(9), 150 * UM, FixedState::Unfixed).unwrap();
+        b.add_track(gnd, LayerId(0), at(7), at(9), 150 * UM, FixedState::Unfixed).unwrap();
+        tracks_in_own_pour(&b, 0).len()
+    };
+    assert_eq!(found(&|_| ()), 2);
+    assert_eq!(found(&|z| z.thermal = None), 1);
+    assert_eq!(found(&|z| z.min_thickness = None), 1);
+}
+
+/// A track 10 µm past its pour's outline: reported within [`EDGE_SLACK`], but only
+/// a track covered to its full width has none.
+#[test]
+fn a_track_at_the_edge_of_its_pour_is_covered_within_the_slack_only() {
+    let (mut b, _, gnd, _) = thermal_board(None);
+    // The zone starts at x = 5 mm; the track's edge reaches 10 µm past it.
+    let x = 5 * MM + 65 * UM;
+    let y = |mm: i64| Point::new(x, mm * MM);
+    let t = b.add_track(gnd, LayerId(0), y(7), y(9), 150 * UM, FixedState::Unfixed).unwrap();
+    assert_eq!(tracks_in_own_pour(&b, EDGE_SLACK), [t]);
+    assert!(tracks_in_own_pour(&b, 0).is_empty());
+}
+
+/// Over a thermal relief a track is covered only on a spoke of a pad that has spokes enough
+/// without it.
+#[test]
+fn a_track_across_a_relief_counts_only_along_a_spoke_to_spare() {
+    let (b0, _, gnd, sig) = thermal_board(None);
+    let c = Point::new(10 * MM, 10 * MM);
+    let with = |to: Point, sides: &[(i64, i64)]| {
+        let mut b = b0.clone();
+        b.add_track(gnd, LayerId(0), c, c + to, 150 * UM, FixedState::Unfixed).unwrap();
+        for &(dx, dy) in sides {
+            let mid = c + Point::new(dx * 600 * UM, dy * 600 * UM);
+            let along = Point::new(dy * MM, dx * MM);
+            b.add_track(sig, LayerId(0), mid - along, mid + along, 150 * UM, FixedState::Unfixed).unwrap();
+        }
+        tracks_in_own_pour(&b, 0).len()
+    };
+    assert_eq!(with(Point::new(2 * MM, 0), &[]), 1, "on a spoke, three others");
+    assert_eq!(with(Point::new(2 * MM, 2 * MM), &[]), 0, "between the spokes");
+    // The spoke it lies on and only one other are left: with those two it may go.
+    assert_eq!(with(Point::new(2 * MM, 0), &[(0, 1), (0, -1)]), 1);
+    assert_eq!(with(Point::new(2 * MM, 0), &[(0, 1), (0, -1), (-1, 0)]), 0, "its spoke is the only one");
+}
+
+/// A judge that a few checks mostly settle runs those first: the two halves are the whole.
+#[test]
+fn the_parts_of_a_judge_add_up_to_it() {
+    let mut b = crate::fixtures::bga_ddr_board(&Default::default());
+    let nets: Vec<_> = b.nets().map(|(id, _)| id).take(6).collect();
+    let l = crate::LayerId(0);
+    for (k, &n) in nets.iter().enumerate() {
+        let c = b.pad(b.net(n).pads[0]).position;
+        let at = |x: i64, y: i64| crate::Point::new(c.x + x, c.y + y);
+        b.add_track(n, l, c, at(900_000, 300_000 * k as i64), 100_000, crate::FixedState::Unfixed).unwrap();
+        b.add_track(n, l, at(300_000, 0), at(300_000, 700_000), 100_000, crate::FixedState::Unfixed).unwrap();
+    }
+    let names = ["layout_rules", "starved_thermals"];
+    let whole = judge(&b);
+    let parts = [judge_part(&b, &names), judge_rest(&b, &names)];
+    let sorted = |r: &[&DrcReport]| {
+        let mut v: Vec<String> =
+            r.iter().flat_map(|r| r.violations.iter().chain(&r.warnings)).map(|v| format!("{v:?}")).collect();
+        v.sort();
+        v
+    };
+    assert!(!whole.violations.is_empty() && !whole.warnings.is_empty());
+    assert!(!parts[0].warnings.is_empty() && parts[0].violations.is_empty());
+    assert_eq!(sorted(&[&whole]), sorted(&[&parts[0], &parts[1]]));
+    // Junction warnings of some nets are the whole board's of those nets.
+    let all = layout::layout_rules(&b);
+    let of = &nets[..3];
+    let some = layout::branch_rules(&b, of);
+    let want: Vec<_> = all
+        .iter()
+        .filter(|v| matches!(v.kind, ViolationKind::BranchOffPad | ViolationKind::PowerBranch))
+        .filter(|v| b.item_net(v.a).is_some_and(|n| of.contains(&n)) && !v.message.contains(" apart "))
+        .map(|v| format!("{v:?}"))
+        .collect();
+    let got: Vec<_> = some
+        .iter()
+        .filter(|v| matches!(v.kind, ViolationKind::BranchOffPad | ViolationKind::PowerBranch))
+        .map(|v| format!("{v:?}"))
+        .collect();
+    assert_eq!(got, want);
 }

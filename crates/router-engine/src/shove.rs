@@ -382,7 +382,7 @@ pub(crate) fn make_room(
 /// resolve); one shove often clears several violations.
 pub(crate) fn shove_repair(board: &mut Board, snap: Coord) -> (usize, usize) {
     use router_core::drc::ViolationKind;
-    let report = router_core::drc::check(board);
+    let report = router_core::drc::judge(board);
     let (mut fixed, mut left) = (0, 0);
     // Only violations involving the router's own copper count: the design's pre-existing
     // ones (e.g. card-edge fingers on the edge) are not ours to fix.
