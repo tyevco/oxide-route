@@ -144,7 +144,9 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   commas, `--route-prefix`) holds every other net's unlocked copper locked for the run
   (`router_engine::hold_other_nets`, released before output), and a loaded board not
   `--strip-routing`ed holds all its existing copper and routes only what is open: that
-  copper is the design's to keep, and no stage may move, reshape, re-angle or delete it.
+  copper is the design's to keep, and no stage may move, reshape, re-angle or delete it,
+  but for its unlocked tracks lying wholly inside their own net's pour, which the own-pour
+  stage takes off (below).
   A held via that its island's copper joins on one layer only (a kept fan-out escape:
   pad, stub, via) is where that island is routed from, on the via's other layers
   (`access::open_held_vias`; loose track ends of the island stay accessible too), so
@@ -631,7 +633,9 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   layers without a zone and zones without fill settings (`Zone::thermal` / `min_thickness`
   `None`: every DSN zone) cover nothing. `own_pour::remove_own_pour_tracks` (the
   pipeline's `OwnPour` stage, with `--optimize`, on by default, `--no-own-pour`; after
-  leave pours) takes the run's own (`Unfixed`) ones off where covered to their full width
+  leave pours) takes unlocked ones off, the run's own and by default the design's
+  (`OwnPour::held`, `Stage::takes_held`: the pipeline unlocks held copper for this stage
+  only; `--keep-held-in-pour` keeps it; tracks the design locks always stay), where covered to their full width
   (slack 0, so no path gets narrower); pairs, match groups, length windows, meanders and arc
   chords stay. A removal never bares a track end that stays: in a pad, on a via's centre or
   on a track's centre line before means so after (`held`, `without_bared_ends`), so a run
@@ -639,7 +643,7 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   held, or refused) stays whole rather than leave a stub in the pour. All are tried at
   once, then without the runs beside what got worse, then by halves of the runs, never
   splitting one (at most `MAX_JUDGED` whole-board DRC runs), kept only with no net in more
-  islands and no DRC kind up. Held ones are reported only. Stages judge their changes with `drc::judge`, which is
+  islands and no DRC kind up. What stays is reported. Stages judge their changes with `drc::judge`, which is
   `drc::check` without this check: a stub into the net's own pour (a drop slid off a pour
   edge) is no reason to refuse a change, as the last stage takes it off.
   `PourEdgeAngle` (own check `pour_edge_angles`) flags outline / cut-out edges off

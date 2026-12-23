@@ -101,15 +101,26 @@ impl Held {
 
     /// Unlocks the held copper (as it was before [`hold_other_nets`]).
     pub fn release(self, board: &mut router_core::Board) {
-        use router_core::board::FixedState;
-        for t in self.tracks {
+        self.set(board, router_core::board::FixedState::Unfixed);
+    }
+
+    /// Runs `f` with the held copper unlocked, then locks what is left of it again.
+    pub fn unlocked<T>(&self, board: &mut router_core::Board, f: impl FnOnce(&mut router_core::Board) -> T) -> T {
+        self.set(board, router_core::board::FixedState::Unfixed);
+        let out = f(board);
+        self.set(board, router_core::board::FixedState::UserFixed);
+        out
+    }
+
+    fn set(&self, board: &mut router_core::Board, state: router_core::board::FixedState) {
+        for &t in &self.tracks {
             if board.get_track(t).is_some() {
-                board.set_track_fixed(t, FixedState::Unfixed);
+                board.set_track_fixed(t, state);
             }
         }
-        for v in self.vias {
+        for &v in &self.vias {
             if board.get_via(v).is_some() {
-                board.set_via_fixed(v, FixedState::Unfixed);
+                board.set_via_fixed(v, state);
             }
         }
     }

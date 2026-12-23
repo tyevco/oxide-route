@@ -316,10 +316,14 @@ struct RouteArgs {
     #[arg(long)]
     no_leave_pours: bool,
     /// Keep tracks that lie wholly inside their own net's pour: by default, with
-    /// `--optimize`, the run's own ones are taken off at the end (they add no copper, only
+    /// `--optimize`, unlocked ones are taken off at the end (they add no copper, only
     /// tees and jogs), only where the net stays joined and no warning kind grows.
     #[arg(long)]
     no_own_pour: bool,
+    /// Of the tracks inside their own net's pour, take off only those this run laid: by
+    /// default the design's own go too, unless they are locked in the design.
+    #[arg(long)]
+    keep_held_in_pour: bool,
 }
 
 #[derive(Args, Debug)]
@@ -760,7 +764,7 @@ fn build_pipeline(
     }
     // Last of the copper stages: it only takes copper off.
     if args.optimize && !args.no_own_pour {
-        p = p.own_pour();
+        p = p.own_pour(router_pipeline::OwnPour { held: !args.keep_held_in_pour });
     }
     if args.remove_unused_pads || board.rules.limits.remove_unused_pads {
         p = p.remove_unused_pads();

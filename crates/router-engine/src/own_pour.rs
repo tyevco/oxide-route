@@ -24,7 +24,8 @@ const MAX_JUDGED: usize = 40;
 /// How far from a new DRC item the tracks taken for its cause reach.
 const BLAME: Coord = 500 * UM;
 
-/// Removes the `Unfixed` tracks lying wholly inside their own net's pour. A removal is kept
+/// Removes the `Unfixed` tracks lying wholly inside their own net's pour (the pipeline's stage
+/// unlocks the design's own for it too, unless told to keep them). A removal is kept
 /// only if no net of theirs falls into more islands (pours refilled without the tracks) and
 /// no DRC kind grows (`drc::judge`: starved thermals and dangling ends included). A run
 /// goes whole, down to the pads, vias and tracks that hold what stays, or not at all: where

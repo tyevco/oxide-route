@@ -203,8 +203,70 @@ fn clean_joins_leaves_a_board_without_router_copper_alone() {
 fn own_pour_stage_leaves_a_board_without_router_copper_alone() {
     let mut b = board();
     let was = copper(&b);
-    let run = Pipeline::new(100).own_pour().run(&mut b).unwrap();
+    let run = Pipeline::new(100).own_pour(Default::default()).run(&mut b).unwrap();
     assert_eq!(run.stages[0].name, "own_pour");
     assert!(matches!(run.stages[0].report, StageReport::OwnPour(0)));
     assert_eq!(copper(&b), was);
+}
+
+/// Two GND pads in one GND pour, joined by a track inside it that the run did not lay.
+fn poured(fixed: router_core::FixedState) -> Board {
+    use router_core::board::{Footprint, FootprintPin, Padstack, Placement, ThermalRelief, Zone, ZoneConnection};
+    use router_core::rules::{LayerRule, NetClass, Rules};
+    use router_core::units::{MM, UM};
+    use router_core::{LayerId, Point, Polygon, Rect, Shape, Stackup};
+    let (top, at) = (LayerId(0), |x: i64, y: i64| Point::new(x * MM, y * MM));
+    let rules = Rules::new(NetClass::new("default", LayerRule::new(150 * UM, 150 * UM)));
+    let edge = Polygon::from_rect(&Rect::new(Point::ORIGIN, at(20, 10)));
+    let mut b = Board::new("t", Stackup::kicad_signal(2), rules, edge);
+    let gnd = b.add_net("GND", None).unwrap();
+    let pad = Shape::rect(Rect::from_center(Point::ORIGIN, 400 * UM, 400 * UM));
+    let ps = b.add_padstack(Padstack::smd("p", top, pad));
+    let pin = FootprintPin { name: "1".into(), padstack: ps, offset: Point::ORIGIN, rotation_mdeg: 0 };
+    let fp = b.add_footprint(Footprint { name: "p".into(), pins: vec![pin], courtyard: None });
+    for (name, x) in [("A", 5), ("B", 15)] {
+        let c = b.place_component(name, fp, Placement::front(at(x, 5), 0)).unwrap();
+        b.connect_pad(b.component(c).pads[0], gnd).unwrap();
+    }
+    b.add_zone(Zone {
+        name: None,
+        net: gnd,
+        layer: top,
+        outline: Polygon::from_rect(&Rect::new(at(1, 1), at(19, 9))),
+        priority: 0,
+        holes: Vec::new(),
+        thermal: Some(ThermalRelief { connection: ZoneConnection::Thermal, spoke_width: 300 * UM, gap: 250 * UM }),
+        hatched: false,
+        clearance: None,
+        min_thickness: Some(200 * UM),
+        remove_islands: None,
+    })
+    .unwrap();
+    b.add_track(gnd, top, at(5, 5), at(15, 5), 150 * UM, fixed).unwrap();
+    b
+}
+
+/// The design's own covered tracks go although the run holds them, unless asked to keep
+/// them; ones the design locks never do. What is left is held again for later stages.
+#[test]
+fn own_pour_stage_takes_held_tracks_but_not_locked_ones() {
+    use router_core::FixedState::{Unfixed, UserFixed};
+    use router_pipeline::OwnPour;
+    for (fixed, held, left) in [(Unfixed, true, 0), (Unfixed, false, 1), (UserFixed, true, 1)] {
+        let mut b = poured(fixed);
+        let other = b.add_net("S", None).unwrap();
+        let far = |x| router_core::Point::new(x * router_core::units::MM, 500_000);
+        b.add_track(other, router_core::LayerId(1), far(2), far(4), 150_000, Unfixed).unwrap();
+        let run = Pipeline::new(100)
+            .hold(Vec::new())
+            .own_pour(OwnPour { held })
+            .stage(CountUnfixed { fail: false })
+            .run(&mut b)
+            .unwrap();
+        assert!(matches!(run.stages[0].report, StageReport::OwnPour(n) if n == 1 - left), "{fixed:?} {held}");
+        let StageReport::Custom(seen) = &run.stages[1].report else { unreachable!() };
+        assert_eq!(seen.downcast_ref::<usize>(), Some(&0), "held again after the stage");
+        assert_eq!(b.tracks().count(), left + 1);
+        assert!(b.tracks().all(|(_, t)| t.fixed == if t.net == other { Unfixed } else { fixed }), "released");
+    }
 }

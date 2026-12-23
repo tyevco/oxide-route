@@ -613,8 +613,8 @@ capacitors.** — **Partial.**
 **Done.**
 - Source: layout review.
 - Implementation: DRC warning `TrackInOwnPour` (`drc::own_pour_tracks`) reports each track
-  one zone's fill covers whole; the pipeline's own-pour stage removes the run's own ones
-  where nothing gets worse (`router_engine::remove_own_pour_tracks`). Covered parts of a
+  one zone's fill covers whole; the pipeline's own-pour stage removes the unlocked
+  ones, held copper included, where nothing gets worse (`router_engine::remove_own_pour_tracks`). Covered parts of a
   track that leaves the pour are not reported.
 
 ## 8. Manufacturing

@@ -736,13 +736,14 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
 * Supply and ground tracks left inside their own net's pour (they add no copper, only tees
   and jogs) → DRC warning `TrackInOwnPour` (`drc::tracks_in_own_pour`, exact distances on
   the safe side) and the pipeline's `OwnPour` stage (`own_pour::remove_own_pour_tracks`,
-  default with `--optimize`, `--no-own-pour` off), which takes the run's own off at the end.
+  default with `--optimize`, `--no-own-pour` off), which takes them off at the end, the
+  design's own unlocked ones included (`--keep-held-in-pour` keeps those).
   Against KiCad's refilled fills on a real 6-layer board the check finds 86 to 95 % of the
   covered tracks; what it reports beyond them reaches past the fill by no more than the
   copper of a pad. The full re-route went from 298 covered tracks (189 mm) to 157 (101 mm) in
   KiCad's fills with no unconnected item, starved thermal or dangling end more, the rest of
-  the copper unchanged, in about 2 s; the partial run's 239 (392 mm) are all held copper and
-  only reported. A run goes whole, down to the pads,
+  the copper unchanged, in about 2 s; the partial run's 239 (392 mm) were all held copper and
+  only reported then. A run goes whole, down to the pads,
   vias and tees that hold what stays, or stays whole: taking its covered pieces alone left
   57 track ends (five tracks wholly loose) in the pours of that re-route, beside pieces
   that reach past the fill, and now leaves none. What stays besides: tracks whose edge is

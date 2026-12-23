@@ -79,6 +79,11 @@ pub trait Stage: Send {
     fn name(&self) -> &str;
     /// Runs the stage over the board.
     fn run(&mut self, board: &mut Board, ctx: &Context) -> Result<StageReport, StageError>;
+    /// Whether the stage may change the copper the run holds ([`Pipeline::hold`]): it then
+    /// sees that copper unlocked. Copper the design itself locks stays locked.
+    fn takes_held(&self) -> bool {
+        false
+    }
 }
 
 /// An error a stage reports; the pipeline stops there.
@@ -213,7 +218,7 @@ impl Pipeline {
     /// unlocked track and via whose net is not in `nets` (empty: every one) is locked
     /// ([`router_engine::hold_other_nets`]) before the next stage runs, so no stage moves,
     /// reshapes or deletes it, and unlocked again when the run ends (also when a stage
-    /// fails). Routing only some nets, or only what is still open, keeps the rest as it
+    /// fails) and for a stage that takes held copper ([`Stage::takes_held`]). Routing only some nets, or only what is still open, keeps the rest as it
     /// is this way.
     pub fn hold(mut self, nets: Vec<NetId>) -> Self {
         self.hold = Some((self.stages.len(), nets));
@@ -274,8 +279,8 @@ impl Pipeline {
     }
 
     /// Appends the removal of tracks lying inside their own net's pour ([`OwnPour`]).
-    pub fn own_pour(self) -> Self {
-        self.stage(OwnPour)
+    pub fn own_pour(self, o: OwnPour) -> Self {
+        self.stage(o)
     }
 
     /// Appends removal of vias' non-functional inner pads.
@@ -310,7 +315,11 @@ impl Pipeline {
             let name = stage.name().to_owned();
             observer.stage_started(&name, board);
             let t = Instant::now();
-            let r = match stage.run(board, &self.ctx) {
+            let ran = match &held {
+                Some(h) if stage.takes_held() => h.unlocked(board, |b| stage.run(b, &self.ctx)),
+                _ => stage.run(board, &self.ctx),
+            };
+            let r = match ran {
                 Ok(r) => r,
                 Err(source) => {
                     if let Some(h) = held {
@@ -518,11 +527,21 @@ impl Stage for CleanJoins {
     }
 }
 
-/// Tracks the run laid that lie wholly inside their own net's pour, taken off the finished
+/// Unlocked tracks that lie wholly inside their own net's pour, taken off the finished
 /// board (`router_engine::remove_own_pour_tracks`, transactional: no net falls apart, no
 /// DRC kind grows). After every stage that lays copper, so the pours are as they will be.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct OwnPour;
+#[derive(Clone, Copy, Debug)]
+pub struct OwnPour {
+    /// The design's own unlocked tracks too, where the run holds them ([`Pipeline::hold`]):
+    /// their pour carries what they did. Off, only tracks the run laid go.
+    pub held: bool,
+}
+
+impl Default for OwnPour {
+    fn default() -> Self {
+        OwnPour { held: true }
+    }
+}
 
 impl Stage for OwnPour {
     fn name(&self) -> &str {
@@ -533,6 +552,10 @@ impl Stage for OwnPour {
         // Judged by whole-board DRC runs on copies that differ in a few nets.
         let removed = router_core::memo::with_memo(|| router_engine::remove_own_pour_tracks(board));
         Ok(StageReport::OwnPour(removed))
+    }
+
+    fn takes_held(&self) -> bool {
+        self.held
     }
 }
 
