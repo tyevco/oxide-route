@@ -130,6 +130,24 @@ fn len(a: Point, b: Point) -> f64 {
     a.dist(b)
 }
 
+/// How far along `u` (an axis step) a leg must run out of the pads and vias of `net` at
+/// `at` before it may turn clear of them; `None` if it never leaves them.
+pub(crate) fn straight_out(
+    board: &Board,
+    net: NetId,
+    layer: LayerId,
+    at: Point,
+    u: Point,
+    snap: Coord,
+) -> Option<Coord> {
+    let path = Path { segs: Vec::new(), vias: Vec::new() };
+    let shapes = Anchors::new(board, net, &path).at(layer, at, 0);
+    let step = (STRAIGHT_STEP / snap).max(1) * snap;
+    (1..=MAX_STRAIGHT / step)
+        .map(|k| k * step)
+        .find(|&e| !shapes.iter().any(|s| s.intersects(&Shape::circle(at + u * e, TURN_MARGIN))))
+}
+
 /// Unit-free cosine of the turn from `u` to `v` (1 straight on, 0 square).
 fn cos(u: Point, v: Point) -> f64 {
     u.dot(v) as f64 / (len(Point::ORIGIN, u) * len(Point::ORIGIN, v)).max(1.0)

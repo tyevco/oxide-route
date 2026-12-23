@@ -1099,6 +1099,9 @@ fn log_skew(s: &router_engine::SkewReport, ms: f64) {
             "lane group tuned to its KiCad skew rule"
         );
     }
+    if s.tees_cleared > 0 {
+        info!(phase = "skew", tees = s.tees_cleared, "strict tees cleared at redrawn pair ends");
+    }
     info!(
         phase = "skew",
         failing_before = s.failing_before,

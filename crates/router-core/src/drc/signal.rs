@@ -881,6 +881,11 @@ fn breakout_asymmetry_of(board: &Board, only: Option<crate::ids::DiffPairId>) ->
 /// none: what a phase bump next to the mismatch corrects without trouble.
 pub const LAYER_SKEW_FLOOR_PS: f64 = 1.0;
 
+/// The per-layer skew (ps) [`layer_skews`] allows a pair of `class`.
+pub fn layer_skew_limit(class: &crate::rules::NetClass) -> f64 {
+    class.intra_pair_skew_tolerance_ps.unwrap_or(0.0).max(LAYER_SKEW_FLOOR_PS)
+}
+
 /// Pairs whose legs differ in delay on one layer: skew should be corrected near where it
 /// arises and each layer segment matched separately, since a mismatch made up on another
 /// layer leaves the signal unbalanced in between (Sierra Circuits, *High-Speed PCB Design
@@ -888,18 +893,24 @@ pub const LAYER_SKEW_FLOOR_PS: f64 = 1.0;
 /// is the class's `intra_pair_skew_tolerance_ps`, at least `LAYER_SKEW_FLOOR_PS`. One
 /// warning per pair, at its worst layer.
 pub fn layer_skews(board: &Board) -> Vec<Violation> {
+    layer_skews_of(board, None)
+}
+
+/// [`layer_skews`] of one pair, or of every pair.
+pub fn layer_skews_of(board: &Board, only: Option<crate::ids::DiffPairId>) -> Vec<Violation> {
     use std::collections::HashMap;
     let st = board.stackup();
     let mut len: HashMap<(crate::ids::NetId, LayerId), (f64, Option<crate::ids::TrackId>)> = HashMap::new();
-    for (id, t) in board.tracks() {
+    let pair_only = only.map(|id| board.diff_pair(id));
+    for (id, t) in board.tracks().filter(|(_, t)| pair_only.is_none_or(|d| t.net == d.p || t.net == d.n)) {
         let e = len.entry((t.net, t.layer)).or_default();
         e.0 += (t.seg.b - t.seg.a).length();
         e.1.get_or_insert(id);
     }
     let mut out = Vec::new();
-    for (_, pair) in board.diff_pairs().filter(|(_, d)| point_to_point(board, d)) {
+    for (_, pair) in board.diff_pairs().filter(|(id, d)| only.is_none_or(|o| o == *id) && point_to_point(board, d)) {
         let class = board.rules.class(pair.class.unwrap_or(board.net(pair.p).class));
-        let limit = class.intra_pair_skew_tolerance_ps.unwrap_or(0.0).max(LAYER_SKEW_FLOOR_PS);
+        let limit = layer_skew_limit(class);
         let mut worst: Option<(f64, LayerId, crate::ids::TrackId)> = None;
         for l in st.all().iter() {
             let (p, n) = (
