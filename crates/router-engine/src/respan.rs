@@ -39,7 +39,7 @@ impl Leg {
         let count = |mid: Option<&[Point]>| {
             // Vertices with whether the piece that ends there is a meander.
             let mut line = vec![(self.tracks[from].1.seg.a, false)];
-            for k in from..=to {
+            for (k, (id, t)) in self.tracks.iter().enumerate().take(to + 1).skip(from) {
                 match mid {
                     Some(m) if (k0..=k1).contains(&k) => {
                         if k == k0 {
@@ -47,7 +47,6 @@ impl Leg {
                         }
                     }
                     _ => {
-                        let (id, t) = &self.tracks[k];
                         line.push((t.seg.b, board.meander_tracks.contains(id)));
                     }
                 }
