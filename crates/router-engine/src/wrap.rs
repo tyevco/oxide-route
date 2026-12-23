@@ -36,7 +36,7 @@ fn kinds(b: &Board) -> BTreeMap<String, usize> {
     let r = drc::judge(b);
     let mut out = BTreeMap::new();
     for v in
-        r.violations.iter().map(|v| format!("E{:?}", v.kind)).chain(r.warnings.iter().map(|v| format!("{:?}", v.kind)))
+        r.violations.iter().map(|v| format!("E{:?}", v.kind)).chain(crate::judged(&r).map(|v| format!("{:?}", v.kind)))
     {
         *out.entry(v).or_insert(0) += 1;
     }

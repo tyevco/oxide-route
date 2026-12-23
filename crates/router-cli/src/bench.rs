@@ -331,7 +331,10 @@ fn measure(
         relieve: true,
         stubs: true,
     });
-    pipeline = pipeline.clean_joins().own_pour();
+    pipeline = pipeline.clean_joins().leave_pours(router_pipeline::LeavePours {
+        options: router_engine::RouteOptions { nets: net_ids.clone(), ..Default::default() },
+    });
+    pipeline = pipeline.own_pour();
     let run = pipeline.run(board).expect("built-in stages do not fail");
     let rep = run.route().expect("the pipeline routes");
     let route_s = run.elapsed("route").map_or(0.0, |d| d.as_secs_f64());

@@ -44,8 +44,20 @@ pub(crate) const BEND_SQUARE: f64 = std::f64::consts::PI / 180.0;
 type Term = fn(&Env<'_>, usize, Point, Point) -> Option<f64>;
 
 /// Every preference, in the order its multiplier is applied.
-const TERMS: &[Term] =
-    &[edge, section, flex_stagger, decap, flex_bend, crosstalk, weave, held_pour, budget_pour, thermal_spoke];
+const TERMS: &[Term] = &[
+    edge,
+    section,
+    flex_stagger,
+    decap,
+    flex_bend,
+    crosstalk,
+    weave,
+    held_pour,
+    budget_pour,
+    ground_pour,
+    pour_cut,
+    thermal_spoke,
+];
 
 /// A flat price added to a planar move `a → b` of length `len` (nm) on routable layer
 /// index `li` (0 where the preference does not apply).
@@ -53,6 +65,37 @@ type Surcharge = fn(&Env<'_>, usize, Point, Point, f64) -> f64;
 
 /// Every flat-priced preference, in the order its price is added.
 const SURCHARGES: &[Surcharge] = &[bridge_crossing];
+
+/// What a move where one route tried before cut a pour apart costs more, in times its length;
+/// as much again for each further one.
+const CUT_COST: f64 = 8.0;
+/// Side of the squares [`PourCuts`] counts in (nm).
+const CUT_SQUARE: Coord = 500_000;
+
+/// The places where routes a pass tried would have cut a pour apart, in squares of
+/// [`CUT_SQUARE`] and those round them: how many did in each.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PourCuts(crate::fx::FxMap<(LayerId, i64, i64), u32>);
+
+impl PourCuts {
+    fn at(l: LayerId, p: Point) -> (LayerId, i64, i64) {
+        (l, p.x.div_euclid(CUT_SQUARE), p.y.div_euclid(CUT_SQUARE))
+    }
+
+    /// Adds one route's cuts, the points of each on its layer.
+    pub fn add(&mut self, cuts: &[(LayerId, Vec<Point>)]) {
+        let mut squares = std::collections::BTreeSet::new();
+        for (l, points) in cuts {
+            for &p in points {
+                let (l, i, j) = PourCuts::at(*l, p);
+                squares.extend((-1..=1).flat_map(|x| (-1..=1).map(move |y| (l, i + x, j + y))));
+            }
+        }
+        for s in squares {
+            *self.0.entry(s).or_insert(0) += 1;
+        }
+    }
+}
 
 /// The settings the preferences read: board-wide ones from [`Preferences::new`], per-job
 /// ones from [`Preferences::for_job`]. Defaults price nothing.
@@ -102,6 +145,13 @@ pub(crate) struct Preferences<'a> {
     /// via price's own `BUDGET_VIA_SCALE`), so a via the budget saves is never bought with
     /// a pour crossing priced as it was before vias got dearer.
     pub budget_pours: Option<(Vec<Vec<&'a router_core::board::Zone>>, f64)>,
+    /// The pours as they are, and the multiplier a move over a ground pour's copper pays
+    /// ([`crate::leave_pours`]): beside other traces, where the pour is gone already, costs
+    /// nothing more, so a route that would cut a way through the pour goes along others or
+    /// takes a layer without one.
+    pub ground: Option<(&'a router_core::pieces::PourPieces, f64)>,
+    /// Where routes tried before would have cut a pour apart ([`PourCuts`]).
+    pub cuts: Option<&'a PourCuts>,
     /// Thermal spokes pads cannot spare ([`router_core::drc::SpokeGuard`]): a move of
     /// another net than the job's that would take one costs `SPOKE_FACTOR` times its length.
     pub spokes: Option<&'a router_core::drc::SpokeGuard>,
@@ -169,6 +219,15 @@ impl<'a> Preferences<'a> {
         self.decap = decap_drop(board, job);
         self.stagger = (!board.bend_areas.is_empty()).then(|| job_nets(job));
         self.own = Some(job_nets(job));
+    }
+
+    /// Prices `net`'s moves on routable `layers` over other nets' supply pours (zones of
+    /// nets that are not ground) at `scale` times their length.
+    pub fn price_supply_pours(&mut self, board: &'a Board, layers: &[LayerId], net: NetId, scale: f64) {
+        let supply =
+            |z: &router_core::board::Zone| z.net != net && board.net(z.net).kind != router_core::board::NetKind::Ground;
+        let on = |l: LayerId| board.zones().map(|(_, z)| z).filter(|z| z.layer == l && supply(z)).collect();
+        self.budget_pours = Some((layers.iter().map(|&l| on(l)).collect(), scale));
     }
 }
 
@@ -273,6 +332,20 @@ fn budget_pour(env: &Env<'_>, li: usize, a: Point, b: Point) -> Option<f64> {
     let zones = zones.get(li).filter(|z| !z.is_empty())?;
     let (over, len) = crate::astar::over_zones(zones, a, b);
     (over > 0.0).then(|| 1.0 + (scale - 1.0) * over / len.max(1.0))
+}
+
+/// Over a ground pour's copper (`Preferences::ground`): by its end and its middle.
+fn ground_pour(env: &Env<'_>, li: usize, a: Point, b: Point) -> Option<f64> {
+    let (pours, scale) = env.prefs.ground.as_ref()?;
+    let ground = |n: NetId| env.board.net(n).kind == router_core::board::NetKind::Ground;
+    let on = [a.midpoint(b), b].iter().filter(|&&p| pours.covers(env.layers[li], p, ground)).count();
+    (on > 0).then(|| 1.0 + (scale - 1.0) * on as f64 / 2.0)
+}
+
+/// Where a route tried before cut a pour apart (`Preferences::cuts`).
+fn pour_cut(env: &Env<'_>, li: usize, _a: Point, b: Point) -> Option<f64> {
+    let n = *env.prefs.cuts?.0.get(&PourCuts::at(env.layers[li], b))?;
+    Some(1.0 + CUT_COST * f64::from(n))
 }
 
 /// Across a thermal spoke a pad cannot spare, or into the room its end needs on the pour

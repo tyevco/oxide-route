@@ -72,7 +72,7 @@ pub struct Context {
 }
 
 /// One step of the pipeline. Built-in stages are [`Fanout`], [`Route`], [`Optimize`],
-/// [`Tune`], [`SkewRules`], [`Thermals`], [`CleanJoins`], [`OwnPour`] and [`RemoveUnusedPads`] (in that order when
+/// [`Tune`], [`SkewRules`], [`Thermals`], [`CleanJoins`], [`LeavePours`], [`OwnPour`] and [`RemoveUnusedPads`] (in that order when
 /// built by the CLI or `bench`); anything else implementing this runs the same way.
 pub trait Stage: Send {
     /// Short name for reports and logs.
@@ -105,6 +105,8 @@ pub enum StageReport {
     UnusedPads(usize),
     /// Starved thermal pads relieved: nets routed again, stubs laid.
     Thermals(ThermalsRun),
+    /// Nets routed again out of other nets' supply pours.
+    LeavePours(usize),
     /// Pieces of nets routed again without strict tees or jogs.
     CleanJoins(usize),
     /// Tracks inside their own net's pour removed.
@@ -259,6 +261,11 @@ impl Pipeline {
     /// Appends the starved-thermal fixes ([`Thermals`]).
     pub fn thermals(self, t: Thermals) -> Self {
         self.stage(t)
+    }
+
+    /// Appends the reroute of nets that hurt other nets' supply pours ([`LeavePours`]).
+    pub fn leave_pours(self, l: LeavePours) -> Self {
+        self.stage(l)
     }
 
     /// Appends the last clean-up of strict tees and jogs over every net ([`CleanJoins`]).
@@ -468,6 +475,28 @@ impl Stage for Thermals {
             stubs: if self.stubs { router_engine::stub_starved_thermals(board, ctx.snap) } else { 0 },
         });
         Ok(StageReport::Thermals(run))
+    }
+}
+
+/// Plain nets whose traces hurt another net's supply pour (`router_core::drc::traces_in_pours`)
+/// routed again alone round the pours (`router_engine::leave_pours`, transactional: no DRC
+/// kind grows and no pour, ground's included, is cut apart). After [`CleanJoins`],
+/// so the board it judges is the one every other stage has finished and none of their work is
+/// undone. `options.pitch`, `grid_origin` and `snap` are taken from the pipeline.
+#[derive(Clone, Debug, Default)]
+pub struct LeavePours {
+    pub options: RouteOptions,
+}
+
+impl Stage for LeavePours {
+    fn name(&self) -> &str {
+        "leave_pours"
+    }
+
+    fn run(&mut self, board: &mut Board, ctx: &Context) -> Result<StageReport, StageError> {
+        let (pitch, grid_origin) = ctx.lattice.resolve(board, ctx.snap);
+        let opts = RouteOptions { pitch, grid_origin, snap: ctx.snap, ..self.options.clone() };
+        Ok(StageReport::LeavePours(router_engine::leave_pours(board, &opts)))
     }
 }
 

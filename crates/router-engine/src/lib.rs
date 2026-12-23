@@ -42,7 +42,7 @@ mod via_array;
 mod widen;
 mod wrap;
 
-pub use clean::clean_reroute;
+pub use clean::{clean_reroute, leave_pours};
 pub use delay::{NetDelay, WindowNet, WindowReport, length_windows, net_delay, net_delays};
 pub use elongate::DetourReport;
 pub use optimize::{OptimizeReport, optimize, optimize_on};
@@ -128,4 +128,11 @@ pub fn shove_track(
     snap: router_core::units::Coord,
 ) -> bool {
     shove::try_shove(board, id, side, need, depth, snap)
+}
+
+/// The warnings a stage's "no kind may grow" judge goes by: all but `TraceInPour`, which
+/// [`leave_pours`] works off at the very end. A stage that held back for it would give up
+/// what it is there for (a pair's skew, a starved pad) for a trace that moves later anyway.
+pub(crate) fn judged(r: &router_core::drc::DrcReport) -> impl Iterator<Item = &router_core::drc::Violation> {
+    r.warnings.iter().filter(|v| v.kind != router_core::drc::ViolationKind::TraceInPour)
 }

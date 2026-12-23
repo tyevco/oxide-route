@@ -31,6 +31,7 @@ pub mod layer;
 pub mod loss;
 pub mod memo;
 pub mod nfp;
+pub mod pieces;
 pub mod reference;
 pub mod rules;
 mod shared;

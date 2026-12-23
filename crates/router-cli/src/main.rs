@@ -310,6 +310,11 @@ struct RouteArgs {
     /// the very end (each kept only if no warning kind grows).
     #[arg(long)]
     no_clean_joins: bool,
+    /// Leave traces in other nets' supply pours where they are: by default, with
+    /// `--optimize`, plain nets whose trace squeezes or slots such a pour (`TraceInPour`)
+    /// are routed again round it (each kept only if no warning kind grows).
+    #[arg(long)]
+    no_leave_pours: bool,
     /// Keep tracks that lie wholly inside their own net's pour: by default, with
     /// `--optimize`, the run's own ones are taken off at the end (they add no copper, only
     /// tees and jogs), only where the net stays joined and no warning kind grows.
@@ -740,15 +745,20 @@ fn build_pipeline(
     // included) so what they starve is relieved too.
     if (args.route || args.optimize) && (!args.no_thermal_stubs || !args.no_relieve_thermals) {
         p = p.thermals(router_pipeline::Thermals {
-            options: route_opts,
+            options: route_opts.clone(),
             relieve: !args.no_relieve_thermals,
             stubs: !args.no_thermal_stubs,
         });
     }
-    // On the finished board, so nothing after it moves what it judged.
+    // On the finished board, so no other stage moves what they judged.
     if args.optimize && !args.no_clean_joins {
         p = p.clean_joins();
     }
+    // Last to lay copper: it lets no warning kind grow past what the clean-up left.
+    if args.optimize && !args.no_leave_pours {
+        p = p.leave_pours(router_pipeline::LeavePours { options: route_opts });
+    }
+    // Last of the copper stages: it only takes copper off.
     if args.optimize && !args.no_own_pour {
         p = p.own_pour();
     }
@@ -797,6 +807,7 @@ fn run_stages(
             StageReport::Skew(_)
             | StageReport::UnusedPads(_)
             | StageReport::Thermals(_)
+            | StageReport::LeavePours(_)
             | StageReport::CleanJoins(_)
             | StageReport::OwnPour(_)
             | StageReport::Custom(_) => {}
@@ -895,6 +906,9 @@ impl Observer for StageLog {
                 elapsed_ms = ms,
                 "starved thermals relieved"
             ),
+            StageReport::LeavePours(n) => {
+                info!(phase = "leave_pours", rerouted = n, elapsed_ms = ms, "nets routed again out of supply pours")
+            }
             StageReport::CleanJoins(n) => {
                 info!(phase = "clean", rerouted = n, elapsed_ms = ms, "strict tees and jogs routed again")
             }

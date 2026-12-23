@@ -24,6 +24,7 @@ mod fab;
 mod flex;
 mod own_pour;
 mod planes;
+mod pour_traces;
 mod power;
 mod signal;
 mod skew;
@@ -35,6 +36,7 @@ pub use fab::*;
 pub use flex::*;
 pub use own_pour::*;
 pub use planes::*;
+pub use pour_traces::*;
 pub use power::*;
 pub use signal::*;
 pub use skew::*;
@@ -215,6 +217,9 @@ pub enum ViolationKind {
     /// A track wholly inside its own net's pour: it adds no copper, only its joins
     /// (`drc::tracks_in_own_pour`).
     TrackInOwnPour,
+    /// Another net's trace in a supply pour narrows the pour between the pads and vias it
+    /// feeds (`drc::traces_in_pours`).
+    TraceInPour,
 }
 
 /// One rule violation.
@@ -324,6 +329,7 @@ pub const CHECKS: &[Check] = &[
     Check { name: "self_overlaps", run: layout::self_overlaps },
     Check { name: "strict_tees", run: layout::strict_tees },
     Check { name: "own_pour_tracks", run: own_pour_tracks },
+    Check { name: "traces_in_pours", run: traces_in_pours },
 ];
 
 /// Which warning checks run, and which count as errors. The default runs every check
@@ -360,24 +366,45 @@ pub fn check(board: &Board) -> DrcReport {
 /// stage takes such tracks off (`router_engine::remove_own_pour_tracks`), so it is no
 /// reason to refuse a change that clears another fault (a drop slid off a pour's edge).
 pub fn judge(board: &Board) -> DrcReport {
+    check_with(board, &judge_options(board))
+}
+
+/// The board's own options without the checks [`judge`] leaves out.
+fn judge_options(board: &Board) -> DrcOptions {
     let mut opts = board.drc.clone();
     opts.skip.insert("own_pour_tracks".into());
-    check_with(board, &opts)
+    opts
 }
 
 /// Runs a full DRC over the board as `opts` asks. The hard checks and the warning checks
 /// run in parallel; results are sorted (violations) or kept in [`CHECKS`] order
 /// (warnings), so reports are deterministic.
 pub fn check_with(board: &Board, opts: &DrcOptions) -> DrcReport {
+    check_some(board, opts, true, &|_| true)
+}
+
+/// The part of [`judge`] that the checks `names` (of [`CHECKS`]) make; the hard checks are not
+/// among them. With [`judge_rest`] it adds up to the whole, for a judge that a few checks
+/// mostly settle.
+pub fn judge_part(board: &Board, names: &[&str]) -> DrcReport {
+    check_some(board, &judge_options(board), false, &|c| names.contains(&c.name))
+}
+
+/// What [`judge`] finds besides [`judge_part`] of `names`.
+pub fn judge_rest(board: &Board, names: &[&str]) -> DrcReport {
+    check_some(board, &judge_options(board), true, &|c| !names.contains(&c.name))
+}
+
+fn check_some(board: &Board, opts: &DrcOptions, hard: bool, pick: &(dyn Fn(&Check) -> bool + Sync)) -> DrcReport {
     // The checks run on other threads: they take the caller's memo with them (or share one
     // for this run: several read the same pours).
     let memo = crate::memo::handle().or_new();
     let (hard, found) = rayon::join(
-        || hard_checks(board),
+        || if hard { hard_checks(board) } else { Default::default() },
         || -> Vec<(&Check, Vec<Violation>)> {
             CHECKS
                 .par_iter()
-                .filter(|c| !opts.skip.contains(c.name))
+                .filter(|c| pick(c) && !opts.skip.contains(c.name))
                 .map(|c| (c, memo.enter(|| (c.run)(board))))
                 .collect()
         },

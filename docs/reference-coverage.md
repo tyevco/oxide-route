@@ -492,6 +492,25 @@ them).** — **Done (board review rule).**
   worse (`wrap::slide_wrapped_drops`); pricing such via sites in the search is opt-in
   (`--wrap-vias`). Vias of held copper are the design's.
 
+**Other nets' traces do not slot a supply pour (its current keeps a way as wide as it
+needs).** — **Partial (board review request).**
+- Source: no cited reference and no rule of the board checker's own: its
+  `RAIL_DISTRIBUTION` asks that a rail of 2 A or more is carried by its pour, its power
+  check names a pour's narrowest cut as the limit, and its via-row rule flags slots in a
+  plane. This is the same concern for traces.
+- Implementation: DRC warning `TraceInPour` (`drc::traces_in_pours`), per supply zone and
+  foreign net, with the millimetres in the pour and the place: a neck between the pour's own
+  pads and vias narrowed under the rail's class width (1 mm, the IPC-2221 width of 2 A in
+  1 oz outer copper, where the class has none of its own; at most what the pads and vias it
+  leads to are wide), or a run of 10 mm or more. Escapes of a net's own pads in the zone
+  are left out, and so are ground pours, which flow round traces by design and have the
+  planes beside them. `router_engine::leave_pours` routes flagged plain nets again round
+  the pours, transactionally; what it moves may not cut another pour, ground's included, into
+  substantial parts or shrink it materially (`router_core::pieces`).
+- Missing: the width asked for is the class's, not the current each way really takes; pairs,
+  tuned nets and held copper are only reported; the router does not price supply pours
+  while it negotiates.
+
 **Clocks and fast nets away from the board edge and I/O.** — **Done.**
 - Sources: Ott p 679; Russ p 167; SC 10 p 80.
 - Implementation: sidecar `edge_margin_nm` per class. The router prices moves ending inside

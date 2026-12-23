@@ -110,6 +110,14 @@ pub fn router_layout_rules(board: &Board) -> Vec<Violation> {
     layout_rules_with(board, true)
 }
 
+/// `BranchOffPad` and `PowerBranch` (and `Corner90`) over the copper of `nets` only, as
+/// [`layout_rules`] finds them there and in its order.
+pub fn branch_rules(board: &Board, nets: &[NetId]) -> Vec<Violation> {
+    let mut tracks = NetTracks::new(board);
+    tracks.groups.retain(|(n, _), _| nets.contains(n));
+    junctions(board, &tracks)
+}
+
 /// Every via budget warning as the board checker counts it ([`via_budget`]).
 pub fn via_budget_rules(board: &Board) -> Vec<Violation> {
     via_budgets(board, &NetTracks::new(board))

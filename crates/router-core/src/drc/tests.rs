@@ -2747,3 +2747,45 @@ fn a_track_across_a_relief_counts_only_along_a_spoke_to_spare() {
     assert_eq!(with(Point::new(2 * MM, 0), &[(0, 1), (0, -1)]), 1);
     assert_eq!(with(Point::new(2 * MM, 0), &[(0, 1), (0, -1), (-1, 0)]), 0, "its spoke is the only one");
 }
+
+/// A judge that a few checks mostly settle runs those first: the two halves are the whole.
+#[test]
+fn the_parts_of_a_judge_add_up_to_it() {
+    let mut b = crate::fixtures::bga_ddr_board(&Default::default());
+    let nets: Vec<_> = b.nets().map(|(id, _)| id).take(6).collect();
+    let l = crate::LayerId(0);
+    for (k, &n) in nets.iter().enumerate() {
+        let c = b.pad(b.net(n).pads[0]).position;
+        let at = |x: i64, y: i64| crate::Point::new(c.x + x, c.y + y);
+        b.add_track(n, l, c, at(900_000, 300_000 * k as i64), 100_000, crate::FixedState::Unfixed).unwrap();
+        b.add_track(n, l, at(300_000, 0), at(300_000, 700_000), 100_000, crate::FixedState::Unfixed).unwrap();
+    }
+    let names = ["layout_rules", "starved_thermals"];
+    let whole = judge(&b);
+    let parts = [judge_part(&b, &names), judge_rest(&b, &names)];
+    let sorted = |r: &[&DrcReport]| {
+        let mut v: Vec<String> =
+            r.iter().flat_map(|r| r.violations.iter().chain(&r.warnings)).map(|v| format!("{v:?}")).collect();
+        v.sort();
+        v
+    };
+    assert!(!whole.violations.is_empty() && !whole.warnings.is_empty());
+    assert!(!parts[0].warnings.is_empty() && parts[0].violations.is_empty());
+    assert_eq!(sorted(&[&whole]), sorted(&[&parts[0], &parts[1]]));
+    // Junction warnings of some nets are the whole board's of those nets.
+    let all = layout::layout_rules(&b);
+    let of = &nets[..3];
+    let some = layout::branch_rules(&b, of);
+    let want: Vec<_> = all
+        .iter()
+        .filter(|v| matches!(v.kind, ViolationKind::BranchOffPad | ViolationKind::PowerBranch))
+        .filter(|v| b.item_net(v.a).is_some_and(|n| of.contains(&n)) && !v.message.contains(" apart "))
+        .map(|v| format!("{v:?}"))
+        .collect();
+    let got: Vec<_> = some
+        .iter()
+        .filter(|v| matches!(v.kind, ViolationKind::BranchOffPad | ViolationKind::PowerBranch))
+        .map(|v| format!("{v:?}"))
+        .collect();
+    assert_eq!(got, want);
+}

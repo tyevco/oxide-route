@@ -1714,7 +1714,7 @@ pub fn rejoin_branches(board: &mut Board, nets: &[NetId], snap: Coord) -> usize 
         m.get(&K::BranchOffPad).copied().unwrap_or(0) + m.get(&K::PowerBranch).copied().unwrap_or(0)
     };
     let mut done = 0;
-    let points: Vec<(NetId, Point)> = layout::router_layout_rules(board)
+    let points: Vec<(NetId, Point)> = layout::branch_rules(board, nets)
         .into_iter()
         .filter(|v| matches!(v.kind, K::BranchOffPad | K::PowerBranch) && !v.message.contains(" apart "))
         .filter_map(|v| board.item_net(v.a).map(|n| (n, v.location)))

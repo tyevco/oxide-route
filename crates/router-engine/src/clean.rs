@@ -34,6 +34,7 @@ use router_core::board::Zone;
 use router_core::connectivity::copper_islands;
 use router_core::drc::{ViolationKind as K, layout};
 use router_core::ids::{ItemRef, NetId, PadstackId, TrackId, ViaId};
+use router_core::pieces::PourPieces;
 use router_core::units::{Coord, MM};
 use router_core::{Board, FixedState, LayerId, LayerSet, Point, Shape};
 
@@ -46,9 +47,13 @@ use crate::fx::FxMap;
 use crate::grid::{DIRS, Grid, dir_of, doglegs, octile, turn};
 use crate::optimize::{copper_islands_of, islands_of, merge_straight};
 use crate::pathfinder::{Job, JobRoute, RouteOptions, commit, pours_whole_as, strip_unfixed, tune};
+use crate::prefs::PourCuts;
 use crate::soft::SoftIndex;
 
+mod pours;
 mod stars;
+
+pub use pours::leave_pours;
 
 /// What a jog costs the search, as track length (nm).
 const JOG_COST: f64 = 4.0 * MM as f64;
@@ -119,14 +124,16 @@ struct Price {
     via_mm: f64,
     /// Track over other nets' pours, in times its length.
     pours: f64,
+    /// Track over the copper of ground pours ([`Ctx::pours`]), in times its length.
+    ground: f64,
 }
 
 /// Prices for a piece between its own ends, and for whole links.
 const PRICES: [Price; 4] = [
-    Price { via_mm: 1.0, pours: 2.0 },
-    Price { via_mm: 4.0, pours: 2.0 },
-    Price { via_mm: 2.0, pours: 8.0 },
-    Price { via_mm: 12.0, pours: 4.0 },
+    Price { via_mm: 1.0, pours: 2.0, ground: 1.0 },
+    Price { via_mm: 4.0, pours: 2.0, ground: 1.0 },
+    Price { via_mm: 2.0, pours: 8.0, ground: 1.0 },
+    Price { via_mm: 12.0, pours: 4.0, ground: 1.0 },
 ];
 /// Prices for a piece between other ends: more of them, for more ways to choose from.
 const END_PRICES: [Price; 7] = [
@@ -134,9 +141,9 @@ const END_PRICES: [Price; 7] = [
     PRICES[1],
     PRICES[2],
     PRICES[3],
-    Price { via_mm: 4.0, pours: 32.0 },
-    Price { via_mm: 2.0, pours: 1.0 },
-    Price { via_mm: 8.0, pours: 1.0 },
+    Price { via_mm: 4.0, pours: 32.0, ground: 1.0 },
+    Price { via_mm: 2.0, pours: 1.0, ground: 1.0 },
+    Price { via_mm: 8.0, pours: 1.0, ground: 1.0 },
 ];
 
 /// What precedes a run in the search: how the last turn (or stop) bounds the next one.
@@ -733,11 +740,32 @@ fn ends_at(board: &Board, net: NetId, p: Point) -> usize {
 }
 
 /// What the searches share.
+#[derive(Clone)]
 struct Ctx {
     grid: Grid,
     /// No tentative copper.
     empty: SoftIndex,
     opts: RouteOptions,
+    /// Only other nets' supply pours are priced (`Price::pours`), not ground's.
+    supply_only: bool,
+    /// The pours as the net routed again finds them, where ground's are priced (`Price::ground`).
+    pours: Option<PourPieces>,
+    /// Where routes tried before cut a pour apart.
+    cuts: PourCuts,
+}
+
+impl Ctx {
+    fn new(board: &Board, pitch: Coord, origin: Point, opts: RouteOptions) -> Ctx {
+        let reach = board.rules.max_clearance().max(board.rules.limits.min_hole_clearance);
+        Ctx {
+            grid: Grid::aligned(board.outline().bbox(), pitch, origin),
+            empty: SoftIndex::new(board.stackup().len(), reach),
+            opts,
+            supply_only: false,
+            pours: None,
+            cuts: PourCuts::default(),
+        }
+    }
 }
 
 /// Copper of `net` a link between `src` and `dst` keeps clear of (`Env::avoid`): all but
@@ -785,11 +813,13 @@ fn connect(
     ctx: &Ctx,
     grounds: &Grounds,
 ) -> Option<()> {
+    let priced =
+        |z: &Zone| z.net != net && !(ctx.supply_only && board.net(z.net).kind == router_core::board::NetKind::Ground);
     let zones: Vec<Vec<&Zone>> = board
         .stackup()
         .routable()
         .iter()
-        .map(|l| board.zones().map(|(_, z)| z).filter(|z| z.net != net && z.layer == l).collect())
+        .map(|l| board.zones().map(|(_, z)| z).filter(|z| z.layer == l && priced(z)).collect())
         .collect();
     let points: Vec<Point> = src.iter().chain(dst).map(End::point).collect();
     let access = |e: &[End]| -> Vec<Access> {
@@ -810,7 +840,10 @@ fn connect(
     let mut tn = tune(&ctx.opts);
     tn.via_cost = price.via_mm * MM as f64;
     tn.weight = 1.5;
-    tn.budget = tn.budget.saturating_mul(2);
+    // (Round supply pours a search that needs more finds a way far too long.)
+    if !ctx.supply_only {
+        tn.budget = tn.budget.saturating_mul(2);
+    }
     let cong = Congestion { history: Default::default(), pf: 1.0 };
     let path = [false, true].into_iter().filter(|&n| !n || narrowable).find_map(|narrow| {
         let mut env = Env::new(board, &ctx.grid, &ctx.empty, &cong, tn);
@@ -821,6 +854,8 @@ fn connect(
         env.narrow = narrow;
         env.prefs.for_job(board, &job);
         env.prefs.budget_pours = Some((zones.clone(), price.pours));
+        env.prefs.ground = ctx.pours.as_ref().filter(|_| price.ground > 1.0).map(|p| (p, price.ground));
+        env.prefs.cuts = Some(&ctx.cuts);
         let ground = grounds[usize::from(narrow)].get_or_init(|| Ground::new(&ctx.grid, env.layers.len()));
         search(&env, net, src, dst, ground)
     })?;
@@ -1224,9 +1259,18 @@ fn faults(board: &Board, net: NetId) -> (usize, usize) {
     (tees, jogs)
 }
 
-/// Whole-board DRC, by kind (errors apart).
-fn kinds(b: &Board) -> BTreeMap<(bool, K), usize> {
-    let r = router_core::drc::judge(b);
+/// Violations and warnings by kind (errors apart).
+type Kinds = BTreeMap<(bool, K), usize>;
+
+/// Whole-board DRC, by kind.
+fn kinds(b: &Board) -> Kinds {
+    kinds_of(&router_core::drc::judge(b))
+}
+
+/// The checks (`drc::CHECKS`) a reroute most often fails: judged first.
+const FIRST_CHECKS: &[&str] = &["layout_rules", "starved_thermals"];
+
+fn kinds_of(r: &router_core::drc::DrcReport) -> Kinds {
     let mut out = BTreeMap::new();
     for (e, v) in r.violations.iter().map(|v| (true, v)).chain(r.warnings.iter().map(|v| (false, v))) {
         *out.entry((e, v.kind)).or_insert(0) += 1;
@@ -1249,6 +1293,11 @@ fn width_short(b: &Board, net: NetId) -> f64 {
         len += l;
     }
     if len > 0.0 { short / len } else { 0.0 }
+}
+
+/// Width of `net`'s narrowest track.
+fn thinnest(b: &Board, net: NetId) -> Option<Coord> {
+    b.tracks().filter(|(_, t)| t.net == net).map(|(_, t)| t.width).min()
 }
 
 /// A net this pass may route again: a plain daisy-chainable signal, no delay or return
@@ -1350,20 +1399,9 @@ fn reroute(board: &mut Board, nets: &[NetId], snap: Coord, pitch: Coord, origin:
         return 0;
     }
     flagged.sort_by_key(|&(n, f)| (f, board.net(n).name.clone()));
-    let reach = board.rules.max_clearance().max(board.rules.limits.min_hole_clearance);
-    let ctx = Ctx {
-        grid: Grid::aligned(board.outline().bbox(), pitch, origin),
-        empty: SoftIndex::new(board.stackup().len(), reach),
-        opts: RouteOptions { pitch, grid_origin: origin, snap, ..RouteOptions::default() },
-    };
-    let mut judge = Judge {
-        refused: Default::default(),
-        islands: Default::default(),
-        cur: kinds(board),
-        judged: 0,
-        snap: snap.max(1),
-        in_series: false,
-    };
+    let opts = RouteOptions { pitch, grid_origin: origin, snap, ..RouteOptions::default() };
+    let ctx = Ctx::new(board, pitch, origin, opts);
+    let mut judge = Judge::new(board, snap);
     let mut done = 0;
     // Supplies last: a signal has fewer ways out of its fault.
     let (rails, signals): (Vec<NetId>, Vec<NetId>) = flagged.iter().map(|f| f.0).partition(|&n| supply(board, n));
@@ -1538,24 +1576,30 @@ fn up_to_none(prices: &[Price], make: impl Fn(Price) -> Option<Board> + Sync) ->
     std::iter::once(first).chain(at_prices(&prices[1..], make).into_iter().map_while(|b| b)).collect()
 }
 
+/// A copy of `board` without the link `group` of `net` and the vias only it uses.
+fn without_link(board: &Board, net: NetId, group: &[TrackId]) -> Board {
+    let ends: Vec<Point> = group.iter().flat_map(|&t| [board.track(t).seg.a, board.track(t).seg.b]).collect();
+    let mut b = board.clone();
+    for &t in group {
+        b.remove_track(t);
+    }
+    for (v, _) in board
+        .vias()
+        .filter(|(_, v)| v.net == net && v.fixed == FixedState::Unfixed && ends.contains(&v.position))
+        .filter(|(_, v)| !shared_via(board, net, v.position, |t| group.contains(&t)))
+    {
+        b.remove_via(v);
+    }
+    b
+}
+
 /// Copies of `board` without one of `net`'s links that holds a fault each, fewest faults
 /// left first, then without all its router copper.
 fn bare_boards(board: &Board, net: NetId, groups: &[Vec<TrackId>]) -> Vec<Board> {
     let was = faults(board, net);
     let mut out: Vec<((usize, usize), Board)> = Vec::new();
     for group in groups.iter().filter(|_| groups.len() > 1) {
-        let ends: Vec<Point> = group.iter().flat_map(|&t| [board.track(t).seg.a, board.track(t).seg.b]).collect();
-        let mut b = board.clone();
-        for &t in group {
-            b.remove_track(t);
-        }
-        for (v, _) in board
-            .vias()
-            .filter(|(_, v)| v.net == net && v.fixed == FixedState::Unfixed && ends.contains(&v.position))
-            .filter(|(_, v)| !shared_via(board, net, v.position, |t| group.contains(&t)))
-        {
-            b.remove_via(v);
-        }
+        let b = without_link(board, net, group);
         let left = faults(&b, net);
         if left < was {
             out.push((left, b));
@@ -1620,9 +1664,52 @@ struct Judge {
     /// The trials keep every anchor joined as wide as it was ([`stars::carries`]): the
     /// net's mean width may go down.
     in_series: bool,
+    goal: Goal,
+    /// Whole-board DRC runs it may make.
+    most: usize,
+}
+
+/// The vias `net` may have routed again: its budget, or as many as `board` has. `None`: any
+/// number.
+fn via_limit(board: &Board, net: NetId) -> Option<usize> {
+    let limit = match board.rules.class(board.net(net).class).max_vias {
+        // Counted per connection: a net under such a limit gets none more.
+        Some(_) => Some(0),
+        None => layout::via_budget(board, net),
+    };
+    limit.map(|k| k.max(board.vias().filter(|(_, v)| v.net == net).count()))
+}
+
+/// Whether `trial` keeps `net` within its [`via_limit`] on `board`.
+fn within_vias(board: &Board, trial: &Board, net: NetId) -> bool {
+    via_limit(board, net).is_none_or(|k| trial.vias().filter(|(_, v)| v.net == net).count() <= k)
+}
+
+/// What a trial has to be better in.
+enum Goal {
+    /// The net's faults ([`faults`]), no DRC kind up on the board as it stands.
+    Faults,
+    /// What the net does to other nets' supply pours ([`pours::Harm`]), no more faults, and
+    /// no DRC kind above these counts (the board's when the pass began); other nets' pours
+    /// are also judged at the width the EDA tool fills them to ([`pours::Thin`]) and by the
+    /// pieces it leaves them in ([`pours::Whole`]).
+    Pours(Kinds, pours::Thin, pours::Whole),
 }
 
 impl Judge {
+    fn new(board: &Board, snap: Coord) -> Judge {
+        Judge {
+            refused: Default::default(),
+            islands: Default::default(),
+            cur: kinds(board),
+            judged: 0,
+            snap: snap.max(1),
+            in_series: false,
+            goal: Goal::Faults,
+            most: MAX_JUDGED,
+        }
+    }
+
     /// Takes `trial` (`net` routed again) for `board` if it is better; bends the search
     /// left are straightened first.
     fn keeps(&mut self, board: &mut Board, mut trial: Board, net: NetId) -> bool {
@@ -1643,6 +1730,10 @@ impl Judge {
         match found {
             Ok(next) => {
                 self.cur = next;
+                if let Goal::Pours(_, thin, whole) = &mut self.goal {
+                    thin.moved();
+                    whole.moved(board, &trial);
+                }
                 self.refused.clear();
                 self.islands.clear();
                 *board = trial;
@@ -1660,29 +1751,26 @@ impl Judge {
     /// worse; the cheap checks first.
     fn check(&mut self, board: &Board, trial: &Board, net: NetId) -> Result<BTreeMap<(bool, K), usize>, Refused> {
         let (was, now) = (faults(board, net), faults(trial, net));
-        if now.0 > was.0 || now.1 > was.1 || now == was {
+        if now.0 > was.0 || now.1 > was.1 || (now == was && matches!(self.goal, Goal::Faults)) {
             return Err(Refused::Faults(now));
         }
         if copper_len(trial, net) > longest(board, net, copper_len(board, net)) {
             return Err(Refused::Copper);
         }
-        let thinnest = |b: &Board| b.tracks().filter(|(_, t)| t.net == net).map(|(_, t)| t.width).min();
-        if thinnest(trial) < thinnest(board)
+        if thinnest(trial, net) < thinnest(board, net)
             || (!self.in_series && width_short(trial, net) > width_short(board, net) + 1.0)
         {
             return Err(Refused::Thinner);
         }
-        let vias = |b: &Board| b.vias().filter(|(_, v)| v.net == net).count();
-        let limit = match board.rules.class(board.net(net).class).max_vias {
-            // Counted per connection: a net under such a limit gets none more.
-            Some(_) => Some(0),
-            None => layout::via_budget(board, net),
-        };
-        if limit.is_some_and(|k| vias(trial) > k.max(vias(board))) {
+        if !within_vias(board, trial, net) {
             return Err(Refused::Vias);
         }
         let edge = router_core::drc::fab_edge_clearances(trial).len();
-        if edge > self.cur.get(&(false, K::FabEdgeClearance)).copied().unwrap_or(0) {
+        let most = match &self.goal {
+            Goal::Faults => &self.cur,
+            Goal::Pours(start, ..) => start,
+        };
+        if edge > most.get(&(false, K::FabEdgeClearance)).copied().unwrap_or(0) {
             return Err(Refused::Edge);
         }
         let mut islands = |n: NetId| *self.islands.entry(n).or_insert_with(|| islands_of(board, n));
@@ -1692,14 +1780,46 @@ impl Judge {
         if !pours_whole_as(islands, trial, net) {
             return Err(Refused::Pour);
         }
-        if self.judged >= MAX_JUDGED {
+        if let Goal::Pours(_, _, whole) = &self.goal {
+            if !whole.kept(board, trial) {
+                return Err(Refused::Split);
+            }
+            if !pours::Harm::of(trial, net).better_than(pours::Harm::of(board, net)) {
+                return Err(Refused::Harm);
+            }
+            if pours::off_centre(trial, net) > pours::off_centre(board, net) {
+                return Err(Refused::OffCentre);
+            }
+        }
+        if self.judged >= self.most {
             return Err(Refused::Spent);
         }
         self.judged += 1;
-        let next = kinds(trial);
-        let up: Vec<K> =
-            next.iter().filter(|(k, n)| **n > self.cur.get(k).copied().unwrap_or(0)).map(|(k, _)| k.1).collect();
-        if up.is_empty() { Ok(next) } else { Err(Refused::Kinds(up)) }
+        // A kind `leave_pours` sees to after the clean-up (`crate::judged`).
+        let later = |k: &(bool, K)| matches!(self.goal, Goal::Faults) && *k == (false, K::TraceInPour);
+        let up = |found: &Kinds| -> Vec<K> {
+            let more = |(k, n): &(&(bool, K), &usize)| !later(k) && **n > most.get(k).copied().unwrap_or(0);
+            found.iter().filter(more).map(|(k, _)| k.1).collect()
+        };
+        // The checks that refuse nearly every trial that is refused, then the others.
+        let mut next = kinds_of(&router_core::drc::judge_part(trial, FIRST_CHECKS));
+        let mut worse = up(&next);
+        if worse.is_empty() {
+            for (k, n) in kinds_of(&router_core::drc::judge_rest(trial, FIRST_CHECKS)) {
+                *next.entry(k).or_insert(0) += n;
+            }
+            worse = up(&next);
+        }
+        if !worse.is_empty() {
+            return Err(Refused::Kinds(worse));
+        }
+        // The dearest test, and one that hardly ever refuses: last.
+        if let Goal::Pours(_, thin, _) = &self.goal
+            && !thin.whole(board, trial, net)
+        {
+            return Err(Refused::Pour);
+        }
+        Ok(next)
     }
 }
 
@@ -1715,6 +1835,13 @@ enum Refused {
     Edge,
     Connection,
     Pour,
+    /// Another net's pour is left in more pieces, or a smaller largest one, than when the
+    /// pass began ([`Goal::Pours`]).
+    Split,
+    /// Not enough less in other nets' supply pours ([`Goal::Pours`]).
+    Harm,
+    /// More tracks end in a via off its centre ([`Goal::Pours`]).
+    OffCentre,
     /// DRC kinds up on the board.
     Kinds(Vec<K>),
     /// [`MAX_JUDGED`] reached.

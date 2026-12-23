@@ -205,12 +205,14 @@ impl FillMask {
         let half = board.rules.limits.min_trace_width / 2;
         let reach = bb.inflate(board.rules.max_clearance().max(board.area_clearance(area)) + half);
         let mut mask = FillMask { origin, nx, ny, cells: Vec::new(), half, items: reach, widest: 0, whole: false };
-        for j in 0..ny {
-            for i in 0..nx {
-                let c = mask.centre(i, j);
-                if area.outline.contains(c) && !area.holes.iter().any(|h| h.contains(c)) {
-                    cells[(j * nx + i) as usize] = true;
-                }
+        let mut cut = vec![false; nx as usize];
+        for (j, row) in cells.chunks_mut(nx as usize).enumerate() {
+            let c = mask.centre(0, j as i64);
+            area.outline.contains_row(c.x, CELL, c.y, row);
+            if !area.holes.is_empty() {
+                cut.fill(false);
+                area.holes.iter().for_each(|h| h.contains_row(c.x, CELL, c.y, &mut cut));
+                row.iter_mut().zip(&cut).for_each(|(r, &h)| *r &= !h);
             }
         }
         mask.cells = cells;
@@ -297,6 +299,28 @@ impl FillMask {
         }
     }
 
+    /// Takes `shape`, grown by `d`, out of the raster (cells `but` accepts stay).
+    pub(crate) fn block_shape(&mut self, shape: &Shape, d: Coord, but: &dyn Fn(Point) -> bool) {
+        for k in self.cells_near(shape, d) {
+            if !but(self.centre(k as i64 % self.nx, k as i64 / self.nx)) {
+                self.cells[k] = false;
+            }
+        }
+    }
+
+    /// Leaves only the cells (row-major) `keep` accepts.
+    pub(crate) fn keep_cells(&mut self, keep: impl Fn(usize) -> bool) {
+        for (k, c) in self.cells.iter_mut().enumerate() {
+            *c = *c && keep(k);
+        }
+    }
+
+    /// The cells (row-major) with the raster's columns and first corner: a view for checks
+    /// that walk it.
+    pub(crate) fn raster(&self) -> (&[bool], usize, Point) {
+        (&self.cells, self.nx as usize, self.origin)
+    }
+
     /// Groups of `cuts` (cell index lists from [`FillMask::cut_cells`], e.g. one per item)
     /// whose cells meet (8-connected): per group, the indices into `cuts`, the pieces of
     /// `fill` (this raster labelled with every cut taken out) its cells border, and the box
@@ -377,7 +401,7 @@ impl FillMask {
     }
 
     /// Copper cells whose centre lies within `d` of `shape`.
-    fn cells_near(&self, shape: &Shape, d: Coord) -> Vec<usize> {
+    pub(crate) fn cells_near(&self, shape: &Shape, d: Coord) -> Vec<usize> {
         let mut out = Vec::new();
         let mut one = |part: &Shape| {
             let b = part.bbox().inflate(d);
@@ -501,6 +525,11 @@ impl Fill {
         let (origin, nx, ny, cells) = (mask.origin, mask.nx, mask.ny, &mask.cells);
         let (piece, sizes) = connected(cells, nx as usize);
         Fill { origin, nx, ny, piece, sizes }
+    }
+
+    /// The piece of each cell (row-major, 0: no copper), as [`FillMask::raster`] gives cells.
+    pub(crate) fn piece_cells(&self) -> &[u32] {
+        &self.piece
     }
 
     /// Cells of the raster.
