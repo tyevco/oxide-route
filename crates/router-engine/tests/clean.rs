@@ -291,3 +291,27 @@ fn a_third_run_on_a_via_ends_at_another_pad() {
     assert_eq!(count(&b, drc::ViolationKind::StrictTee), 0);
     assert!(len(&b) <= was + 2.0e6 + 0.5 * 9.0e6, "{} mm, was {}", len(&b) / 1e6, was / 1e6);
 }
+
+/// Pads half a lattice step off the lattice, in a channel too narrow for a way round: from
+/// their centres every way onto the lattice is a jog. Entered off the centre a run is straight.
+#[test]
+fn an_off_lattice_pad_is_entered_off_its_centre() {
+    let mut b = board();
+    let (a, c) = (b.add_net("A", None).unwrap(), b.add_net("C", None).unwrap());
+    for (name, x) in [("A1", 2.0), ("A2", 8.0), ("A3", 14.0)] {
+        pad(&mut b, name, mm(x, 5.1), a);
+    }
+    let wall = [(0.5, 4.57), (19.5, 4.57), (19.5, 5.63), (0.5, 5.63)];
+    run(&mut b, c, TOP, &wall, FixedState::UserFixed);
+    for x in [2.0, 8.0] {
+        let hump = [(0.0, 5.1), (2.0, 5.1), (2.2, 5.3), (2.4, 5.3), (2.6, 5.1), (6.0, 5.1)];
+        run(&mut b, a, TOP, &hump.map(|(d, y)| (x + d, y)), FixedState::Unfixed);
+    }
+    assert_eq!(count(&b, drc::ViolationKind::Jogs), 1);
+    assert_eq!(clean(&mut b), 1);
+    assert_sound(&b);
+    assert_eq!(count(&b, drc::ViolationKind::Jogs), 0);
+    assert_eq!(count(&b, drc::ViolationKind::StrictTee), 0);
+    // The run laid again ends in its pads beside their centres.
+    assert!(b.tracks().any(|(_, t)| t.net == a && t.seg.a.y == t.seg.b.y && t.seg.a.y != mm(0.0, 5.1).y));
+}
