@@ -205,12 +205,14 @@ impl FillMask {
         let half = board.rules.limits.min_trace_width / 2;
         let reach = bb.inflate(board.rules.max_clearance().max(board.area_clearance(area)) + half);
         let mut mask = FillMask { origin, nx, ny, cells: Vec::new(), half, items: reach, widest: 0, whole: false };
-        for j in 0..ny {
-            for i in 0..nx {
-                let c = mask.centre(i, j);
-                if area.outline.contains(c) && !area.holes.iter().any(|h| h.contains(c)) {
-                    cells[(j * nx + i) as usize] = true;
-                }
+        let mut cut = vec![false; nx as usize];
+        for (j, row) in cells.chunks_mut(nx as usize).enumerate() {
+            let c = mask.centre(0, j as i64);
+            area.outline.contains_row(c.x, CELL, c.y, row);
+            if !area.holes.is_empty() {
+                cut.fill(false);
+                area.holes.iter().for_each(|h| h.contains_row(c.x, CELL, c.y, &mut cut));
+                row.iter_mut().zip(&cut).for_each(|(r, &h)| *r &= !h);
             }
         }
         mask.cells = cells;

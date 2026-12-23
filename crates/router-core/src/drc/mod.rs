@@ -359,15 +359,31 @@ pub fn check(board: &Board) -> DrcReport {
 /// run in parallel; results are sorted (violations) or kept in [`CHECKS`] order
 /// (warnings), so reports are deterministic.
 pub fn check_with(board: &Board, opts: &DrcOptions) -> DrcReport {
+    check_some(board, opts, true, &|_| true)
+}
+
+/// The part of [`check`] that the checks `names` (of [`CHECKS`]) make; the hard checks are not
+/// among them. With [`check_rest`] it adds up to the whole, for a judge that a few checks
+/// mostly settle.
+pub fn check_part(board: &Board, names: &[&str]) -> DrcReport {
+    check_some(board, &board.drc, false, &|c| names.contains(&c.name))
+}
+
+/// What [`check`] finds besides [`check_part`] of `names`.
+pub fn check_rest(board: &Board, names: &[&str]) -> DrcReport {
+    check_some(board, &board.drc, true, &|c| !names.contains(&c.name))
+}
+
+fn check_some(board: &Board, opts: &DrcOptions, hard: bool, pick: &(dyn Fn(&Check) -> bool + Sync)) -> DrcReport {
     // The checks run on other threads: they take the caller's memo with them (or share one
     // for this run: several read the same pours).
     let memo = crate::memo::handle().or_new();
     let (hard, found) = rayon::join(
-        || hard_checks(board),
+        || if hard { hard_checks(board) } else { Default::default() },
         || -> Vec<(&Check, Vec<Violation>)> {
             CHECKS
                 .par_iter()
-                .filter(|c| !opts.skip.contains(c.name))
+                .filter(|c| pick(c) && !opts.skip.contains(c.name))
                 .map(|c| (c, memo.enter(|| (c.run)(board))))
                 .collect()
         },

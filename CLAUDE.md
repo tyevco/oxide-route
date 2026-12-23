@@ -480,7 +480,18 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   copper, no strict tee or jog more), no DRC kind above its count when the pass began, no
   track end more off a via's centre, and other nets' pours in no more islands also when
   poured at the zones' `min_thickness` and half of it (`clean::pours::Thin`: `fill` keeps
-  ways the EDA tool drops). Only `Unfixed` copper of the net moves; log target `leave_pours`.
+  ways the EDA tool drops). Islands do not see an outer ground pour cut up (its parts stay
+  joined through the planes by their vias), so every other net's pour, ground's included, is
+  also judged by the pieces the EDA tool's refill leaves (`router_core::pieces::PourPieces`:
+  the zone's minimum width, thermal reliefs and spokes, zones that fill first; re-poured
+  only round changed tracks and vias), always against the board as the pass began, so all kept
+  reroutes together count (`clean::pours::Whole`): no piece in two parts of 10 mm² or more
+  each (a tenth of the largest piece on small pours), and neither the largest piece nor the
+  whole pour down by over 2 % (or 4 mm², up to 10 %). Where a route would, the clean search
+  runs once more with the places it cut priced (`PourCuts`) and, in one price set, ground
+  copper (`Preferences::ground`). Its judge runs the cheap tests first, then the DRC checks
+  that refuse most (`drc::check_part`), then the others (`drc::check_rest`). Only `Unfixed`
+  copper of the net moves; log target `leave_pours`.
 - Stage order and inputs live in `router_pipeline` only: the CLI (`build_pipeline`), `bench`
   and embedders build a `Pipeline`; never sequence fanout / route / optimise / tune by hand in
   a front end. The CLI and `bench` order them fanout, route, optimise, tune, skew rules,

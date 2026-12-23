@@ -2,6 +2,8 @@
 
 use router_core::board::{Footprint, FootprintPin, Padstack, Placement, Zone};
 use router_core::connectivity::ratsnest;
+use router_core::layer::LayerKind;
+use router_core::pieces::PourPieces;
 use router_core::rules::{LayerRule, NetClass, Rules};
 use router_core::units::UM;
 use router_core::{Board, FixedState, LayerId, NetId, Point, Polygon, Rect, Shape, Stackup, drc};
@@ -383,4 +385,70 @@ fn held_traces_stay_in_the_pour() {
     let other = b.add_net("B", None).unwrap();
     assert_eq!(leave(&mut b, Some(vec![other])), 0);
     assert_eq!(copper(&b), was);
+}
+
+/// [`poured`] with a ground plane between the two layers, and a ground pour on the bottom from `from` to
+/// `to`, tied to it by vias at both its ends.
+fn over_ground(from: Point, to: Point) -> (Board, NetId) {
+    let (two, _) = poured(FixedState::Unfixed);
+    let mut stackup = Stackup::kicad_signal(3);
+    stackup.layer_mut(LayerId(1)).kind = LayerKind::Plane;
+    let mut b = Board::new("t", stackup, two.rules.clone(), two.outline().clone());
+    let all = b.stackup().all();
+    let via = b.add_padstack(Padstack::through("Via", all, Shape::circle(Point::ORIGIN, 300 * UM), 300 * UM));
+    let d = b.rules.default_class();
+    b.rules.class_mut(d).via_padstack = Some(via);
+    let r = b.add_net("VCC3V3", None).unwrap();
+    let a = b.add_net("A", None).unwrap();
+    let g = b.add_net("GND", None).unwrap();
+    let supply = two.zones().next().unwrap().1.clone();
+    let all = Polygon::from_rect(&Rect::new(mm(0.5, 0.5), mm(19.5, 19.5)));
+    let pour = Polygon::from_rect(&Rect::new(from, to));
+    for (layer, outline) in [(LayerId(1), all), (LayerId(2), pour)] {
+        b.add_zone(Zone { net: g, layer, outline, ..supply.clone() }).unwrap();
+    }
+    b.add_zone(supply).unwrap();
+    pad(&mut b, "IN", mm(3.0, 10.0), r);
+    pad(&mut b, "OUT", mm(17.0, 10.0), r);
+    pad(&mut b, "A1", mm(10.0, 3.0), a);
+    pad(&mut b, "A2", mm(10.0, 17.0), a);
+    run(&mut b, a, TOP, &[(10.0, 3.0), (10.0, 17.0)], FixedState::Unfixed);
+    for x in [from.x + 1_000_000, to.x - 1_000_000] {
+        b.add_via(g, Point::new(x, mm(0.0, 8.2).y), via, None, FixedState::UserFixed).unwrap();
+    }
+    (b, a)
+}
+
+/// Parts of the ground pour on the bottom of `mm²` or more, as the EDA tool fills it.
+fn ground_parts(b: &Board, least: f64) -> usize {
+    PourPieces::new(b).zones().filter(|z| z.layer == LayerId(2)).map(|z| z.count(least)).sum()
+}
+
+/// Every way under the supply pour cuts the ground pour there in two. Its halves stay joined
+/// through the plane, so no island shows it, but the reroute is refused.
+#[test]
+fn a_reroute_that_splits_a_ground_pour_is_refused() {
+    let (mut b, a) = over_ground(mm(2.0, 7.5), mm(18.0, 12.5));
+    assert!(drc::check(&b).is_clean());
+    assert_eq!(count(&b, drc::ViolationKind::TraceInPour), 1);
+    assert_eq!(ground_parts(&b, 1.0), 1);
+    let was = copper(&b);
+    assert_eq!(leave(&mut b, None), 0);
+    assert_eq!(copper(&b), was);
+    // Without that ground pour it goes there.
+    let (id, _) = b.zones().find(|(_, z)| z.layer == LayerId(2)).unwrap();
+    b.remove_zone(id);
+    assert_eq!(leave(&mut b, None), 1);
+    assert!(b.tracks().any(|(_, t)| t.net == a && t.layer == LayerId(2)));
+}
+
+/// A ground pour that stays whole round the ends of the new way is no reason to refuse it.
+#[test]
+fn a_slot_in_a_ground_pour_is_allowed() {
+    let (mut b, a) = over_ground(mm(1.0, 1.0), mm(19.0, 19.0));
+    assert_eq!(leave(&mut b, None), 1);
+    assert_sound(&b);
+    assert_eq!(count(&b, drc::ViolationKind::TraceInPour), 0);
+    assert!(b.tracks().any(|(_, t)| t.net == a && t.layer == LayerId(2)));
+    assert_eq!(ground_parts(&b, 1.0), 1);
 }

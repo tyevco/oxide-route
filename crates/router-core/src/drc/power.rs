@@ -306,6 +306,12 @@ impl<'a> PourTest<'a> {
             return false;
         }
         let reach = board.rules.max_clearance().max(board.area_clearance(area)) + 2 * half;
+        // Every disc tried lies within this one (2 nm: their centres are rounded): what keeps
+        // clear of it keeps clear of them all.
+        let all = Shape::circle(p, 2 * half + 2);
+        let near = |sh: &Shape, d: Coord| !sh.clearance_ok(&all, d);
+        let slack = |d: Coord| (d - POUR_SLACK).max(0);
+        let reliefs: Vec<&(&Shape, Coord)> = self.reliefs.iter().filter(|(sh, gap)| near(sh, slack(*gap))).collect();
         let voids: Vec<(std::borrow::Cow<'_, Shape>, Option<Coord>)> = board
             .query_rect(area.layer, Rect::from_center(p, 2 * reach, 2 * reach))
             .filter_map(|it| {
@@ -316,19 +322,19 @@ impl<'a> PourTest<'a> {
                         (!k.exempts(Some(area.net)) && matches!(k.kind, KeepoutKind::All) && k.holes.is_empty())
                             .then_some((shape, None))
                     }
-                    _ => pour_void(board, area, it).map(|d| (shape, Some(d))),
+                    _ => pour_void(board, area, it).filter(|&d| near(&shape, slack(d))).map(|d| (shape, Some(d))),
                 }
             })
             .collect();
         let fits = |c: Point| {
             let dot = Shape::circle(c, half);
             area.contains(c)
-                && self.reliefs.iter().all(|(sh, gap)| sh.clearance_ok(&dot, (*gap - POUR_SLACK).max(0)))
+                && reliefs.iter().all(|(sh, gap)| sh.clearance_ok(&dot, slack(*gap)))
                 && self.over.iter().all(|(o, kept, d)| {
                     !o.any_near(c, half + (*d - POUR_SLACK).max(0), &|k| !finally || kept.contains(&k))
                 })
                 && voids.iter().all(|(sh, d)| match d {
-                    Some(d) => sh.clearance_ok(&dot, (*d - POUR_SLACK).max(0)),
+                    Some(d) => sh.clearance_ok(&dot, slack(*d)),
                     None => !sh.intersects(&dot),
                 })
         };
