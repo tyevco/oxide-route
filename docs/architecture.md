@@ -182,6 +182,34 @@ of CPU. What is left of the pass is capped searches that end without a path (the
 expansion count is part of the output, so pruning them would change results) and the
 optimiser's shape passes run on both boards of each kept net.
 
+The clean-joins stage then took 135 s and 112 s of the same two runs, most of it the
+whole-board `drc::check` that judges each trial: the memo was the calling thread's, the
+checks run on worker threads, so every check poured every zone again (twice: once for the
+layout rules, once for the thermal pads). Same output, byte for byte, with less work:
+* `drc::check` takes the caller's memo to its workers (`memo::handle`, `Handle::enter`);
+  results two checks ask for at once are made once. A board's pads, nets, padstacks,
+  keepouts and zones are compared by the identity of their copy-on-write arenas
+  (`board::Design`), so a key costs only its tracks and vias;
+* a pour the changed copper does cut is made from the most alike remembered one, poured
+  again round what differs (`fill::Poured::patched`), and each zone's pour, warnings and
+  thermal pads are made in parallel (`memo::par_map`);
+* pieces are labelled by runs of cells instead of a flood from cell to cell
+  (`fill::connected`), the erosion behind `PourSliver` works on whole raster rows,
+  `route_legal` (behind `ExtraBends`) asks the spatial index for the net's copper near
+  the route, and `fab_edge_clearances` measures only to edges near the item;
+* the clean search keeps its states in flat arrays by lattice node, and the four price
+  sets of one connection share what the board alone answers (`clean::Ground`); those after
+  the first run in parallel and are judged in order.
+
+The skew-rules and thermals stages, which judge the same way, run in a memo too. A random
+edit test compares a remembered whole-board report with a fresh one (as do runs on real
+boards). The clean-joins stage alone on the two routed boards: CPU 177 s → 37 s
+and 125 s → 35 s, wall 29 s and 28 s with both at once beside a third run. In the
+re-route's whole run the ground drops' slide went from 66 s to 16–25 s, the skew stage from
+33 s to 10 s and the thermals stage from 52 s to 13 s, on a busier machine than the base's.
+What is left of the clean stage is about half search (some searches run to their expansion
+budget, which is part of the output) and half DRC; the routing itself is unchanged.
+
 The via counts are not like for like: the originals include GND stitching fields, which
 oxide-route does not generate (only per-class stitching next to signal vias). The table is
 reproducible: `OXIDE_KICAD_BOARDS=<dirs> cargo run -p router-cli --release -- bench
@@ -609,8 +637,8 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        a route laid under its class width for a larger share of the net's copper is refused. On a real
        6-layer board it took the partial run's jogs 8 → 0 and tee spots 202 → 193 (the
        routed signals' 17 → 8), the full re-route's 6 → 2 (both supplies) and 391 → 381,
-       with antipad webs and pour slivers down too, for 2 to 4 minutes more on a busy
-       4-core machine (most of it the whole-board DRC of about 50 trials). Run at the end
+       with antipad webs and pour slivers down too, for about half a minute more (2 to 4
+       minutes before the work under **Optimiser speed** above). Run at the end
        of the optimise stage instead, the thermals stage found one pad fewer to relieve and
        two pour wraps its reroute used to take out stayed.
        Tried and dropped: moving up to three other nets out of the way (no net gained on

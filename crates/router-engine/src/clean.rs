@@ -21,7 +21,9 @@
 //! board). Everything is transactional, judged on the whole board's DRC.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering::Relaxed};
 
 use router_core::board::Zone;
 use router_core::connectivity::copper_islands;
@@ -30,13 +32,15 @@ use router_core::ids::{ItemRef, NetId, PadstackId, TrackId, ViaId};
 use router_core::units::{Coord, MM};
 use router_core::{Board, FixedState, LayerId, LayerSet, Point, Shape};
 
+use rayon::prelude::*;
+
 use crate::access::{Access, Conn, chain_order, daisy_chainable, island_access, pin_necks};
-use crate::astar::{ANTIPAD_COST, Avoid, Congestion, Env, F, HOLE_NECK_COST, Path, Seg, ViaAt, merge};
+use crate::astar::{ANTIPAD_COST, Avoid, Congestion, Env, HOLE_NECK_COST, Path, Seg, ViaAt, merge};
 use crate::branches::clip_outside;
 use crate::fx::FxMap;
 use crate::grid::{DIRS, Grid, dir_of, doglegs, octile, turn};
 use crate::optimize::{copper_islands_of, islands_of, merge_straight};
-use crate::pathfinder::{Job, JobRoute, RouteOptions, commit, pours_whole, strip_unfixed, tune};
+use crate::pathfinder::{Job, JobRoute, RouteOptions, commit, pours_whole_as, strip_unfixed, tune};
 use crate::soft::SoftIndex;
 
 /// What a jog costs the search, as track length (nm).
@@ -116,13 +120,198 @@ enum Last {
     Right,
 }
 
-/// (i, j, layer index, heading (8: none), run since the last turn or stop, its start).
-type State = (i64, i64, usize, usize, u8, Last);
+/// The states to go on from, cheapest first (of equals, the first pushed). Each is one
+/// number: the bits of its cost (at least 0, so they sort as the cost does), a counter and
+/// the state's index.
+#[derive(Default)]
+struct Open {
+    heap: BinaryHeap<Reverse<u128>>,
+    pushed: u32,
+}
 
+impl Open {
+    fn push(&mut self, cost: f64, state: u32) {
+        debug_assert!(cost >= 0.0);
+        self.pushed += 1;
+        let key = u128::from(cost.to_bits()) << 64 | u128::from(self.pushed) << 32 | u128::from(state);
+        self.heap.push(Reverse(key));
+    }
+
+    fn pop(&mut self) -> Option<(f64, u32)> {
+        let Reverse(key) = self.heap.pop()?;
+        Some((f64::from_bits((key >> 64) as u64), key as u32))
+    }
+}
+
+/// How a state was reached.
+#[derive(Clone, Copy)]
 enum Step {
-    Start(Vec<Point>),
+    /// By the way `n` onto the lattice ([`States::starts`]).
+    Start(u32),
     Move,
-    Via(PadstackId),
+    Via,
+}
+
+/// A state reached: where (its node, heading, run and the run's start), its cost, and how
+/// from which other (index; [`NONE`]: a start). Kept small: a search reaches many.
+struct Reached {
+    g: f64,
+    node: u32,
+    parent: u32,
+    step: Step,
+    /// The next state reached on its node with its heading ([`NONE`]: the last).
+    next: u32,
+    dir: u8,
+    run: u8,
+    last: Last,
+}
+
+const NONE: u32 = u32::MAX;
+
+/// What a search knows of a lattice node on one layer, worked out as it is needed.
+struct Node {
+    /// Column, row and layer index.
+    at: (i64, i64, usize),
+    /// The estimate from here to the goal.
+    h: f64,
+    /// Whether it lies on the net's own pads or vias.
+    on_anchor: Option<bool>,
+    /// Per heading: the cost of the move there (infinite: not legal; NaN: not asked yet).
+    moves: [f64; 8],
+    /// Per heading: the cost here with a run long enough for anything (infinite: not reached).
+    free: [f64; 8],
+    /// Per heading (the last: none): the first of the states reached here.
+    first: [u32; 9],
+}
+
+/// The states a search reached and the nodes it saw: each node found by its place on the
+/// lattice, each state among the few of its node and heading.
+struct States<'a> {
+    grid: &'a Grid,
+    layers: usize,
+    all: Vec<Reached>,
+    /// Ways from the ends onto the lattice.
+    starts: Vec<Vec<Point>>,
+    /// Per node (by layer, row, column): one more than its index in `nodes`, 0 for none.
+    place: Vec<u32>,
+    nodes: Vec<Node>,
+}
+
+/// What the board itself answers the searches of one connection at several prices (one net,
+/// one pair of ends, one board, nothing tentative): which moves and via sites are legal,
+/// and what a via there costs before its price. Worked out by whichever search asks first.
+struct Ground {
+    /// Per node (as [`States::place`]): a bit per heading whose move was judged (low byte),
+    /// and one per legal move (high byte).
+    moves: Vec<AtomicU16>,
+    /// Per lattice point: the bits of a via's cost factor (0: not judged; NaN: not legal).
+    vias: Vec<AtomicU64>,
+}
+
+/// At the class width, and narrowed.
+type Grounds = [OnceLock<Ground>; 2];
+
+impl Ground {
+    fn new(grid: &Grid, layers: usize) -> Self {
+        let cells = ((grid.i1 - grid.i0 + 1).max(0) * (grid.j1 - grid.j0 + 1).max(0)) as usize;
+        Ground {
+            moves: (0..cells * layers).map(|_| AtomicU16::new(0)).collect(),
+            vias: (0..cells).map(|_| AtomicU64::new(0)).collect(),
+        }
+    }
+
+    /// Whether the move `d` from the node at `place` is legal (`judge` says so).
+    fn move_ok(&self, place: usize, d: usize, judge: impl FnOnce() -> bool) -> bool {
+        let known = self.moves[place].load(Relaxed);
+        if known & 1 << d != 0 {
+            return known & 1 << (d + 8) != 0;
+        }
+        let ok = judge();
+        self.moves[place].fetch_or(1 << d | u16::from(ok) << (d + 8), Relaxed);
+        ok
+    }
+
+    /// The cost factor of a via on lattice point `cell` (`judge` gives it: at least 1).
+    fn via(&self, cell: usize, judge: impl FnOnce() -> Option<f64>) -> Option<f64> {
+        let known = self.vias[cell].load(Relaxed);
+        let c = if known != 0 {
+            f64::from_bits(known)
+        } else {
+            let c = judge().unwrap_or(f64::NAN);
+            self.vias[cell].store(c.to_bits(), Relaxed);
+            c
+        };
+        (!c.is_nan()).then_some(c)
+    }
+}
+
+impl<'a> States<'a> {
+    fn new(grid: &'a Grid, layers: usize) -> Self {
+        let cells = ((grid.i1 - grid.i0 + 1).max(0) * (grid.j1 - grid.j0 + 1).max(0)) as usize;
+        States { grid, layers, all: Vec::new(), starts: Vec::new(), place: vec![0; cells * layers], nodes: Vec::new() }
+    }
+
+    /// The lattice point (i, j), numbered by row and column.
+    fn cell(&self, i: i64, j: i64) -> usize {
+        let g = self.grid;
+        ((j - g.j0) * (g.i1 - g.i0 + 1) + (i - g.i0)) as usize
+    }
+
+    /// The node (i, j) on layer `li`, `h` its estimate.
+    fn node(&mut self, i: i64, j: i64, li: usize, h: impl Fn(Point) -> f64) -> usize {
+        let g = self.grid;
+        let at = self.cell(i, j) * self.layers + li;
+        if self.place[at] == 0 {
+            let h = h(g.pt(i, j));
+            self.nodes.push(Node {
+                at: (i, j, li),
+                h,
+                on_anchor: None,
+                moves: [f64::NAN; 8],
+                free: [f64::INFINITY; 8],
+                first: [NONE; 9],
+            });
+            self.place[at] = self.nodes.len() as u32;
+        }
+        self.place[at] as usize - 1
+    }
+
+    /// Reaches `node` heading `dir` after a run of `run` that began with `last`, at cost
+    /// `g`, unless that is no cheaper than it was reached before (by over `slack`); the
+    /// state's index if it is.
+    fn reach(
+        &mut self,
+        node: usize,
+        (dir, run, last): (usize, u8, Last),
+        g: f64,
+        slack: f64,
+        (parent, step): (u32, Step),
+    ) -> Option<u32> {
+        let first = self.nodes[node].first[dir];
+        let mut at = first;
+        while at != NONE {
+            let r = &self.all[at as usize];
+            if (r.run, r.last) == (run, last) {
+                break;
+            }
+            at = r.next;
+        }
+        if at == NONE {
+            at = self.all.len() as u32;
+            self.all.push(Reached { g, node: node as u32, parent, step, next: first, dir: dir as u8, run, last });
+            self.nodes[node].first[dir] = at;
+        } else {
+            let old = &mut self.all[at as usize];
+            if g >= old.g - slack {
+                return None;
+            }
+            (old.g, old.parent, old.step) = (g, parent, step);
+        }
+        if (run, last) == (RUN_CAP, Last::Pad) && dir < 8 {
+            self.nodes[node].free[dir] = g;
+        }
+        Some(at)
+    }
 }
 
 /// Length `len` (nm) in [`RUN_UNIT`]s, capped.
@@ -213,9 +402,10 @@ fn landings(env: &Env<'_>, net: NetId, li: usize, p: Point, anchors: &Anchors) -
     out
 }
 
-/// One clean search (see the module docs) from `src` to `dst`, committed copper hard,
-/// tentative copper priced by `env.cong.pf`.
-fn search(env: &Env<'_>, net: NetId, src: &[End], dst: &[End]) -> Option<Path> {
+/// One clean search (see the module docs) from `src` to `dst`, committed copper hard, no
+/// tentative copper about. `ground` is what searches of this connection at other prices
+/// found out.
+fn search(env: &Env<'_>, net: NetId, src: &[End], dst: &[End], ground: &Ground) -> Option<Path> {
     let (board, grid) = (env.board, env.grid);
     let anchors = Anchors::of(board, net);
     let pitch = grid.pitch as f64;
@@ -262,20 +452,20 @@ fn search(env: &Env<'_>, net: NetId, src: &[End], dst: &[End]) -> Option<Path> {
     let h =
         |p: Point| targets.iter().map(|&t| octile(p, t)).fold(f64::INFINITY, f64::min) * min_delay * env.tune.weight;
 
-    let mut g: FxMap<State, f64> = FxMap::default();
-    let mut parent: FxMap<State, (Option<State>, Step)> = FxMap::default();
-    let mut heap = BinaryHeap::new();
-    let mut tick = 0u64;
+    let mut states = States::new(grid, env.layers.len());
+    let mut open = Open::default();
     for s in src {
         let s = match s {
             End::Anchor(a) => a,
             End::Cut { at, layer, dir } => {
                 if let (Some(li), Some((i, j))) = (env.layer_index(*layer), grid.node_at(*at)) {
-                    let st = (i, j, li, *dir, RUN_CAP, Last::Pad);
-                    g.insert(st, 0.0);
-                    parent.insert(st, (None, Step::Start(vec![*at])));
-                    tick += 1;
-                    heap.push(Reverse((F(h(*at)), tick, st)));
+                    let node = states.node(i, j, li, h);
+                    let way = states.starts.len() as u32;
+                    states.starts.push(vec![*at]);
+                    if let Some(k) = states.reach(node, (*dir, RUN_CAP, Last::Pad), 0.0, 0.0, (NONE, Step::Start(way)))
+                    {
+                        open.push(h(*at), k);
+                    }
                 }
                 continue;
             }
@@ -296,44 +486,40 @@ fn search(env: &Env<'_>, net: NetId, src: &[End], dst: &[End]) -> Option<Path> {
                     let (run, last) = settle(run, last, via_run);
                     (d, run, last)
                 };
-                let st = (i, j, li, dir, run, last);
-                if g.get(&st).is_none_or(|&old| c < old) {
-                    g.insert(st, c);
-                    parent.insert(st, (None, Step::Start(poly)));
-                    tick += 1;
-                    heap.push(Reverse((F(c + h(grid.pt(i, j))), tick, st)));
+                let node = states.node(i, j, li, h);
+                let way = states.starts.len() as u32;
+                if let Some(k) = states.reach(node, (dir, run, last), c, 0.0, (NONE, Step::Start(way))) {
+                    states.starts.push(poly);
+                    open.push(c + states.nodes[node].h, k);
                 }
             }
         }
     }
     // Finished states with their way in: returned once nothing cheaper is left.
-    let mut done: Option<(f64, State, Vec<Point>)> = None;
-    let mut cache: FxMap<(i64, i64, usize, usize), Option<f64>> = FxMap::default();
-    let mut via_cache: FxMap<(i64, i64), Option<f64>> = FxMap::default();
-    let mut inside: FxMap<(i64, i64, usize), bool> = FxMap::default();
+    let mut done: Option<(f64, u32, Vec<Point>)> = None;
+    // Length of a straight and of a diagonal move.
+    let steps = [0, 1].map(|d| Point::ORIGIN.dist(step_of(d, grid.pitch)));
     let mut expanded = 0usize;
-    while let Some(Reverse((F(f), _, st))) = heap.pop() {
+    while let Some((f, at)) = open.pop() {
         if done.as_ref().is_some_and(|d| d.0 <= f) {
             break;
         }
-        let gc = g[&st];
-        let (i, j, li, dir, run, last) = st;
-        let here = grid.pt(i, j);
-        if f > gc + h(here) + 1e-6 {
+        let Reached { node, dir, run, last, g: gc, .. } = states.all[at as usize];
+        let (node, dir) = (node as usize, dir as usize);
+        if f > gc + states.nodes[node].h + 1e-6 {
             continue; // stale
         }
         // As cheap with a run long enough for anything: that state does all this one can.
-        if dir < 8
-            && (run, last) != (RUN_CAP, Last::Pad)
-            && g.get(&(i, j, li, dir, RUN_CAP, Last::Pad)).is_some_and(|&o| o <= gc)
-        {
+        if dir < 8 && (run, last) != (RUN_CAP, Last::Pad) && states.nodes[node].free[dir] <= gc {
             continue;
         }
         expanded += 1;
         if expanded > env.tune.budget {
             break;
         }
-        let on_anchor = *inside.entry((i, j, li)).or_insert_with(|| anchors.cover(env.layers[li], here));
+        let (i, j, li) = states.nodes[node].at;
+        let here = grid.pt(i, j);
+        let on_anchor = *states.nodes[node].on_anchor.get_or_insert_with(|| anchors.cover(env.layers[li], here));
         for (poly, c) in goals.get(&(i, j, li)).into_iter().flatten() {
             let mut cost = gc + c;
             if poly.len() >= 2 {
@@ -355,7 +541,7 @@ fn search(env: &Env<'_>, net: NetId, src: &[End], dst: &[End]) -> Option<Path> {
                 }
             }
             if done.as_ref().is_none_or(|d| cost < d.0) {
-                done = Some((cost, st, poly.clone()));
+                done = Some((cost, at, poly.clone()));
             }
         }
         for (d, &(di, dj)) in DIRS.iter().enumerate() {
@@ -369,17 +555,25 @@ fn search(env: &Env<'_>, net: NetId, src: &[End], dst: &[End]) -> Option<Path> {
                 continue;
             }
             let there = grid.pt(ni, nj);
-            let Some(cost) = *cache.entry((i, j, li, d)).or_insert_with(|| {
-                let ov = env.seg_eval(net, env.layers[li], here, there, 0)?.1;
-                let c = env.move_cost(li, here, there, ov, (i, j));
-                // Near the edge of what fabs like: a last resort here, where nothing
-                // else is gained by it.
-                let fab = env.prefs.fab_edge[li];
-                Some(if fab > 0 && !board.edge_ok(there, fab) { c * EDGE_SCALE } else { c })
-            }) else {
+            let place = states.cell(i, j) * env.layers.len() + li;
+            let cost = &mut states.nodes[node].moves[d];
+            if cost.is_nan() {
+                let legal = || env.seg_eval(net, env.layers[li], here, there, 0).is_some();
+                *cost = if ground.move_ok(place, d, legal) {
+                    let c = env.move_cost(li, here, there, 0, (i, j));
+                    // Near the edge of what fabs like: a last resort here, where nothing
+                    // else is gained by it.
+                    let fab = env.prefs.fab_edge[li];
+                    if fab > 0 && !board.edge_ok(there, fab) { c * EDGE_SCALE } else { c }
+                } else {
+                    f64::INFINITY
+                };
+            }
+            let cost = *cost;
+            if cost.is_infinite() {
                 continue;
-            };
-            let len = here.dist(there);
+            }
+            let len = steps[d % 2];
             let run = if bends { run_of(len) } else { run_of(len + (run as Coord * RUN_UNIT) as f64) };
             let mut ng = gc + cost;
             if bends {
@@ -389,12 +583,9 @@ fn search(env: &Env<'_>, net: NetId, src: &[End], dst: &[End]) -> Option<Path> {
                 ng += JOG_COST;
             }
             let (run, next) = settle(run, next, via_run);
-            let ns = (ni, nj, li, d, run, next);
-            if g.get(&ns).is_none_or(|&old| ng < old - 1e-9) {
-                g.insert(ns, ng);
-                parent.insert(ns, (Some(st), Step::Move));
-                tick += 1;
-                heap.push(Reverse((F(ng + h(there)), tick, ns)));
+            let to = states.node(ni, nj, li, h);
+            if let Some(k) = states.reach(to, (d, run, next), ng, 1e-9, (at, Step::Move)) {
+                open.push(ng + states.nodes[to].h, k);
             }
         }
         // A layer change: the run into it ends (and began) outside its pad.
@@ -406,29 +597,23 @@ fn search(env: &Env<'_>, net: NetId, src: &[End], dst: &[End]) -> Option<Path> {
         if !span.contains(env.layers[li]) {
             continue;
         }
-        let cost = *via_cache.entry((i, j)).or_insert_with(|| {
+        let factor = ground.via(states.cell(i, j), || {
             if anchors.cover_any(here) {
                 return None;
             }
-            let ov = env.via_eval(net, ps, here)?;
-            let mut c = 1.0 + env.cong.pf * ov as f64 + ANTIPAD_COST * env.antipad_crowding(net, ps, here) as f64;
-            if env.hole_binds(ps, here) {
-                c += HOLE_NECK_COST;
-            }
-            Some(c * env.tune.via_cost)
+            env.via_eval(net, ps, here)?;
+            let c = 1.0 + ANTIPAD_COST * env.antipad_crowding(net, ps, here) as f64;
+            Some(if env.hole_binds(ps, here) { c + HOLE_NECK_COST } else { c })
         });
-        let Some(cost) = cost else { continue };
+        let Some(cost) = factor.map(|c| c * env.tune.via_cost) else { continue };
         for (lj, &layer) in env.layers.iter().enumerate() {
             if lj == li || !span.contains(layer) || !stub_ok(ps, env.layers[li], layer) {
                 continue;
             }
-            let ns = (i, j, lj, 8, 0, Last::Via);
             let ng = gc + cost;
-            if g.get(&ns).is_none_or(|&old| ng < old - 1e-9) {
-                g.insert(ns, ng);
-                parent.insert(ns, (Some(st), Step::Via(ps)));
-                tick += 1;
-                heap.push(Reverse((F(ng + h(here)), tick, ns)));
+            let to = states.node(i, j, lj, h);
+            if let Some(k) = states.reach(to, (8, 0, Last::Via), ng, 1e-9, (at, Step::Via)) {
+                open.push(ng + states.nodes[to].h, k);
             }
         }
     }
@@ -442,33 +627,31 @@ fn search(env: &Env<'_>, net: NetId, src: &[End], dst: &[End]) -> Option<Path> {
         "search"
     );
     let (_, last, tail) = done?;
-    let path = build(env, net, last, &parent, tail);
+    let path = build(env, net, last, &states, via_ps, tail);
     (!path.hole_clash(board)).then_some(path)
 }
 
-/// The path ending in `last` and then along `tail`.
-fn build(
-    env: &Env<'_>,
-    net: NetId,
-    last: State,
-    parent: &FxMap<State, (Option<State>, Step)>,
-    tail: Vec<Point>,
-) -> Path {
-    let mut states = vec![last];
-    while let Some(p) = parent[states.last().expect("state")].0 {
-        states.push(p);
+/// The path ending in state `last` and then along `tail`, its vias of padstack `via`.
+fn build(env: &Env<'_>, net: NetId, last: u32, states: &States<'_>, via: Option<PadstackId>, tail: Vec<Point>) -> Path {
+    let mut chain = Vec::new();
+    let mut at = last;
+    while at != NONE {
+        let r = &states.all[at as usize];
+        chain.push(r);
+        at = r.parent;
     }
-    states.reverse();
+    chain.reverse();
     let mut vias = Vec::new();
     let mut runs: Vec<(usize, Vec<Point>)> = Vec::new();
-    for st in &states {
-        let p = env.grid.pt(st.0, st.1);
-        match &parent[st].1 {
-            Step::Start(poly) => runs.push((st.2, poly.clone())),
+    for Reached { node, step, .. } in chain {
+        let (i, j, li) = states.nodes[*node as usize].at;
+        let p = env.grid.pt(i, j);
+        match *step {
+            Step::Start(n) => runs.push((li, states.starts[n as usize].clone())),
             Step::Move => runs.last_mut().expect("run").1.push(p),
-            Step::Via(ps) => {
-                vias.push(ViaAt { at: p, padstack: *ps });
-                runs.push((st.2, vec![p]));
+            Step::Via => {
+                vias.extend(via.map(|padstack| ViaAt { at: p, padstack }));
+                runs.push((li, vec![p]));
             }
         }
     }
@@ -553,8 +736,16 @@ fn own_copper(board: &Board, net: NetId, ends: &[Point], anchors: &Anchors) -> (
     (avoid, gaps)
 }
 
-/// Joins `src` to `dst` on `board` by a clean search and commits it. `None` if there is no way.
-fn connect(board: &mut Board, net: NetId, (src, dst): (&[End], &[End]), price: Price, ctx: &Ctx) -> Option<()> {
+/// Joins `src` to `dst` on `board` by a clean search and commits it. `None` if there is no
+/// way. `grounds`: shared by the calls that join the same ends on copies of one board.
+fn connect(
+    board: &mut Board,
+    net: NetId,
+    (src, dst): (&[End], &[End]),
+    price: Price,
+    ctx: &Ctx,
+    grounds: &Grounds,
+) -> Option<()> {
     let zones: Vec<Vec<&Zone>> = board
         .stackup()
         .routable()
@@ -591,7 +782,8 @@ fn connect(board: &mut Board, net: NetId, (src, dst): (&[End], &[End]), price: P
         env.narrow = narrow;
         env.prefs.for_job(board, &job);
         env.prefs.budget_pours = Some((zones.clone(), price.pours));
-        search(&env, net, src, dst)
+        let ground = grounds[usize::from(narrow)].get_or_init(|| Ground::new(&ctx.grid, env.layers.len()));
+        search(&env, net, src, dst, ground)
     })?;
     if class.max_vias.is_some_and(|m| path.vias.len() > m as usize) {
         return None;
@@ -601,6 +793,7 @@ fn connect(board: &mut Board, net: NetId, (src, dst): (&[End], &[End]), price: P
 }
 
 /// Joins `islands` of `net` on `board` as an open chain in `order` by clean searches.
+/// `grounds`: of the first join, shared by the calls for one chain on copies of one board.
 fn chain(
     board: &mut Board,
     net: NetId,
@@ -608,8 +801,9 @@ fn chain(
     order: &[usize],
     price: Price,
     ctx: &Ctx,
+    grounds: &Grounds,
 ) -> Option<()> {
-    for w in order.windows(2) {
+    for (k, w) in order.windows(2).enumerate() {
         // Each anchor is entered and left once: ends already taken are not offered.
         let open = |k: usize| -> Vec<End> {
             let all = island_access(board, &islands[k]);
@@ -617,7 +811,8 @@ fn chain(
             (if free.is_empty() { all } else { free }).into_iter().map(End::Anchor).collect()
         };
         let (src, dst) = (open(w[0]), open(w[1]));
-        connect(board, net, (&src, &dst), price, ctx)?;
+        let own = Grounds::default();
+        connect(board, net, (&src, &dst), price, ctx, if k == 0 { grounds } else { &own })?;
     }
     Some(())
 }
@@ -1054,7 +1249,13 @@ fn reroute(board: &mut Board, nets: &[NetId], snap: Coord, pitch: Coord, origin:
         empty: SoftIndex::new(board.stackup().len(), reach),
         opts: RouteOptions { pitch, grid_origin: origin, snap, ..RouteOptions::default() },
     };
-    let mut judge = Judge { refused: Default::default(), cur: kinds(board), judged: 0, snap: snap.max(1) };
+    let mut judge = Judge {
+        refused: Default::default(),
+        islands: Default::default(),
+        cur: kinds(board),
+        judged: 0,
+        snap: snap.max(1),
+    };
     let mut done = 0;
     for phase in [Phase::Windows, Phase::Links] {
         for &(net, _) in &flagged {
@@ -1112,12 +1313,18 @@ fn attempt(board: &mut Board, net: NetId, phase: Phase, ctx: &Ctx, judge: &mut J
             if w.keep.is_empty() && !tried.insert(w.remove.clone()) {
                 continue;
             }
-            for price in PRICES {
-                let mut b = board.clone();
-                w.open(&mut b);
-                if connect(&mut b, net, (&w.src, &w.dst), price, ctx).is_some() && judge.keeps(board, b, net) {
-                    return true;
-                }
+            let grounds = Grounds::default();
+            let mut open = board.clone();
+            w.open(&mut open);
+            let laid = |price| {
+                let mut b = open.clone();
+                connect(&mut b, net, (&w.src, &w.dst), price, ctx, &grounds).map(|()| b)
+            };
+            // The first price alone: the others search on what it found out.
+            if laid(PRICES[0]).is_some_and(|b| judge.keeps(board, b, net))
+                || at_prices(&PRICES[1..], laid).into_iter().flatten().any(|b| judge.keeps(board, b, net))
+            {
+                return true;
             }
         }
     }
@@ -1131,18 +1338,30 @@ fn attempt(board: &mut Board, net: NetId, phase: Phase, ctx: &Ctx, judge: &mut J
             continue;
         }
         for o in orders(&bare, &islands) {
-            for price in PRICES {
+            // The first price alone: where it finds no way the others are not asked.
+            let grounds = Grounds::default();
+            let laid = |price| {
                 let mut b = bare.clone();
-                if chain(&mut b, net, &islands, &o, price, ctx).is_none() {
-                    break;
-                }
-                if judge.keeps(board, b, net) {
-                    return true;
-                }
+                chain(&mut b, net, &islands, &o, price, ctx, &grounds).map(|()| b)
+            };
+            let Some(b) = laid(PRICES[0]) else { continue };
+            if judge.keeps(board, b, net) {
+                return true;
+            }
+            let trials = at_prices(&PRICES[1..], laid);
+            // (Up to the first that finds none.)
+            if trials.into_iter().map_while(|b| b).any(|b| judge.keeps(board, b, net)) {
+                return true;
             }
         }
     }
     false
+}
+
+/// The board `make` gives at each of `prices`, in their order, all searched at once: most
+/// are refused, so the next one is nearly always asked for.
+fn at_prices(prices: &[Price], make: impl Fn(Price) -> Option<Board> + Sync) -> Vec<Option<Board>> {
+    prices.par_iter().map(|&p| make(p)).collect()
 }
 
 /// Copies of `board` without one of `net`'s links that holds a fault each, fewest faults
@@ -1201,6 +1420,8 @@ struct Judge {
     judged: usize,
     /// Trials refused already on the board as it stands (two prices often give one route).
     refused: HashSet<(NetId, Vec<Laid>)>,
+    /// Islands of the nets asked for on the board as it stands.
+    islands: HashMap<NetId, usize>,
     snap: Coord,
 }
 
@@ -1225,6 +1446,7 @@ impl Judge {
             Ok(next) => {
                 self.cur = next;
                 self.refused.clear();
+                self.islands.clear();
                 *board = trial;
                 true
             }
@@ -1263,12 +1485,11 @@ impl Judge {
         if edge > self.cur.get(&(false, K::FabEdgeClearance)).copied().unwrap_or(0) {
             return Err(Refused::Edge);
         }
-        if islands_of(trial, net) > islands_of(board, net)
-            || copper_islands_of(trial, net) > copper_islands_of(board, net)
-        {
+        let mut islands = |n: NetId| *self.islands.entry(n).or_insert_with(|| islands_of(board, n));
+        if islands_of(trial, net) > islands(net) || copper_islands_of(trial, net) > copper_islands_of(board, net) {
             return Err(Refused::Connection);
         }
-        if !pours_whole(board, trial, net) {
+        if !pours_whole_as(islands, trial, net) {
             return Err(Refused::Pour);
         }
         if self.judged >= MAX_JUDGED {
@@ -1303,6 +1524,17 @@ enum Refused {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cheapest_state_comes_first_then_the_first_pushed() {
+        let mut open = Open::default();
+        for (k, cost) in [3.5, 0.0, 1e12, 1.0, 3.5, 1.0 + f64::EPSILON, 0.0].into_iter().enumerate() {
+            open.push(cost, 100 - k as u32);
+        }
+        let order: Vec<(f64, u32)> = std::iter::from_fn(|| open.pop()).collect();
+        let one = 1.0 + f64::EPSILON;
+        assert_eq!(order, [(0.0, 99), (0.0, 94), (1.0, 97), (one, 95), (3.5, 100), (3.5, 96), (1e12, 98)]);
+    }
 
     #[test]
     fn switch_nodes_are_told_by_name() {

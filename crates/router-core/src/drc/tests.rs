@@ -2495,3 +2495,144 @@ fn spokes_a_pad_cannot_spare_are_guarded() {
     assert!(!g.hits(LayerId(0), v, v, 0, &[sig]) && g.hits(LayerId(0), v, v, 250 * UM, &[sig]), "a via pad's radius");
     assert!(!g.hits(LayerId(1), a, z, 0, &[sig]), "other layers are free");
 }
+
+/// A whole-board DRC inside `memo::with_memo` reports exactly what a fresh one does, over
+/// many random edits: tracks and vias of the pours' nets and of others, added, moved and
+/// removed, on copies that are kept or dropped, on a board with nested pours of three nets,
+/// thermal pads and a through pad.
+#[test]
+fn remembered_checks_follow_random_edits() {
+    use crate::board::{ThermalRelief, Zone, ZoneConnection};
+    let mut b = board();
+    let pt = |x: f64, y: f64| Point::new((x * MM as f64) as Coord, (y * MM as f64) as Coord);
+    let all = LayerSet::all(2);
+    let smd = Padstack::smd("P", LayerId(0), Shape::rect(Rect::from_center(Point::ORIGIN, 400 * UM, 300 * UM)));
+    let smd = b.add_padstack(smd);
+    let th = b.add_padstack(Padstack::through("T", all, Shape::circle(Point::ORIGIN, 500 * UM), 500 * UM));
+    let vs = b.add_padstack(Padstack::through("V", all, Shape::circle(Point::ORIGIN, 250 * UM), 250 * UM));
+    let pin = |name: &str, padstack, x: Coord| FootprintPin {
+        name: name.into(),
+        padstack,
+        offset: Point::new(x, 0),
+        rotation_mdeg: 0,
+    };
+    let fp = b.add_footprint(Footprint {
+        name: "R".into(),
+        pins: vec![pin("1", smd, -MM), pin("2", smd, MM), pin("3", th, 3 * MM)],
+        courtyard: None,
+    });
+    let names = ["GND", "VCC", "A", "B", "C"];
+    let nets: Vec<_> = names.iter().map(|n| b.add_net(*n, None).unwrap()).collect();
+    for k in 0..8usize {
+        let at = pt(3.0 + 4.0 * (k % 4) as f64, if k < 4 { 6.0 } else { 14.0 });
+        let part = format!("R{k}");
+        b.place_component(&part, fp, Placement::front(at, 0)).unwrap();
+        for (n, net) in [("1", nets[k % 2]), ("2", nets[2 + k % 3]), ("3", nets[(k + 1) % 2])] {
+            let pad = b.pad_by_pin(&part, n).unwrap();
+            b.connect_pad(pad, net).unwrap();
+        }
+    }
+    let relief = ThermalRelief { connection: ZoneConnection::Thermal, spoke_width: 250 * UM, gap: 250 * UM };
+    for (net, layer, priority, (x0, y0, x1, y1)) in [
+        (0, 0, 0, (1.0, 1.0, 19.0, 19.0)),
+        (1, 0, 1, (2.0, 10.0, 12.0, 17.0)),
+        (0, 1, 0, (0.5, 0.5, 19.5, 12.0)),
+        (1, 1, 0, (0.5, 12.5, 19.5, 19.5)),
+    ] {
+        b.add_zone(Zone {
+            name: None,
+            net: nets[net],
+            layer: LayerId(layer),
+            outline: Polygon::from_rect(&Rect::new(pt(x0, y0), pt(x1, y1))),
+            priority,
+            holes: Vec::new(),
+            thermal: Some(relief),
+            hatched: false,
+            clearance: (net == 1).then_some(200 * UM),
+            min_thickness: Some(200 * UM),
+            remove_islands: None,
+        })
+        .unwrap();
+    }
+    let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut rnd = |n: usize| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as usize % n
+    };
+    let mut kinds = std::collections::BTreeMap::<String, std::collections::BTreeSet<usize>>::new();
+    crate::memo::with_memo(|| {
+        for step in 0..50 {
+            let mut c = b.clone();
+            for _ in 0..1 + rnd(3) {
+                let tracks: Vec<_> = c.tracks().map(|(id, _)| id).collect();
+                let vias: Vec<_> = c.vias().map(|(id, _)| id).collect();
+                if tracks.len() > 12 {
+                    c.remove_track(tracks[rnd(tracks.len())]);
+                }
+                if vias.len() > 6 {
+                    c.remove_via(vias[rnd(vias.len())]);
+                }
+                let net = nets[rnd(nets.len())];
+                let at = Point::new(rnd(200) as Coord * 100 * UM, rnd(200) as Coord * 100 * UM);
+                let (dx, dy) = [(1, 0), (1, 1), (0, 1), (1, -1), (2, 1)][rnd(5)];
+                let far = at + Point::new(dx, dy) * ((1 + rnd(60) as Coord) * 100 * UM);
+                let width = [100, 150, 400][rnd(3)] * UM;
+                let _ = c.add_track(net, LayerId(rnd(2) as u8), at, far, width, FixedState::Unfixed);
+                if rnd(2) == 0 {
+                    let _ = c.add_via(net, far, vs, None, FixedState::Unfixed);
+                }
+            }
+            let fresh = std::thread::scope(|s| s.spawn(|| check(&c)).join().unwrap());
+            for again in [false, true] {
+                let r = check(&c);
+                assert_eq!(r.violations, fresh.violations, "step {step}, again {again}");
+                assert_eq!(r.warnings, fresh.warnings, "step {step}, again {again}");
+            }
+            let mut n = std::collections::BTreeMap::<String, usize>::new();
+            for v in fresh.violations.iter().chain(&fresh.warnings) {
+                *n.entry(format!("{:?}", v.kind)).or_default() += 1;
+            }
+            for (k, n) in n {
+                kinds.entry(k).or_default().insert(n);
+            }
+            if rnd(3) > 0 {
+                b = c;
+            }
+        }
+    });
+    // The edits move what reads the pours.
+    for k in ["PourSliver", "PourEdgeWrap", "StarvedThermal", "Clearance"] {
+        assert!(kinds.get(k).is_some_and(|n| n.len() > 1), "{k}: {kinds:?}");
+    }
+}
+
+/// Temporary keepouts taken off a copy leave it as it was: the same report, and none left.
+#[test]
+fn restored_keepouts_leave_the_board_as_it_was() {
+    use crate::board::{Keepout, KeepoutKind};
+    let (mut b, _, _, sig) = thermal_board(None);
+    let c = Point::new(10 * MM, 10 * MM);
+    let keepout = |at: Point| Keepout {
+        name: None,
+        shape: Shape::circle(at, 500 * UM),
+        layers: LayerSet::single(LayerId(0)),
+        kind: KeepoutKind::All,
+        holes: Vec::new(),
+        net: None,
+    };
+    let own = b.add_keepout(keepout(c + Point::new(4 * MM, 0))).unwrap();
+    crate::memo::with_memo(|| {
+        let mut d = b.clone();
+        d.add_keepout(keepout(c + Point::new(MM, 0))).unwrap();
+        assert_ne!(thermal_pads(&d)[0].resolved, thermal_pads(&b)[0].resolved);
+        d.add_track(sig, LayerId(0), c + Point::new(MM, 0), c + Point::new(2 * MM, 0), 150 * UM, FixedState::Unfixed)
+            .unwrap();
+        d.restore_keepouts(&b);
+        assert_eq!(d.keepouts().map(|k| k.0).collect::<Vec<_>>(), [own]);
+        let near = Rect::from_center(c, 3 * MM, 3 * MM);
+        assert!(!d.query_rect(LayerId(0), near).any(|i| matches!(i, ItemRef::Keepout(_))));
+        b.add_track(sig, LayerId(0), c + Point::new(MM, 0), c + Point::new(2 * MM, 0), 150 * UM, FixedState::Unfixed)
+            .unwrap();
+        assert_eq!(check(&d).warnings, check(&b).warnings);
+    });
+}

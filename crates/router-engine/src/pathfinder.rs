@@ -2090,6 +2090,11 @@ fn bends_of(board: &Board, nets: &[NetId], snap: Coord) -> Vec<usize> {
 /// included (`connectivity::net_islands`): a reroute that saves a via or a bend never
 /// cuts a pour apart, held or not.
 pub(crate) fn pours_whole(before: &Board, after: &Board, net: NetId) -> bool {
+    pours_whole_as(|z| crate::optimize::islands_of(before, z), after, net)
+}
+
+/// [`pours_whole`] with the islands each net had given by `before`.
+pub(crate) fn pours_whole_as(mut before: impl FnMut(NetId) -> usize, after: &Board, net: NetId) -> bool {
     let mut near: Vec<(LayerId, router_core::Rect)> = after
         .tracks()
         .filter(|(_, t)| t.net == net && t.fixed == FixedState::Unfixed)
@@ -2105,7 +2110,7 @@ pub(crate) fn pours_whole(before: &Board, after: &Board, net: NetId) -> bool {
             nets.insert(z.net);
         }
     }
-    nets.into_iter().all(|z| crate::optimize::islands_of(after, z) <= crate::optimize::islands_of(before, z))
+    nets.into_iter().all(|z| crate::optimize::islands_of(after, z) <= before(z))
 }
 
 /// Copper a chain may add over the tree it replaces: this fraction of the net's routed

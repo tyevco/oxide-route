@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use crate::Board;
 use crate::board::{CopperArea, KeepoutKind};
-use crate::geom::{Point, Shape};
+use crate::geom::{Point, Rect, Shape};
 use crate::ids::ItemRef;
 use crate::units::Coord;
 
@@ -39,10 +39,10 @@ pub struct Fill {
 
 /// A group of cuts ([`FillMask::cut_groups`]): indices into the cuts, the pieces its cells
 /// border, and the box of its cell centres.
-pub type CutGroup = (Vec<usize>, Vec<u32>, crate::geom::Rect);
+pub type CutGroup = (Vec<usize>, Vec<u32>, Rect);
 
 /// A [`CutGroup`] being gathered (no cell seen yet: no box).
-type PartGroup = (Vec<usize>, Vec<u32>, Option<crate::geom::Rect>);
+type PartGroup = (Vec<usize>, Vec<u32>, Option<Rect>);
 
 /// A zone's raster before its pieces are labelled: which cells may hold copper. Built
 /// once without some items ([`FillMask::without`]) and copied with those items blocked
@@ -59,7 +59,7 @@ pub struct FillMask {
     half: Coord,
     /// Where the items that cut the raster were looked for (the box poured, grown by the
     /// widest void it allows for).
-    items: crate::geom::Rect,
+    items: Rect,
     /// At least the widest void (plus half the minimum width) of any item that cut it.
     widest: Coord,
     /// Built with every item of the board ([`FillMask::of`], [`FillMask::of_window`]):
@@ -92,32 +92,53 @@ impl FillMask {
         if !self.whole {
             return FillMask::of(after, area);
         }
-        let mut out = self.clone();
-        // The box of the cells the changed items' voids can reach.
-        let mut region: Option<crate::geom::Rect> = None;
-        let mut grow = |b: &Board, it: ItemRef, widest: &mut Coord| {
-            if let Some((shape, d)) = self.void_of(b, area, it) {
-                *widest = (*widest).max(d);
-                let r = shape.bbox().inflate(d);
-                region = Some(region.map_or(r, |x| x.union(&r)));
+        // The boxes the changed items' voids reach.
+        let mut regions: Vec<Rect> = Vec::new();
+        let mut widest = self.widest;
+        for (b, items) in [(before, removed), (after, added)] {
+            for &it in items {
+                if let Some((shape, d)) = self.void_of(b, area, it) {
+                    widest = widest.max(d);
+                    regions.push(shape.bbox().inflate(d));
+                }
             }
-        };
-        let mut widest = out.widest;
-        for &it in removed {
-            grow(before, it, &mut widest);
         }
-        for &it in added {
-            grow(after, it, &mut widest);
+        self.clone().repoured(after, area, regions, widest)
+    }
+
+    /// This raster of `area`, its cells in `regions` poured again as `after` has them: the
+    /// raster [`FillMask::of`] builds on `after` when nothing that cuts it differs outside
+    /// them. `widest` is at least the widest void of any item that cut this raster or cuts
+    /// the new one.
+    fn repoured(mut self, after: &Board, area: &CopperArea, mut regions: Vec<Rect>, widest: Coord) -> FillMask {
+        self.widest = widest;
+        // Boxes that meet are one, so no cell is poured many times over.
+        let mut k = 0;
+        while k < regions.len() {
+            match (k + 1..regions.len()).find(|&n| regions[n].intersects(&regions[k])) {
+                Some(n) => {
+                    let r = regions.swap_remove(n);
+                    regions[k] = regions[k].union(&r);
+                }
+                None => k += 1,
+            }
         }
-        out.widest = widest;
-        let Some(region) = region else { return out };
+        for region in regions {
+            self.repour_box(after, area, region);
+        }
+        self
+    }
+
+    /// Pours the cells near `region` again ([`FillMask::repoured`]).
+    fn repour_box(&mut self, after: &Board, area: &CopperArea, region: Rect) {
+        let out = self;
         let (nx, ny) = (out.nx, out.ny);
         let (i0, i1) =
             (((region.min.x - out.origin.x) / CELL - 1).max(0), ((region.max.x - out.origin.x) / CELL + 1).min(nx - 1));
         let (j0, j1) =
             (((region.min.y - out.origin.y) / CELL - 1).max(0), ((region.max.y - out.origin.y) / CELL + 1).min(ny - 1));
         if i0 > i1 || j0 > j1 {
-            return out;
+            return;
         }
         // Those cells as the outline alone leaves them, then cut by every item whose void
         // can reach them (and that the whole build looked at: within `items`).
@@ -132,7 +153,7 @@ impl FillMask {
         }
         let lo = out.centre(i0, j0);
         let hi = out.centre(i1, j1);
-        let Some(q) = crate::geom::Rect::new(lo, hi).inflate(out.widest).intersection(&out.items) else { return out };
+        let Some(q) = Rect::new(lo, hi).inflate(out.widest).intersection(&out.items) else { return };
         // The cells on a raster of their own (same cell centres), so cutting stays inside.
         let mut local = FillMask {
             origin: Point::new(out.origin.x + i0 * CELL, out.origin.y + j0 * CELL),
@@ -155,7 +176,6 @@ impl FillMask {
         for (n, &k) in cells.iter().enumerate() {
             out.cells[k] = local.cells[n];
         }
-        out
     }
 
     /// The raster of `area` with the items `skip` selects left out (as if they were not
@@ -166,18 +186,18 @@ impl FillMask {
 
     /// The raster [`Fill::of_window`] labels (`None`: the window misses the zone's box),
     /// which [`FillMask::patched`] can re-pour round a change.
-    pub fn of_window(board: &Board, area: &CopperArea, window: crate::geom::Rect) -> Option<FillMask> {
+    pub fn of_window(board: &Board, area: &CopperArea, window: Rect) -> Option<FillMask> {
         let bb = area.outline.bbox();
         let w = bb.intersection(&window)?;
         let snap = |v: Coord, o: Coord| o + (v - o).div_euclid(CELL) * CELL;
         let min = Point::new(snap(w.min.x, bb.min.x), snap(w.min.y, bb.min.y));
-        let mut mask = FillMask::without_in(board, area, &|_| false, crate::geom::Rect::new(min, w.max));
+        let mut mask = FillMask::without_in(board, area, &|_| false, Rect::new(min, w.max));
         mask.whole = true;
         Some(mask)
     }
 
     /// [`FillMask::without`] over the box `bb` only (its cells on the raster from `bb.min`).
-    fn without_in(board: &Board, area: &CopperArea, skip: &dyn Fn(ItemRef) -> bool, bb: crate::geom::Rect) -> FillMask {
+    fn without_in(board: &Board, area: &CopperArea, skip: &dyn Fn(ItemRef) -> bool, bb: Rect) -> FillMask {
         let origin = bb.min;
         let nx = (bb.width() / CELL + 1).max(1);
         let ny = (bb.height() / CELL + 1).max(1);
@@ -210,7 +230,7 @@ impl FillMask {
 
     /// Where items that can cut the pour of `area` are looked for: its outline's box
     /// grown by the widest void.
-    pub fn reach(&self, board: &Board, area: &CopperArea) -> crate::geom::Rect {
+    pub fn reach(&self, board: &Board, area: &CopperArea) -> Rect {
         area.outline.bbox().inflate(board.rules.max_clearance().max(board.area_clearance(area)) + self.half)
     }
 
@@ -333,7 +353,7 @@ impl FillMask {
             let g = groups.get_mut(&r).expect("owned cells belong to a group");
             let (i, j) = (k as i64 % nx, k as i64 / nx);
             let p = self.centre(i, j);
-            g.2 = Some(g.2.map_or(crate::geom::Rect::new(p, p), |b| b.union(&crate::geom::Rect::new(p, p))));
+            g.2 = Some(g.2.map_or(Rect::new(p, p), |b| b.union(&Rect::new(p, p))));
             for (di, dj) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
                 let (a, b) = (i + di, j + dj);
                 if a < 0 || b < 0 || a >= nx || b >= ny {
@@ -396,6 +416,55 @@ impl FillMask {
     }
 }
 
+/// A zone poured whole ([`Fill::of`]) with what pouring it again round a change takes.
+pub(crate) struct Poured {
+    pub fill: Arc<Fill>,
+    half: Coord,
+    items: Rect,
+    widest: Coord,
+}
+
+impl Poured {
+    fn new(mask: FillMask) -> Poured {
+        let (half, items, widest) = (mask.half, mask.items, mask.widest);
+        Poured { fill: Arc::new(Fill::label(mask)), half, items, widest }
+    }
+
+    /// Pours `area` on `board` as it stands.
+    pub fn of(board: &Board, area: &CopperArea) -> Poured {
+        Poured::new(FillMask::of(board, area))
+    }
+
+    /// The pour of `area` on `after`, from this one of a board that differs only in tracks
+    /// and vias: `removed` are the boxes of those (cutting the pour) that board had and
+    /// `after` has not, `added` those of `after` it had not. The same as [`Poured::of`]
+    /// gives on `after`, cell for cell.
+    pub fn patched(&self, after: &Board, area: &CopperArea, removed: &[Rect], added: &[ItemRef]) -> Poured {
+        let f = &self.fill;
+        let mask = FillMask {
+            origin: f.origin,
+            nx: f.nx,
+            ny: f.ny,
+            // A cell has a piece exactly where the raster has copper.
+            cells: f.piece.iter().map(|&p| p != 0).collect(),
+            half: self.half,
+            items: self.items,
+            widest: self.widest,
+            whole: true,
+        };
+        // What was removed cut the old pour, so no wider than its widest void.
+        let mut regions: Vec<Rect> = removed.iter().map(|r| r.inflate(self.widest)).collect();
+        let mut widest = self.widest;
+        for &it in added {
+            if let Some((shape, d)) = mask.void_of(after, area, it) {
+                widest = widest.max(d);
+                regions.push(shape.bbox().inflate(d));
+            }
+        }
+        Poured::new(mask.repoured(after, area, regions, widest))
+    }
+}
+
 impl Fill {
     /// Pours `area` on `board` as it stands.
     pub fn of(board: &Board, area: &CopperArea) -> Fill {
@@ -405,14 +474,14 @@ impl Fill {
     /// [`Fill::of`], shared; inside [`crate::memo::with_memo`] a pour of the same inputs
     /// is reused.
     pub fn shared(board: &Board, area: &CopperArea) -> Arc<Fill> {
-        crate::memo::fill(board, area, || Fill::of(board, area))
+        crate::memo::fill(board, area)
     }
 
     /// [`Fill::of`] for the part of the pour inside `window` only (cells on the same
     /// raster as the whole pour's). Pieces are cut at the window's edge, so it is for
     /// comparing one window of a pour before and after a local change, never for
     /// judging the pour.
-    pub fn of_window(board: &Board, area: &CopperArea, window: crate::geom::Rect) -> Fill {
+    pub fn of_window(board: &Board, area: &CopperArea, window: Rect) -> Fill {
         match FillMask::of_window(board, area, window) {
             Some(mask) => Fill::label(mask),
             None => {
@@ -430,42 +499,7 @@ impl Fill {
     /// [`Fill::label`] of a raster that is kept.
     pub fn label_of(mask: &FillMask) -> Fill {
         let (origin, nx, ny, cells) = (mask.origin, mask.nx, mask.ny, &mask.cells);
-        // 1 = copper so far.
-        let mut piece: Vec<u32> = cells.iter().map(|&c| u32::from(c)).collect();
-        // Label the pieces (4-connected).
-        let mut sizes = vec![0u32];
-        let mut stack = Vec::new();
-        for start in 0..piece.len() {
-            if piece[start] != 1 {
-                continue;
-            }
-            let id = sizes.len() as u32 + 1;
-            let mut count = 0u32;
-            piece[start] = id;
-            stack.push(start as i64);
-            while let Some(k) = stack.pop() {
-                count += 1;
-                let (i, j) = (k % nx, k / nx);
-                for (di, dj) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                    let (ni, nj) = (i + di, j + dj);
-                    if ni < 0 || nj < 0 || ni >= nx || nj >= ny {
-                        continue;
-                    }
-                    let nk = (nj * nx + ni) as usize;
-                    if piece[nk] == 1 {
-                        piece[nk] = id;
-                        stack.push(nk as i64);
-                    }
-                }
-            }
-            sizes.push(count);
-        }
-        // Ids were assigned from 2 (1 marks unlabelled copper): shift down to 1-based.
-        for p in &mut piece {
-            if *p != 0 {
-                *p -= 1;
-            }
-        }
+        let (piece, sizes) = connected(cells, nx as usize);
         Fill { origin, nx, ny, piece, sizes }
     }
 
@@ -568,43 +602,45 @@ impl Fill {
             .filter(|&(di, dj)| ((di * di + dj * dj) as f64) < r * r)
             .collect();
         let (nx, ny) = (self.nx, self.ny);
-        let at = |i: i64, j: i64| -> u32 {
-            if i < 0 || j < 0 || i >= nx || j >= ny { 0 } else { self.piece[(j * nx + i) as usize] }
-        };
-        let mut keep = vec![false; self.piece.len()];
-        for j in 0..ny {
-            for i in 0..nx {
-                let id = at(i, j);
-                if id != 0 && offs.iter().all(|&(di, dj)| at(i + di, j + dj) == id) {
-                    keep[(j * nx + i) as usize] = true;
+        // The disc's rows: offset and half width.
+        let rows: Vec<(i64, i64)> =
+            (-ri..=ri).filter_map(|dj| offs.iter().filter(|o| o.1 == dj).map(|o| o.0).max().map(|w| (dj, w))).collect();
+        let mut keep: Vec<bool> = self.piece.iter().map(|&p| p != 0).collect();
+        // Row by row of the disc, all cells of a raster row at once (plain passes over two
+        // rows, which the compiler does many cells at a time).
+        let row = |j: i64| (j * nx) as usize..((j + 1) * nx) as usize;
+        for (j, out) in (0..ny).zip(keep.chunks_mut(nx as usize)) {
+            let own = &self.piece[row(j)];
+            for &(dj, w) in &rows {
+                if !(0..ny).contains(&(j + dj)) {
+                    out.fill(false);
+                    break;
+                }
+                let ids = &self.piece[row(j + dj)];
+                for di in -w..=w {
+                    // The cells whose neighbour `di` on is in the raster; the others go.
+                    let (lo, hi) = ((-di).clamp(0, nx) as usize, (nx - di).clamp(0, nx) as usize);
+                    out[..lo].fill(false);
+                    out[hi..].fill(false);
+                    if lo < hi {
+                        let there = &ids[(lo as i64 + di) as usize..(hi as i64 + di) as usize];
+                        for ((k, own), id) in out[lo..hi].iter_mut().zip(&own[lo..hi]).zip(there) {
+                            *k &= own == id;
+                        }
+                    }
                 }
             }
         }
-        // Label what survived (4-connected), counting parts per piece.
-        let mut part = vec![0u32; self.piece.len()];
+        // What survived, and how many parts of each piece (kept neighbours are of one piece).
+        let (part, sizes) = connected(&keep, nx as usize);
         let mut parts = vec![0usize; self.sizes.len()];
-        let mut next = 0u32;
-        let mut stack = Vec::new();
-        for start in 0..keep.len() {
-            if !keep[start] || part[start] != 0 {
-                continue;
-            }
-            next += 1;
-            parts[self.piece[start] as usize] += 1;
-            part[start] = next;
-            stack.push(start as i64);
-            while let Some(k) = stack.pop() {
-                let (i, j) = (k % nx, k / nx);
-                for (di, dj) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                    let (a, b) = (i + di, j + dj);
-                    if a < 0 || b < 0 || a >= nx || b >= ny {
-                        continue;
-                    }
-                    let nk = (b * nx + a) as usize;
-                    if keep[nk] && part[nk] == 0 {
-                        part[nk] = next;
-                        stack.push(nk as i64);
-                    }
+        let mut seen = 0;
+        for (&p, &piece) in part.iter().zip(&self.piece) {
+            if p > seen {
+                seen = p;
+                parts[piece as usize] += 1;
+                if seen as usize + 1 == sizes.len() {
+                    break;
                 }
             }
         }
@@ -850,6 +886,61 @@ impl Fill {
     }
 }
 
+/// The 4-connected parts of the set cells of a raster `nx` wide: each cell's part (from 1, by
+/// the first cell of each in row order; 0: not set) and the cells of each part (none for 0).
+fn connected(cells: &[bool], nx: usize) -> (Vec<u32>, Vec<u32>) {
+    fn root(of: &mut [u32], mut r: u32) -> u32 {
+        while of[r as usize] != r {
+            of[r as usize] = of[of[r as usize] as usize];
+            r = of[r as usize];
+        }
+        r
+    }
+    // The runs of set cells, row by row (first cell and the one past the last); runs that
+    // meet across a row edge hang off the earliest of them.
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut of: Vec<u32> = Vec::new();
+    let mut above = 0..0;
+    for (j, row) in cells.chunks(nx).enumerate() {
+        let first = runs.len();
+        let mut up = above.start;
+        let mut i = 0;
+        while let Some(a) = row[i..].iter().position(|&c| c).map(|n| i + n) {
+            let b = row[a..].iter().position(|&c| !c).map_or(nx, |n| a + n);
+            let (at, end) = (j * nx + a, j * nx + b);
+            let me = runs.len() as u32;
+            runs.push((at, end));
+            of.push(me);
+            // The runs above that end past this one's start and start before its end.
+            while up < above.end && runs[up].1 + nx <= at {
+                up += 1;
+            }
+            let mut k = up;
+            while k < above.end && runs[k].0 + nx < end {
+                let (x, y) = (root(&mut of, me), root(&mut of, k as u32));
+                of[x.max(y) as usize] = x.min(y);
+                k += 1;
+            }
+            i = b;
+        }
+        above = first..runs.len();
+    }
+    let mut part = vec![0u32; cells.len()];
+    let mut sizes = vec![0u32];
+    let mut id = vec![0u32; runs.len()];
+    for (r, &(a, b)) in runs.iter().enumerate() {
+        let top = root(&mut of, r as u32) as usize;
+        if top == r {
+            id[r] = sizes.len() as u32;
+            sizes.push(0);
+        }
+        id[r] = id[top];
+        sizes[id[r] as usize] += (b - a) as u32;
+        part[a..b].fill(id[r]);
+    }
+    (part, sizes)
+}
+
 /// A fill eroded ([`Fill::eroded`]): the erosion's reach in cells, the cells that
 /// survive, their parts (4-connected, numbered from 1) and the parts per piece.
 struct Eroded {
@@ -895,6 +986,63 @@ mod tests {
 
     fn mm(x: f64, y: f64) -> Point {
         Point::new((x * 1e6).round() as i64, (y * 1e6).round() as i64)
+    }
+
+    /// The cells an erosion by `erode` keeps, by its definition: every cell whose centre is
+    /// within `erode` plus half a cell of theirs is of the same piece.
+    fn kept_by_cells(f: &Fill, erode: Coord) -> Vec<bool> {
+        let r = erode as f64 / CELL as f64 + 0.5;
+        let ri = r.ceil() as i64;
+        let at = |i: i64, j: i64| {
+            if i < 0 || j < 0 || i >= f.nx || j >= f.ny { 0 } else { f.piece[(j * f.nx + i) as usize] }
+        };
+        let keeps = |i: i64, j: i64| {
+            at(i, j) != 0
+                && (-ri..=ri).all(|dj| {
+                    (-ri..=ri).all(|di| (di * di + dj * dj) as f64 >= r * r || at(i + di, j + dj) == at(i, j))
+                })
+        };
+        (0..f.ny).flat_map(|j| (0..f.nx).map(move |i| (i, j))).map(|(i, j)| keeps(i, j)).collect()
+    }
+
+    /// [`connected`] by its definition: a flood from each cell not reached yet, in row order.
+    fn flooded(cells: &[bool], nx: usize) -> (Vec<u32>, Vec<u32>) {
+        let (mut part, mut sizes) = (vec![0u32; cells.len()], vec![0u32]);
+        for start in 0..cells.len() {
+            if !cells[start] || part[start] != 0 {
+                continue;
+            }
+            let id = sizes.len() as u32;
+            sizes.push(0);
+            let mut open = vec![start];
+            while let Some(k) = open.pop() {
+                if !cells[k] || part[k] != 0 {
+                    continue;
+                }
+                part[k] = id;
+                sizes[id as usize] += 1;
+                open.extend((k % nx > 0).then(|| k - 1));
+                open.extend((k % nx + 1 < nx).then_some(k + 1));
+                open.extend(k.checked_sub(nx));
+                open.extend(Some(k + nx).filter(|&n| n < cells.len()));
+            }
+        }
+        (part, sizes)
+    }
+
+    #[test]
+    fn connected_parts_are_the_flooded_ones() {
+        let mut seed: u64 = 0x1234_5678_9abc_def1;
+        let mut rnd = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        for k in 0..400 {
+            let (nx, ny) = (1 + rnd(24) as usize, 1 + rnd(24) as usize);
+            let dense = 1 + k % 10;
+            let cells: Vec<bool> = (0..nx * ny).map(|_| rnd(11) < dense).collect();
+            assert_eq!(connected(&cells, nx), flooded(&cells, nx), "{nx} x {ny}: {cells:?}");
+        }
     }
 
     #[test]
@@ -1092,6 +1240,7 @@ mod tests {
         let window = Rect::new(mm(4.3, 2.7), mm(13.1, 9.9));
         let mut whole = FillMask::of(&b, &area);
         let mut win = FillMask::of_window(&b, &area, window).unwrap();
+        let mut poured = Poured::of(&b, &area);
         let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
         let mut rnd = |n: u64| {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -1144,6 +1293,20 @@ mod tests {
             let was = whole.cells.clone();
             whole = whole.patched(&before, &b, &area, &removed, &added);
             changed += usize::from(whole.cells != was);
+            let gone: Vec<Rect> =
+                removed.iter().filter_map(|&it| before.item_shape(it, area.layer)).map(|s| s.bbox()).collect();
+            poured = poured.patched(&b, &area, &gone, &added);
+            let fresh = Fill::of(&b, &area);
+            assert_eq!(poured.fill.piece, fresh.piece, "pour, step {step}");
+            for min in [100 * UM, 250 * UM, 700 * UM, 1_300 * UM] {
+                let e = fresh.eroded(min);
+                assert_eq!(e.keep, kept_by_cells(&fresh, min), "erosion by {min}, step {step}");
+                let mut parts = vec![0usize; fresh.sizes.len()];
+                for p in 1..=e.part.iter().copied().max().unwrap_or(0) {
+                    parts[fresh.piece[e.part.iter().position(|&q| q == p).unwrap()] as usize] += 1;
+                }
+                assert_eq!(e.parts, parts, "parts by {min}, step {step}");
+            }
             win = win.patched(&before, &b, &area, &removed, &added);
             assert_eq!(whole.cells, FillMask::of(&b, &area).cells, "whole, step {step}");
             assert_eq!(win.cells, FillMask::of_window(&b, &area, window).unwrap().cells, "window, step {step}");
