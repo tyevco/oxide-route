@@ -228,3 +228,66 @@ fn a_tight_gap_does_not_narrow_the_whole_run() {
     assert_sound(&b);
     assert!(narrow(&b) <= was + 1.0, "{} mm narrow, was {}", narrow(&b) / 1e6, was / 1e6);
 }
+
+/// A pour-less supply on `board`: a wide trunk from S1 to S2 with a wide branch to S3
+/// leaving it 2 mm from S1, on no pad or via.
+fn rail(b: &mut Board, fixed: FixedState) -> NetId {
+    let v = b.add_net("VCC5", None).unwrap();
+    for (name, at) in [("S1", mm(4.0, 5.0)), ("S2", mm(14.0, 5.0)), ("S3", mm(8.0, 10.0))] {
+        pad(b, name, at, v);
+    }
+    let runs =
+        [((4.0, 5.0), (6.0, 5.0)), ((6.0, 5.0), (14.0, 5.0)), ((6.0, 5.0), (6.0, 8.0)), ((6.0, 8.0), (8.0, 10.0))];
+    for (p, q) in runs {
+        b.add_track(v, TOP, mm(p.0, p.1), mm(q.0, q.1), 3 * W, fixed).unwrap();
+    }
+    v
+}
+
+/// A supply may branch at a pad, not between pads: the branch moves to one, as wide.
+#[test]
+fn a_supply_tee_moves_to_a_pad_as_wide() {
+    let mut b = board();
+    let v = rail(&mut b, FixedState::Unfixed);
+    assert_eq!(count(&b, drc::ViolationKind::StrictTee), 1);
+    assert_eq!(clean(&mut b), 1);
+    assert_sound(&b);
+    assert_eq!(count(&b, drc::ViolationKind::StrictTee), 0);
+    assert!(b.tracks().filter(|(_, t)| t.net == v).all(|(_, t)| t.width == 3 * W));
+    assert_eq!(b.vias().count(), 0);
+}
+
+#[test]
+fn a_held_supply_tee_stays() {
+    let mut b = board();
+    rail(&mut b, FixedState::UserFixed);
+    let was = copper(&b);
+    assert_eq!(clean(&mut b), 0);
+    assert_eq!(copper(&b), was);
+}
+
+/// A signal whose via joins three runs: one of them ends at another pad instead, at no
+/// more than the bound's copper, and the others stay.
+#[test]
+fn a_third_run_on_a_via_ends_at_another_pad() {
+    let mut b = board();
+    let a = b.add_net("A", None).unwrap();
+    for (name, at) in [("A1", mm(3.0, 10.0)), ("A2", mm(8.0, 14.0)), ("A3", mm(17.0, 10.0))] {
+        pad(&mut b, name, at, a);
+    }
+    let via = b.rules.class(b.rules.default_class()).via_padstack.unwrap();
+    for x in [8.0, 14.0] {
+        b.add_via(a, mm(x, 10.0), via, None, FixedState::Unfixed).unwrap();
+    }
+    run(&mut b, a, TOP, &[(3.0, 10.0), (8.0, 10.0)], FixedState::UserFixed);
+    run(&mut b, a, TOP, &[(8.0, 10.0), (8.0, 14.0)], FixedState::Unfixed);
+    run(&mut b, a, BOTTOM, &[(8.0, 10.0), (14.0, 10.0)], FixedState::Unfixed);
+    run(&mut b, a, TOP, &[(14.0, 10.0), (17.0, 10.0)], FixedState::Unfixed);
+    let len = |b: &Board| b.tracks().map(|(_, t)| t.seg.length()).sum::<f64>();
+    let was = len(&b);
+    assert_eq!(count(&b, drc::ViolationKind::StrictTee), 1);
+    assert!(clean(&mut b) > 0);
+    assert_sound(&b);
+    assert_eq!(count(&b, drc::ViolationKind::StrictTee), 0);
+    assert!(len(&b) <= was + 2.0e6 + 0.5 * 9.0e6, "{} mm, was {}", len(&b) / 1e6, was / 1e6);
+}

@@ -604,9 +604,21 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        4-core machine (most of it the whole-board DRC of about 50 trials). Run at the end
        of the optimise stage instead, the thermals stage found one pad fewer to relieve and
        two pour wraps its reroute used to take out stayed.
+       Where a third run ends on a via or pad, the piece is also led to another pad or via
+       of the net with an end to spare, or into its pad off the centre (a pad row half a
+       step off the lattice), least copper first; and a supply's tee between its pads is
+       moved onto one (`clean::stars`), as wide as it was and never behind thinner copper.
+       Together these took the tee findings on that board from 194 to 190 (partial run, the
+       routed signals' 9 → 5) and 118 → 106 (full re-route, those off the pairs 23 → 11: 14
+       tees of supplies → 8, 9 signal joins → 3) with no other kind up.
+       Whole runs that add no more than 2 mm go before the other ends, the rest after.
+       A way may add half the piece it replaces plus 2 mm. Without that bound one two-wire
+       bus net grew by 33 mm and a via to clear one tee, with no shorter clean way found;
+       with a quarter plus 1 mm one more tee stays on the full re-route, and with 4 mm no more go.
        Tried and dropped: moving up to three other nets out of the way (no net gained on
-       either run), and supply nets (their jogs sit where pours, thermals and shared
-       drops allow no other way). What is left are nets where every clean way is over
+       either run), laying a supply's branch behind thinner copper (one or two tees more),
+       and searching again with the first ways' via sites barred (one tee more, one other
+       less, for half as much time again). What is left are nets where every clean way is over
        the via budget or nearer the board edge than fabs like, or that branch for real at
        a via between more pads than a chain reaches; pair nets are not touched.
     *  Hairpins are judged on every net; only the tuner's and phase matching's own

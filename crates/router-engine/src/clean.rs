@@ -15,10 +15,15 @@
 //! - two opposite turns under 0.5 mm apart (a jog) cost [`JOG_COST`] of track.
 //!
 //! The smallest change comes first: the piece of a run round the fault, cut on either
-//! side where its track goes straight on, then the whole run
-//! between two anchors, then the whole net as one open chain of its islands. Other copper
-//! stays where it is (moving other nets aside was tried: it never gained a net on a real
-//! board). Everything is transactional, judged on the whole board's DRC.
+//! side where its track goes straight on, then the whole run between two anchors or the
+//! whole net as one open chain of its islands where that costs little. Then a piece that
+//! ran to an end of its run is led to another anchor of the net instead (its fault is a
+//! third end there), or into its pad off the centre ([`Phase::Ends`]), least copper first,
+//! then whole runs at the full bound: no way may add more than half the piece it replaces
+//! plus 2 mm ([`affordable`]). Supplies may branch at pads and vias, so only their tees
+//! elsewhere are faults: [`stars`] moves those onto an anchor. Other copper stays where it
+//! is (moving other nets aside was tried: it never gained a net on a real board).
+//! Everything is transactional, judged on the whole board's DRC.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet};
@@ -39,6 +44,8 @@ use crate::optimize::{copper_islands_of, islands_of, merge_straight};
 use crate::pathfinder::{Job, JobRoute, RouteOptions, commit, pours_whole, strip_unfixed, tune};
 use crate::soft::SoftIndex;
 
+mod stars;
+
 /// What a jog costs the search, as track length (nm).
 const JOG_COST: f64 = 4.0 * MM as f64;
 /// What a 45° turn costs, in lattice pitches: a bend is only worth a step saved.
@@ -58,18 +65,31 @@ const EDGE_SCALE: f64 = 4.0;
 /// How far (nm) either side of a fault the pieces of its link routed again reach, smallest
 /// first; then the whole link, then the whole net.
 const REACHES: [Coord; 3] = [MM, 3 * MM, 8 * MM];
-/// Copper the clean route may add: this fraction of the net's, plus [`EXTRA_NM`].
+/// Copper a clean route may add for each length of the piece it replaces, plus
+/// [`PIECE_NM`]: a shape fault is worth a step aside, not a way round the board.
+const PIECE_FRAC: f64 = 0.5;
+/// See [`PIECE_FRAC`].
+const PIECE_NM: f64 = 2_000_000.0;
+/// Copper a net's clean routes may add, each: this fraction of the net's, plus [`EXTRA_NM`].
 const EXTRA_FRAC: f64 = 0.5;
 /// See [`EXTRA_FRAC`].
 const EXTRA_NM: f64 = 2_000_000.0;
+/// How far (nm) from where a run ended other anchors of its net are tried as its end.
+const ENDS_REACH: Coord = 12 * MM;
+/// The most such anchors tried at once.
+const MAX_ENDS: usize = 8;
+/// What entering a pad off its centre costs, as track (nm).
+const OFF_CENTRE: f64 = 0.5 * MM as f64;
+/// What a via more costs a candidate in the order they are judged in, as track (nm).
+const VIA_NM: f64 = 3.0 * MM as f64;
 /// Whole-board DRC runs the pass may spend.
 const MAX_JUDGED: usize = 150;
 
 /// Where a clean search starts or ends.
 #[derive(Clone, Debug)]
 enum End {
-    /// A pad, or existing copper's end or via.
-    Anchor(Access),
+    /// A pad, or existing copper's end or via, and what ending there costs over the way.
+    Anchor(Access, f64),
     /// A track of the net cut at lattice node `at`, its route heading `dir` there (from the
     /// search's start to its end); the kept part is long enough to turn at the cut.
     Cut { at: Point, layer: LayerId, dir: usize },
@@ -78,7 +98,7 @@ enum End {
 impl End {
     fn point(&self) -> Point {
         match self {
-            End::Anchor(a) => a.point,
+            End::Anchor(a, _) => a.point,
             End::Cut { at, .. } => *at,
         }
     }
@@ -97,11 +117,22 @@ struct Price {
     pours: f64,
 }
 
+/// Prices for a piece between its own ends, and for whole links.
 const PRICES: [Price; 4] = [
     Price { via_mm: 1.0, pours: 2.0 },
     Price { via_mm: 4.0, pours: 2.0 },
     Price { via_mm: 2.0, pours: 8.0 },
     Price { via_mm: 12.0, pours: 4.0 },
+];
+/// Prices for a piece between other ends: more of them, for more ways to choose from.
+const END_PRICES: [Price; 7] = [
+    PRICES[0],
+    PRICES[1],
+    PRICES[2],
+    PRICES[3],
+    Price { via_mm: 4.0, pours: 32.0 },
+    Price { via_mm: 2.0, pours: 1.0 },
+    Price { via_mm: 8.0, pours: 1.0 },
 ];
 
 /// What precedes a run in the search: how the last turn (or stop) bounds the next one.
@@ -236,8 +267,8 @@ fn search(env: &Env<'_>, net: NetId, src: &[End], dst: &[End]) -> Option<Path> {
     type Ways = Vec<(Vec<Point>, f64)>;
     let mut goals: FxMap<(i64, i64, usize), Ways> = FxMap::default();
     for t in dst {
-        let t = match t {
-            End::Anchor(a) => a,
+        let (t, extra) = match t {
+            End::Anchor(a, extra) => (a, *extra),
             End::Cut { at, layer, dir } => {
                 // On along the kept track, its first step laid again.
                 if let (Some(li), Some((i, j))) = (env.layer_index(*layer), grid.node_at(*at)) {
@@ -250,7 +281,7 @@ fn search(env: &Env<'_>, net: NetId, src: &[End], dst: &[End]) -> Option<Path> {
         for li in t.layers.iter().filter_map(|l| env.layer_index(l)) {
             for ((i, j), mut poly, c) in landings(env, net, li, t.point, &anchors) {
                 poly.reverse();
-                goals.entry((i, j, li)).or_default().push((poly, c));
+                goals.entry((i, j, li)).or_default().push((poly, c + extra));
             }
         }
     }
@@ -267,8 +298,8 @@ fn search(env: &Env<'_>, net: NetId, src: &[End], dst: &[End]) -> Option<Path> {
     let mut heap = BinaryHeap::new();
     let mut tick = 0u64;
     for s in src {
-        let s = match s {
-            End::Anchor(a) => a,
+        let (s, extra) = match s {
+            End::Anchor(a, extra) => (a, *extra),
             End::Cut { at, layer, dir } => {
                 if let (Some(li), Some((i, j))) = (env.layer_index(*layer), grid.node_at(*at)) {
                     let st = (i, j, li, *dir, RUN_CAP, Last::Pad);
@@ -282,6 +313,7 @@ fn search(env: &Env<'_>, net: NetId, src: &[End], dst: &[End]) -> Option<Path> {
         };
         for li in s.layers.iter().filter_map(|l| env.layer_index(l)) {
             for ((i, j), poly, c) in landings(env, net, li, s.point, &anchors) {
+                let c = c + extra;
                 let n = poly.len();
                 let (dir, run, last) = if n < 2 {
                     (8, 0, Last::Pad)
@@ -336,6 +368,13 @@ fn search(env: &Env<'_>, net: NetId, src: &[End], dst: &[End]) -> Option<Path> {
         let on_anchor = *inside.entry((i, j, li)).or_insert_with(|| anchors.cover(env.layers[li], here));
         for (poly, c) in goals.get(&(i, j, li)).into_iter().flatten() {
             let mut cost = gc + c;
+            // Straight on from a via the path dropped, its end leaves that via's pad: it
+            // would be a third track end there.
+            if last == Last::Via
+                && run_of((run as Coord * RUN_UNIT) as f64 + poly[0].dist(*poly.last().expect("way"))) <= via_run
+            {
+                continue;
+            }
             if poly.len() >= 2 {
                 let Some(d) = dir_of(poly[1] - poly[0]) else { continue };
                 let Some((l2, jog)) = turned(dir, d, run, last, via_run) else { continue };
@@ -563,7 +602,7 @@ fn connect(board: &mut Board, net: NetId, (src, dst): (&[End], &[End]), price: P
         .collect();
     let points: Vec<Point> = src.iter().chain(dst).map(End::point).collect();
     let access = |e: &[End]| -> Vec<Access> {
-        e.iter().filter_map(|e| if let End::Anchor(a) = e { Some(a.clone()) } else { None }).collect()
+        e.iter().filter_map(|e| if let End::Anchor(a, _) = e { Some(a.clone()) } else { None }).collect()
     };
     let (from, to) = (access(src), access(dst));
     let anchors = Anchors::of(board, net);
@@ -596,7 +635,17 @@ fn connect(board: &mut Board, net: NetId, (src, dst): (&[End], &[End]), price: P
     if class.max_vias.is_some_and(|m| path.vias.len() > m as usize) {
         return None;
     }
-    commit(board, [&JobRoute::Single(net, path)]);
+    if supply(board, net) {
+        // As searched: the commit's tidy would split a supply's wide tracks where they meet.
+        for s in &path.segs {
+            board.add_track(net, s.layer, s.a, s.b, s.width, FixedState::Unfixed).ok()?;
+        }
+        for v in &path.vias {
+            board.add_via(net, v.at, v.padstack, None, FixedState::Unfixed).ok()?;
+        }
+    } else {
+        commit(board, [&JobRoute::Single(net, path)]);
+    }
     Some(())
 }
 
@@ -614,7 +663,7 @@ fn chain(
         let open = |k: usize| -> Vec<End> {
             let all = island_access(board, &islands[k]);
             let free: Vec<Access> = all.iter().filter(|a| ends_at(board, net, a.point) < 2).cloned().collect();
-            (if free.is_empty() { all } else { free }).into_iter().map(End::Anchor).collect()
+            (if free.is_empty() { all } else { free }).into_iter().map(|a| End::Anchor(a, 0.0)).collect()
         };
         let (src, dst) = (open(w[0]), open(w[1]));
         connect(board, net, (&src, &dst), price, ctx)?;
@@ -726,6 +775,10 @@ struct Window {
     keep: Vec<(TrackId, Point, Point)>,
     src: Vec<End>,
     dst: Vec<End>,
+    /// Where the piece ran to an end of its link (not a cut): the point, at either side.
+    tips: [Option<Point>; 2],
+    /// Length of the piece.
+    len: f64,
 }
 
 impl Window {
@@ -785,7 +838,8 @@ impl Window {
             })
             .map(|(id, _)| id)
             .collect();
-        Some(Window { remove, vias, keep, src: e0, dst: e1 })
+        let tips = [k0.is_none().then_some(link.path[0].1), k1.is_none().then_some(link.path[link.path.len() - 1].2)];
+        Some(Window { remove, vias, keep, src: e0, dst: e1, tips, len: s1 - from })
     }
 
     /// The end at or after offset `s`: its ways in, its offset and the kept part of a cut
@@ -839,8 +893,10 @@ impl Window {
                         || shared_via(board, net, p, |t| link.path.iter().any(|x| x.0 == t)))
             })
             .map(|(id, _)| ItemRef::Via(id));
-        let item = pads.map(ItemRef::Pad).chain(vias).next()?;
-        Some((island_access(board, &[item]).into_iter().map(End::Anchor).collect(), off[off.len() - 1], None))
+        // None (a fork, say) leaves the end to [`Window::ends`].
+        let item: Vec<ItemRef> = pads.map(ItemRef::Pad).chain(vias).take(1).collect();
+        let ends = island_access(board, &item).into_iter().map(|a| End::Anchor(a, 0.0)).collect();
+        Some((ends, off[off.len() - 1], None))
     }
 
     /// Takes the piece off `board`.
@@ -869,6 +925,46 @@ fn shared_via(board: &Board, net: NetId, p: Point, own: impl Fn(TrackId) -> bool
 
 fn link_contains(a: Point, b: Point, p: Point) -> bool {
     router_core::Segment::new(a, b).contains_point(p)
+}
+
+/// Ways into the piece of `net`'s copper on `board` at `tip`, where a removed run ended:
+/// its anchors within [`ENDS_REACH`], nearest first, and in its pads the lattice nodes off
+/// their centres. On a signal net only anchors with a track end to spare.
+fn ends_near(board: &Board, net: NetId, tip: Point, grid: &Grid) -> Vec<End> {
+    let covers = |it: &ItemRef| match *it {
+        ItemRef::Pad(p) => board.pad(p).shapes.iter().any(|(_, s)| s.contains_point(tip)),
+        ItemRef::Via(v) => board.via(v).shapes.iter().any(|(_, s)| s.contains_point(tip)),
+        ItemRef::Track(t) => [board.track(t).seg.a, board.track(t).seg.b].contains(&tip),
+        _ => false,
+    };
+    let Some(piece) = pieces(board, net).into_iter().find(|p| p.iter().any(covers)) else { return Vec::new() };
+    let star = layout::strict_power(board, net);
+    let mut ways: Vec<Access> = island_access(board, &piece);
+    ways.retain(|a| a.point.dist(tip) <= ENDS_REACH as f64 && (star || ends_at(board, net, a.point) < 2));
+    ways.sort_by_key(|a| (a.point.dist(tip) as Coord, a.point.x, a.point.y));
+    ways.truncate(MAX_ENDS);
+    let mut out = Vec::new();
+    for a in ways {
+        for &pd in board.net(net).pads.iter().filter(|&&pd| board.pad(pd).position == a.point) {
+            for (l, s) in &board.pad(pd).shapes {
+                let bb = s.bbox();
+                let half =
+                    board.rules.class(board.net(net).class).rule(*l).trace_width.min(bb.width()).min(bb.height()) / 4;
+                let r = bb.width().max(bb.height()) / 2 / grid.pitch + 1;
+                for (i, j) in grid.near(a.point, r) {
+                    let p = grid.pt(i, j);
+                    let inside = [(-1, 0), (1, 0), (0, -1), (0, 1)]
+                        .iter()
+                        .all(|&(x, y)| s.contains_point(Point::new(p.x + x * half, p.y + y * half)));
+                    if p != a.point && inside && a.layers.contains(*l) {
+                        out.push(End::Anchor(Access::at(p, LayerSet::single(*l), false), OFF_CENTRE));
+                    }
+                }
+            }
+        }
+        out.push(End::Anchor(a, 0.0));
+    }
+    out
 }
 
 /// `net`'s pads and copper on `board`, in pieces.
@@ -970,6 +1066,14 @@ fn movable(board: &Board, net: NetId) -> bool {
         && board.tracks().any(|(_, t)| t.net == net && t.fixed == FixedState::Unfixed)
 }
 
+/// A supply net whose tees off its pads and vias this pass may move onto one.
+fn supply(board: &Board, net: NetId) -> bool {
+    layout::strict_power(board, net)
+        && !layout::high_speed(board, net)
+        && !layout::tuned(board, net)
+        && board.tracks().any(|(_, t)| t.net == net && t.fixed == FixedState::Unfixed)
+}
+
 /// `true` if `name` names a converter's switch node: a word of its last path element is
 /// `SW`, `SWN` or `LX`, numbered or not. (A push button's `SW1` too, which costs little.)
 fn switch_node(name: &str) -> bool {
@@ -987,8 +1091,11 @@ fn longest(board: &Board, net: NetId, was: f64) -> f64 {
 }
 
 /// Offsets along `link` of `net`'s faults: `StrictTee` anchors and free tees, and jogs.
-fn fault_offsets(board: &Board, net: NetId, link: &Link) -> Vec<f64> {
-    let tees: Vec<Point> = layout::net_strict_tees(board, net).iter().map(|v| v.location).collect();
+fn fault_offsets(board: &Board, net: NetId, link: &Link, phase: Phase, rail: bool) -> Vec<f64> {
+    // On a supply, a piece keeps its ends for a jog and gets another for a tee.
+    let (for_tees, for_jogs) = (!rail || phase == Phase::Ends, !rail || phase == Phase::Windows);
+    let tees: Vec<Point> =
+        layout::net_strict_tees(board, net).iter().filter(|_| for_tees).map(|v| v.location).collect();
     let off = link.offsets();
     let mut out = Vec::new();
     let ends = link.path.iter().enumerate().flat_map(|(k, &(t, a, b))| [(off[k], t, a), (off[k + 1], t, b)]);
@@ -1005,7 +1112,7 @@ fn fault_offsets(board: &Board, net: NetId, link: &Link) -> Vec<f64> {
     }
     // Jogs, layer by layer (a via ends a chain).
     let mut k = 0;
-    while k < link.path.len() {
+    while for_jogs && k < link.path.len() {
         let l = board.track(link.path[k].0).layer;
         let mut pts = vec![link.path[k].1];
         let first = k;
@@ -1040,7 +1147,7 @@ fn reroute(board: &mut Board, nets: &[NetId], snap: Coord, pitch: Coord, origin:
     let mut flagged: Vec<(NetId, (usize, usize))> = nets
         .iter()
         .copied()
-        .filter(|&n| movable(board, n))
+        .filter(|&n| movable(board, n) || supply(board, n))
         .map(|n| (n, faults(board, n)))
         .filter(|(_, f)| *f != (0, 0))
         .collect();
@@ -1054,16 +1161,24 @@ fn reroute(board: &mut Board, nets: &[NetId], snap: Coord, pitch: Coord, origin:
         empty: SoftIndex::new(board.stackup().len(), reach),
         opts: RouteOptions { pitch, grid_origin: origin, snap, ..RouteOptions::default() },
     };
-    let mut judge = Judge { refused: Default::default(), cur: kinds(board), judged: 0, snap: snap.max(1) };
+    let mut judge =
+        Judge { refused: Default::default(), cur: kinds(board), judged: 0, snap: snap.max(1), in_series: false };
     let mut done = 0;
-    for phase in [Phase::Windows, Phase::Links] {
-        for &(net, _) in &flagged {
+    // Supplies last: a signal has fewer ways out of its fault.
+    let (rails, signals): (Vec<NetId>, Vec<NetId>) = flagged.iter().map(|f| f.0).partition(|&n| supply(board, n));
+    let phases = [Phase::Windows, Phase::Short, Phase::Ends, Phase::Links];
+    let turns = phases.map(|p| (p, &signals)).into_iter().chain([(phases[0], &rails), (phases[2], &rails)]);
+    for (phase, nets) in turns {
+        for &net in nets {
             let was = faults(board, net);
             if was == (0, 0) {
                 continue;
             }
             let t0 = std::time::Instant::now();
             let mut kept = 0;
+            if phase == Phase::Windows && supply(board, net) {
+                kept += stars::star(board, net, &mut judge);
+            }
             // One change at a time: each leaves the net's links anew.
             while faults(board, net) != (0, 0) && attempt(board, net, phase, &ctx, &mut judge) {
                 kept += 1;
@@ -1090,59 +1205,118 @@ fn reroute(board: &mut Board, nets: &[NetId], snap: Coord, pitch: Coord, origin:
 enum Phase {
     /// The piece of a link round a fault, the rest of the board as it stands.
     Windows,
+    /// The same pieces, ended at another anchor of the net near where they ended.
+    Ends,
     /// Whole links, then the whole net as one open chain.
     Links,
+    /// The same, where they add [`PIECE_NM`] at most: before [`Phase::Ends`], since a run
+    /// laid again whole also loses the vias and detours it does not need.
+    Short,
 }
 
 /// Tries to rid `net` of a fault, from the smallest change to the whole net; `true` if
 /// one was kept.
 fn attempt(board: &mut Board, net: NetId, phase: Phase, ctx: &Ctx, judge: &mut Judge) -> bool {
     let groups = link_groups(board, net);
+    let rail = supply(board, net);
     let links: Vec<Link> = groups.iter().filter_map(|g| link_of(board, net, g)).collect();
     let spots: Vec<(usize, f64)> = links
         .iter()
         .enumerate()
-        .flat_map(|(k, l)| fault_offsets(board, net, l).into_iter().map(move |s| (k, s)))
+        .flat_map(|(k, l)| fault_offsets(board, net, l, phase, rail).into_iter().map(move |s| (k, s)))
         .collect();
     // Neighbouring faults and reaches past the link's ends give the same piece again.
-    let mut tried: HashSet<Vec<TrackId>> = HashSet::new();
-    for reach in REACHES.into_iter().filter(|_| phase != Phase::Links) {
+    let mut tried: HashSet<(Vec<TrackId>, Vec<Point>)> = HashSet::new();
+    let mut found: Vec<(f64, Board)> = Vec::new();
+    for reach in REACHES.into_iter().filter(|_| !matches!(phase, Phase::Short | Phase::Links)) {
         for &(k, s) in &spots {
             let Some(w) = Window::of(board, net, &links[k], s, reach, &ctx.grid) else { continue };
-            if w.keep.is_empty() && !tried.insert(w.remove.clone()) {
+            let cuts = w.keep.iter().flat_map(|k| [k.1, k.2]).collect();
+            if !tried.insert((w.remove.clone(), cuts)) {
                 continue;
             }
-            for price in PRICES {
-                let mut b = board.clone();
-                w.open(&mut b);
-                if connect(&mut b, net, (&w.src, &w.dst), price, ctx).is_some() && judge.keeps(board, b, net) {
-                    return true;
+            let mut bare = board.clone();
+            w.open(&mut bare);
+            if phase == Phase::Windows {
+                if w.src.is_empty() || w.dst.is_empty() {
+                    continue;
                 }
+                for price in PRICES {
+                    let mut b = bare.clone();
+                    if connect(&mut b, net, (&w.src, &w.dst), price, ctx).is_some()
+                        && affordable(board, &b, net, w.len)
+                        && judge.keeps(board, b, net)
+                    {
+                        return true;
+                    }
+                }
+                continue;
             }
-        }
-    }
-    if phase != Phase::Links {
-        return false;
-    }
-    // Whole links, one at a time, then the whole net.
-    for bare in bare_boards(board, net, &groups) {
-        let islands = pieces(&bare, net);
-        if islands.len() < 2 || islands.len() > MAX_ISLANDS {
-            continue;
-        }
-        for o in orders(&bare, &islands) {
-            for price in PRICES {
+            if w.tips == [None, None] {
+                continue;
+            }
+            let side =
+                |tip: Option<Point>, cut: &Vec<End>| tip.map_or(cut.clone(), |t| ends_near(&bare, net, t, &ctx.grid));
+            let (src, dst) = (side(w.tips[0], &w.src), side(w.tips[1], &w.dst));
+            if src.is_empty() || dst.is_empty() {
+                continue;
+            }
+            for price in END_PRICES {
                 let mut b = bare.clone();
-                if chain(&mut b, net, &islands, &o, price, ctx).is_none() {
+                if connect(&mut b, net, (&src, &dst), price, ctx).is_none() {
                     break;
                 }
-                if judge.keeps(board, b, net) {
-                    return true;
+                if affordable(board, &b, net, w.len) {
+                    found.push((cost(board, &b, net), b));
                 }
             }
         }
     }
-    false
+    if matches!(phase, Phase::Short | Phase::Links) {
+        // Whole links, one at a time, then the whole net.
+        for bare in bare_boards(board, net, &groups) {
+            let islands = pieces(&bare, net);
+            if islands.len() < 2 || islands.len() > MAX_ISLANDS {
+                continue;
+            }
+            let len = if phase == Phase::Links { copper_len(board, net) - copper_len(&bare, net) } else { 0.0 };
+            for o in orders(&bare, &islands) {
+                for price in PRICES {
+                    let mut b = bare.clone();
+                    if chain(&mut b, net, &islands, &o, price, ctx).is_none() {
+                        break;
+                    }
+                    if affordable(board, &b, net, len) {
+                        found.push((cost(board, &b, net), b));
+                    }
+                }
+            }
+        }
+    }
+    // The least copper and vias first.
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    found.into_iter().any(|(_, b)| judge.keeps(board, b, net))
+}
+
+/// Copper (nm) `trial` adds to `net`, a via counted as [`VIA_NM`].
+fn cost(board: &Board, trial: &Board, net: NetId) -> f64 {
+    let vias = |b: &Board| b.vias().filter(|(_, v)| v.net == net).count() as f64;
+    copper_len(trial, net) - copper_len(board, net) + VIA_NM * (vias(trial) - vias(board))
+}
+
+/// Whether `trial` adds no more copper to `net` than a shape fault is worth, given the
+/// length (nm) of the piece routed again.
+fn affordable(board: &Board, trial: &Board, net: NetId, piece: f64) -> bool {
+    let added = copper_len(trial, net) - copper_len(board, net);
+    let vias = |b: &Board| b.vias().filter(|(_, v)| v.net == net).count();
+    // Nor does a via budget bound a supply, nor its class width what its copper must carry.
+    let rail = supply(board, net);
+    let ok = (!rail || (vias(trial) <= vias(board) + 1 && stars::carries(board, trial, net)))
+        && added <= PIECE_FRAC * piece + PIECE_NM;
+    if !ok {
+        tracing::trace!(target: "clean_reroute", net = %board.net(net).name, added, piece, "too long");
+    }
+    ok
 }
 
 /// Copies of `board` without one of `net`'s links that holds a fault each, fewest faults
@@ -1174,6 +1348,26 @@ fn bare_boards(board: &Board, net: NetId, groups: &[Vec<TrackId>]) -> Vec<Board>
     out.into_iter().map(|x| x.1).chain([all]).collect()
 }
 
+/// `net` and the movable nets beside the copper `trial` took off it, which may run
+/// straighter now.
+fn beside(board: &Board, trial: &Board, net: NetId) -> Vec<NetId> {
+    let mut out = vec![net];
+    for (_, t) in board.tracks().filter(|(id, t)| t.net == net && trial.get_track(*id).is_none()) {
+        let near = router_core::Rect::new(t.seg.a, t.seg.b).inflate(MM);
+        for it in board.query_rect(t.layer, near) {
+            if let ItemRef::Track(o) = it
+                && board.track(o).fixed == FixedState::Unfixed
+                && !out.contains(&board.track(o).net)
+                && movable(board, board.track(o).net)
+            {
+                out.push(board.track(o).net);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 /// A track or via as laid: (first layer, ends, width or last layer).
 type Laid = (LayerId, Point, Point, Coord);
 
@@ -1202,6 +1396,9 @@ struct Judge {
     /// Trials refused already on the board as it stands (two prices often give one route).
     refused: HashSet<(NetId, Vec<Laid>)>,
     snap: Coord,
+    /// The trials keep every anchor joined as wide as it was ([`stars::carries`]): the
+    /// net's mean width may go down.
+    in_series: bool,
 }
 
 impl Judge {
@@ -1216,9 +1413,10 @@ impl Judge {
             return false;
         }
         let mut found = self.check(board, &trial, net);
-        if matches!(&found, Err(Refused::Kinds(up)) if up.contains(&K::ExtraBends))
-            && crate::optimize::straighten(&mut trial, &[net], self.snap) > 0
-        {
+        if matches!(&found, Err(Refused::Kinds(up)) if up.contains(&K::ExtraBends)) && !supply(board, net) && {
+            let nets = beside(board, &trial, net);
+            crate::optimize::straighten(&mut trial, &nets, self.snap) > 0
+        } {
             found = self.check(board, &trial, net);
         }
         match found {
@@ -1247,7 +1445,9 @@ impl Judge {
             return Err(Refused::Copper);
         }
         let thinnest = |b: &Board| b.tracks().filter(|(_, t)| t.net == net).map(|(_, t)| t.width).min();
-        if thinnest(trial) < thinnest(board) || width_short(trial, net) > width_short(board, net) + 1.0 {
+        if thinnest(trial) < thinnest(board)
+            || (!self.in_series && width_short(trial, net) > width_short(board, net) + 1.0)
+        {
             return Err(Refused::Thinner);
         }
         let vias = |b: &Board| b.vias().filter(|(_, v)| v.net == net).count();
@@ -1320,5 +1520,19 @@ mod tests {
         let (sw, sig) = (b.add_net("U2_SW", None).unwrap(), b.add_net("SIG", None).unwrap());
         assert!(longest(&b, sw, 10e6) < 10.01e6);
         assert_eq!(longest(&b, sig, 10e6), 17e6);
+    }
+
+    /// What a fault is worth follows the piece replaced, not the net's length.
+    #[test]
+    fn a_long_net_buys_no_long_detour() {
+        let mut b = router_core::fixtures::bga_ddr_board(&Default::default());
+        let sig = b.add_net("SIG", None).unwrap();
+        let l = LayerId(0);
+        let at = |x: Coord| Point::new(x * MM, 0);
+        b.add_track(sig, l, at(-40), at(40), 100_000, FixedState::Unfixed).unwrap();
+        let mut trial = b.clone();
+        trial.add_track(sig, l, at(0), at(6), 100_000, FixedState::Unfixed).unwrap();
+        assert!(!affordable(&b, &trial, sig, 7e6));
+        assert!(affordable(&b, &trial, sig, 9e6));
     }
 }

@@ -546,15 +546,24 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   than it does without the pass) routes again: each plain signal net (daisy-chainable,
   no delay or return path to keep) flagged `StrictTee` or `Jogs`, first the piece of a run round a
   fault (cut on lattice nodes inside straight `Unfixed` tracks, 1 / 3 / 8 mm out), then a
-  whole run between two anchors, then the whole net as one chain, by a search with the
+  whole run between two anchors or the whole net as one chain where that adds ≤ 2 mm, then
+  the first pieces led to another anchor of the net where they ran to their run's end, or
+  into its pad off the centre (`Phase::Ends`, `ends_near`), then whole runs again within
+  the copper bound (supplies after the signals), by a search with the
   joins' shapes in its state (45° turns only, none inside a pad or via of the net, a
   jog priced as `JOG_COST` of track). Each change is kept only if the net has fewer of
   those faults and more of neither, no copper thinner (nor a larger share of it under
   its class width), connectivity kept, other nets'
-  pours whole, no more vias past the budget, ≤ 50 % + 2 mm more copper (none on a converter's
+  pours whole, no more vias past the budget, copper up by ≤ 50 % of the piece replaced + 2 mm
+  (`clean::affordable`; none on a converter's
   switch node, told by name: `clean::switch_node`) and no
   `drc::check` kind up on the whole board (at most `MAX_JUDGED` runs). Only `Unfixed`
-  copper of the net moves; log target `clean_reroute`.
+  copper of the net moves; log target `clean_reroute`. Supplies may branch at pads and
+  vias, so of theirs only tees elsewhere (and jogs) are taken: `clean::stars` moves a
+  branch, or all but the one leading there, onto a pad or via of the net near the tee by
+  simple routes as wide as the copper they replace (else puts a via at the tee where it
+  reaches a plane or pour of the net), and only where every two anchors stay joined by
+  tracks as wide as before (`stars::carries`).
   `PourEdgeAngle` (own check `pour_edge_angles`) flags outline / cut-out edges off
   0/45/90° by over 0.5°, runs of gently turning chords within an arc sagitta (flattened arcs) exempt.
   `drc::starved_thermals` (`StarvedThermal`, KiCad `starved_thermal`) counts as KiCad
