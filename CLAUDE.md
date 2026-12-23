@@ -491,7 +491,9 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   runs once more with the places it cut priced (`PourCuts`) and, in one price set, ground
   copper (`Preferences::ground`). Its judge runs the cheap tests first, then the DRC checks
   that refuse most (`drc::check_part`), then the others (`drc::check_rest`). Only `Unfixed`
-  copper of the net moves; log target `leave_pours`.
+  copper moves: the net's, and where its leaving lets plain nets beside its old copper run
+  straighter (`ExtraBends` up) theirs is straightened with it, judged as one change
+  (`clean::beside`, as in `clean_reroute`); log target `leave_pours`.
 - Stage order and inputs live in `router_pipeline` only: the CLI (`build_pipeline`), `bench`
   and embedders build a `Pipeline`; never sequence fanout / route / optimise / tune by hand in
   a front end. The CLI and `bench` order them fanout, route, optimise, tune, skew rules,

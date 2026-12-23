@@ -473,9 +473,9 @@ impl Stage for Thermals {
 
 /// Plain nets whose traces hurt another net's supply pour (`router_core::drc::traces_in_pours`)
 /// routed again alone round the pours (`router_engine::leave_pours`, transactional: no DRC
-/// kind grows and no pour, ground's included, is cut apart). After [`CleanJoins`], so the board it judges is the one every other stage has
-/// finished and none of their work is undone. `options.pitch`, `grid_origin` and `snap` are
-/// taken from the pipeline.
+/// kind grows and no pour, ground's included, is cut apart). After [`CleanJoins`],
+/// so the board it judges is the one every other stage has finished and none of their work is
+/// undone. `options.pitch`, `grid_origin` and `snap` are taken from the pipeline.
 #[derive(Clone, Debug, Default)]
 pub struct LeavePours {
     pub options: RouteOptions,

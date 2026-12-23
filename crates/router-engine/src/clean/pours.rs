@@ -443,6 +443,8 @@ fn attempt(board: &mut Board, net: NetId, ctx: &Ctx, judge: &mut Judge) -> bool 
 /// Routes each plain net of the run that hurts another net's supply pour
 /// (`drc::traces_in_pours`) again round the pours, its other copper and every other net's as
 /// they are (see the module): the runs lying in a pour one at a time, then the whole net.
+/// Plain nets beside the copper it leaves are straightened with it where they may now run
+/// with fewer bends.
 /// Only nets [`clean_reroute`] may move as signals (no pairs, match-group members, length
 /// windows, nets with copper areas or a delay or return path to keep); held and locked copper
 /// stays. Each change is kept only if the net runs less in supply pours or squeezes them
