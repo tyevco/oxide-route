@@ -2398,9 +2398,16 @@ fn phase_match(
 /// Phase bumps ([`phase_match`]) on a finished board, where the pair's route is no longer
 /// at hand: each straight `Unfixed` track of `net` (longest first, tagged meanders left
 /// alone) that runs beside a parallel track of `partner` on its layer, within twice the
-/// pair's gap plus a width, takes bumps away from it until `need_ps` is added. Returns
-/// (bumps, ps added).
-pub(crate) fn phase_bumps(board: &mut Board, net: NetId, partner: NetId, need_ps: f64, snap: Coord) -> (usize, f64) {
+/// pair's gap plus a width, takes bumps away from it until `need_ps` is added; only on
+/// `on`, if given. Returns (bumps, ps added).
+pub(crate) fn phase_bumps(
+    board: &mut Board,
+    net: NetId,
+    partner: NetId,
+    need_ps: f64,
+    on: Option<LayerId>,
+    snap: Coord,
+) -> (usize, f64) {
     let snap = snap.max(1);
     let class = board.diff_pair_of(net).and_then(|d| board.diff_pair(d).class).unwrap_or(board.net(net).class);
     let class = board.rules.class(class);
@@ -2408,6 +2415,7 @@ pub(crate) fn phase_bumps(board: &mut Board, net: NetId, partner: NetId, need_ps
     let mut segs: Vec<(Point, Point, LayerId, Coord)> = board
         .tracks()
         .filter(|(id, t)| t.net == net && t.fixed == FixedState::Unfixed && !board.meander_tracks.contains(id))
+        .filter(|(_, t)| on.is_none_or(|l| l == t.layer))
         .map(|(_, t)| (t.seg.a, t.seg.b, t.layer, t.width))
         .collect();
     segs.sort_by(|x, y| (y.1 - y.0).length().total_cmp(&(x.1 - x.0).length()).then((x.0, x.1).cmp(&(y.0, y.1))));
@@ -2455,7 +2463,7 @@ pub(crate) fn phase_bumps(board: &mut Board, net: NetId, partner: NetId, need_ps
 }
 
 /// Per layer, how much longer (ps) the P leg's tracks are than the N leg's.
-fn layer_skews(board: &Board, p: NetId, n: NetId) -> Vec<(LayerId, f64)> {
+pub(crate) fn layer_skews(board: &Board, p: NetId, n: NetId) -> Vec<(LayerId, f64)> {
     let st = board.stackup();
     st.all()
         .iter()

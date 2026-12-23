@@ -293,7 +293,20 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   rule's excess, no pair's limit, no pour's islands and no `drc::check` kind gets worse
   (plain nets the moved copper lets run straighter are optimised first); pairs matched
   in delay (a sidecar tolerance or match group) or held in a length window
-  (`skew::length_held` is `None`) are never redrawn.
+  (`skew::length_held` is `None`) are never redrawn. A stretch may also start or end at
+  two side-by-side vias or pads, drawn anew there (`respan::ends`: straight out, then onto
+  the spacing outside their copper): a pair whose turns the route stage slid out of its
+  vias has no side-by-side stretch near them. Each redrawn line is checked whole, track
+  remainders included, and never adds a hairpin (`Leg::curls_more`) or a `LayerSkew`
+  (`balance_layers`). A redraw that leaves its group outside the rule, or adds a DRC item,
+  is tried with one pair at a time another way (`skew::Way`, at most `DRC_ROUNDS`), not
+  thrown away. A coupled bump that does not fit a pair's uncoupled limit is tried as one
+  trapezoid (half the turns), and only where nets still fall short may the tuner take
+  pairs that were already past their limit past it again
+  (`tune_match_groups_spending`), if more nets come inside the rule than pairs go past.
+  Where pairs were redrawn, `skew::clear_pair_ends` last draws pair ends still in a
+  `StrictTee` anew out of their vias and pads, kept only with every limit, rule, pour and
+  `drc::check` kind no worse. Held legs are never touched.
   A pair is re-phased by phase bumps beside its partner first (`pair::phase_bumps`, at
   most twice the gap high), serpentines on its shorter leg only for what they leave.
   When per-layer bumps leave a length-held pair outside its length limit at route time,

@@ -355,10 +355,19 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
    ends, 1 to 6 mm round vias, up to 9 mm on phase bump slopes and 2 to 16 mm on the
    ribbon's own bends, a staircase of 40 to 113 turns a leg. So the stage first redraws
    such pairs with fewer turns and squarer bumps (`router_engine::respan`), which leaves
-   the tuner coupled length and straight runs to work with: failing nets
-   went from 18 to 2 and pairs past the limit from 17 to 11, with no other kind up. What
-   is left there is a lane some 14 mm short in a corridor with no room for that much
-   ribbon: only another route closes it. Searching the pair (or its group) again on the settled board found
+   the tuner coupled length and straight runs to work with. The pair turns the route
+   stage slides out of vias and pads (`pair_anchors`) take away the side-by-side
+   stretches near those vias, which the first form of the redraw needed: with both on,
+   failing nets on that board went to 8 instead of 2. So a redraw may also start and end
+   at side-by-side vias or pads drawn anew, is checked as one whole line (cut-short track
+   ends used to refuse good ones), and is retried with one pair at a time another way
+   instead of dropping the whole group; a bump that does not fit the uncoupled limit is
+   tried as one trapezoid; and the coupled length freed goes on strict tees at pair ends
+   last (`skew::clear_pair_ends`). There failing nets went from 24 before the stage to 2,
+   pairs past the limit from 17 to 9 and strict tees at the end from 118 to 99, with no
+   other kind up. What is left is one lane some 10 mm short in a corridor with no room for
+   that much ribbon: only another route closes it (a detour planned with the lane's group
+   while negotiating, or a shorter clock). Searching the pair (or its group) again on the settled board found
    none, and `elongate::pair_detours`, which runs for such groups by default, finds
    either no candidate or ones over 40 to 275 other items that do not converge; it also
    measures a `by_length` group in delay, not length, which changed nothing there when

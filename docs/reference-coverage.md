@@ -180,7 +180,8 @@ centre-to-centre).** — **Done.**
   rules are met by default on the finished board (`router_engine::match_skew_rules`,
   after optimise and tune): pairs re-phased, failing lane groups tuned, within the
   pairs' uncoupled limits, after redrawing those groups' pairs and pairs past their
-  uncoupled limit with fewer turns (`router_engine::respan`); pairs a later lane-group rule takes are matched in length
+  uncoupled limit with fewer turns (`router_engine::respan`, also from ends drawn anew out
+  of their vias and pads); pairs a later lane-group rule takes are matched in length
   for the group (KiCad's precedence).
 
 **Pair vias: both legs, same padstack, symmetric.** — **Done.**
