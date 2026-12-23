@@ -108,7 +108,7 @@ fn movable_net(board: &Board, opts: &RouteOptions, net: NetId) -> bool {
 
 /// Warning and violation counts by kind (the acceptance guard: none may grow).
 fn kinds(board: &Board) -> BTreeMap<String, usize> {
-    let r = router_core::drc::check(board);
+    let r = router_core::drc::judge(board);
     let mut m = BTreeMap::new();
     for v in r.violations.iter().chain(&r.warnings) {
         *m.entry(format!("{:?}", v.kind)).or_default() += 1;
@@ -429,7 +429,7 @@ pub fn stub_starved_thermals(board: &mut Board, snap: Coord) -> usize {
         if added.is_empty() {
             break;
         }
-        let r = router_core::drc::check(board);
+        let r = router_core::drc::judge(board);
         let mut now: BTreeMap<String, usize> = BTreeMap::new();
         for v in r.violations.iter().chain(&r.warnings) {
             *now.entry(format!("{:?}", v.kind)).or_default() += 1;

@@ -590,6 +590,14 @@ capacitors.** — **Partial.**
   which KiCad counts as a spoke. Pads walled in by copper the stage may not move stay
   starved, so the gate is not yet 0 on every board.
 
+**No tracks inside their own net's pour (redundant copper, tees and jogs on a supply).** —
+**Done.**
+- Source: layout review.
+- Implementation: DRC warning `TrackInOwnPour` (`drc::own_pour_tracks`) reports each track
+  one zone's fill covers whole; the pipeline's own-pour stage removes the run's own ones
+  where nothing gets worse (`router_engine::remove_own_pour_tracks`). Covered parts of a
+  track that leaves the pour are not reported.
+
 ## 8. Manufacturing
 
 **Spacing by voltage (IPC-2221B Table 6-1).** — **Done.**

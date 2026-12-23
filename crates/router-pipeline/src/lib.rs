@@ -72,7 +72,7 @@ pub struct Context {
 }
 
 /// One step of the pipeline. Built-in stages are [`Fanout`], [`Route`], [`Optimize`],
-/// [`Tune`], [`SkewRules`], [`Thermals`], [`CleanJoins`] and [`RemoveUnusedPads`] (in that order when
+/// [`Tune`], [`SkewRules`], [`Thermals`], [`CleanJoins`], [`OwnPour`] and [`RemoveUnusedPads`] (in that order when
 /// built by the CLI or `bench`); anything else implementing this runs the same way.
 pub trait Stage: Send {
     /// Short name for reports and logs.
@@ -107,6 +107,8 @@ pub enum StageReport {
     Thermals(ThermalsRun),
     /// Pieces of nets routed again without strict tees or jogs.
     CleanJoins(usize),
+    /// Tracks inside their own net's pour removed.
+    OwnPour(usize),
     /// A custom stage's own report.
     Custom(Box<dyn Any + Send>),
 }
@@ -262,6 +264,11 @@ impl Pipeline {
     /// Appends the last clean-up of strict tees and jogs over every net ([`CleanJoins`]).
     pub fn clean_joins(self) -> Self {
         self.stage(CleanJoins)
+    }
+
+    /// Appends the removal of tracks lying inside their own net's pour ([`OwnPour`]).
+    pub fn own_pour(self) -> Self {
+        self.stage(OwnPour)
     }
 
     /// Appends removal of vias' non-functional inner pads.
@@ -479,6 +486,24 @@ impl Stage for CleanJoins {
         let (pitch, origin) = ctx.lattice.resolve(board, ctx.snap);
         let nets: Vec<NetId> = board.nets().map(|(id, _)| id).collect();
         Ok(StageReport::CleanJoins(router_engine::clean_reroute(board, &nets, ctx.snap, pitch, origin)))
+    }
+}
+
+/// Tracks the run laid that lie wholly inside their own net's pour, taken off the finished
+/// board (`router_engine::remove_own_pour_tracks`, transactional: no net falls apart, no
+/// DRC kind grows). After every stage that lays copper, so the pours are as they will be.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OwnPour;
+
+impl Stage for OwnPour {
+    fn name(&self) -> &str {
+        "own_pour"
+    }
+
+    fn run(&mut self, board: &mut Board, _ctx: &Context) -> Result<StageReport, StageError> {
+        // Judged by whole-board DRC runs on copies that differ in a few nets.
+        let removed = router_core::memo::with_memo(|| router_engine::remove_own_pour_tracks(board));
+        Ok(StageReport::OwnPour(removed))
     }
 }
 

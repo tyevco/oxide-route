@@ -875,3 +875,30 @@ fn a_courtyard_drawn_as_lines_keeps_its_concave_outline() {
         [Point::new(c.x + h, c.y), Point::new(c.x - h, c.y), Point::new(c.x, c.y + h), Point::new(c.x, c.y - h)];
     assert_eq!(probes.iter().filter(|&&q| !cy.contains(q)).count(), 1);
 }
+
+/// Rule areas that forbid only pours, and the corners a zone's smoothing leaves off, are
+/// where a pour does not go; tracks may still pass.
+#[test]
+fn areas_without_pours_are_read() {
+    let text = std::fs::read_to_string(fixture("mini.kicad_pcb"))
+        .unwrap()
+        .replace("(name \"GND_POUR\")", "(name \"GND_POUR\") (fill yes (smoothing fillet) (radius 0.5))")
+        .replace(
+            "(zone (net \"GND\") (layer \"In1.Cu\")",
+            "(zone (layer \"F.Cu\") (name \"NO_POUR\") (keepout (tracks allowed) (vias allowed) (pads allowed) \
+             (copperpour not_allowed) (footprints allowed)) \
+             (polygon (pts (xy 104 120) (xy 108 120) (xy 108 122) (xy 104 122)))) \
+             (zone (net \"GND\") (layer \"In1.Cu\")",
+        );
+    let b = router_dsn::read_kicad(&text, None, &KicadOptions::default()).unwrap().board;
+    let named: Vec<_> = b.pour_keepouts.iter().filter(|k| k.name.as_deref() == Some("NO_POUR")).collect();
+    assert_eq!(named.len(), 1);
+    let dot = |x, y| router_core::Shape::circle(kc(x, y), 0);
+    assert!(named[0].blocks(&dot(106.0, 121.0)) && !named[0].blocks(&dot(103.0, 121.0)));
+    assert!(b.keepouts().all(|(_, k)| k.name.as_deref() != Some("NO_POUR")), "copper may be laid there");
+    // Four corners of the pour (one entry each over both layers, or per layer).
+    let corner = |x, y| b.pour_keepouts.iter().any(|k| k.name.is_none() && k.blocks(&dot(x, y)));
+    assert!(corner(101.3, 118.3) && corner(111.7, 123.7) && !corner(106.0, 121.0));
+    let plain = read_kicad_file(fixture("mini.kicad_pcb"), &KicadOptions::default()).unwrap().board;
+    assert!(plain.pour_keepouts.is_empty());
+}

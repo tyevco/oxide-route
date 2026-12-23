@@ -335,8 +335,8 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
    thermal reliefs or spokes, no minimum island size, no zone priorities where zones of
    different nets overlap (the starved-thermal check alone models reliefs, spokes,
    minimum width and priorities, exactly around each thermal pad), no `min_thickness` or zone clearance from the board file (the
-   net class clearance plus half the minimum track width is used), and the board edge
-   clearance is not applied to the raster. Plane layers are still ideal: a whole-layer
+   net class clearance plus half the minimum track width is used), and neither the board
+   edge clearance nor rule areas that forbid only pours are applied to the raster. Plane layers are still ideal: a whole-layer
    plane joins everything that drops a via into it, however many antipads there are.
    Planning ignores pours on routable layers altogether, which costs vias where a
    designer would have relied on a pour between neighbouring pads. *Plan:* read the zone
@@ -705,6 +705,27 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        nets get only the sliver collapse; overlaps in held or locked copper stay.
 
 ## Closed
+
+* Supply and ground tracks left inside their own net's pour (they add no copper, only tees
+  and jogs) → DRC warning `TrackInOwnPour` (`drc::tracks_in_own_pour`, exact distances on
+  the safe side) and the pipeline's `OwnPour` stage (`own_pour::remove_own_pour_tracks`,
+  default with `--optimize`, `--no-own-pour` off), which takes the run's own off at the end.
+  Against KiCad's refilled fills on a real 6-layer board the check finds 86 to 95 % of the
+  covered tracks; what it reports beyond them reaches past the fill by no more than the
+  copper of a pad. The full re-route went from 298 covered tracks (189 mm) to 157 (101 mm) in
+  KiCad's fills with no unconnected item, starved thermal or dangling end more, the rest of
+  the copper unchanged, in about 2 s; the partial run's 239 (392 mm) are all held copper and
+  only reported. A run goes whole, down to the pads,
+  vias and tees that hold what stays, or stays whole: taking its covered pieces alone left
+  57 track ends (five tracks wholly loose) in the pours of that re-route, beside pieces
+  that reach past the fill, and now leaves none. What stays besides: tracks whose edge is
+  within 20 µm of the fill's and those whose removal would raise another kind (narrow
+  pieces of pour). Only the round ends of removed tracks reach past the
+  pour (at most 0.3 mm² over the board). Counting the new kind in the stages' own judges made the
+  optimiser refuse six ground drops their slide off a pour's edge, so they use `drc::judge`.
+  Not done: cutting the covered part off a track that leaves the pour (58 mm on that
+  re-route), and the raster fill still pours into rule areas that forbid only pours
+  (`Board::pour_keepouts`).
 
 * No check on where a pair's uncoupled copper sits or whether its two ends are alike
   (review rule 14: breakouts at the pad pitch, symmetric) → per-end DRC warnings

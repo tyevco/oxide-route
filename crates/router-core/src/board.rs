@@ -834,6 +834,10 @@ pub struct Board {
     pub meander_tracks: std::collections::HashSet<TrackId>,
     /// Named regions custom rules refer to (they constrain nothing by themselves).
     pub rule_areas: Vec<RuleArea>,
+    /// Regions no pour enters although copper may be laid there (rule areas that forbid
+    /// pours, corners a zone's smoothing rounds off): `drc::tracks_in_own_pour` reads them,
+    /// the raster fill does not.
+    pub pour_keepouts: Vec<Keepout>,
     /// Plain (non-plated) footprint holes.
     pub plain_holes: Vec<PlainHole>,
     /// Regions with their own relaxed width / clearance, besides the neck-down courtyards
@@ -914,6 +918,7 @@ impl Board {
             skew_rules: Vec::new(),
             bend_areas: Vec::new(),
             rule_areas: Vec::new(),
+            pour_keepouts: Vec::new(),
             plain_holes: Vec::new(),
             neck_regions: Vec::new(),
             drc: Default::default(),
@@ -2143,7 +2148,7 @@ impl Board {
 
     /// The drill of a drilled item of another net on `layer`, as (centre, diameter): the
     /// hole other copper keeps `min_hole_clearance` from.
-    fn item_hole(&self, item: ItemRef) -> Option<(Point, Coord)> {
+    pub(crate) fn item_hole(&self, item: ItemRef) -> Option<(Point, Coord)> {
         match item {
             ItemRef::Via(v) => self.vias[v].drill.map(|d| (self.vias[v].position, d)),
             ItemRef::Pad(p) => self.pads[p].drill.filter(|&d| d > 0).map(|d| (self.pads[p].position, d)),

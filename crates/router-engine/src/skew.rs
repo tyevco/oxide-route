@@ -251,7 +251,7 @@ struct Baseline {
 
 impl Baseline {
     fn of(board: &Board) -> Self {
-        let r = router_core::drc::check(board);
+        let r = router_core::drc::judge(board);
         let messages = r.violations.iter().chain(&r.warnings).map(|v| v.message.clone()).collect();
         Baseline { kinds: kinds(&r), messages }
     }
@@ -498,7 +498,7 @@ fn redraw(
         }
         let mut t = t;
         let base = base.get_or_insert_with(|| Baseline::of(board));
-        let mut check = router_core::drc::check(&t.board);
+        let mut check = router_core::drc::judge(&t.board);
         // Room a pair leaves can let plain neighbours run straighter than they do: the
         // optimiser's passes on those.
         let bends = |k: &BTreeMap<String, usize>| k.get("ExtraBends").copied();
@@ -511,7 +511,7 @@ fn redraw(
                 .collect();
             let nets: Vec<NetId> = nets.into_iter().collect();
             crate::optimize::optimize_on(&mut t.board, Some(&nets), snap, None);
-            check = router_core::drc::check(&t.board);
+            check = router_core::drc::judge(&t.board);
         }
         if !base.grew(&check) {
             kept = Some(t);
@@ -625,7 +625,7 @@ fn clear_pair_ends(board: &mut Board, opts: &TuneOptions, base: &Baseline) -> us
         if moved.is_empty() {
             return 0;
         }
-        let check = router_core::drc::check(&trial);
+        let check = router_core::drc::judge(&trial);
         if !base.grew(&check) && connected(board, &trial) {
             let count = |b: &Board| all.iter().map(|&(p, n)| pair_tees(b, p, n)).sum::<usize>();
             let cleared = count(board).saturating_sub(count(&trial));

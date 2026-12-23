@@ -310,6 +310,11 @@ struct RouteArgs {
     /// the very end (each kept only if no warning kind grows).
     #[arg(long)]
     no_clean_joins: bool,
+    /// Keep tracks that lie wholly inside their own net's pour: by default, with
+    /// `--optimize`, the run's own ones are taken off at the end (they add no copper, only
+    /// tees and jogs), only where the net stays joined and no warning kind grows.
+    #[arg(long)]
+    no_own_pour: bool,
 }
 
 #[derive(Args, Debug)]
@@ -744,6 +749,9 @@ fn build_pipeline(
     if args.optimize && !args.no_clean_joins {
         p = p.clean_joins();
     }
+    if args.optimize && !args.no_own_pour {
+        p = p.own_pour();
+    }
     if args.remove_unused_pads || board.rules.limits.remove_unused_pads {
         p = p.remove_unused_pads();
     }
@@ -790,6 +798,7 @@ fn run_stages(
             | StageReport::UnusedPads(_)
             | StageReport::Thermals(_)
             | StageReport::CleanJoins(_)
+            | StageReport::OwnPour(_)
             | StageReport::Custom(_) => {}
         }
     }
@@ -888,6 +897,9 @@ impl Observer for StageLog {
             ),
             StageReport::CleanJoins(n) => {
                 info!(phase = "clean", rerouted = n, elapsed_ms = ms, "strict tees and jogs routed again")
+            }
+            StageReport::OwnPour(n) => {
+                info!(phase = "own_pour", removed = n, elapsed_ms = ms, "tracks inside their own pour removed")
             }
             StageReport::Custom(_) => info!(phase = %run.name, elapsed_ms = ms, "stage complete"),
         }
