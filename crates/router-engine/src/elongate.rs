@@ -800,7 +800,7 @@ pub(crate) fn pair_detours(
     let found: Vec<(usize, f64, crate::pair::PairRoute)> = tries
         .into_par_iter()
         .filter_map(|wps| {
-            let r = crate::pair::ribbon_via(&env, pj, layer, &wps)?;
+            let r = crate::pair::ribbon_via(&env, pj, layer, &wps, None, false)?;
             let full = offset + unit(&r);
             let ok = r.coupled && full >= lo && full <= hi && r.breakout[0].max(r.breakout[1]) <= max_bo;
             ok.then(|| (crate::pair::route_overlaps(&env, &r), full, r))

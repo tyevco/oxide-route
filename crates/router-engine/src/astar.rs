@@ -248,6 +248,10 @@ pub(crate) struct Tune {
     pub antipad_price: bool,
     /// Ground vias pay for sites a supply pour's edge would wrap (`Env::wraps_pour`).
     pub wrap_vias: bool,
+    /// What a ribbon search pays, per length, for copper that will count as uncoupled
+    /// (`drc::uncoupled_length`): its breakouts, its turns and its pair vias (0: nothing
+    /// beyond their length). See [`crate::pair_limits`].
+    pub uncoupled_price: f64,
 }
 
 /// Price of each other-net hole a via's plane void would merge with, in vias.

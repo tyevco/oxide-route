@@ -374,8 +374,9 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
    cross-net mm `skew` group is matched in it by the tuner; DRC `SkewOutOfRange` checks
    every skew rule as KiCad does (a net's last matching rule only). The design's skew
    rules are KiCad's pass / fail, not an opt-in, so a run that routes, optimises or tunes
-   ends with the skew rules stage (`router_pipeline::SkewRules`, `--no-skew-rules` to
-   skip; only the thermals stage, which never moves a pair or group member, follows it): pairs the optimiser or tuner left outside their pair rule are re-phased, and
+   runs the skew rules stage (`router_pipeline::SkewRules`, `--no-skew-rules` to skip; of
+   the later stages only the pair limits stage below moves a pair): pairs the optimiser or
+   tuner left outside their pair rule are re-phased, and
    failing lane groups are tuned, transactionally, never taking a pair within its
    `diff_pair_uncoupled` limit past it. That limit is the binding one on dense boards.
    On a real board's full re-route the parts of it were measured on fifteen
@@ -393,11 +394,14 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
    tried as one trapezoid; and the coupled length freed goes on strict tees at pair ends
    last (`skew::clear_pair_ends`). There failing nets went from 24 before the stage to 2,
    pairs past the limit from 17 to 9 and strict tees at the end from 118 to 99, with no
-   other kind up. What is left is one lane some 10 mm short in a corridor with no room for
-   that much ribbon: only another route closes it (a detour planned with the lane's group
-   while negotiating, or a shorter clock). Searching the pair (or its group) again on the settled board found
-   none, and `elongate::pair_detours`, which runs for such groups by default, finds
-   either no candidate or ones over 40 to 275 other items that do not converge; it also
+   other kind up. What that left (one lane some 10 mm short in a corridor with no room for
+   that much ribbon, and pairs with four to eight layer changes each, about 1 to 1.5 mm
+   uncoupled at every pair via) only another route closes, and the pair limits stage
+   (`router_engine::meet_pair_limits`, `--no-pair-limits` to skip) looks for it right
+   after: the lane group's pairs together, or a pair alone, searched with its
+   uncoupled copper priced and the plain nets in the way crossable, those then routed again
+   round it. Item 13 has the numbers. `elongate::pair_detours`, which runs for such groups
+   by default while the board negotiates, finds either no candidate or ones over 40 to 275 other items that do not converge; it also
    measures a `by_length` group in delay, not length, which changed nothing there when
    corrected. A pair
    outside its own mm limit inside a tight bundle (the neighbour pair at clearance on the
@@ -471,10 +475,21 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
     partner's pad) and vias there are priced up (`HOLE_NECK_COST`), but via sites are not
     planned around it, so very dense regions can still plateau.
 13. **Uncoupled length is measured, not budgeted.** `drc::uncoupled_length` follows
-    KiCad's coupling model and warns (`PairUncoupled`), but the pair search prices
-    breakouts per end on its own geometry and does not budget the KiCad figure, nor the
-    turns of the ribbon; the skew rules stage redraws pairs past the limit afterwards
-    (item 7), on boards with skew rules only and for pairs matched in length.
+    KiCad's coupling model and warns (`PairUncoupled`), but while the board negotiates the pair
+    search prices breakouts per end on its own geometry and does not budget the KiCad
+    figure, nor the turns of the ribbon; the skew rules stage redraws pairs past the limit
+    afterwards (item 7), and the pair limits stage routes again those still past it, with
+    turns, breakouts and pair vias priced by what they leave uncoupled
+    (`Tune::uncoupled_price`): both for pairs matched in length only. On a
+    real board's full re-route it took eight pairs past their 12 mm (12.1 to 17.2 mm) and
+    one lane 9.9 mm short of its group to two pairs and none (KiCad's own DRC agrees), every
+    kept route found without moving a plain net, in about 7 minutes on two threads. One of
+    the two left has pins 2.9 mm apart in its connector and four to five nets in every way
+    found, one of which always ends thinner or too long; the other's good routes slot a
+    supply pour. The stage itself lets no DRC kind grow, but the later ones settle plain nets
+    round the new pairs: there four more nets ended a via over budget and one ran three
+    tracks nearer the edge than the fab likes. Run on the finished board instead, its
+    first sweep kept one route where it keeps five here: the later stages have taken the room.
 14. **Current on inner layers.** `--infer-current` draws every layer at the IPC width of
     an outer-only width rule's current (at most 3× the outer width) and falls back to the
     declared minimum where that does not fit; where the design carries such a current in

@@ -199,6 +199,9 @@ const END_VERIFY: usize = 32;
 const SKEW_WEIGHT: f64 = 2.0;
 /// Cost weight (per nm) of breakout length beyond max_uncoupled_length.
 const UNCOUPLED_WEIGHT: f64 = 25.0;
+/// Coupled length one 45° turn costs in KiCad's measure, in pair pitches (the outer leg
+/// overhangs the inner one at the corner).
+const TURN_UNCOUPLED: f64 = 0.8;
 /// Breakout length beyond max_uncoupled_length is compared between layers in these steps.
 const UNCOUPLED_STEP: Coord = 250 * UM;
 /// Pin-to-pin skew is compared between layers in these steps (ps).
@@ -1002,6 +1005,11 @@ impl RibbonSearch<'_, '_> {
         (octile(p, self.dst_mid) - self.goal_radius).max(0.0)
     }
 
+    /// What a pair via's fans cost as uncoupled copper (`Tune::uncoupled_price`).
+    fn hop_price(&self, pv: &PairVia) -> f64 {
+        self.env.tune.uncoupled_price * pv.k as f64 * self.env.grid.pitch as f64
+    }
+
     /// Verifies an end by routing both breakouts against a one-step stub of the legs, and
     /// prices it on geometry: length, vias, the pin-to-pin skew it leaves and any length
     /// beyond max_uncoupled_length. Congestion is left out on purpose: a pair has priority
@@ -1041,7 +1049,9 @@ impl RibbonSearch<'_, '_> {
         let skew = self.offset_ps / 2.0 + path_ps(board, &paths[0]) - path_ps(board, &paths[1]);
         let excess = self.max_unc.map_or(0.0, |m| (lp.max(ln) - m as f64).max(0.0));
         self.bo.verified.borrow_mut().insert((st, arriving), paths);
-        let penalty = SKEW_WEIGHT * skew.abs() * nm_per_ps(board) + UNCOUPLED_WEIGHT * excess;
+        let penalty = SKEW_WEIGHT * skew.abs() * nm_per_ps(board)
+            + UNCOUPLED_WEIGHT * excess
+            + env.tune.uncoupled_price * lp.max(ln);
         Some((lp + ln + penalty) * self.min_delay + vias * env.tune.via_cost)
     }
 
@@ -1209,7 +1219,8 @@ impl RibbonSearch<'_, '_> {
         let ng = gc
             + 2.0 * env.move_cost(lk, a, m, ov_old, (i, j))
             + 2.0 * env.move_cost(aux, m, b, ov_new, nb)
-            + env.tune.via_cost * (2.0 + env.cong.pf * env.tune.pf_scale * ov_via as f64);
+            + env.tune.via_cost * (2.0 + env.cong.pf * env.tune.pf_scale * ov_via as f64)
+            + self.hop_price(pv);
         let nkey = ((nb.0, nb.1, dir, p_left), aux, self.stage_of(sg, b));
         // A length rule measures the barrels too: the hop's runs between the layers.
         let stk = board.stackup();
@@ -1289,7 +1300,9 @@ impl RibbonSearch<'_, '_> {
                 continue;
             };
             let (a, b) = (grid.pt(i, j), grid.pt(ni, nj));
-            let ng = gc + 2.0 * env.move_cost(lk, a, b, ov, (i, j)) + if tn > 0 { 0.5 * pitch } else { 0.0 };
+            let corner =
+                if tn > 0 { 0.5 * pitch + env.tune.uncoupled_price * TURN_UNCOUPLED * 2.0 * rk.half } else { 0.0 };
+            let ng = gc + 2.0 * env.move_cost(lk, a, b, ov, (i, j)) + corner;
             let ns = (ni, nj, d, p_left);
             let nsg = self.stage_of(sg, b);
             let nkey = (ns, lk, nsg);
@@ -1330,7 +1343,8 @@ impl RibbonSearch<'_, '_> {
                     let low = gc
                         + 2.0 * env.move_cost(lk, a, m, 0, (i, j))
                         + 2.0 * env.move_cost(lj, m, b, 0, nb)
-                        + 2.0 * env.tune.via_cost;
+                        + 2.0 * env.tune.via_cost
+                        + self.hop_price(pv);
                     s.push(low + self.h(b, lj, self.stage_of(sg, b)), key, VIA, lj);
                 }
             }
@@ -2084,7 +2098,14 @@ fn path_overlaps(env: &Env<'_>, net: NetId, p: &Path) -> usize {
 /// `elongate::pair_detours`), with a larger search budget than `route_pair` gives it (a
 /// detour is longer). Its legs must clear each other whole (`Env::strict_legs`): the
 /// detour is held while the board renegotiates round it.
-pub(crate) fn ribbon_via(env: &Env<'_>, pj: &PairJob, layer: LayerId, waypoints: &[Point]) -> Option<PairRoute> {
+pub(crate) fn ribbon_via(
+    env: &Env<'_>,
+    pj: &PairJob,
+    layer: LayerId,
+    waypoints: &[Point],
+    cap: Option<f64>,
+    try_exits: bool,
+) -> Option<PairRoute> {
     let board = env.board;
     // A waypoint where the ribbon cannot sit (fixed copper, the edge) would only exhaust
     // the search.
@@ -2107,7 +2128,20 @@ pub(crate) fn ribbon_via(env: &Env<'_>, pj: &PairJob, layer: LayerId, waypoints:
     let mut e = env.with_extra(Vec::new());
     e.strict_legs = true;
     let stuck = std::cell::Cell::new(false);
-    ribbon_search(&e, pj, layer, budget, offset_ps, None, false, &stuck, waypoints).ok()
+    let mut last = None;
+    for exits in [false, true] {
+        match ribbon_search(&e, pj, layer, budget, offset_ps, cap, exits, &stuck, waypoints) {
+            Ok(r) => return Some(r),
+            Err(why) => {
+                last = Some(why);
+                if !(try_exits && stuck.replace(false)) {
+                    break;
+                }
+            }
+        }
+    }
+    tracing::debug!(layer = layer.0, why = last, "ribbon search");
+    None
 }
 
 pub(crate) fn route_pair(env: &Env<'_>, pj: &PairJob) -> Result<PairRoute, String> {
@@ -2765,11 +2799,11 @@ mod tests {
         let cong = Congestion::default();
         let env =
             Env::new(&b, &grid, &soft, &cong, crate::pathfinder::tune(&crate::pathfinder::RouteOptions::default()));
-        let plain = ribbon_via(&env, &pj, LayerId(0), &[]).expect("plain ribbon");
+        let plain = ribbon_via(&env, &pj, LayerId(0), &[], None, false).expect("plain ribbon");
         // Feet on the centre line, corners 4 mm up plus the waypoint reach.
         let up = 10.175 + 4.0 + WAYPOINT_REACH * 0.2;
         let wps = [mm(10.0, 10.175), mm(10.0, up), mm(20.0, up), mm(20.0, 10.175)];
-        let bumped = ribbon_via(&env, &pj, LayerId(0), &wps).expect("bumped ribbon");
+        let bumped = ribbon_via(&env, &pj, LayerId(0), &wps, None, false).expect("bumped ribbon");
         assert!(bumped.coupled);
         let added = (path_nm(&b, &bumped.p) - path_nm(&b, &plain.p)) / MM as f64;
         assert!((7.0..=9.5).contains(&added), "bump added {added:.2} mm");

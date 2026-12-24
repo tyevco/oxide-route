@@ -325,6 +325,10 @@ fn measure(
     if !board.skew_rules.is_empty() {
         pipeline = pipeline.skew_rules(router_pipeline::SkewRules::default());
     }
+    pipeline = pipeline.pair_limits(router_pipeline::PairLimits {
+        options: router_engine::RouteOptions { nets: net_ids.clone(), ..Default::default() },
+        ..Default::default()
+    });
     // Then the starved-thermal fixes and the last clean-up, as the CLI orders them.
     pipeline = pipeline.thermals(router_pipeline::Thermals {
         options: router_engine::RouteOptions { nets: net_ids.clone(), ..Default::default() },

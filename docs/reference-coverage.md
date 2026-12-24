@@ -181,7 +181,8 @@ centre-to-centre).** — **Done.**
   after optimise and tune): pairs re-phased, failing lane groups tuned, within the
   pairs' uncoupled limits, after redrawing those groups' pairs and pairs past their
   uncoupled limit with fewer turns (`router_engine::respan`, also from ends drawn anew out
-  of their vias and pads); pairs a later lane-group rule takes are matched in length
+  of their vias and pads), and what is still outside is routed again on the settled board
+  (`router_engine::meet_pair_limits`); pairs a later lane-group rule takes are matched in length
   for the group (KiCad's precedence).
 
 **Pair vias: both legs, same padstack, symmetric.** — **Done.**

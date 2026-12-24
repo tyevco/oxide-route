@@ -188,6 +188,17 @@ fn held_copper_is_locked_for_later_stages_and_released_after() {
     assert_eq!(unfixed(&b), before);
 }
 
+/// A board whose pairs meet their limits is not touched by the pair limits stage.
+#[test]
+fn pair_limits_leaves_pairs_within_their_limits_alone() {
+    let mut b = board();
+    let was = copper(&b);
+    let run = Pipeline::new(100).pair_limits(router_pipeline::PairLimits::default()).run(&mut b).unwrap();
+    assert_eq!(run.stages[0].name, "pair_limits");
+    assert!(run.pair_limits().is_some_and(|r| *r == Default::default()));
+    assert_eq!(copper(&b), was);
+}
+
 /// The last clean-up reports what it routed again; a board without router copper has
 /// nothing for it to move.
 #[test]

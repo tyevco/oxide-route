@@ -366,6 +366,7 @@ pub(crate) fn tune(opts: &RouteOptions) -> Tune {
         pf_scale: 1.0,
         antipad_price: true,
         wrap_vias: opts.wrap_vias,
+        uncoupled_price: 0.0,
     }
 }
 
@@ -621,7 +622,7 @@ struct SavedJob {
 
 /// `true` if a job's copper should stay over its reference plane: differential pairs,
 /// members of match groups and classes with an impedance target.
-fn needs_reference(board: &Board, job: &Job) -> bool {
+pub(crate) fn needs_reference(board: &Board, job: &Job) -> bool {
     match job {
         Job::Pair(_) => true,
         Job::Single(c) => {
@@ -1505,7 +1506,7 @@ const RIPUP_MAX_BLOCKERS: usize = 4;
 /// A net [`budget_ripup`] may move: a plain low-speed signal of the run (it has a via
 /// budget: no supply, rail, pair or delay / impedance / length goal), no copper areas, no
 /// match group or length window, with router copper of its own.
-fn ripup_movable(board: &Board, opts: &RouteOptions, net: NetId) -> bool {
+pub(crate) fn ripup_movable(board: &Board, opts: &RouteOptions, net: NetId) -> bool {
     opts.nets.as_ref().is_none_or(|s| s.contains(&net))
         && router_core::drc::layout::via_budget(board, net).is_some()
         && board.areas_of(net).is_empty()
@@ -1536,7 +1537,7 @@ pub(crate) fn strip_unfixed(board: &mut Board, nets: &BTreeSet<NetId>) {
 
 /// The nets whose copper on `board` the router copper of `net` on `other` would clash
 /// with (clearance, hole clearance, hole to hole), `net`'s own copper on `board` left out.
-fn clashing_nets(board: &Board, other: &Board, net: NetId) -> BTreeSet<NetId> {
+pub(crate) fn clashing_nets(board: &Board, other: &Board, net: NetId) -> BTreeSet<NetId> {
     use router_core::board::ProbeKind;
     let mut out = BTreeSet::new();
     let mut add = |b: &Board, items: Vec<ItemRef>| {
@@ -2295,7 +2296,7 @@ fn chain_passes(board: &mut Board, opts: &RouteOptions, watch: Option<&crate::he
 
 /// Moves the turns of the settled coupled pairs' legs out of the pads and vias they end on
 /// (`pair_anchors::clear_finished`), each pair judged phase matched among all other routes.
-fn clear_pair_anchors(env: &Env<'_>, jobs: &[Job], routes: &mut [Option<JobRoute>], opts: &RouteOptions) {
+pub(crate) fn clear_pair_anchors(env: &Env<'_>, jobs: &[Job], routes: &mut [Option<JobRoute>], opts: &RouteOptions) {
     let t0 = std::time::Instant::now();
     let board = env.board;
     let same_pair =
