@@ -84,6 +84,15 @@ impl Refilled {
         near.filter_map(|(i, j)| self.piece.get((j * self.nx + i) as usize).copied()).find(|&k| k != 0)
     }
 
+    /// How many of its pieces have `least` mm² or more.
+    pub fn larger(&self, least: f64) -> usize {
+        let mut size = BTreeMap::new();
+        for &k in self.piece.iter().filter(|&&k| k != 0) {
+            *size.entry(k).or_insert(0u32) += 1;
+        }
+        size.into_values().filter(|&n| mm2_of(n) >= least).count()
+    }
+
     /// Takes the cells of `open` this pour leaves no room for, `d` its clearance and what `open`
     /// allows its own copper.
     fn take(&self, open: &mut FillMask, d: Coord) {

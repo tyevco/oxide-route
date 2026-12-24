@@ -764,6 +764,17 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        reroute: 260 to 2, the two left a 3.6 mm trunk beside 0.4 mm pad entries). Pair
        nets get only the sliver collapse; overlaps in held or locked copper stay.
 
+    *  Supply pours' edges round the design's own ground vias, and thin copper in the pours
+       (opt-in: `--clear-pour-edges`, `--cover-slivers`). What stays, on a real 6-layer board's
+       partial run with 165 vias at a rail's edge in KiCad's fill (148 after): vias that serve a
+       capacitor, the board edge's fence, a pad or a high-speed net's via, which is most of
+       them; only another outline of the rail clears those. Most of its thin pieces (49 as the board
+       checker counts, 45 after) are ground pieces hanging together by several necks, up to tens
+       of them, which a zone minimum width of 0.4 mm would rule out in one number (not tried), or
+       pieces KiCad's outline puts micrometres under or over 0.4 mm, finer than the 0.05 mm
+       raster (`pieces::refilled`) tells. The refill model also misjudges a thermal spoke now and then, so
+       both stages keep 1 mm off pads that can spare none.
+
 ## Closed
 
 * Faults in the design's own copper (a partial run holds it, so its odd angles, doubled and

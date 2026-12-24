@@ -45,6 +45,9 @@ const RETURN_ROOM: Coord = 500_000;
 const LOSS_MM2: f64 = 1.0;
 /// Smallest part (mm²) a neck is cut off: a speck left is a sliver of its own.
 const PART_MM2: f64 = 0.1;
+/// A pour is in no more pieces of this size (mm²) after than before: covering a neck may part
+/// a corner from it, never cut it apart.
+const PIECE_MM2: f64 = 10.0;
 /// Shoves tried (nm) to widen a neck.
 const SHOVES: [Coord; 3] = [100_000, 200_000, 300_000];
 const SHOVE_DEPTH: usize = 2;
@@ -60,7 +63,7 @@ pub enum Kept {
     Supply,
     /// Too large, no simple shape covers it alone, or specks would be left.
     Shape,
-    /// Without it copper of the net would be an island or lost.
+    /// Without it copper of the net would be an island or lost, or the pour cut apart.
     Joint,
     /// Another DRC kind would grow, or a pad that can spare no thermal spoke is near.
     Worse,
@@ -76,6 +79,8 @@ pub struct Slivers {
     /// Thin pieces found, and left.
     pub before: usize,
     pub after: usize,
+    /// `PourSliver` warnings before (the design's areas heeded) and after.
+    pub warned: (usize, usize),
     /// Necks widened by a shove.
     pub shoved: usize,
     /// Rule areas laid.
@@ -124,6 +129,8 @@ fn cover(board: &mut Board, snap: Coord) -> Slivers {
     let mut now = Now::of(board, &poured);
     let mut thin: Vec<ThinPour> = now.pours.iter().flat_map(|z| z.thin.iter().cloned()).collect();
     out.before = thin.len();
+    let warned = |now: &Now| now.kinds.get(&(false, drc::ViolationKind::PourSliver)).copied().unwrap_or(0);
+    out.warned.0 = warned(&now);
     // The simplest first: what they leave is what the others are judged on.
     thin.sort_by(|a, b| a.necks.len().cmp(&b.necks.len()).then(a.area.total_cmp(&b.area)));
     for t in &thin {
@@ -154,11 +161,13 @@ fn cover(board: &mut Board, snap: Coord) -> Slivers {
         }
     }
     out.after = thin_on(&now.pours, None);
+    out.warned.1 = warned(&now);
     tracing::info!(
         phase = "slivers",
         heeded = out.heeded,
         before = out.before,
         after = out.after,
+        warned = ?out.warned,
         shoved = out.shoved,
         areas = out.areas,
         left = ?out.left,
@@ -198,8 +207,11 @@ fn better(trial: &Board, t: &ThinPour, nets: &[NetId], now: &Now, covered: f64) 
     if nearly(&on) > nearly(&now.pours) {
         return Err(Kept::Shape);
     }
-    let was = |z: &Refilled| now.pours.iter().find(|o| o.zone == z.zone).map_or(0.0, |o| o.total);
-    if on.iter().any(|z| z.total < was(z) - covered - LOSS_MM2) {
+    let was = |z: &Refilled| now.pours.iter().find(|o| o.zone == z.zone);
+    let worse = |z: &Refilled, o: &Refilled| {
+        z.total < o.total - covered - LOSS_MM2 || z.larger(PIECE_MM2) > o.larger(PIECE_MM2)
+    };
+    if on.iter().any(|z| was(z).is_some_and(|o| worse(z, o))) {
         return Err(Kept::Joint);
     }
     let islands = islands(trial, nets);

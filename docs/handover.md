@@ -160,7 +160,10 @@ Acceptance on the user's external board: rules 1, 3, 9 and 10 at 0; the others a
 6. **GND hairpins:** the cleanup reroute skips nets with copper areas. Allowing them needs pour-aware judging (the `fill` raster is slow; keep it out of per-candidate loops).
 7. **Starved thermals, router side:** price routing through another pad's spoke corridors (similar to `Env::antipad_crowding`). The DRC side is done.
 8. **Rule 14 extras:** pad-pitch / symmetric breakout checks.
-9. **PourEdgeWrap:** check the pour outline's own angles.
+9. **Pours on a design's own copper:** `--clear-pour-edges` and `--cover-slivers` leave what needs
+   another zone outline or minimum width (`docs/architecture.md`, open gaps). Compare KiCad's findings
+   item by item after them, with the board's `.kicad_dru` and `.kicad_pro` beside the written file: without
+   them KiCad fills with other clearances.
 
 ---
 

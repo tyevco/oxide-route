@@ -339,7 +339,7 @@ fn pour_shape_stages_take_held_copper_on_request() {
             let fp = router_core::board::Footprint { name: name.into(), pins: vec![pin], courtyard: None };
             let fp = b.add_footprint(fp);
             let place = router_core::board::Placement::front(at(x + 50, 100), 0);
-            let c = b.place_component(&format!("U{k}"), fp, place).unwrap();
+            let c = b.place_component(format!("U{k}"), fp, place).unwrap();
             b.connect_pad(b.component(c).pads[0], net).unwrap();
         }
         let gnd = b.nets().find(|(_, n)| n.name == "GND").unwrap().0;

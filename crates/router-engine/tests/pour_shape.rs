@@ -209,14 +209,33 @@ fn necked(neck: i64, joints: &[f64]) -> (Board, Nets) {
     (b, Nets { gnd, vcc, via })
 }
 
+/// [`necked`] with the right half walled down to a corner of some 6 mm².
+fn cornered(neck: i64) -> (Board, Nets) {
+    let (mut b, n) = necked(neck, &[5.0, 11.5]);
+    let s = b.nets().find(|(_, n)| n.name == "S").unwrap().0;
+    for w in [(10.0, 11.5, 12.5, 11.5), (12.5, 11.5, 12.5, 8.5), (12.5, 8.5, 10.0, 8.5)] {
+        b.add_track(s, TOP, mm(w.0, w.1), mm(w.2, w.3), 150 * UM, FixedState::UserFixed).unwrap();
+    }
+    (b, n)
+}
+
 fn thin(b: &Board) -> usize {
     refilled(b, 400 * UM, None).iter().map(|z| z.thin.len()).sum()
 }
 
-/// A neck between two parts each joined to the other layer is covered, and only the neck.
+/// A pour is not cut in two large halves for a neck, though each has its own joints.
+#[test]
+fn a_neck_between_large_halves_stays() {
+    let (mut b, _) = necked(300, &[5.0, 15.0]);
+    let out = cover_slivers(&mut b, 100);
+    assert_eq!((out.before, out.areas, out.left.get(&Kept::Joint)), (1, 0, Some(&1)));
+}
+
+/// A neck between a pour and a corner of it, each joined to the other layer, is covered, and
+/// only the neck.
 #[test]
 fn a_neck_is_covered_where_both_parts_have_their_joints() {
-    let (mut b, _) = necked(300, &[5.0, 15.0]);
+    let (mut b, _) = cornered(300);
     assert_eq!(thin(&b), 1);
     let was: f64 = refilled(&b, 400 * UM, None).iter().map(|z| z.total).sum();
     let (tracks, vias) = (b.tracks().count(), b.vias().count());

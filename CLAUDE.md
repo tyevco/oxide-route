@@ -714,7 +714,8 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   `MAX_NECKS` per piece and `MAX_AREAS` in all, never on a reference plane, inner ground, by a
   track of a net that keeps its shape, nor over a supply's neck, nor where it would cut a
   speck off or come within 1 mm of a pad with at most one spoke to spare; kept only with fewer thin
-  pieces and none more that a width 0.05 mm above would find, no island more, no pour losing
+  pieces and none more that a width 0.05 mm above would find, no island more, no pour in more
+  pieces of 10 mm² or more, none losing
   more than the area covers, no `drc::check` kind up. `write_kicad` writes the areas laid since
   the file was read (`KicadContext::pour_keepouts`) as rule areas that forbid only pours.
   Both report what they leave by cause (log targets `pour_edges`, `slivers`).

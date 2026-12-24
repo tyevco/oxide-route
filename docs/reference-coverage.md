@@ -497,6 +497,13 @@ them).** — **Done (board review rule).**
   (`router_engine::clear_pour_edges`): then ground stitching that nothing needs goes or moves,
   while return, capacitor, thermal and edge-fence vias stay.
 
+**No slivers: a pour is nowhere narrower than 0.4 mm.** — **Partial (board review rule).**
+- Source: the board checker's pour sliver rule (layout review), no cited reference.
+- Implementation: DRC warning `PourSliver`; on request (`--cover-slivers`,
+  `router_engine::cover_slivers`) a plain track beside a neck is shoved off, else a rule area
+  that only keeps pours out covers the thin copper. Reference planes, supply necks and pieces
+  with many necks are left and counted by cause.
+
 **Other nets' traces do not slot a supply pour (its current keeps a way as wide as it
 needs).** — **Partial (board review request).**
 - Source: no cited reference and no rule of the board checker's own: its
