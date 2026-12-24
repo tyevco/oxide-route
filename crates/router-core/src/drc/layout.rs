@@ -386,10 +386,19 @@ pub fn tuned(board: &Board, net: NetId) -> bool {
         || board.length_windows.iter().any(|w| w.nets.contains(&net))
 }
 
+/// `AngleGrid` / `AngleDrift` over one net's copper only.
+pub fn net_angles(board: &Board, net: NetId) -> Vec<Violation> {
+    angles_of(board, Some(net))
+}
+
 /// `AngleGrid` / `AngleDrift`: tracks off the octilinear directions.
 fn angles(board: &Board) -> Vec<Violation> {
+    angles_of(board, None)
+}
+
+fn angles_of(board: &Board, only: Option<NetId>) -> Vec<Violation> {
     let mut out = Vec::new();
-    for (id, t) in board.tracks() {
+    for (id, t) in board.tracks().filter(|(_, t)| only.is_none_or(|n| n == t.net)) {
         let v = t.seg.b - t.seg.a;
         if (v.x == 0 && v.y == 0) || board.arc_tracks.contains(&id) {
             continue;
@@ -785,6 +794,14 @@ pub fn plain_chains(board: &Board) -> Vec<PlainChain> {
     chains(board, &nets)
         .into_iter()
         .filter(|c| !high_speed(board, c.net) && !tuned(board, c.net))
+        .map(|c| PlainChain { net: c.net, layer: c.layer, pts: c.pts, tracks: c.tracks })
+        .collect()
+}
+
+/// The chains of one net, whatever it keeps.
+pub fn net_chains(board: &Board, net: NetId) -> Vec<PlainChain> {
+    chains(board, &NetTracks::of(board, Some(net)))
+        .into_iter()
         .map(|c| PlainChain { net: c.net, layer: c.layer, pts: c.pts, tracks: c.tracks })
         .collect()
 }

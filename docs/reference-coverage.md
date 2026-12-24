@@ -617,6 +617,13 @@ capacitors.** — **Partial.**
   ones, held copper included, where nothing gets worse (`router_engine::remove_own_pour_tracks`). Covered parts of a
   track that leaves the pour are not reported.
 
+**Existing (imported) copper held to the same layout rules as routed copper.** — **Done, on
+request.**
+- Source: layout review.
+- Implementation: the layout warnings judge all copper alike; `--clean-held`
+  (`router_engine::clean_held`) reshapes the design's own unlocked tracks on power and plain
+  signal nets to meet them, never pairs, high-speed nets, clocks or locked copper.
+
 ## 8. Manufacturing
 
 **Spacing by voltage (IPC-2221B Table 6-1).** — **Done.**

@@ -16,6 +16,7 @@
 mod access;
 mod astar;
 mod branches;
+mod capacity;
 mod clean;
 mod delay;
 mod elongate;
@@ -32,6 +33,7 @@ mod pathfinder;
 mod pours;
 mod prefs;
 mod respan;
+mod scope;
 mod shove;
 mod skew;
 mod soft;
@@ -42,7 +44,7 @@ mod via_array;
 mod widen;
 mod wrap;
 
-pub use clean::{clean_reroute, leave_pours};
+pub use clean::{clean_held, clean_reroute, leave_pours};
 pub use delay::{NetDelay, WindowNet, WindowReport, length_windows, net_delay, net_delays};
 pub use elongate::DetourReport;
 pub use optimize::{OptimizeReport, optimize, optimize_on};
@@ -52,6 +54,7 @@ pub use pathfinder::{
     ConnReport, IterationReport, PairReport, RouteOptions, RouteReport, budget_reroute, chain_reroute, cleanup_reroute,
     route_board,
 };
+pub use scope::{keeps_shape, reshape_plain};
 pub use skew::{PairRedraw, PairSkewFix, SkewReport, match_skew_rules};
 pub use thermals::{relieve_settled, relieve_starved_thermals, stub_starved_thermals};
 
@@ -113,13 +116,23 @@ impl Held {
     }
 
     fn set(&self, board: &mut router_core::Board, state: router_core::board::FixedState) {
+        self.set_where(board, state, |_| true);
+    }
+
+    /// Sets the state of what is left of the held copper of the nets `pick` takes.
+    fn set_where(
+        &self,
+        board: &mut router_core::Board,
+        state: router_core::board::FixedState,
+        pick: impl Fn(router_core::ids::NetId) -> bool,
+    ) {
         for &t in &self.tracks {
-            if board.get_track(t).is_some() {
+            if board.get_track(t).is_some_and(|t| pick(t.net)) {
                 board.set_track_fixed(t, state);
             }
         }
         for &v in &self.vias {
-            if board.get_via(v).is_some() {
+            if board.get_via(v).is_some_and(|v| pick(v.net)) {
                 board.set_via_fixed(v, state);
             }
         }

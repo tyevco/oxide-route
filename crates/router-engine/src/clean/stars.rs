@@ -144,7 +144,7 @@ fn entries(at: Point, shape: &Shape) -> Vec<Point> {
 }
 
 /// Boards with the tee of `net` at `p` on `l` gone, least copper first.
-fn trials(board: &Board, net: NetId, l: LayerId, p: Point) -> Vec<Board> {
+pub(super) fn trials(board: &Board, net: NetId, l: LayerId, p: Point) -> Vec<Board> {
     let brs = branches(board, net, l, p);
     let mut anchors: Vec<Point> = board
         .net(net)

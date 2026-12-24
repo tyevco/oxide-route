@@ -84,6 +84,13 @@ pub trait Stage: Send {
     fn takes_held(&self) -> bool {
         false
     }
+    /// Whether the stage may reshape the copper the run holds of power and plain signal nets
+    /// only: it runs inside [`router_engine::reshape_plain`], which unlocks just that, locks
+    /// everything else and undoes the stage if it touched any of it. Wins over
+    /// [`Stage::takes_held`].
+    fn reshapes_plain(&self) -> bool {
+        false
+    }
 }
 
 /// An error a stage reports; the pipeline stops there.
@@ -116,6 +123,9 @@ pub enum StageReport {
     CleanJoins(usize),
     /// Tracks inside their own net's pour removed.
     OwnPour(usize),
+    /// Changes to existing copper of power and plain signal nets kept, and tracks inside
+    /// their own pour removed.
+    CleanHeld(usize),
     /// A custom stage's own report.
     Custom(Box<dyn Any + Send>),
 }
@@ -283,6 +293,11 @@ impl Pipeline {
         self.stage(o)
     }
 
+    /// Appends the clean-up of existing power and plain signal copper ([`CleanHeld`]).
+    pub fn clean_held(self, clean: CleanHeld) -> Self {
+        self.stage(clean)
+    }
+
     /// Appends removal of vias' non-functional inner pads.
     pub fn remove_unused_pads(self) -> Self {
         self.stage(RemoveUnusedPads)
@@ -316,6 +331,10 @@ impl Pipeline {
             observer.stage_started(&name, board);
             let t = Instant::now();
             let ran = match &held {
+                _ if stage.reshapes_plain() => {
+                    router_engine::reshape_plain(board, held.as_ref(), |b| stage.run(b, &self.ctx))
+                        .unwrap_or_else(|| Err("it touched copper it may not reshape".into()))
+                }
                 Some(h) if stage.takes_held() => h.unlocked(board, |b| stage.run(b, &self.ctx)),
                 _ => stage.run(board, &self.ctx),
             };
@@ -556,6 +575,33 @@ impl Stage for OwnPour {
 
     fn takes_held(&self) -> bool {
         self.held
+    }
+}
+
+/// Existing copper of power and plain signal nets cleaned up: off-angle runs, doubled and
+/// dangling copper, branches between pads (`router_engine::clean_held`, transactional: no net
+/// carries less, no pour is cut, no DRC kind grows). Opt-in, the one stage that reshapes the
+/// design's own copper: which nets of it is for `router_engine::keeps_shape` alone to say
+/// (never pairs, match groups, length windows, skew rules, impedance or rise time classes,
+/// clocks), and nothing the design locks. After every other copper stage.
+#[derive(Clone, Copy, Debug)]
+pub struct CleanHeld {
+    /// Also take tracks lying wholly inside their own net's pour off these nets, as
+    /// [`OwnPour`] does: new ones, where copper was laid anew, and old ones a run went on from.
+    pub own_pour: bool,
+}
+
+impl Stage for CleanHeld {
+    fn name(&self) -> &str {
+        "clean_held"
+    }
+
+    fn run(&mut self, board: &mut Board, ctx: &Context) -> Result<StageReport, StageError> {
+        Ok(StageReport::CleanHeld(router_engine::clean_held(board, ctx.snap, self.own_pour)))
+    }
+
+    fn reshapes_plain(&self) -> bool {
+        true
     }
 }
 

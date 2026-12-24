@@ -5,7 +5,9 @@ use router_bga::{DetectOptions, FanoutOptions};
 use router_core::Board;
 use router_core::fixtures::{self, BgaFixtureSpec};
 use router_engine::RouteOptions;
-use router_pipeline::{Context, Fanout, Lattice, Observer, Pipeline, Route, StageError, StageReport, StageRun};
+use router_pipeline::{
+    CleanHeld, Context, Fanout, Lattice, Observer, Pipeline, Route, StageError, StageReport, StageRun,
+};
 
 const NETS: [&str; 3] = ["DDR_DQ0", "DDR_DQ1", "DDR_DM0"];
 
@@ -268,5 +270,43 @@ fn own_pour_stage_takes_held_tracks_but_not_locked_ones() {
         assert_eq!(seen.downcast_ref::<usize>(), Some(&0), "held again after the stage");
         assert_eq!(b.tracks().count(), left + 1);
         assert!(b.tracks().all(|(_, t)| t.fixed == if t.net == other { Unfixed } else { fixed }), "released");
+    }
+}
+
+/// The clean-up of existing copper reaches held tracks of a power net, never a pair's, nor
+/// locked ones; nothing of it happens unless its stage is asked for.
+#[test]
+fn clean_held_reshapes_plain_nets_only_and_on_request() {
+    use router_core::FixedState::{Unfixed, UserFixed};
+    use router_core::{LayerId, Point};
+    let at = |x: i64, y: i64| Point::new(x * 1_000_000, y * 500_000);
+    for (fixed, asked, cleaned) in [(Unfixed, true, true), (Unfixed, false, false), (UserFixed, true, false)] {
+        let mut b = poured(Unfixed);
+        let round = router_core::Shape::circle(Point::ORIGIN, 225_000);
+        let ps = router_core::board::Padstack::through("v", b.stackup().all(), round, 200_000);
+        let ps = b.add_padstack(ps);
+        let [vcc, p, n] = ["VCC", "D_P", "D_N"].map(|n| b.add_net(n, None).unwrap());
+        b.add_diff_pair("D", p, n, None).unwrap();
+        for (k, net) in [vcc, p, n].into_iter().enumerate() {
+            let y = 4 + 4 * k as i64;
+            // Drawn twice between two vias, the second a little short.
+            for x in [2, 9] {
+                b.add_via(net, at(x, y), ps, None, UserFixed).unwrap();
+            }
+            b.add_track(net, LayerId(1), at(2, y), at(9, y), 150_000, fixed).unwrap();
+            b.add_track(net, LayerId(1), at(2, y), at(8, y), 150_000, fixed).unwrap();
+        }
+        let of = |b: &Board, net| -> Vec<_> {
+            b.tracks().filter(|(_, t)| t.net == net).map(|(i, t)| (i, t.clone())).collect()
+        };
+        let was = b.clone();
+        let pipeline = Pipeline::new(100).hold(Vec::new());
+        let pipeline = if asked { pipeline.clean_held(CleanHeld { own_pour: true }) } else { pipeline };
+        pipeline.stage(CountUnfixed { fail: false }).run(&mut b).unwrap();
+        assert_eq!(of(&b, vcc).len(), if cleaned { 1 } else { 2 }, "{fixed:?} {asked}");
+        assert!(of(&b, vcc).iter().all(|(_, t)| t.fixed == fixed), "locks as they were");
+        for net in [p, n] {
+            assert_eq!(of(&b, net), of(&was, net));
+        }
     }
 }

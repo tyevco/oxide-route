@@ -9,7 +9,7 @@ Organize the project as a Cargo workspace:
 - `router-dsn`: Specctra `.dsn` parser and `.ses` serializer (`winnow` or `nom`), plus `constraints.toml` sidecar loader (`serde` + `toml`).
 - `router-bga`: Topological BGA grid detector, power/ground plane-drop solver, ring/quadrant classifier, dog-bone & VIPPO microvia synthesizer, and network-flow escape router.
 - `router-engine`: Coupled differential-pair ribbon router, PathFinder negotiated-congestion A* router, octilinear push-and-shove, and propagation-delay serpentine length tuner.
-- `router-pipeline`: the stage pipeline (`Pipeline` of `Stage`s: fanout, route, optimise, tune, skew rules, thermals, clean joins, leave pours, own-pour removal, unused-pad removal, custom stages) over one `Board`, observable stage by stage; the one place the stage order and inputs are decided.
+- `router-pipeline`: the stage pipeline (`Pipeline` of `Stage`s: fanout, route, optimise, tune, skew rules, thermals, clean joins, leave pours, own-pour removal, clean-up of existing copper (opt-in), unused-pad removal, custom stages) over one `Board`, observable stage by stage; the one place the stage order and inputs are decided.
 - `router-cli`: Headless CLI (`clap`), structured JSON progress logs (`tracing`), and a standalone SVG board visualizer for step-by-step geometric debugging.
 
 ### Data-Oriented Design & Precision
@@ -111,6 +111,10 @@ cargo run -p router-cli --release -- load board.kicad_pcb --strip-routing --rout
 # Same, keeping zone-covered inner layers free of tracks (reference planes drawn as zones):
 cargo run -p router-cli --release -- load board.kicad_pcb --strip-routing --infer-planes \
     --route --optimize --out-dir out
+# Clean up the design's existing power and plain signal copper too (opt-in; alone, or last
+# after the other stages); pairs, high-speed nets, clocks and locked copper are never touched:
+cargo run -p router-cli --release -- load board.kicad_pcb --infer-planes --clean-held \
+    --kicad-out out/board_clean.kicad_pcb --drc-out out/drc.txt --out-dir out
 # Impedance of every class on every routable layer (2D field solution from the stackup):
 cargo run -p router-cli --release -- load board.kicad_pcb --infer-planes --impedance --out-dir out
 # Reader check on real KiCad boards outside the repo (connected + DRC-clean as designed):
@@ -146,7 +150,17 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   `--strip-routing`ed holds all its existing copper and routes only what is open: that
   copper is the design's to keep, and no stage may move, reshape, re-angle or delete it,
   but for its unlocked tracks lying wholly inside their own net's pour, which the own-pour
-  stage takes off (below).
+  stage takes off (below), and, only where the user asks for it (`--clean-held`, off by
+  default), the unlocked tracks of power and plain signal nets, which the `CleanHeld` stage
+  reshapes. Which nets those are is `router_engine::keeps_shape`'s alone to say (`scope`):
+  never a pair's, a match group's (its reference included), one with a length window or in a
+  skew rule, one of a class with an impedance target, rise time or other high-speed rule, nor
+  a clock (told by the name of the net or class, since no board file says: `CLK`, `CLOCK`,
+  `XTAL`, `OSC` anywhere, or a word such as `SCK`, `SCL`, `CK`, `XIN`; rather one net too
+  many). `router_engine::reshape_plain` (the pipeline runs a stage with
+  `Stage::reshapes_plain` inside it) unlocks just those, locks every other net's unlocked
+  copper, and undoes the whole stage if any track or via out of bounds, or locked by the
+  design on any net, is not exactly as it was.
   A held via that its island's copper joins on one layer only (a kept fan-out escape:
   pad, stub, via) is where that island is routed from, on the via's other layers
   (`access::open_held_vias`; loose track ends of the island stay accessible too), so
@@ -501,7 +515,8 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   a front end. The CLI and `bench` order them fanout, route, optimise, tune, skew rules,
   thermals (after the other copper stages so it relieves what any of them starves), clean
   joins (transactional over every DRC kind, on the finished board), leave pours, own-pour
-  removal (once no stage lays copper any more), unused-pad removal.
+  removal (once no stage lays copper any more), the clean-up of existing copper where
+  asked for, unused-pad removal.
   Sidecar BGA sections become fanout options in
   `router_cli::plan::fanout`.
 - See `docs/architecture.md` for the layering and the ranked list of known gaps; update it
@@ -646,6 +661,29 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   islands and no DRC kind up. What stays is reported. Stages judge their changes with `drc::judge`, which is
   `drc::check` without this check: a stub into the net's own pour (a drop slid off a pour
   edge) is no reason to refuse a change, as the last stage takes it off.
+  `clean::clean_held` (the pipeline's `CleanHeld` stage, `--clean-held`, off by default, after
+  own-pour removal; alone on a loaded board too) reshapes the existing `Unfixed` tracks of the
+  nets `keeps_shape` lets it (above), net by net, those with the fewest faults first: the
+  optimiser's passes over the whole net, each kept or not as one change, then fault by fault
+  the changes that may take it away (`reshape::candidates`: a run or track taken off; a piece
+  of a run laid again by a simple route between its ends, or to a pad, via or track within
+  1.5 mm of an end; a branch moved to a pad or via, `stars::trials`), the least copper
+  changed first. A change is kept only if the net has fewer faults (`net_faults`), its vias
+  are untouched, no track is thinner than its thinnest was and `stars::carries` holds,
+  islands are no more with pours and without, no loose end more and none held worse
+  (`bared`: an end on nothing but a pour leaves its run cut), every pad a track led to still
+  has one (KiCad counts it as a spoke), KiCad's `track_not_centered_on_via` count over the
+  board is no higher (`off_centre`: tracks ending in a via off its centre on a layer where
+  none ends at it), other nets' pours stay whole (as leave pours judges), copper grows by at
+  most half the length replaced + 1 mm (not at all on a switch node), no `drc::check` kind
+  ends above its count when the stage began, `TrackInOwnPour` included, and the net carries
+  as much (`capacity::carries_as_much`: round the change its copper is rastered before and
+  after, and between the pads, vias and window edges it is fed at, split in two sides every
+  way, the largest flow may be less only by the raster's error: so true parallel strands stay
+  and doubled copper counts once). `heal` puts tracks a trial only split back whole, so
+  untouched copper is written back byte for byte. Covered tracks are taken off after each
+  round, at most `ROUNDS`; a fault is tried again only when copper within 3 mm of it changed.
+  Arc chords and meanders stay. Log target `clean_held` (debug: what stays; trace: why).
   `PourEdgeAngle` (own check `pour_edge_angles`) flags outline / cut-out edges off
   0/45/90° by over 0.5°, runs of gently turning chords within an arc sagitta (flattened arcs) exempt.
   `drc::starved_thermals` (`StarvedThermal`, KiCad `starved_thermal`) counts as KiCad

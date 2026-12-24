@@ -51,9 +51,11 @@ use crate::prefs::PourCuts;
 use crate::soft::SoftIndex;
 
 mod pours;
+mod reshape;
 mod stars;
 
 pub use pours::leave_pours;
+pub use reshape::clean_held;
 
 /// What a jog costs the search, as track length (nm).
 const JOG_COST: f64 = 4.0 * MM as f64;

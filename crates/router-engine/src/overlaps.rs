@@ -110,7 +110,7 @@ impl Judge {
 /// Unfixed tracks of `net` continuing `t` through bare joins (exactly two track ends of
 /// the net there, nothing else of it on the point): the run between junctions, pads and
 /// vias that `t` is part of.
-fn chain_of(board: &Board, net: NetId, t: TrackId) -> Vec<TrackId> {
+pub(crate) fn chain_of(board: &Board, net: NetId, t: TrackId) -> Vec<TrackId> {
     let Some(tr) = board.get_track(t) else { return Vec::new() };
     if tr.fixed != FixedState::Unfixed {
         return Vec::new();

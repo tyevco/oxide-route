@@ -145,7 +145,7 @@ pub(super) struct Whole {
 }
 
 impl Whole {
-    fn of(board: &Board) -> Whole {
+    pub(super) fn of(board: &Board) -> Whole {
         let start = PourPieces::new(board);
         Whole { now: start.clone(), start }
     }
