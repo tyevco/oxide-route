@@ -658,6 +658,14 @@ impl Terms {
         self.whole.cuts(board, trial, &bare).unwrap_or_else(|| self.whole.all_cuts(board, trial, &bare))
     }
 
+    /// After `board` was taken: a thermal pad it relieved leaves no room to starve another.
+    fn settle(&mut self, board: &Board) {
+        let k = (false, K::StarvedThermal);
+        if let Some(start) = self.start.get_mut(&k) {
+            *start = (*start).min(kinds(board).get(&k).copied().unwrap_or(0));
+        }
+    }
+
     /// Why `trial`, `board` with `nets` routed again, is not taken (`Ok`: it is).
     fn judge(&self, board: &Board, trial: &Board, target: NetId, nets: &BTreeSet<NetId>) -> Result<(), Refused> {
         let name = |n: NetId| &board.net(n).name;
@@ -868,6 +876,7 @@ fn take(board: &mut Board, nets: &[NetId], found: Vec<Option<Change>>, terms: &m
         if no.is_none() {
             terms.thin.moved();
             terms.whole.moved(board, &trial);
+            terms.settle(&trial);
             *board = trial;
             kept += 1;
         }
