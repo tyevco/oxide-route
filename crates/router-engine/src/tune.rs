@@ -18,6 +18,8 @@
 //! meander is blocked only by other nets' unfixed tracks, they are shoved aside
 //! ([`crate::shove`]) to make room.
 
+use std::collections::HashMap;
+
 use router_core::board::ProbeKind;
 use router_core::ids::{ItemRef, NetId, TrackId};
 use router_core::units::{Coord, MM};
@@ -1126,9 +1128,18 @@ pub(crate) fn tune_match_groups_spending(board: &mut Board, opts: &TuneOptions, 
                 units.push(unit);
             }
         }
+        // Delays; for a group matched in length, KiCad's lengths at the one velocity (it
+        // leaves out what winds inside the vias and pads a run ends on, `kicad_lengths`).
+        let rate = saved.as_ref().map(|_| board.stackup().layer(LayerId(0)).ps_per_mm() / MM as f64);
+        let measure = |board: &Board, nets: &[NetId]| -> HashMap<NetId, f64> {
+            match rate {
+                Some(r) => router_core::drc::kicad_lengths(board, nets).into_iter().map(|(n, l)| (n, l * r)).collect(),
+                None => net_delays(board, nets).into_iter().map(|(n, d)| (n, d.total_ps())).collect(),
+            }
+        };
         let delay_of = |board: &Board, u: Unit| -> f64 {
-            let d = net_delays(board, &u.nets());
-            u.nets().iter().map(|n| d[n].total_ps()).fold(f64::MIN, f64::max)
+            let d = measure(board, &u.nets());
+            u.nets().iter().map(|n| d[n]).fold(f64::MIN, f64::max)
         };
         let all: Vec<NetId> = units.iter().flat_map(|u| u.nets()).collect();
         let before: Vec<f64> = units.iter().map(|&u| delay_of(board, u)).collect();
@@ -1158,13 +1169,17 @@ pub(crate) fn tune_match_groups_spending(board: &mut Board, opts: &TuneOptions, 
                 if need <= 0.02 {
                     continue;
                 }
-                let d = net_delays(board, &all);
+                // Shoves are held to raw delays: each member's ceiling in that measure.
+                let (d, m) = (net_delays(board, &all), measure(board, &all));
                 let guard: Vec<(NetId, f64)> = units
                     .iter()
                     .enumerate()
                     .filter(|&(j, _)| j != k)
                     .flat_map(|(_, v)| v.nets())
-                    .map(|n| (n, (target + 0.5 * g.tolerance_ps.max(0.0)).max(d[&n].total_ps() + 0.01)))
+                    .map(|n| {
+                        let raw = d[&n].total_ps();
+                        (n, (target + 0.5 * g.tolerance_ps.max(0.0) + raw - m[&n]).max(raw + 0.01))
+                    })
                     .collect();
                 let c = match u {
                     Unit::Single(n) => tune_single(board, &cx, n, need, &guard, None).1,

@@ -29,6 +29,7 @@ mod overlaps;
 mod own_pour;
 mod pair;
 mod pair_anchors;
+mod pair_limits;
 mod pathfinder;
 mod pour_edges;
 mod pours;
@@ -52,6 +53,7 @@ pub use elongate::DetourReport;
 pub use optimize::{OptimizeReport, optimize, optimize_on};
 pub use overlaps::merge_overlaps;
 pub use own_pour::remove_own_pour_tracks;
+pub use pair_limits::{PairLimitsReport, PairReroute, meet_pair_limits};
 pub use pathfinder::{
     ConnReport, IterationReport, PairReport, RouteOptions, RouteReport, budget_reroute, chain_reroute, cleanup_reroute,
     route_board,

@@ -291,6 +291,12 @@ struct RouteArgs {
     /// `within_diff_pairs` rule are re-phased and failing lane groups are tuned.
     #[arg(long)]
     no_skew_rules: bool,
+    /// Leave pairs past their uncoupled limit or `skew` rule where they are: by default,
+    /// with `--route`, those (and the pairs of a lane group no tuning can meet) are routed
+    /// again after the skew rules stage, with the few plain nets in their way (each kept only
+    /// if no rule, pour or warning kind gets worse).
+    #[arg(long)]
+    no_pair_limits: bool,
     /// Remove vias' non-functional inner-layer pads after the other stages (also set by
     /// the sidecar's `[board] remove_unused_pads`).
     #[arg(long)]
@@ -774,6 +780,20 @@ fn build_pipeline(
             groups: true,
         });
     }
+    // What the redraw and the tuner left outside those limits needs another way, while
+    // the plain nets have not settled round them (on the finished board far fewer find one).
+    if args.route && !args.no_pair_limits && board.diff_pairs().next().is_some() {
+        p = p.pair_limits(router_pipeline::PairLimits {
+            options: route_opts.clone(),
+            tune: router_engine::TuneOptions {
+                snap,
+                max_amplitude: mm(args.max_meander_mm),
+                groups: None,
+                shove: !args.no_shove,
+            },
+            groups: !args.no_skew_rules,
+        });
+    }
     // Starved thermal pads, after every other stage that lays copper (skew meanders
     // included) so what they starve is relieved too.
     if (args.route || args.optimize) && (!args.no_thermal_stubs || !args.no_relieve_thermals) {
@@ -859,6 +879,7 @@ fn run_stages(
                 out.tune = Some(summary);
             }
             StageReport::Skew(_)
+            | StageReport::PairLimits(_)
             | StageReport::UnusedPads(_)
             | StageReport::Thermals(_)
             | StageReport::LeavePours(_)
@@ -956,6 +977,22 @@ impl Observer for StageLog {
             }
             StageReport::Tune(t) => log_tune(board, t),
             StageReport::Skew(s) => log_skew(s, ms),
+            StageReport::PairLimits(p) => {
+                info!(
+                    phase = "pair_limits",
+                    rerouted = p.rerouted.len(),
+                    left = p.left.len(),
+                    over_before = p.over_before,
+                    over_after = p.over_after,
+                    skew_before_mm = p.skew_before_mm,
+                    skew_after_mm = p.skew_after_mm,
+                    elapsed_ms = ms,
+                    "pairs past their limits routed again"
+                );
+                for (pairs, why) in &p.left {
+                    info!(phase = "pair_limits", ?pairs, "left outside a limit: {why}");
+                }
+            }
             StageReport::UnusedPads(n) => info!(phase = "nfp", pads_removed = n, "non-functional via pads removed"),
             StageReport::Thermals(t) => info!(
                 phase = "thermals",

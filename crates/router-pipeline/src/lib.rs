@@ -34,7 +34,9 @@ use router_bga::{ArrayFanout, DetectOptions, Detection, FanoutOptions};
 use router_core::ids::NetId;
 use router_core::units::Coord;
 use router_core::{Board, Point};
-use router_engine::{OptimizeReport, RouteOptions, RouteReport, SkewReport, TuneOptions, TuneReport, WindowTune};
+use router_engine::{
+    OptimizeReport, PairLimitsReport, RouteOptions, RouteReport, SkewReport, TuneOptions, TuneReport, WindowTune,
+};
 
 /// The lattice the board is routed on. The fanout asks for it before the router does, so
 /// escapes end where the router can pick them up.
@@ -72,7 +74,7 @@ pub struct Context {
 }
 
 /// One step of the pipeline. Built-in stages are [`Fanout`], [`Route`], [`Optimize`],
-/// [`Tune`], [`SkewRules`], [`Thermals`], [`CleanJoins`], [`LeavePours`],
+/// [`Tune`], [`SkewRules`], [`PairLimits`], [`Thermals`], [`CleanJoins`], [`LeavePours`],
 /// [`OwnPour`], [`ViaBudgets`], [`OwnPour`] again and [`RemoveUnusedPads`] (in that order
 /// when built by the CLI or `bench`); anything else implementing this runs the same way.
 pub trait Stage: Send {
@@ -114,6 +116,8 @@ pub enum StageReport {
     Tune(TuneRun),
     /// KiCad skew rules met where they still failed.
     Skew(SkewReport),
+    /// Pairs past a KiCad pair limit routed again.
+    PairLimits(PairLimitsReport),
     /// Non-functional via pads removed.
     UnusedPads(usize),
     /// Starved thermal pads relieved: nets routed again, stubs laid.
@@ -198,6 +202,9 @@ impl PipelineReport {
     pub fn skew(&self) -> Option<&SkewReport> {
         self.find(|r| if let StageReport::Skew(x) = r { Some(x) } else { None })
     }
+    pub fn pair_limits(&self) -> Option<&PairLimitsReport> {
+        self.find(|r| if let StageReport::PairLimits(x) = r { Some(x) } else { None })
+    }
     /// How long the named stage took (the last one of that name).
     pub fn elapsed(&self, name: &str) -> Option<Duration> {
         self.stages.iter().rev().find(|s| s.name == name).map(|s| s.elapsed)
@@ -278,6 +285,11 @@ impl Pipeline {
     /// Appends the KiCad skew rules stage ([`SkewRules`]).
     pub fn skew_rules(self, s: SkewRules) -> Self {
         self.stage(s)
+    }
+
+    /// Appends the reroute of pairs past a KiCad pair limit ([`PairLimits`]).
+    pub fn pair_limits(self, p: PairLimits) -> Self {
+        self.stage(p)
     }
 
     /// Appends the starved-thermal fixes ([`Thermals`]).
@@ -494,6 +506,41 @@ impl Stage for SkewRules {
         // Judged by whole-board DRC runs on copies that differ in a few nets.
         let report = router_core::memo::with_memo(|| router_engine::match_skew_rules(board, &opts, self.groups));
         Ok(StageReport::Skew(report))
+    }
+}
+
+/// Pairs the other stages leave past their uncoupled limit or `skew` rule (KiCad's measures)
+/// routed again, with the few plain nets in their way (`router_engine::meet_pair_limits`,
+/// transactional: no connection, rule, pour or DRC kind gets worse); with `groups`, the pairs
+/// of a lane group no tuning can meet too. [`SkewRules`] does what it can without moving a
+/// pair to another way; this comes right after it, before the stages that settle
+/// the plain nets and pours round the pairs: after those far fewer pairs find another way. A
+/// no-op where every pair is within its limits. `options.pitch`, `grid_origin` and both snaps are the pipeline's.
+#[derive(Clone, Debug)]
+pub struct PairLimits {
+    pub options: RouteOptions,
+    pub tune: TuneOptions,
+    pub groups: bool,
+}
+
+impl Default for PairLimits {
+    fn default() -> Self {
+        PairLimits { options: RouteOptions::default(), tune: TuneOptions::default(), groups: true }
+    }
+}
+
+impl Stage for PairLimits {
+    fn name(&self) -> &str {
+        "pair_limits"
+    }
+
+    fn run(&mut self, board: &mut Board, ctx: &Context) -> Result<StageReport, StageError> {
+        let (pitch, grid_origin) = ctx.lattice.resolve(board, ctx.snap);
+        let opts = RouteOptions { pitch, grid_origin, snap: ctx.snap, ..self.options.clone() };
+        let tune = TuneOptions { snap: ctx.snap, ..self.tune.clone() };
+        // Judged by whole-board DRC runs on copies that differ in a few nets.
+        let report = router_core::memo::with_memo(|| router_engine::meet_pair_limits(board, &opts, &tune, self.groups));
+        Ok(StageReport::PairLimits(report))
     }
 }
 

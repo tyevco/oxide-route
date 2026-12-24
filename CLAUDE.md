@@ -9,7 +9,7 @@ Organize the project as a Cargo workspace:
 - `router-dsn`: Specctra `.dsn` parser and `.ses` serializer (`winnow` or `nom`), plus `constraints.toml` sidecar loader (`serde` + `toml`).
 - `router-bga`: Topological BGA grid detector, power/ground plane-drop solver, ring/quadrant classifier, dog-bone & VIPPO microvia synthesizer, and network-flow escape router.
 - `router-engine`: Coupled differential-pair ribbon router, PathFinder negotiated-congestion A* router, octilinear push-and-shove, and propagation-delay serpentine length tuner.
-- `router-pipeline`: the stage pipeline (`Pipeline` of `Stage`s: fanout, route, optimise, tune, skew rules, thermals, clean joins, leave pours, own-pour removal, clean-up of existing copper (opt-in), via budgets, own-pour removal again, unused-pad removal, custom stages) over one `Board`, observable stage by stage; the one place the stage order and inputs are decided.
+- `router-pipeline`: the stage pipeline (`Pipeline` of `Stage`s: fanout, route, optimise, tune, skew rules, pair limits, thermals, clean joins, leave pours, own-pour removal, clean-up of existing copper (opt-in), via budgets, own-pour removal again, clearing of pour edges and covering of slivers (each opt-in), unused-pad removal, custom stages) over one `Board`, observable stage by stage; the one place the stage order and inputs are decided.
 - `router-cli`: Headless CLI (`clap`), structured JSON progress logs (`tracing`), and a standalone SVG board visualizer for step-by-step geometric debugging.
 
 ### Data-Oriented Design & Precision
@@ -286,8 +286,12 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   the class replaces it and is matched in delay. DRC `SkewOutOfRange` (`drc::skew_out_of_range`)
   mirrors KiCad's `skew_out_of_range` over `Board::skew_rules`: each net is checked
   against its last matching `skew` rule only (KiCad's precedence: a later lane-group rule
-  takes the pair rule's nets), lengths are copper plus the via barrels used, and runs
-  into pads are not clipped (KiCad passes designed boards that clipping would fail).
+  takes the pair rule's nets), and lengths are KiCad's: copper plus the via barrels used
+  (an outer layer's copper in full, an inner one's to its middle), where a run of one
+  layer's tracks that ends on a via's or pad's centre counts, inside that copper, as the
+  straight way from the centre to where the run first leaves it (a turn hidden in a via
+  counts for less than is drawn); an end off the centre is not clipped. The tuner measures
+  `by_length` groups the same way.
   A pair whose nets a later lane-group rule takes is phase matched in that length model
   to a quarter of the group's limit (or its class's pair limit if tighter), since the
   group compares its legs too; per-layer phase bumps may not take a length-held pair
@@ -335,6 +339,26 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   The tuner takes back a coupled bump that takes a pair within its uncoupled limit past
   it (every bump's turns cost about 3.3 pair pitches of coupled length), then tries the
   least that brings the pair within tolerance; a pair already past it is tuned as before.
+- What the skew rules stage leaves past a KiCad pair limit is routed again on the settled board
+  (`router_engine::meet_pair_limits`, the pipeline's `PairLimits` stage: right after the skew
+  rules, since once the later stages have settled the plain nets round the pairs far fewer find
+  another way; with `--route`, on by default, `--no-pair-limits`; log target `pair_limits`): the
+  pairs of a lane group whose `skew` rule fails together, then each pair past its uncoupled
+  limit or its `within_diff_pairs` rule. A unit's `Unfixed` copper (of a branched pair only each
+  leg's longest piece between pads) comes off, the plain signal nets of the run that may move go
+  to the soft index, everything else is hard; ribbons are searched to every layer with their
+  uncoupled copper priced (`Tune::uncoupled_price`: breakouts, turns, pair vias), under a few
+  price sets (some price other nets' pours), then finished as the router finishes a pair, mitred
+  (`ease_corners` where a step is too short for a mitre), redrawn and tuned. The first of its
+  two sweeps moves no other net for a pair alone, so one pair's hard way does not take another's
+  easy one; in the second, candidates have at most `MAX_MOVED` plain nets in the way routed
+  again round them within their via budgets. New layer changes get the return vias `stitch`
+  gives them while routing (a candidate leaving more of them without one is refused). Candidates
+  are judged best first and kept only if a limit or rule is met more nearly and no
+  connection, rule's excess, pair's limit, pour, `drc::check` kind (`TraceInPour` counted
+  for its own pairs only) or moved net's width gets worse (moved nets' copper up by ≤ 50 % + 2 mm). Where refused candidates cut a pour, the next
+  round prices those places (`PourCuts`). Pairs with locked or held copper, matched in delay or
+  held in a length window are never touched, nor is a board whose pairs are within their limits.
 - Push-and-shove only moves `Unfixed` single-ended tracks (never diff-pair legs, pads, vias
   or locked copper), stays octilinear, and runs on a board clone (transactional).
 - Meanders keep ≥ `meander_gap_multiplier` widths between parallel legs, never enter
@@ -518,11 +542,11 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
 - Stage order and inputs live in `router_pipeline` only: the CLI (`build_pipeline`), `bench`
   and embedders build a `Pipeline`; never sequence fanout / route / optimise / tune by hand in
   a front end. The CLI and `bench` order them fanout, route, optimise, tune, skew rules,
-  thermals (after the other copper stages so it relieves what any of them starves), clean
-  joins (transactional over every DRC kind, on the finished board), leave pours, own-pour
+  pair limits, thermals (after the other copper stages so it relieves what any of them starves),
+  clean joins (transactional over every DRC kind, on the finished board), leave pours, own-pour
   removal, the clean-up of existing copper where asked for, via budgets (last to lay new
   routes; after those two, whose tracks were in its way), own-pour removal again (for what
-  that left covered), unused-pad removal.
+  that left covered), the pour edge and sliver stages where asked for, unused-pad removal.
   Sidecar BGA sections become fanout options in
   `router_cli::plan::fanout`.
 - See `docs/architecture.md` for the layering and the ranked list of known gaps; update it
@@ -916,8 +940,10 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   single-ended and listed `coupled: false` with the reason. Unequal leg via counts warn.
   A pair's uncoupled length is also measured as KiCad does (`drc::uncoupled_length`:
   `max(P, N)` length minus, from P's side, the clipped length of every parallel N segment
-  on its layer whose gap is within the pair's declared `diff_pair_gap` min / max
-  (`NetClass::pair_gap_limits`) with nothing between; reported per pair
+  on its layer (parallel to KiCad's 1.2e-4 rad: a short 45° leg a snap step off is uncoupled) whose
+  gap is within the pair's declared `diff_pair_gap` min / max
+  (`NetClass::pair_gap_limits`) with nothing between at the stretch's start (as KiCad
+  probes; copper that only touches is not between); reported per pair
   on the finished board, `uncoupled_total_mm`, and DRC warning `PairUncoupled` above twice
   the per-end limit).
   Each pair end's breakouts (pad, or the end of the locked escape, to the nearest point
