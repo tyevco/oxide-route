@@ -740,7 +740,10 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
   the faults in copper it may touch it took the off-angle tracks from 103 to 3, overlaps
   from 68 to 5, strict tees from 33 to 9, dangling ends from 31 to 7 and
   branches between pads from 54 to 37, with no DRC kind of ours or KiCad's up, no via
-  changed and every protected net's copper byte for byte as it was, in about seven minutes. What stays:
+  changed and every protected net's copper byte for byte as it was, in ten minutes at two
+  threads. The narrowest way between any two places keeps its width, but a way may get
+  longer: measured over the refilled copper, resistance between two pads of a rail rose by
+  up to 21 % and by up to 2 mΩ, and fell by up to 31 % elsewhere. What stays:
   a net's branches at vias, which feed several layers and have no pad to move to without
   taking copper off a way that carries current; doubled strands that together are wider than
   one of them; vias left on one layer (only tracks may change); hairpins no simple route
