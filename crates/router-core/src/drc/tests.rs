@@ -2434,9 +2434,8 @@ fn kicad_skew_counts_tracks_and_used_barrels_and_reports_the_shorter_leg() {
         b.connect_pad(pad, net).unwrap();
     }
     let (w, f) = (100 * UM, FixedState::Unfixed);
-    // P leaves its pad's anchor in two steps: all of it counts, the part inside the pad
-    // too (KiCad does not clip it). N starts on the pad's edge and changes layer through a
-    // via whose barrel (F.Cu to B.Cu) counts.
+    // P leaves its pad's anchor straight, in two steps: all of it counts. N starts on the
+    // pad's edge and changes layer through a via whose barrel (F.Cu to B.Cu) counts.
     b.add_track(p, LayerId(0), pt(2.0, 5.0), pt(2.2, 5.0), w, f).unwrap();
     b.add_track(p, LayerId(0), pt(2.2, 5.0), pt(12.0, 5.0), w, f).unwrap();
     b.add_track(n, LayerId(0), pt(2.5, 7.0), pt(6.0, 7.0), w, f).unwrap();
@@ -2464,6 +2463,90 @@ fn kicad_skew_counts_tracks_and_used_barrels_and_reports_the_shorter_leg() {
     assert_eq!(v.len(), 1);
     assert_eq!(v[0].kind, ViolationKind::SkewOutOfRange);
     assert!(v[0].message.contains(if l[&p] < l[&n] { "D_P" } else { "D_N" }), "{}", v[0].message);
+}
+
+/// KiCad counts what a run does inside the copper it ends on as the straight way out: a
+/// breakout winding inside its own via is no longer than one leaving it straight. An end
+/// off a pad's centre counts track by track, and an outer copper layer adds its thickness
+/// to a barrel. (Lengths measured with `kicad-cli`.)
+#[test]
+fn kicad_lengths_leave_vias_and_pads_straight() {
+    let pt = |x: f64, y: f64| Point::new((x * MM as f64) as Coord, (y * MM as f64) as Coord);
+    let (w, f) = (100 * UM, FixedState::Unfixed);
+    let build = |leg: &[Point]| {
+        let mut b = board();
+        let n = b.add_net("A", None).unwrap();
+        let all = b.stackup().all();
+        let ps = b.add_padstack(Padstack::through("V", all, Shape::circle(Point::ORIGIN, 300 * UM), 200 * UM));
+        b.add_via(n, pt(5.0, 5.0), ps, None, f).unwrap();
+        b.add_track(n, LayerId(0), pt(2.0, 5.0), pt(5.0, 5.0), w, f).unwrap();
+        for s in leg.windows(2) {
+            b.add_track(n, LayerId(1), s[0], s[1], w, f).unwrap();
+        }
+        (kicad_lengths(&b, &[n])[&n], b, n)
+    };
+    let (straight, mut b, n) = build(&[pt(5.0, 5.0), pt(5.0, 10.0)]);
+    // Down, back up and out: the 0.4 mm inside the via do not count.
+    let (winding, ..) = build(&[pt(5.0, 5.0), pt(5.0, 4.8), pt(5.0, 10.0)]);
+    assert!((winding - straight).abs() < 2.0, "{winding} {straight}");
+    // A run that never leaves the via's copper counts as drawn.
+    let (inside, ..) = build(&[pt(5.0, 5.0), pt(5.1, 5.0), pt(5.1, 5.1)]);
+    assert!((straight - inside - 4.8 * MM as f64).abs() < 2.0, "{inside}");
+    // Outer copper layers are passed in full.
+    for l in [LayerId(0), LayerId(1)] {
+        b.stackup_mut().layer_mut(l).copper_thickness = Some(40 * UM);
+    }
+    let z = (b.stackup().layer_z(LayerId(1)) - b.stackup().layer_z(LayerId(0))).abs() as f64;
+    let thick = kicad_lengths(&b, &[n])[&n];
+    assert!((thick - (8.0 * MM as f64 + z + 40.0 * UM as f64)).abs() < 2.0, "{thick}");
+    // On a pad: from its centre straight, from beside it as drawn.
+    let mut lengths = Vec::new();
+    for from in [pt(2.0, 5.0), pt(2.1, 5.0)] {
+        let mut b = board();
+        let n = b.add_net("A", None).unwrap();
+        let sq = Shape::rect(Rect::from_center(Point::ORIGIN, MM / 2, MM / 2));
+        let smd = b.add_padstack(Padstack::smd("P", LayerId(0), sq));
+        let pins = vec![FootprintPin { name: "1".into(), padstack: smd, offset: Point::ORIGIN, rotation_mdeg: 0 }];
+        let fp = b.add_footprint(Footprint { name: "P".into(), pins, courtyard: None });
+        b.place_component("U1", fp, Placement::front(pt(2.0, 5.0), 0)).unwrap();
+        let pad = b.pad_by_pin("U1", "1").unwrap();
+        b.connect_pad(pad, n).unwrap();
+        let mid = Point::new(from.x, 5 * MM - 300 * UM);
+        b.add_track(n, LayerId(0), from, mid, w, f).unwrap();
+        b.add_track(n, LayerId(0), mid, Point::new(8 * MM, mid.y), w, f).unwrap();
+        lengths.push(kicad_lengths(&b, &[n])[&n]);
+    }
+    // Centre (2, 5) to the pad's edge (2.5, 4.7), then on to x = 8.
+    let out = (0.5f64.powi(2) + 0.3f64.powi(2)).sqrt() + 5.5;
+    assert!((lengths[0] - out * MM as f64).abs() < 5.0, "{lengths:?}");
+    assert!((lengths[1] - (0.3 + 5.9) * MM as f64).abs() < 2.0, "{lengths:?}");
+}
+
+/// What KiCad takes as coupled: legs off parallel by the output grid's rounding are, legs a
+/// milliradian off are not; copper between the legs breaks the coupling only where the P
+/// piece starts, and only where it is crossed, not just touched.
+#[test]
+fn uncoupled_length_follows_kicads_parallel_test_and_probe() {
+    let (l, w, f) = (LayerId(0), 100 * UM, FixedState::Unfixed);
+    let pt = |x: Coord, y: Coord| Point::new(x, y);
+    let unc = |skewed: Coord, other: Option<(Coord, Coord)>| {
+        let mut b = board();
+        let (p, n) = (b.add_net("D_P", None).unwrap(), b.add_net("D_N", None).unwrap());
+        let x = b.add_net("X", None).unwrap();
+        b.add_track(p, l, pt(MM, 5 * MM), pt(11 * MM, 5 * MM), w, f).unwrap();
+        b.add_track(n, l, pt(MM, 6 * MM), pt(11 * MM, 6 * MM + skewed), w, f).unwrap();
+        if let Some((at, width)) = other {
+            b.add_track(x, l, pt(at, 5_400_000), pt(at, 5_600_000), width, f).unwrap();
+        }
+        uncoupled_length(&b, p, n).0
+    };
+    assert!(unc(0, None) < 10.0);
+    assert!(unc(1_100, None) < 10.0, "{}", unc(1_100, None));
+    assert!(unc(10_000, None) > 9.9 * MM as f64);
+    // Between the legs at their start, halfway along, and just touching the start.
+    assert!(unc(0, Some((MM, w))) > 9.9 * MM as f64);
+    assert!(unc(0, Some((6 * MM, w))) < 10.0);
+    assert!(unc(0, Some((MM + w / 2, w))) < 10.0);
 }
 
 /// A pad left on two spokes (two sides blocked) has both guarded: a track of another net

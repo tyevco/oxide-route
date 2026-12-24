@@ -386,10 +386,19 @@ pub fn tuned(board: &Board, net: NetId) -> bool {
         || board.length_windows.iter().any(|w| w.nets.contains(&net))
 }
 
+/// `AngleGrid` / `AngleDrift` over one net's copper only.
+pub fn net_angles(board: &Board, net: NetId) -> Vec<Violation> {
+    angles_of(board, Some(net))
+}
+
 /// `AngleGrid` / `AngleDrift`: tracks off the octilinear directions.
 fn angles(board: &Board) -> Vec<Violation> {
+    angles_of(board, None)
+}
+
+fn angles_of(board: &Board, only: Option<NetId>) -> Vec<Violation> {
     let mut out = Vec::new();
-    for (id, t) in board.tracks() {
+    for (id, t) in board.tracks().filter(|(_, t)| only.is_none_or(|n| n == t.net)) {
         let v = t.seg.b - t.seg.a;
         if (v.x == 0 && v.y == 0) || board.arc_tracks.contains(&id) {
             continue;
@@ -789,6 +798,14 @@ pub fn plain_chains(board: &Board) -> Vec<PlainChain> {
         .collect()
 }
 
+/// The chains of one net, whatever it keeps.
+pub fn net_chains(board: &Board, net: NetId) -> Vec<PlainChain> {
+    chains(board, &NetTracks::of(board, Some(net)))
+        .into_iter()
+        .map(|c| PlainChain { net: c.net, layer: c.layer, pts: c.pts, tracks: c.tracks })
+        .collect()
+}
+
 /// Octilinear distance between two points (the shortest 0/45/90° route).
 fn octile(a: Point, b: Point) -> f64 {
     let (dx, dy) = ((b.x - a.x).abs(), (b.y - a.y).abs());
@@ -869,6 +886,28 @@ pub fn simpler_route(
     snap: Coord,
     spokes: Option<&super::SpokeGuard>,
 ) -> Option<Vec<Point>> {
+    simpler_routes(board, chain, snap, spokes, |_| true)
+}
+
+/// [`simpler_route`] among those that make no strict tee by turning inside a pad they end in
+/// (`ExtraBends` only asks for these).
+pub fn simpler_route_off_pads(
+    board: &Board,
+    chain: &PlainChain,
+    snap: Coord,
+    spokes: Option<&super::SpokeGuard>,
+) -> Option<Vec<Point>> {
+    simpler_routes(board, chain, snap, spokes, |r| !turns_in_pad(board, chain.net, chain.layer, r))
+}
+
+/// [`simpler_route`] among those `fits` takes.
+fn simpler_routes(
+    board: &Board,
+    chain: &PlainChain,
+    snap: Coord,
+    spokes: Option<&super::SpokeGuard>,
+    fits: impl Fn(&[Point]) -> bool,
+) -> Option<Vec<Point>> {
     let (net, layer, pts, ids) = (chain.net, chain.layer, &chain.pts, &chain.tracks);
     if pts.len() < 2 {
         return None;
@@ -881,6 +920,7 @@ pub fn simpler_route(
     simple_routes(a, b, snap, width).into_iter().find(|r| {
         let rb = bends(r).0;
         (rb < n_bends || long && rb <= n_bends && poly_len(r) <= (1.0 + EXTRA_LENGTH) * oct + 1_000.0)
+            && fits(r)
             && route_legal(board, net, layer, width, ids, r)
             && spokes.is_none_or(|g| !r.windows(2).any(|w| g.hits(layer, w[0], w[1], 0, &[net])))
     })
@@ -997,6 +1037,20 @@ pub fn turns_in_via(board: &Board, net: NetId, layer: LayerId, route: &[Point]) 
     })
 }
 
+/// Whether `route` (on `layer`, for a signal net) turns inside a pad of `net` that one of its
+/// ends sits in: a `StrictTee` there, as in a via ([`turns_in_via`]).
+fn turns_in_pad(board: &Board, net: NetId, layer: LayerId, route: &[Point]) -> bool {
+    if route.len() < 3 || strict_power(board, net) {
+        return false;
+    }
+    let n = route.len();
+    let pads = &board.net(net).pads;
+    [(route[0], route[1]), (route[n - 1], route[n - 2])].iter().any(|&(e, next)| {
+        let on = |s: &Shape| s.contains_point(e) && s.contains_point(next);
+        pads.iter().any(|&p| board.pad(p).shape_on(layer).is_some_and(on))
+    })
+}
+
 /// Bends of a polyline (turns and reversals at inner vertices), and the fewest an
 /// octilinear route between its ends needs (0 straight, else 1).
 pub fn bends(pts: &[Point]) -> (usize, usize) {
@@ -1108,7 +1162,7 @@ fn chain_rules(board: &Board, nets: &NetTracks, extra_bends: Option<&LazySpokes>
         let extra = len - octile;
         let chain = PlainChain { net: c.net, layer: c.layer, pts: c.pts.clone(), tracks: c.tracks.clone() };
         if (bends > least + 1 || extra > EXTRA_LENGTH * octile + 1_000.0)
-            && let Some(r) = simpler_route(
+            && let Some(r) = simpler_route_off_pads(
                 board,
                 &chain,
                 1,
@@ -1547,10 +1601,11 @@ fn pours_scan(
             && !removed.contains(&id)
     };
     let points: Vec<(Point, Coord)> = vias.iter().map(|&(_, p, r)| (p, r + POUR_EDGE_MARGIN + half)).collect();
-    for (_, n) in fill.outer_near(&points, &keep) {
+    for (_, n, edge) in fill.outer_near(&points, 2 * half, &keep) {
         count += 1;
         if let Some(out) = out.as_deref_mut() {
-            let (vid, at, _) = vias[n];
+            let (vid, at, r) = vias[n];
+            let of = net_name(board, board.via(vid).net);
             out.push(warn(
                 board,
                 ViolationKind::PourEdgeWrap,
@@ -1558,12 +1613,23 @@ fn pours_scan(
                 ItemRef::Via(vid),
                 Some(item),
                 at,
-                0.0,
-                format!("{name}'s pour edge wraps around a via of {}", net_name(board, board.via(vid).net)),
+                if edge { 0.0 } else { (r + POUR_EDGE_MARGIN) as f64 },
+                if edge {
+                    format!("{name}'s pour edge wraps around a via of {of}")
+                } else {
+                    format!("{name}'s pour stands all round a via of {of} (in mid-pour, clear of its edge)")
+                },
             ));
         }
     }
     count
+}
+
+/// `true` for a `PourEdgeWrap` whose via is at the pour's outer edge, which bends round it.
+/// The others stand in mid-pour, `actual` nm or more from that edge: the board checker counts
+/// them too, as it reads the fill with its holes slit open to the outline.
+pub fn at_pour_edge(v: &Violation) -> bool {
+    v.kind == ViolationKind::PourEdgeWrap && v.actual == 0.0
 }
 
 /// The outlines of zones of nets other than ground, on any layer (one per distinct

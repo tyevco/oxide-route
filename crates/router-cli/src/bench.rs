@@ -325,6 +325,10 @@ fn measure(
     if !board.skew_rules.is_empty() {
         pipeline = pipeline.skew_rules(router_pipeline::SkewRules::default());
     }
+    pipeline = pipeline.pair_limits(router_pipeline::PairLimits {
+        options: router_engine::RouteOptions { nets: net_ids.clone(), ..Default::default() },
+        ..Default::default()
+    });
     // Then the starved-thermal fixes and the last clean-up, as the CLI orders them.
     pipeline = pipeline.thermals(router_pipeline::Thermals {
         options: router_engine::RouteOptions { nets: net_ids.clone(), ..Default::default() },
@@ -334,7 +338,13 @@ fn measure(
     pipeline = pipeline.clean_joins().leave_pours(router_pipeline::LeavePours {
         options: router_engine::RouteOptions { nets: net_ids.clone(), ..Default::default() },
     });
-    pipeline = pipeline.own_pour(router_pipeline::OwnPour::default());
+    pipeline = pipeline
+        .own_pour(router_pipeline::OwnPour::default())
+        .via_budgets(router_pipeline::ViaBudgets {
+            options: router_engine::RouteOptions { nets: net_ids.clone(), ..Default::default() },
+            stubs: true,
+        })
+        .own_pour(router_pipeline::OwnPour::default());
     let run = pipeline.run(board).expect("built-in stages do not fail");
     let rep = run.route().expect("the pipeline routes");
     let route_s = run.elapsed("route").map_or(0.0, |d| d.as_secs_f64());

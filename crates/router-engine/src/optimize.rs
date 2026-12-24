@@ -86,7 +86,7 @@ fn lock_rank(f: FixedState) -> u8 {
 /// of the net ends on their inside or crosses them exactly on the grid (the halves keep
 /// the track's width and state; no copper moves), so that every join is at track ends.
 /// Returns the splits made.
-fn split_at_joins(board: &mut Board, net: NetId) -> usize {
+pub(crate) fn split_at_joins(board: &mut Board, net: NetId) -> usize {
     let cuts = join_cuts(board, net);
     let n = cuts.len();
     for (id, points) in cuts {
@@ -197,7 +197,7 @@ pub(crate) fn merge_straight(board: &mut Board, net: NetId) {
 
 /// Removes every copy but one of a segment `net` has twice on a layer (the most locked
 /// copy, then the widest, stays) and its zero-length `Unfixed` tracks.
-fn drop_duplicates(board: &mut Board, net: NetId) -> usize {
+pub(crate) fn drop_duplicates(board: &mut Board, net: NetId) -> usize {
     let mut best: HashMap<(LayerId, Point, Point), (TrackId, u8, Coord)> = HashMap::new();
     let mut doomed = Vec::new();
     let mut tracks: Vec<(TrackId, router_core::board::Track)> =
@@ -472,7 +472,7 @@ pub(crate) fn tidy_pair_escapes(board: &mut Board, nets: [NetId; 2]) -> usize {
 /// none is left. Locked copper is never touched. Per net it is transactional: kept only
 /// if the net's islands (pours included) do not grow, since copper can also join by
 /// overlap and through pours the test above does not see.
-fn remove_dangling(board: &mut Board, nets: &[NetId]) -> usize {
+pub(crate) fn remove_dangling(board: &mut Board, nets: &[NetId]) -> usize {
     let measured = measured_nets(board);
     let mut removed = 0;
     for &net in nets {
@@ -1110,7 +1110,7 @@ fn loose_copper(board: &Board, net: NetId) -> Option<(Vec<TrackId>, Vec<ViaId>)>
 /// locked tracks and T-joins as connections; a track whose ends are already joined is
 /// removed, then the stubs that leaves dangling. Not for nets whose length or delay is
 /// measured (pairs, match groups, length windows): their copper is accounted for.
-fn remove_loops(board: &mut Board, nets: &[NetId]) -> usize {
+pub(crate) fn remove_loops(board: &mut Board, nets: &[NetId]) -> usize {
     let measured = measured_nets(board);
     let mut removed = 0;
     for &net in nets {
@@ -1459,7 +1459,7 @@ pub(crate) fn mitre(board: &mut Board, nets: &[NetId], snap: Coord) -> (usize, u
 ///
 /// Differential-pair nets are left alone: their legs are phase-matched to the picosecond.
 /// Every new piece is clearance-checked against everything but the tracks it replaces.
-fn fix_acute(board: &mut Board, nets: &[NetId], snap: Coord) -> usize {
+pub(crate) fn fix_acute(board: &mut Board, nets: &[NetId], snap: Coord) -> usize {
     let pair_nets: Vec<NetId> = board.diff_pairs().flat_map(|(_, p)| [p.p, p.n]).collect();
     let warnings = router_core::drc::acute_angles(board);
     let mut fixed = 0;
@@ -1788,6 +1788,24 @@ pub fn rejoin_branches(board: &mut Board, nets: &[NetId], snap: Coord) -> usize 
 /// [`STRAIGHTEN_THERMAL_REACH`] their spokes (`drc::starved_thermals_in`), else it is
 /// restored.
 pub fn straighten(board: &mut Board, nets: &[NetId], snap: Coord) -> usize {
+    straighten_by(board, nets, snap, router_core::drc::layout::simpler_route)
+}
+
+/// [`straighten`] by routes that do not turn inside the pads they end in: on a signal net
+/// that is a strict tee, which nothing after a finished board's stages would take out.
+pub(crate) fn straighten_off_pads(board: &mut Board, nets: &[NetId], snap: Coord) -> usize {
+    straighten_by(board, nets, snap, router_core::drc::layout::simpler_route_off_pads)
+}
+
+/// What gives a chain a simpler route.
+type Simpler = fn(
+    &Board,
+    &router_core::drc::layout::PlainChain,
+    Coord,
+    Option<&router_core::drc::SpokeGuard>,
+) -> Option<Vec<Point>>;
+
+fn straighten_by(board: &mut Board, nets: &[NetId], snap: Coord, simpler: Simpler) -> usize {
     if !board.partitions.is_empty() {
         return 0;
     }
@@ -1814,7 +1832,7 @@ pub fn straighten(board: &mut Board, nets: &[NetId], snap: Coord) -> usize {
             let g = router_core::drc::SpokeGuard::new(board);
             (!g.is_empty()).then_some(g)
         });
-        let Some(route) = router_core::drc::layout::simpler_route(board, &chain, snap, guard.as_ref()) else {
+        let Some(route) = simpler(board, &chain, snap, guard.as_ref()) else {
             continue;
         };
         if router_core::drc::layout::bends(&route).0 >= bends {

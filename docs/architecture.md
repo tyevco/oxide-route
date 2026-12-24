@@ -374,8 +374,9 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
    cross-net mm `skew` group is matched in it by the tuner; DRC `SkewOutOfRange` checks
    every skew rule as KiCad does (a net's last matching rule only). The design's skew
    rules are KiCad's pass / fail, not an opt-in, so a run that routes, optimises or tunes
-   ends with the skew rules stage (`router_pipeline::SkewRules`, `--no-skew-rules` to
-   skip; only the thermals stage, which never moves a pair or group member, follows it): pairs the optimiser or tuner left outside their pair rule are re-phased, and
+   runs the skew rules stage (`router_pipeline::SkewRules`, `--no-skew-rules` to skip; of
+   the later stages only the pair limits stage below moves a pair): pairs the optimiser or
+   tuner left outside their pair rule are re-phased, and
    failing lane groups are tuned, transactionally, never taking a pair within its
    `diff_pair_uncoupled` limit past it. That limit is the binding one on dense boards.
    On a real board's full re-route the parts of it were measured on fifteen
@@ -393,11 +394,14 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
    tried as one trapezoid; and the coupled length freed goes on strict tees at pair ends
    last (`skew::clear_pair_ends`). There failing nets went from 24 before the stage to 2,
    pairs past the limit from 17 to 9 and strict tees at the end from 118 to 99, with no
-   other kind up. What is left is one lane some 10 mm short in a corridor with no room for
-   that much ribbon: only another route closes it (a detour planned with the lane's group
-   while negotiating, or a shorter clock). Searching the pair (or its group) again on the settled board found
-   none, and `elongate::pair_detours`, which runs for such groups by default, finds
-   either no candidate or ones over 40 to 275 other items that do not converge; it also
+   other kind up. What that left (one lane some 10 mm short in a corridor with no room for
+   that much ribbon, and pairs with four to eight layer changes each, about 1 to 1.5 mm
+   uncoupled at every pair via) only another route closes, and the pair limits stage
+   (`router_engine::meet_pair_limits`, `--no-pair-limits` to skip) looks for it right
+   after: the lane group's pairs together, or a pair alone, searched with its
+   uncoupled copper priced and the plain nets in the way crossable, those then routed again
+   round it. Item 13 has the numbers. `elongate::pair_detours`, which runs for such groups
+   by default while the board negotiates, finds either no candidate or ones over 40 to 275 other items that do not converge; it also
    measures a `by_length` group in delay, not length, which changed nothing there when
    corrected. A pair
    outside its own mm limit inside a tight bundle (the neighbour pair at clearance on the
@@ -439,7 +443,7 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
     Traces that leave a supply pour in one piece but slot it are found by the
     `TraceInPour` check (`drc::pour_traces`: necks between the pour's own pads and vias
     narrowed under what the rail needs, or runs of 10 mm and more; ground pours are left
-    out, as they are there to flow round traces). The pipeline's last copper stage,
+    out, as they are there to flow round traces). The pipeline's stage after the clean joins,
     `router_engine::leave_pours` (`--no-leave-pours` off), routes the flagged plain nets
     again round the pours, one at a time on the finished board, kept only with no DRC kind up,
     vias within budget and every other pour whole, also at the width the EDA tool fills to
@@ -471,10 +475,22 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
     partner's pad) and vias there are priced up (`HOLE_NECK_COST`), but via sites are not
     planned around it, so very dense regions can still plateau.
 13. **Uncoupled length is measured, not budgeted.** `drc::uncoupled_length` follows
-    KiCad's coupling model and warns (`PairUncoupled`), but the pair search prices
-    breakouts per end on its own geometry and does not budget the KiCad figure, nor the
-    turns of the ribbon; the skew rules stage redraws pairs past the limit afterwards
-    (item 7), on boards with skew rules only and for pairs matched in length.
+    KiCad's coupling model and warns (`PairUncoupled`), but while the board negotiates the pair
+    search prices breakouts per end on its own geometry and does not budget the KiCad
+    figure, nor the turns of the ribbon; the skew rules stage redraws pairs past the limit
+    afterwards (item 7), and the pair limits stage routes again those still past it, with
+    turns, breakouts and pair vias priced by what they leave uncoupled
+    (`Tune::uncoupled_price`): both for pairs matched in length only. On a
+    real board's full re-route it took eight pairs past their 12 mm (12.1 to 17.2 mm) and
+    one lane 9.9 mm short of its group to two pairs and none (KiCad's own DRC agrees), every
+    kept route found without moving a plain net, in about 7 minutes on two threads. One of
+    the two left has pins 2.9 mm apart in its connector and four to five nets in every way
+    found, one of which always ends thinner or too long; the other's good routes slot a
+    supply pour. The stage itself lets no DRC kind grow, but the later ones settle plain nets
+    round the new pairs: there four more nets ended over their via budget, and three
+    tracks and a via lay nearer the edge than the fab likes. Run on the finished
+    board instead, its first sweep kept one route where it keeps five here: the later stages
+    have taken the room.
 14. **Current on inner layers.** `--infer-current` draws every layer at the IPC width of
     an outer-only width rule's current (at most 3× the outer width) and falls back to the
     declared minimum where that does not fit; where the design carries such a current in
@@ -583,6 +599,39 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        still over budget with every movable net cleared, or behind more nets than a
        transactional move may touch. The pass still takes a minute or more on that board
        (the larger searches and the shape judges), not seconds.
+       On the finished board, last of the stages that lay copper, `keep_via_budgets`
+       (`--no-keep-via-budgets` off) then searches each net still over again with the
+       budget as a hard limit. What ended the earlier searches was the number of states:
+       every node is one more per via count, and an estimate that knows only distance
+       leads into pockets that need another via. So per net two floods over what committed
+       copper leaves come first: the fewest vias from every lattice node to each of the
+       net's islands (which orders of the islands can do at all, and which nets cannot
+       and are left at once) and the cost to go for each number of vias left. Led by
+       those the clean search takes a few hundred thousand expansions where it ran out of
+       millions, and what works mostly works at once. Pads of fine rows need ways onto the
+       lattice up to 8 steps long. Refusals are priced where they show and searched again,
+       which finds the way round a pour's neck or a sliver; too much copper is not
+       searched on. An earlier version straightened its result into turns inside pads
+       (each a strict tee) or was refused for not doing so, as `ExtraBends` asked for them;
+       both now leave such routes out. A thermal pad a change starves gets a stub, but only
+       one that ends on copper the EDA tool's fill keeps. Tracks inside their own pour go
+       before the stage, whose way they blocked, and once more after it. Two things no DRC
+       count shows are refused too: a net that already hurts a supply pour running further
+       through it (one `TraceInPour` per net and zone, and nothing after this stage takes it
+       out), and a thermal pad left on one spoke into a piece of pour nothing else joins
+       (`PourPieces::cut_off`), which the EDA tool calls starved though a track joins the pad.
+       On a real board, nets over budget went from 36 to 27 with the signals routed round
+       held copper and from 33 to 23 on a full re-route, no kind of ours or the EDA tool's
+       up but one unchanged track the freed pour now covers whole; the stage took 128 s and
+       85 s with 2 threads on a busy machine. Which nets succeed depends on the order of the
+       refusals (9 to 12 of the same 36 over variants of the search).
+       What is left: against all other copper as it lies, 8 of the 27 and 12 of the 23 have
+       no way with so few vias; the others' ways cut a pour, take far more copper, or run
+       out of expansions. Past the copper that may not move alone (locked, held, pairs,
+       tuned nets) every one of them has a way, but mostly through more than four other
+       plain nets. The round that moves up to six (`--budget-ripup`) kept none of the 27 and
+       one of the 23 in over three minutes each, so it stays opt-in. Bringing the rest in
+       needs a joint reroute of a congested region, not one net at a time.
        Branches the simple routes leave are then
        searched pad to pad on the routing lattice (`branches::reroute_branches`, in the
        optimise stage after `rejoin_branches`: one layer, no via, ending only at pads of
@@ -731,8 +780,39 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        reroute: 260 to 2, the two left a 3.6 mm trunk beside 0.4 mm pad entries). Pair
        nets get only the sliver collapse; overlaps in held or locked copper stay.
 
+    *  Supply pours' edges round the design's own ground vias, and thin copper in the pours
+       (opt-in: `--clear-pour-edges`, `--cover-slivers`). What stays, on a real 6-layer board's
+       partial run with 165 vias at a rail's edge in KiCad's fill (148 after): vias that serve a
+       capacitor, the board edge's fence, a pad or a high-speed net's via, which is most of
+       them; only another outline of the rail clears those. Most of its thin pieces (49 as the board
+       checker counts, 45 after) are ground pieces hanging together by several necks, up to tens
+       of them, or
+       pieces KiCad's outline puts micrometres under or over 0.4 mm, finer than the 0.05 mm
+       raster (`pieces::refilled`) tells. The refill model also misjudges a thermal spoke now and then, so
+       both stages keep 1 mm off pads that can spare none.
+       A wider minimum width on the outer ground zones is no way round it: tried in KiCad on
+       that board (0.2 mm as drawn, 3 connections open), 0.25 / 0.3 / 0.4 mm took the checker's
+       count from 52 to 51 / 50 / 36 but left 5 / 11 / 209 connections open, as it drops thermal
+       spokes and ground necks that parts hang on.
+
 ## Closed
 
+* Faults in the design's own copper (a partial run holds it, so its odd angles, doubled and
+  dangling pieces and branches between pads stayed) → opt-in: `--clean-held`, the pipeline's
+  `CleanHeld` stage (`router_engine::clean_held`), on power and plain signal nets only
+  (`router_engine::keeps_shape`, `reshape_plain`). On a real 6-layer board's partial run, of
+  the faults in copper it may touch it took the off-angle tracks from 103 to 3, overlaps
+  from 68 to 5, strict tees from 33 to 9, dangling ends from 31 to 7 and
+  branches between pads from 54 to 37, with no DRC kind of ours or KiCad's up, no via
+  changed and every protected net's copper byte for byte as it was, in ten minutes at two
+  threads. The narrowest way between any two places keeps its width, but a way may get
+  longer: measured over the refilled copper, resistance between two pads of a rail rose by
+  up to 21 % and by up to 2 mΩ, and fell by up to 31 % elsewhere. What stays:
+  a net's branches at vias, which feed several layers and have no pad to move to without
+  taking copper off a way that carries current; doubled strands that together are wider than
+  one of them; vias left on one layer (only tracks may change); hairpins no simple route
+  replaces. Most strict tees, hairpins and dangling ends of that board are in differential
+  pairs, which it never touches.
 * Supply and ground tracks left inside their own net's pour (they add no copper, only tees
   and jogs) → DRC warning `TrackInOwnPour` (`drc::tracks_in_own_pour`, exact distances on
   the safe side) and the pipeline's `OwnPour` stage (`own_pour::remove_own_pour_tracks`,

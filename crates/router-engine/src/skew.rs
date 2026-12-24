@@ -124,13 +124,13 @@ fn rule_shortfalls(board: &Board, rule: &SkewRule) -> Vec<(NetId, f64)> {
 }
 
 /// Excess of every rule (nm, summed over its nets), in `board.skew_rules` order.
-fn excesses(board: &Board) -> Vec<f64> {
+pub(crate) fn excesses(board: &Board) -> Vec<f64> {
     board.skew_rules.iter().map(|r| rule_shortfalls(board, r).iter().map(|x| x.1).sum()).collect()
 }
 
 /// Which pairs are past their whole-pair uncoupled limit (KiCad's `diff_pair_uncoupled`,
 /// DRC `PairUncoupled`), in `board.diff_pairs()` order.
-fn uncoupled_over(board: &Board) -> Vec<bool> {
+pub(crate) fn uncoupled_over(board: &Board) -> Vec<bool> {
     board
         .diff_pairs()
         .map(|(_, d)| {
@@ -143,7 +143,7 @@ fn uncoupled_over(board: &Board) -> Vec<bool> {
 }
 
 /// `true` if no pair within its uncoupled limit in `before` is past it in `after`.
-fn none_uncoupled(before: &[bool], after: &[bool]) -> bool {
+pub(crate) fn none_uncoupled(before: &[bool], after: &[bool]) -> bool {
     before.iter().zip(after).all(|(b, a)| *b || !*a)
 }
 
@@ -153,7 +153,7 @@ fn failing(board: &Board) -> usize {
 }
 
 /// `true` if no rule's excess in `after` exceeds its excess in `before` (0.5 µm slack).
-fn none_worse(before: &[f64], after: &[f64]) -> bool {
+pub(crate) fn none_worse(before: &[f64], after: &[f64]) -> bool {
     before.iter().zip(after).all(|(b, a)| *a <= *b + 500.0)
 }
 
@@ -219,7 +219,7 @@ fn rephase_pairs(board: &mut Board, snap: router_core::units::Coord, report: &mu
 /// its lane group's limit or its class's pair limit, the tighter (as routing phase matches
 /// it). `None` for a pair matched in delay (a sidecar tolerance or match group, or no
 /// rule) and for one with an absolute length window, which a shorter route could leave.
-fn length_held(board: &Board, p: NetId, n: NetId) -> Option<f64> {
+pub(crate) fn length_held(board: &Board, p: NetId, n: NetId) -> Option<f64> {
     let class =
         board.rules.class(board.diff_pair_of(p).and_then(|d| board.diff_pair(d).class).unwrap_or(board.net(p).class));
     if class.intra_pair_skew_tolerance_ps.is_some() && class.intra_pair_skew_nm.is_none() {
@@ -244,27 +244,27 @@ fn kinds(r: &router_core::drc::DrcReport) -> BTreeMap<String, usize> {
 }
 
 /// The board a stage was given, as `drc::check` sees it: counts by kind, and its messages.
-struct Baseline {
+pub(crate) struct Baseline {
     kinds: BTreeMap<String, usize>,
     messages: BTreeSet<String>,
 }
 
 impl Baseline {
-    fn of(board: &Board) -> Self {
+    pub(crate) fn of(board: &Board) -> Self {
         let r = router_core::drc::judge(board);
         let messages = r.violations.iter().chain(&r.warnings).map(|v| v.message.clone()).collect();
         Baseline { kinds: kinds(&r), messages }
     }
 
     /// The items of kinds `now` has more of that were not there before.
-    fn worse<'a>(&self, now: &'a router_core::drc::DrcReport) -> Vec<&'a router_core::drc::Violation> {
+    pub(crate) fn worse<'a>(&self, now: &'a router_core::drc::DrcReport) -> Vec<&'a router_core::drc::Violation> {
         let grown = kinds(now);
         let more = |k: &str| grown.get(k).copied().unwrap_or(0) > self.kinds.get(k).copied().unwrap_or(0);
         let all = now.violations.iter().chain(&now.warnings);
         all.filter(|v| more(&format!("{:?}", v.kind)) && !self.messages.contains(&v.message)).collect()
     }
 
-    fn grew(&self, now: &router_core::drc::DrcReport) -> bool {
+    pub(crate) fn grew(&self, now: &router_core::drc::DrcReport) -> bool {
         kinds(now).iter().any(|(k, c)| *c > self.kinds.get(k).copied().unwrap_or(0))
     }
 }
@@ -296,7 +296,7 @@ struct Attempt {
     score: Score,
 }
 
-fn pair_tees(board: &Board, p: NetId, n: NetId) -> usize {
+pub(crate) fn pair_tees(board: &Board, p: NetId, n: NetId) -> usize {
     [p, n].iter().map(|&x| router_core::drc::layout::net_strict_tees(board, x).len()).sum()
 }
 
@@ -564,10 +564,26 @@ fn redraw(
     true
 }
 
+/// Pair `p` / `n` of `board` redrawn with fewer turns and phase matched again
+/// ([`crate::respan`]) in whichever way leaves it coupled the most, `None` where it is
+/// coupled no more after it.
+pub(crate) fn redrawn_pair(board: &Board, p: NetId, n: NetId, snap: Coord) -> Option<Board> {
+    let opts = TuneOptions { snap, ..TuneOptions::default() };
+    let cx = Redraw { board, pairs: &[(p, n)], group: None, opts: &opts, before: Vec::new(), uncoupled: Vec::new() };
+    let mut best: Option<Board> = None;
+    for _ in 0..REDRAW_PASSES {
+        let now = best.as_ref().unwrap_or(board);
+        let found = [Way::Anew, Way::Between].into_iter().filter_map(|w| cx.one(now, (p, n), w)).min_by_key(|x| x.2);
+        let Some((b, ..)) = found else { break };
+        best = Some(b);
+    }
+    best
+}
+
 /// Draws pair `p` / `n`'s ends anew out of the vias and pads where it still has strict
 /// tees, one via pair after the other, each kept only if tees go with the pair no less
 /// within its uncoupled limit, phase matched again, and no skew rule further out.
-fn clear_ends(board: &Board, p: NetId, n: NetId, snap: Coord) -> Option<Board> {
+pub(crate) fn clear_ends(board: &Board, p: NetId, n: NetId, snap: Coord) -> Option<Board> {
     let max = length_held(board, p, n)?;
     let mut best: Option<Board> = None;
     let runs = crate::respan::runs(board, p, n);
@@ -651,7 +667,7 @@ const DRC_ROUNDS: usize = 5;
 
 /// `true` if no net whose copper differs, and no net with zones, makes more islands on
 /// `after` than on `before`, pours included.
-fn connected(before: &Board, after: &Board) -> bool {
+pub(crate) fn connected(before: &Board, after: &Board) -> bool {
     let mut nets: BTreeSet<NetId> = after.zones().map(|(_, z)| z.net).collect();
     nets.extend(after.tracks().filter(|(id, _)| before.get_track(*id).is_none()).map(|(_, t)| t.net));
     nets.extend(before.tracks().filter(|(id, _)| after.get_track(*id).is_none()).map(|(_, t)| t.net));
@@ -659,7 +675,7 @@ fn connected(before: &Board, after: &Board) -> bool {
 }
 
 /// How far (nm) a pair is past its whole-pair uncoupled limit.
-fn uncoupled_excess(board: &Board, p: NetId, n: NetId) -> f64 {
+pub(crate) fn uncoupled_excess(board: &Board, p: NetId, n: NetId) -> f64 {
     let class = board.diff_pair_of(p).and_then(|d| board.diff_pair(d).class).unwrap_or(board.net(p).class);
     let Some(m) = board.rules.class(class).max_uncoupled_length else { return 0.0 };
     (router_core::drc::uncoupled_length(board, p, n).0 - (2 * m) as f64).max(0.0)

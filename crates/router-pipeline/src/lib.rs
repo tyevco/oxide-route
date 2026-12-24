@@ -34,7 +34,9 @@ use router_bga::{ArrayFanout, DetectOptions, Detection, FanoutOptions};
 use router_core::ids::NetId;
 use router_core::units::Coord;
 use router_core::{Board, Point};
-use router_engine::{OptimizeReport, RouteOptions, RouteReport, SkewReport, TuneOptions, TuneReport, WindowTune};
+use router_engine::{
+    OptimizeReport, PairLimitsReport, RouteOptions, RouteReport, SkewReport, TuneOptions, TuneReport, WindowTune,
+};
 
 /// The lattice the board is routed on. The fanout asks for it before the router does, so
 /// escapes end where the router can pick them up.
@@ -72,8 +74,9 @@ pub struct Context {
 }
 
 /// One step of the pipeline. Built-in stages are [`Fanout`], [`Route`], [`Optimize`],
-/// [`Tune`], [`SkewRules`], [`Thermals`], [`CleanJoins`], [`LeavePours`], [`OwnPour`] and [`RemoveUnusedPads`] (in that order when
-/// built by the CLI or `bench`); anything else implementing this runs the same way.
+/// [`Tune`], [`SkewRules`], [`PairLimits`], [`Thermals`], [`CleanJoins`], [`LeavePours`],
+/// [`OwnPour`], [`ViaBudgets`], [`OwnPour`] again and [`RemoveUnusedPads`] (in that order
+/// when built by the CLI or `bench`); anything else implementing this runs the same way.
 pub trait Stage: Send {
     /// Short name for reports and logs.
     fn name(&self) -> &str;
@@ -82,6 +85,13 @@ pub trait Stage: Send {
     /// Whether the stage may change the copper the run holds ([`Pipeline::hold`]): it then
     /// sees that copper unlocked. Copper the design itself locks stays locked.
     fn takes_held(&self) -> bool {
+        false
+    }
+    /// Whether the stage may reshape the copper the run holds of power and plain signal nets
+    /// only: it runs inside [`router_engine::reshape_plain`], which unlocks just that, locks
+    /// everything else and undoes the stage if it touched any of it. Wins over
+    /// [`Stage::takes_held`].
+    fn reshapes_plain(&self) -> bool {
         false
     }
 }
@@ -106,16 +116,27 @@ pub enum StageReport {
     Tune(TuneRun),
     /// KiCad skew rules met where they still failed.
     Skew(SkewReport),
+    /// Pairs past a KiCad pair limit routed again.
+    PairLimits(PairLimitsReport),
     /// Non-functional via pads removed.
     UnusedPads(usize),
     /// Starved thermal pads relieved: nets routed again, stubs laid.
     Thermals(ThermalsRun),
     /// Nets routed again out of other nets' supply pours.
     LeavePours(usize),
+    /// Signal nets brought within their via budget.
+    ViaBudgets(usize),
     /// Pieces of nets routed again without strict tees or jogs.
     CleanJoins(usize),
     /// Tracks inside their own net's pour removed.
     OwnPour(usize),
+    /// Changes to existing copper of power and plain signal nets kept, and tracks inside
+    /// their own pour removed.
+    CleanHeld(usize),
+    /// Ground vias cleared off supply pours' edges.
+    ClearPourEdges(router_engine::EdgeVias),
+    /// Thin places of the pours widened or covered.
+    CoverSlivers(router_engine::Slivers),
     /// A custom stage's own report.
     Custom(Box<dyn Any + Send>),
 }
@@ -180,6 +201,9 @@ impl PipelineReport {
 
     pub fn skew(&self) -> Option<&SkewReport> {
         self.find(|r| if let StageReport::Skew(x) = r { Some(x) } else { None })
+    }
+    pub fn pair_limits(&self) -> Option<&PairLimitsReport> {
+        self.find(|r| if let StageReport::PairLimits(x) = r { Some(x) } else { None })
     }
     /// How long the named stage took (the last one of that name).
     pub fn elapsed(&self, name: &str) -> Option<Duration> {
@@ -263,6 +287,11 @@ impl Pipeline {
         self.stage(s)
     }
 
+    /// Appends the reroute of pairs past a KiCad pair limit ([`PairLimits`]).
+    pub fn pair_limits(self, p: PairLimits) -> Self {
+        self.stage(p)
+    }
+
     /// Appends the starved-thermal fixes ([`Thermals`]).
     pub fn thermals(self, t: Thermals) -> Self {
         self.stage(t)
@@ -273,6 +302,11 @@ impl Pipeline {
         self.stage(l)
     }
 
+    /// Appends the reroute of signal nets over their via budget ([`ViaBudgets`]).
+    pub fn via_budgets(self, v: ViaBudgets) -> Self {
+        self.stage(v)
+    }
+
     /// Appends the last clean-up of strict tees and jogs over every net ([`CleanJoins`]).
     pub fn clean_joins(self) -> Self {
         self.stage(CleanJoins)
@@ -281,6 +315,21 @@ impl Pipeline {
     /// Appends the removal of tracks lying inside their own net's pour ([`OwnPour`]).
     pub fn own_pour(self, o: OwnPour) -> Self {
         self.stage(o)
+    }
+
+    /// Appends the clearing of ground vias off supply pours' edges ([`ClearPourEdges`]).
+    pub fn clear_pour_edges(self) -> Self {
+        self.stage(ClearPourEdges)
+    }
+
+    /// Appends the covering of pours' thin places ([`CoverSlivers`]).
+    pub fn cover_slivers(self) -> Self {
+        self.stage(CoverSlivers)
+    }
+
+    /// Appends the clean-up of existing power and plain signal copper ([`CleanHeld`]).
+    pub fn clean_held(self, clean: CleanHeld) -> Self {
+        self.stage(clean)
     }
 
     /// Appends removal of vias' non-functional inner pads.
@@ -316,6 +365,10 @@ impl Pipeline {
             observer.stage_started(&name, board);
             let t = Instant::now();
             let ran = match &held {
+                _ if stage.reshapes_plain() => {
+                    router_engine::reshape_plain(board, held.as_ref(), |b| stage.run(b, &self.ctx))
+                        .unwrap_or_else(|| Err("it touched copper it may not reshape".into()))
+                }
                 Some(h) if stage.takes_held() => h.unlocked(board, |b| stage.run(b, &self.ctx)),
                 _ => stage.run(board, &self.ctx),
             };
@@ -456,6 +509,41 @@ impl Stage for SkewRules {
     }
 }
 
+/// Pairs the other stages leave past their uncoupled limit or `skew` rule (KiCad's measures)
+/// routed again, with the few plain nets in their way (`router_engine::meet_pair_limits`,
+/// transactional: no connection, rule, pour or DRC kind gets worse); with `groups`, the pairs
+/// of a lane group no tuning can meet too. [`SkewRules`] does what it can without moving a
+/// pair to another way; this comes right after it, before the stages that settle
+/// the plain nets and pours round the pairs: after those far fewer pairs find another way. A
+/// no-op where every pair is within its limits. `options.pitch`, `grid_origin` and both snaps are the pipeline's.
+#[derive(Clone, Debug)]
+pub struct PairLimits {
+    pub options: RouteOptions,
+    pub tune: TuneOptions,
+    pub groups: bool,
+}
+
+impl Default for PairLimits {
+    fn default() -> Self {
+        PairLimits { options: RouteOptions::default(), tune: TuneOptions::default(), groups: true }
+    }
+}
+
+impl Stage for PairLimits {
+    fn name(&self) -> &str {
+        "pair_limits"
+    }
+
+    fn run(&mut self, board: &mut Board, ctx: &Context) -> Result<StageReport, StageError> {
+        let (pitch, grid_origin) = ctx.lattice.resolve(board, ctx.snap);
+        let opts = RouteOptions { pitch, grid_origin, snap: ctx.snap, ..self.options.clone() };
+        let tune = TuneOptions { snap: ctx.snap, ..self.tune.clone() };
+        // Judged by whole-board DRC runs on copies that differ in a few nets.
+        let report = router_core::memo::with_memo(|| router_engine::meet_pair_limits(board, &opts, &tune, self.groups));
+        Ok(StageReport::PairLimits(report))
+    }
+}
+
 /// Starved thermal pads on the finished board: with `relieve`, the run's nets whose
 /// copper blocks a pad's spokes are routed again clear of them and re-optimised
 /// (`router_engine::relieve_settled`, transactional); with `stubs`, each pad still
@@ -509,6 +597,31 @@ impl Stage for LeavePours {
     }
 }
 
+/// Plain signal nets still over their via budget (DRC `ViaBudget`) routed again within it
+/// (`router_engine::keep_via_budgets`, transactional: no DRC kind grows, no pour is cut
+/// apart and no net loses a connection or width). After [`LeavePours`] and [`OwnPour`], so
+/// the pours and joins it is judged on are the finished ones and it has the room of the
+/// tracks taken off; [`OwnPour`] runs once more after it, for tracks it left covered. `options.pitch`, `grid_origin` and `snap`
+/// are taken from the pipeline.
+#[derive(Clone, Debug, Default)]
+pub struct ViaBudgets {
+    pub options: RouteOptions,
+    /// A thermal pad a change starves gets a stub, as [`Thermals::stubs`] gives one.
+    pub stubs: bool,
+}
+
+impl Stage for ViaBudgets {
+    fn name(&self) -> &str {
+        "keep_via_budgets"
+    }
+
+    fn run(&mut self, board: &mut Board, ctx: &Context) -> Result<StageReport, StageError> {
+        let (pitch, grid_origin) = ctx.lattice.resolve(board, ctx.snap);
+        let opts = RouteOptions { pitch, grid_origin, snap: ctx.snap, ..self.options.clone() };
+        Ok(StageReport::ViaBudgets(router_engine::keep_via_budgets(board, &opts, self.stubs)))
+    }
+}
+
 /// Strict tees and jogs left on plain signal nets of the finished board, routed again
 /// piece by piece (`router_engine::clean_reroute`, transactional: no DRC kind grows).
 /// After [`Thermals`], so what it keeps is judged on the board as it is written.
@@ -556,6 +669,77 @@ impl Stage for OwnPour {
 
     fn takes_held(&self) -> bool {
         self.held
+    }
+}
+
+/// Existing copper of power and plain signal nets cleaned up: off-angle runs, doubled and
+/// dangling copper, branches between pads (`router_engine::clean_held`, transactional: no net
+/// carries less, no pour is cut, no DRC kind grows). Opt-in, the one stage that reshapes the
+/// design's own copper: which nets of it is for `router_engine::keeps_shape` alone to say
+/// (never pairs, match groups, length windows, skew rules, impedance or rise time classes,
+/// clocks), and nothing the design locks. After every other copper stage.
+#[derive(Clone, Copy, Debug)]
+pub struct CleanHeld {
+    /// Also take tracks lying wholly inside their own net's pour off these nets, as
+    /// [`OwnPour`] does: new ones, where copper was laid anew, and old ones a run went on from.
+    pub own_pour: bool,
+}
+
+impl Stage for CleanHeld {
+    fn name(&self) -> &str {
+        "clean_held"
+    }
+
+    fn run(&mut self, board: &mut Board, ctx: &Context) -> Result<StageReport, StageError> {
+        Ok(StageReport::CleanHeld(router_engine::clean_held(board, ctx.snap, self.own_pour)))
+    }
+
+    fn reshapes_plain(&self) -> bool {
+        true
+    }
+}
+
+/// Ground vias that supply pours' edges bend round (`PourEdgeWrap`), taken off where nothing
+/// needs them or slid clear (`router_engine::clear_pour_edges`, transactional: ground stays as
+/// joined and as densely stitched, no pour loses copper, no DRC kind grows). Opt-in, since most
+/// are the design's own: like [`CleanHeld`] it never touches what the design locks, nor vias
+/// that serve a high-speed net, a capacitor, a thermal pad or the board edge's fence.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ClearPourEdges;
+
+impl Stage for ClearPourEdges {
+    fn name(&self) -> &str {
+        "clear_pour_edges"
+    }
+
+    fn run(&mut self, board: &mut Board, ctx: &Context) -> Result<StageReport, StageError> {
+        Ok(StageReport::ClearPourEdges(router_engine::clear_pour_edges(board, ctx.snap)))
+    }
+
+    fn reshapes_plain(&self) -> bool {
+        true
+    }
+}
+
+/// Slivers and necks of the pours as the EDA tool refills them (`PourSliver`): a plain track
+/// beside one is shoved off, else a rule area that keeps pours out is laid over the thin copper
+/// (`router_engine::cover_slivers`, transactional: no island, no starved thermal, no DRC kind
+/// up, never on a reference plane). Opt-in, as it draws areas into the design. After every
+/// stage that moves copper.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CoverSlivers;
+
+impl Stage for CoverSlivers {
+    fn name(&self) -> &str {
+        "cover_slivers"
+    }
+
+    fn run(&mut self, board: &mut Board, ctx: &Context) -> Result<StageReport, StageError> {
+        Ok(StageReport::CoverSlivers(router_engine::cover_slivers(board, ctx.snap)))
+    }
+
+    fn reshapes_plain(&self) -> bool {
+        true
     }
 }
 

@@ -423,6 +423,7 @@ fn draw_keepouts(s: &mut String, board: &Board, _opts: &SvgOptions, f: &Frame<'_
             KeepoutKind::All => "tracks+vias",
             KeepoutKind::Track => "tracks",
             KeepoutKind::Via => "vias",
+            KeepoutKind::Pour => "pours",
         };
         let title = format!("keepout {} ({kind})", k.name.as_deref().unwrap_or(""));
         let el = match &k.shape.core {

@@ -229,7 +229,8 @@ struct RouteArgs {
     /// After the via budget pass, route a few other plain signal nets again to make room
     /// for a net still over its via budget: each such net whose within-budget route a few
     /// other nets' routes wall in is routed within it and those nets again round it, kept
-    /// only where nothing gets worse (slow; on dense boards it rarely finds a move).
+    /// only where nothing gets worse (slow; on dense boards it rarely finds a move). Tried
+    /// again on the finished board, after its via budget stage's other rounds.
     #[arg(long)]
     budget_ripup: bool,
     /// Leave multi-pad signal nets as the router's spanning trees: no daisy-chain
@@ -290,6 +291,12 @@ struct RouteArgs {
     /// `within_diff_pairs` rule are re-phased and failing lane groups are tuned.
     #[arg(long)]
     no_skew_rules: bool,
+    /// Leave pairs past their uncoupled limit or `skew` rule where they are: by default,
+    /// with `--route`, those (and the pairs of a lane group no tuning can meet) are routed
+    /// again after the skew rules stage, with the few plain nets in their way (each kept only
+    /// if no rule, pour or warning kind gets worse).
+    #[arg(long)]
+    no_pair_limits: bool,
     /// Remove vias' non-functional inner-layer pads after the other stages (also set by
     /// the sidecar's `[board] remove_unused_pads`).
     #[arg(long)]
@@ -315,6 +322,11 @@ struct RouteArgs {
     /// are routed again round it (each kept only if no warning kind grows).
     #[arg(long)]
     no_leave_pours: bool,
+    /// Leave plain signal nets over their via budget (`ViaBudget`) as they are: by
+    /// default, with `--optimize`, each is routed again within it on the finished board
+    /// (kept only if no warning kind grows and no pour is cut apart).
+    #[arg(long)]
+    no_keep_via_budgets: bool,
     /// Keep tracks that lie wholly inside their own net's pour: by default, with
     /// `--optimize`, unlocked ones are taken off at the end (they add no copper, only
     /// tees and jogs), only where the net stays joined and no warning kind grows.
@@ -324,6 +336,29 @@ struct RouteArgs {
     /// default the design's own go too, unless they are locked in the design.
     #[arg(long)]
     keep_held_in_pour: bool,
+    /// Clean up the design's existing unlocked copper too, at the very end, on power and
+    /// plain signal nets only: off-angle runs, doubled, folded-back and dangling copper,
+    /// branches between pads (each change kept only if the net stays joined and carries as
+    /// much, and no pour or warning kind gets worse). Pairs, match groups, length windows,
+    /// skew rules, classes with an impedance target or rise time, clocks, and anything the
+    /// design locks are never touched. Off by default: existing copper is the design's.
+    #[arg(long)]
+    clean_held: bool,
+    /// Clear ground vias, the design's unlocked ones included, off the edges of supply pours,
+    /// which bend round them: free stitching vias are taken off where ground stays stitched as
+    /// closely as λ/20 asks, others slide to a place near by, drops along their stub. Vias that
+    /// serve a high-speed net's via, a capacitor, a thermal pad or the board edge's fence stay
+    /// (each change kept only if ground stays joined and no pour or warning kind gets worse).
+    /// Off by default: existing copper is the design's.
+    #[arg(long)]
+    clear_pour_edges: bool,
+    /// Get rid of places where a pour is narrower than 0.4 mm as KiCad refills it: a plain
+    /// unlocked track beside one is shoved off, else a rule area that only keeps pours out
+    /// (named `NO_POUR_SLIVER_n`, written with `--kicad-out`) is laid over the thin copper.
+    /// Never on a reference plane or beside a high-speed trace, and only where no island,
+    /// starved thermal pad or other warning results. Off by default: it draws into the design.
+    #[arg(long)]
+    cover_slivers: bool,
 }
 
 #[derive(Args, Debug)]
@@ -676,7 +711,7 @@ fn build_pipeline(
         p = p.fanout(router_cli::plan::fanout(cfg, (!only.is_empty()).then_some(only), style, fan.surface_rings));
     }
     let nets = routed_nets(board, args)?;
-    if args.route || args.optimize || args.tune {
+    if args.route || args.optimize || args.tune || args.clean_held || args.clear_pour_edges || args.cover_slivers {
         if keep_existing {
             p = p.hold(Vec::new());
         } else if !nets.is_empty() {
@@ -745,6 +780,20 @@ fn build_pipeline(
             groups: true,
         });
     }
+    // What the redraw and the tuner left outside those limits needs another way, while
+    // the plain nets have not settled round them (on the finished board far fewer find one).
+    if args.route && !args.no_pair_limits && board.diff_pairs().next().is_some() {
+        p = p.pair_limits(router_pipeline::PairLimits {
+            options: route_opts.clone(),
+            tune: router_engine::TuneOptions {
+                snap,
+                max_amplitude: mm(args.max_meander_mm),
+                groups: None,
+                shove: !args.no_shove,
+            },
+            groups: !args.no_skew_rules,
+        });
+    }
     // Starved thermal pads, after every other stage that lays copper (skew meanders
     // included) so what they starve is relieved too.
     if (args.route || args.optimize) && (!args.no_thermal_stubs || !args.no_relieve_thermals) {
@@ -758,13 +807,34 @@ fn build_pipeline(
     if args.optimize && !args.no_clean_joins {
         p = p.clean_joins();
     }
-    // Last to lay copper: it lets no warning kind grow past what the clean-up left.
+    // It lets no warning kind grow past what the clean-up left.
     if args.optimize && !args.no_leave_pours {
-        p = p.leave_pours(router_pipeline::LeavePours { options: route_opts });
+        p = p.leave_pours(router_pipeline::LeavePours { options: route_opts.clone() });
     }
-    // Last of the copper stages: it only takes copper off.
+    // Tracks inside their own pour go before the last stage that lays copper, which has their
+    // room then, and again after it for what it left covered.
+    let own_pour = router_pipeline::OwnPour { held: !args.keep_held_in_pour };
     if args.optimize && !args.no_own_pour {
-        p = p.own_pour(router_pipeline::OwnPour { held: !args.keep_held_in_pour });
+        p = p.own_pour(own_pour);
+    }
+    // Existing copper is cleaned up first: the via budgets have the room it leaves.
+    if args.clean_held {
+        p = p.clean_held(router_pipeline::CleanHeld { own_pour: !args.no_own_pour && !args.keep_held_in_pour });
+    }
+    // Last to lay copper: the fewest vias the finished pours and joins allow.
+    if args.optimize && !args.no_keep_via_budgets {
+        p = p.via_budgets(router_pipeline::ViaBudgets { options: route_opts, stubs: !args.no_thermal_stubs });
+        if !args.no_own_pour {
+            p = p.own_pour(own_pour);
+        }
+    }
+    // After the copper that could still use their room.
+    if args.clear_pour_edges {
+        p = p.clear_pour_edges();
+    }
+    // On the pours as they will be.
+    if args.cover_slivers {
+        p = p.cover_slivers();
     }
     if args.remove_unused_pads || board.rules.limits.remove_unused_pads {
         p = p.remove_unused_pads();
@@ -809,11 +879,16 @@ fn run_stages(
                 out.tune = Some(summary);
             }
             StageReport::Skew(_)
+            | StageReport::PairLimits(_)
             | StageReport::UnusedPads(_)
             | StageReport::Thermals(_)
             | StageReport::LeavePours(_)
+            | StageReport::ViaBudgets(_)
             | StageReport::CleanJoins(_)
             | StageReport::OwnPour(_)
+            | StageReport::CleanHeld(_)
+            | StageReport::ClearPourEdges(_)
+            | StageReport::CoverSlivers(_)
             | StageReport::Custom(_) => {}
         }
     }
@@ -902,6 +977,22 @@ impl Observer for StageLog {
             }
             StageReport::Tune(t) => log_tune(board, t),
             StageReport::Skew(s) => log_skew(s, ms),
+            StageReport::PairLimits(p) => {
+                info!(
+                    phase = "pair_limits",
+                    rerouted = p.rerouted.len(),
+                    left = p.left.len(),
+                    over_before = p.over_before,
+                    over_after = p.over_after,
+                    skew_before_mm = p.skew_before_mm,
+                    skew_after_mm = p.skew_after_mm,
+                    elapsed_ms = ms,
+                    "pairs past their limits routed again"
+                );
+                for (pairs, why) in &p.left {
+                    info!(phase = "pair_limits", ?pairs, "left outside a limit: {why}");
+                }
+            }
             StageReport::UnusedPads(n) => info!(phase = "nfp", pads_removed = n, "non-functional via pads removed"),
             StageReport::Thermals(t) => info!(
                 phase = "thermals",
@@ -913,12 +1004,39 @@ impl Observer for StageLog {
             StageReport::LeavePours(n) => {
                 info!(phase = "leave_pours", rerouted = n, elapsed_ms = ms, "nets routed again out of supply pours")
             }
+            StageReport::ViaBudgets(n) => {
+                info!(phase = "keep_via_budgets", kept = n, elapsed_ms = ms, "nets brought within their via budget")
+            }
             StageReport::CleanJoins(n) => {
                 info!(phase = "clean", rerouted = n, elapsed_ms = ms, "strict tees and jogs routed again")
             }
             StageReport::OwnPour(n) => {
                 info!(phase = "own_pour", removed = n, elapsed_ms = ms, "tracks inside their own pour removed")
             }
+            StageReport::CleanHeld(n) => {
+                info!(
+                    phase = "clean_held",
+                    changes = n,
+                    elapsed_ms = ms,
+                    "existing power and plain signal copper cleaned up"
+                )
+            }
+            StageReport::ClearPourEdges(e) => info!(
+                phase = "clear_pour_edges",
+                removed = e.removed,
+                moved = e.slid + e.drops,
+                elapsed_ms = ms,
+                "ground vias cleared off supply pours' edges"
+            ),
+            StageReport::CoverSlivers(s) => info!(
+                phase = "cover_slivers",
+                shoved = s.shoved,
+                areas = s.areas,
+                thin_before = s.before,
+                thin_left = s.after,
+                elapsed_ms = ms,
+                "thin places of the pours widened or covered"
+            ),
             StageReport::Custom(_) => info!(phase = %run.name, elapsed_ms = ms, "stage complete"),
         }
     }

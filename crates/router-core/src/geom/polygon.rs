@@ -38,6 +38,30 @@ impl Polygon {
         Self::try_new(pts).expect("degenerate polygon (needs >= 3 non-collinear vertices)")
     }
 
+    /// The convex hull of `pts` grown by `r` (to an octagon's corners round each point).
+    pub fn hull(pts: &[Point], r: Coord) -> Option<Self> {
+        let d = (r as f64 * std::f64::consts::FRAC_1_SQRT_2).round() as Coord;
+        let round = [(r, 0), (d, d), (0, r), (-d, d), (-r, 0), (-d, -d), (0, -r), (d, -d)];
+        let mut all: Vec<Point> =
+            pts.iter().flat_map(|&p| round.iter().map(move |&(x, y)| p + Point::new(x, y))).collect();
+        all.sort_unstable_by_key(|p| (p.x, p.y));
+        all.dedup();
+        let half = |pts: &mut dyn Iterator<Item = Point>| {
+            let mut out: Vec<Point> = Vec::new();
+            for p in pts {
+                while out.len() > 1 && (out[out.len() - 1] - out[out.len() - 2]).cross(p - out[out.len() - 1]) <= 0 {
+                    out.pop();
+                }
+                out.push(p);
+            }
+            out.pop();
+            out
+        };
+        let mut hull = half(&mut all.iter().copied());
+        hull.extend(half(&mut all.iter().rev().copied()));
+        Self::try_new(hull)
+    }
+
     /// Rectangle as a counter-clockwise polygon.
     pub fn from_rect(r: &Rect) -> Self {
         Polygon::new(r.corners().to_vec())

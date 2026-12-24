@@ -113,7 +113,7 @@ All are DRC warnings in `crates/router-core/src/drc/layout.rs` unless noted.
 | 10 | MID_TRACK_TEE (hard) | Done |
 | 11 | Daisy chain / branches (`BranchOffPad`) | Partly done. `rejoin_branches` (simple routes) plus the cleanup reroute. Dense boards need a lattice search that ends only at pads. |
 | 12 | POWER_BRANCH | Reported |
-| 13 | VIA_BUDGET | Reported. The cleanup reroute reduces it. |
+| 13 | VIA_BUDGET | Reported. The cleanup and budget reroutes and, on the finished board, the via-budget stage (`keep_via_budgets`) reduce it; the rest needs several plain nets moved together or its way cuts a pour (see `docs/architecture.md` gap 17). |
 | 14 | HS_PAIR_CLEANLINESS | Partly done. Unequal leg vias warn, and meanders are tagged. Pad-pitch and symmetry checks don't exist yet. |
 | 15 | Route order / roll back after optimise steps | Every optimiser pass is transactional. Planned daisy chains were tried and failed (see `docs/architecture.md` gap 17). |
 | 16 | POUR_EDGE_WRAP | Done (zone outline, report only). Outline straight/45° edges aren't checked. |
@@ -160,7 +160,10 @@ Acceptance on the user's external board: rules 1, 3, 9 and 10 at 0; the others a
 6. **GND hairpins:** the cleanup reroute skips nets with copper areas. Allowing them needs pour-aware judging (the `fill` raster is slow; keep it out of per-candidate loops).
 7. **Starved thermals, router side:** price routing through another pad's spoke corridors (similar to `Env::antipad_crowding`). The DRC side is done.
 8. **Rule 14 extras:** pad-pitch / symmetric breakout checks.
-9. **PourEdgeWrap:** check the pour outline's own angles.
+9. **Pours on a design's own copper:** `--clear-pour-edges` and `--cover-slivers` leave what needs
+   another zone outline (a wider minimum width opens connections; `docs/architecture.md`, open gaps). Compare KiCad's findings
+   item by item after them, with the board's `.kicad_dru` and `.kicad_pro` beside the written file: without
+   them KiCad fills with other clearances.
 
 ---
 

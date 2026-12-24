@@ -181,7 +181,8 @@ centre-to-centre).** — **Done.**
   after optimise and tune): pairs re-phased, failing lane groups tuned, within the
   pairs' uncoupled limits, after redrawing those groups' pairs and pairs past their
   uncoupled limit with fewer turns (`router_engine::respan`, also from ends drawn anew out
-  of their vias and pads); pairs a later lane-group rule takes are matched in length
+  of their vias and pads), and what is still outside is routed again on the settled board
+  (`router_engine::meet_pair_limits`); pairs a later lane-group rule takes are matched in length
   for the group (KiCad's precedence).
 
 **Pair vias: both legs, same padstack, symmetric.** — **Done.**
@@ -307,7 +308,7 @@ centre-to-centre).** — **Done.**
   Coupled pairs' legs have such turns slid out of their vias and pads before phase
   matching (`pair_anchors`), within the pair's uncoupled limit.
   Steps and jogs those leave are routed again piece by piece with straight joins
-  (`clean::clean_reroute`, the pipeline's last copper stage), at another pad or via of the net
+  (`clean::clean_reroute`, a late pipeline stage), at another pad or via of the net
   where a third run ends on one, kept only where no DRC kind grows. A supply's tees off its
   pads and vias are moved onto one (`clean::stars`), never behind thinner copper.
 
@@ -319,7 +320,9 @@ centre-to-centre).** — **Done.**
   Low-speed signals also get the board checker's whole-net via budget (2 + 1 per pad past
   the second, DRC `ViaBudget`) as a soft goal: by default `budget_reroute` routes nets
   over it again alone once routing is settled (first within it, then with fewer vias),
-  never cutting another net's pour nor adding pour, jog or bend warnings near it;
+  never cutting another net's pour nor adding pour, jog or bend warnings near it; on the
+  finished board `keep_via_budgets` searches those still over it with the budget as a hard
+  limit, kept only with no DRC kind up;
   `--via-budgets` also prices it while negotiating, `--budget-ripup` also moves the
   few nets walling a net in.
 
@@ -490,7 +493,17 @@ them).** — **Done (board review rule).**
   a non-ground zone, once per piece (`Fill::outer_near`). The optimiser slides router
   ground drops off non-ground zone outlines where a legal site is near and DRC is no
   worse (`wrap::slide_wrapped_drops`); pricing such via sites in the search is opt-in
-  (`--wrap-vias`). Vias of held copper are the design's.
+  (`--wrap-vias`). The message tells a via at the pour's edge from one in mid-pour, which the
+  checker counts too. Vias of held copper are the design's, unless `--clear-pour-edges` is given
+  (`router_engine::clear_pour_edges`): then ground stitching that nothing needs goes or moves,
+  while return, capacitor, thermal and edge-fence vias stay.
+
+**No slivers: a pour is nowhere narrower than 0.4 mm.** — **Partial (board review rule).**
+- Source: the board checker's pour sliver rule (layout review), no cited reference.
+- Implementation: DRC warning `PourSliver`; on request (`--cover-slivers`,
+  `router_engine::cover_slivers`) a plain track beside a neck is shoved off, else a rule area
+  that only keeps pours out covers the thin copper. Reference planes, supply necks and pieces
+  with many necks are left and counted by cause.
 
 **Other nets' traces do not slot a supply pour (its current keeps a way as wide as it
 needs).** — **Partial (board review request).**
@@ -616,6 +629,13 @@ capacitors.** — **Partial.**
   one zone's fill covers whole; the pipeline's own-pour stage removes the unlocked
   ones, held copper included, where nothing gets worse (`router_engine::remove_own_pour_tracks`). Covered parts of a
   track that leaves the pour are not reported.
+
+**Existing (imported) copper held to the same layout rules as routed copper.** — **Done, on
+request.**
+- Source: layout review.
+- Implementation: the layout warnings judge all copper alike; `--clean-held`
+  (`router_engine::clean_held`) reshapes the design's own unlocked tracks on power and plain
+  signal nets to meet them, never pairs, high-speed nets, clocks or locked copper.
 
 ## 8. Manufacturing
 

@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use router_core::board::FixedState;
+use router_core::board::{FixedState, Via};
 use router_core::drc::{self, layout};
 use router_core::ids::{ItemRef, NetId, TrackId, ViaId};
 use router_core::{Board, LayerId, NetKind, Point, Rect, Shape};
@@ -22,12 +22,12 @@ const MAX_JUDGED: usize = 60;
 
 /// A router drop: an `Unfixed` ground via joined on one layer only, by a chain of
 /// `Unfixed` tracks from a pad of its net (none when the via sits in the pad).
-struct Drop {
-    via: ViaId,
-    layer: LayerId,
+pub(crate) struct Drop {
+    pub(crate) via: ViaId,
+    pub(crate) layer: LayerId,
     /// Where the stub leaves the pad (the via's position when it sits in the pad).
-    anchor: Point,
-    tracks: Vec<TrackId>,
+    pub(crate) anchor: Point,
+    pub(crate) tracks: Vec<TrackId>,
     width: i64,
 }
 
@@ -70,6 +70,7 @@ pub(crate) fn slide_wrapped_drops(board: &mut Board, nets: &[NetId], snap: i64) 
         return 0;
     }
     let started = std::time::Instant::now();
+    let clear = |p: Point, r: i64| !layout::wraps_outline(&outline_refs, p, r);
     let wrap = |k: &BTreeMap<String, usize>| k.get("PourEdgeWrap").copied().unwrap_or(0);
     let better = |after: &BTreeMap<String, usize>, now: &BTreeMap<String, usize>| {
         wrap(after) < wrap(now)
@@ -93,7 +94,7 @@ pub(crate) fn slide_wrapped_drops(board: &mut Board, nets: &[NetId], snap: i64) 
     let mut batched = 0;
     for d in &drops {
         if still(&batch, d)
-            && let Some(copy) = candidate(&batch, d, &outline_refs, snap)
+            && let Some(copy) = candidate(&batch, d, &clear, snap, 0)
         {
             batch = copy;
             batched += 1;
@@ -116,7 +117,7 @@ pub(crate) fn slide_wrapped_drops(board: &mut Board, nets: &[NetId], snap: i64) 
                 if !still(board, d) {
                     continue;
                 }
-                let Some(copy) = candidate(board, d, &outline_refs, snap) else { continue };
+                let Some(copy) = candidate(board, d, &clear, snap, 0) else { continue };
                 judged += 1;
                 let after = kinds(&copy);
                 if !better(&after, &current) {
@@ -144,7 +145,7 @@ pub(crate) fn slide_wrapped_drops(board: &mut Board, nets: &[NetId], snap: i64) 
 }
 
 /// `via` as a [`Drop`], if it is one.
-fn drop_of(board: &Board, via: ViaId) -> Option<Drop> {
+pub(crate) fn drop_of(board: &Board, via: ViaId) -> Option<Drop> {
     let v = board.via(via);
     if v.fixed != FixedState::Unfixed {
         return None;
@@ -196,7 +197,7 @@ fn drop_of(board: &Board, via: ViaId) -> Option<Drop> {
 }
 
 /// Tracks of `net` on `layer` with an end at `p`.
-fn track_ends(board: &Board, net: NetId, layer: LayerId, p: Point) -> Vec<TrackId> {
+pub(crate) fn track_ends(board: &Board, net: NetId, layer: LayerId, p: Point) -> Vec<TrackId> {
     board
         .query_rect(layer, Rect::from_center(p, 1, 1))
         .filter_map(|it| match it {
@@ -210,7 +211,7 @@ fn track_ends(board: &Board, net: NetId, layer: LayerId, p: Point) -> Vec<TrackI
 }
 
 /// `true` if a pad of `net` on `layer` covers `p`.
-fn own_pad_at(board: &Board, net: NetId, layer: LayerId, p: Point) -> bool {
+pub(crate) fn own_pad_at(board: &Board, net: NetId, layer: LayerId, p: Point) -> bool {
     board.query_rect(layer, Rect::from_center(p, 1, 1)).any(|it| {
         matches!(it, ItemRef::Pad(id) if board.pad(id).net == Some(net))
             && board.item_shape(it, layer).is_some_and(|s| s.contains_point(p))
@@ -222,13 +223,43 @@ fn vias_at(board: &Board, net: NetId, p: Point) -> bool {
     board.vias().any(|(_, v)| v.net == net && v.position == p)
 }
 
-/// The board with `d` moved to the nearest legal site clear of the wrap outlines: a via
-/// of the same padstack and span, a straight octilinear stub from the anchor.
-fn candidate(board: &Board, d: &Drop, outlines: &[(&router_core::Polygon, Rect)], snap: i64) -> Option<Board> {
+/// Whether via `v` may stand at `site` on `base` (which it is off) as far as clearances, holes
+/// and the edge go, and not in a pad of its net.
+pub(crate) fn fits(base: &Board, v: &Via, site: Point) -> bool {
+    let r = layout::padstack_radius(base, v.padstack);
+    let drill = v.drill.unwrap_or(0);
+    base.edge_ok(site, r + base.edge_clearance_over(v.layers))
+        && v.shapes.iter().all(|(l, s)| {
+            let sh: Shape = s.translated(site - v.position);
+            base.clearance_conflicts(&sh, *l, Some(v.net), router_core::board::ProbeKind::Via).is_empty()
+                && !own_pad_at(base, v.net, *l, site)
+        })
+        && base.hole_conflicts(site, drill, v.layers, None).is_empty()
+        && v.layers.iter().all(|l| base.hole_copper_conflicts(site, drill, l, Some(v.net)).is_empty())
+}
+
+/// `v` (off `board`) put back at `site`.
+pub(crate) fn put(board: &mut Board, v: &Via, site: Point) -> Option<ViaId> {
+    let span = (v.layers.iter().next()?, v.layers.iter().last()?);
+    let nv = board.add_via(v.net, site, v.padstack, Some(span), FixedState::Unfixed).ok()?;
+    for l in v.pads_removed.iter() {
+        board.remove_via_pad(nv, l);
+    }
+    Some(nv)
+}
+
+/// The board with `d` moved to the nearest legal site `clear` accepts (the via's centre and
+/// pad radius), or the one after `skip` nearer: a via of the same padstack and span, a
+/// straight octilinear stub from the anchor.
+pub(crate) fn candidate(
+    board: &Board,
+    d: &Drop,
+    clear: &dyn Fn(Point, i64) -> bool,
+    snap: i64,
+    mut skip: usize,
+) -> Option<Board> {
     let v = board.via(d.via).clone();
     let r = layout::padstack_radius(board, v.padstack);
-    let drill = v.drill.unwrap_or(0);
-    let span = (v.layers.iter().next()?, v.layers.iter().last()?);
     let mut base = board.clone();
     base.remove_via(d.via);
     for &t in &d.tracks {
@@ -257,27 +288,12 @@ fn candidate(board: &Board, d: &Drop, outlines: &[(&router_core::Polygon, Rect)]
         len += SLIDE_STEP;
     }
     for site in sites {
-        if layout::wraps_outline(outlines, site, r) || !base.edge_ok(site, r + base.edge_clearance_over(v.layers)) {
-            continue;
-        }
-        if !reached.iter().all(|&k| areas[k].contains(site)) {
-            continue;
-        }
-        let shapes_ok = v.shapes.iter().all(|(l, s)| {
-            let sh: Shape = s.translated(site - v.position);
-            base.clearance_conflicts(&sh, *l, Some(v.net), router_core::board::ProbeKind::Via).is_empty()
-                && !own_pad_at(&base, v.net, *l, site)
-        });
-        if !shapes_ok
-            || !base.hole_conflicts(site, drill, v.layers, None).is_empty()
-            || v.layers.iter().any(|l| !base.hole_copper_conflicts(site, drill, l, Some(v.net)).is_empty())
-        {
+        if !clear(site, r) || !reached.iter().all(|&k| areas[k].contains(site)) || !fits(&base, &v, site) {
             continue;
         }
         let mut copy = base.clone();
-        let Ok(nv) = copy.add_via(v.net, site, v.padstack, Some(span), FixedState::Unfixed) else { continue };
-        for l in v.pads_removed.iter() {
-            copy.remove_via_pad(nv, l);
+        if put(&mut copy, &v, site).is_none() {
+            continue;
         }
         if site != d.anchor {
             if !layout::route_legal(&copy, v.net, d.layer, d.width, &[], &[d.anchor, site]) {
@@ -294,6 +310,10 @@ fn candidate(board: &Board, d: &Drop, outlines: &[(&router_core::Polygon, Rect)]
         .inflate(1_000_000);
         let before = pieces(board, near);
         if pieces(&copy, near).iter().zip(&before).any(|(a, b)| a > b) {
+            continue;
+        }
+        if skip > 0 {
+            skip -= 1;
             continue;
         }
         return Some(copy);

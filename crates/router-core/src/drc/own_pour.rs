@@ -186,7 +186,7 @@ impl Pours<'_> {
             let clear = |body: &Shape| match it {
                 ItemRef::Keepout(k) => {
                     let k = board.keepout(k);
-                    if k.kind != KeepoutKind::All {
+                    if !matches!(k.kind, KeepoutKind::All | KeepoutKind::Pour) {
                         return true;
                     }
                     if !k.exempts(Some(area.net)) {

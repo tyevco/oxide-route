@@ -5,7 +5,9 @@ use router_bga::{DetectOptions, FanoutOptions};
 use router_core::Board;
 use router_core::fixtures::{self, BgaFixtureSpec};
 use router_engine::RouteOptions;
-use router_pipeline::{Context, Fanout, Lattice, Observer, Pipeline, Route, StageError, StageReport, StageRun};
+use router_pipeline::{
+    CleanHeld, Context, Fanout, Lattice, Observer, Pipeline, Route, StageError, StageReport, StageRun,
+};
 
 const NETS: [&str; 3] = ["DDR_DQ0", "DDR_DQ1", "DDR_DM0"];
 
@@ -186,6 +188,17 @@ fn held_copper_is_locked_for_later_stages_and_released_after() {
     assert_eq!(unfixed(&b), before);
 }
 
+/// A board whose pairs meet their limits is not touched by the pair limits stage.
+#[test]
+fn pair_limits_leaves_pairs_within_their_limits_alone() {
+    let mut b = board();
+    let was = copper(&b);
+    let run = Pipeline::new(100).pair_limits(router_pipeline::PairLimits::default()).run(&mut b).unwrap();
+    assert_eq!(run.stages[0].name, "pair_limits");
+    assert!(run.pair_limits().is_some_and(|r| *r == Default::default()));
+    assert_eq!(copper(&b), was);
+}
+
 /// The last clean-up reports what it routed again; a board without router copper has
 /// nothing for it to move.
 #[test]
@@ -268,5 +281,90 @@ fn own_pour_stage_takes_held_tracks_but_not_locked_ones() {
         assert_eq!(seen.downcast_ref::<usize>(), Some(&0), "held again after the stage");
         assert_eq!(b.tracks().count(), left + 1);
         assert!(b.tracks().all(|(_, t)| t.fixed == if t.net == other { Unfixed } else { fixed }), "released");
+    }
+}
+
+/// The clean-up of existing copper reaches held tracks of a power net, never a pair's, nor
+/// locked ones; nothing of it happens unless its stage is asked for.
+#[test]
+fn clean_held_reshapes_plain_nets_only_and_on_request() {
+    use router_core::FixedState::{Unfixed, UserFixed};
+    use router_core::{LayerId, Point};
+    let at = |x: i64, y: i64| Point::new(x * 1_000_000, y * 500_000);
+    for (fixed, asked, cleaned) in [(Unfixed, true, true), (Unfixed, false, false), (UserFixed, true, false)] {
+        let mut b = poured(Unfixed);
+        let round = router_core::Shape::circle(Point::ORIGIN, 225_000);
+        let ps = router_core::board::Padstack::through("v", b.stackup().all(), round, 200_000);
+        let ps = b.add_padstack(ps);
+        let [vcc, p, n] = ["VCC", "D_P", "D_N"].map(|n| b.add_net(n, None).unwrap());
+        b.add_diff_pair("D", p, n, None).unwrap();
+        for (k, net) in [vcc, p, n].into_iter().enumerate() {
+            let y = 4 + 4 * k as i64;
+            // Drawn twice between two vias, the second a little short.
+            for x in [2, 9] {
+                b.add_via(net, at(x, y), ps, None, UserFixed).unwrap();
+            }
+            b.add_track(net, LayerId(1), at(2, y), at(9, y), 150_000, fixed).unwrap();
+            b.add_track(net, LayerId(1), at(2, y), at(8, y), 150_000, fixed).unwrap();
+        }
+        let of = |b: &Board, net| -> Vec<_> {
+            b.tracks().filter(|(_, t)| t.net == net).map(|(i, t)| (i, t.clone())).collect()
+        };
+        let was = b.clone();
+        let pipeline = Pipeline::new(100).hold(Vec::new());
+        let pipeline = if asked { pipeline.clean_held(CleanHeld { own_pour: true }) } else { pipeline };
+        pipeline.stage(CountUnfixed { fail: false }).run(&mut b).unwrap();
+        assert_eq!(of(&b, vcc).len(), if cleaned { 1 } else { 2 }, "{fixed:?} {asked}");
+        assert!(of(&b, vcc).iter().all(|(_, t)| t.fixed == fixed), "locks as they were");
+        for net in [p, n] {
+            assert_eq!(of(&b, net), of(&was, net));
+        }
+    }
+}
+
+/// The stages that reshape pours reach the design's unlocked ground vias although the run holds
+/// them, and only where asked for.
+#[test]
+fn pour_shape_stages_take_held_copper_on_request() {
+    use router_core::FixedState::{Unfixed, UserFixed};
+    use router_core::{Point, Polygon, Rect, Shape};
+    let at = |x: i64, y: i64| Point::new(x * 100_000, y * 100_000);
+    for (fixed, asked, gone) in [(Unfixed, true, 1), (Unfixed, false, 0), (UserFixed, true, 0)] {
+        // Ground over the board and a rail over its right half, with a pad of each.
+        let small = poured(Unfixed);
+        let edge = Polygon::from_rect(&Rect::new(at(0, 0), at(300, 200)));
+        let mut b = Board::new("t", small.stackup().clone(), small.rules.clone(), edge);
+        let zone = small.zones().next().unwrap().1.clone();
+        let round = Shape::circle(Point::ORIGIN, 225_000);
+        let ps = b.add_padstack(router_core::board::Padstack::through("v", b.stackup().all(), round, 200_000));
+        for (k, (name, x)) in [("GND", 1), ("VCC", 100)].into_iter().enumerate() {
+            let net = b.add_net(name, None).unwrap();
+            let outline = Polygon::from_rect(&Rect::new(at(x, 1), at(299, 199)));
+            b.add_zone(router_core::board::Zone { net, priority: k as u32, outline, ..zone.clone() }).unwrap();
+            let pin = router_core::board::FootprintPin {
+                name: "1".into(),
+                padstack: ps,
+                offset: Point::ORIGIN,
+                rotation_mdeg: 0,
+            };
+            let fp = router_core::board::Footprint { name: name.into(), pins: vec![pin], courtyard: None };
+            let fp = b.add_footprint(fp);
+            let place = router_core::board::Placement::front(at(x + 50, 100), 0);
+            let c = b.place_component(format!("U{k}"), fp, place).unwrap();
+            b.connect_pad(b.component(c).pads[0], net).unwrap();
+        }
+        let gnd = b.nets().find(|(_, n)| n.name == "GND").unwrap().0;
+        for (p, fixed) in [(at(80, 90), UserFixed), (at(80, 110), UserFixed), (at(96, 100), fixed)] {
+            b.add_via(gnd, p, ps, None, fixed).unwrap();
+        }
+        let pipeline = Pipeline::new(100).hold(Vec::new());
+        let pipeline = if asked { pipeline.clear_pour_edges().cover_slivers() } else { pipeline };
+        let run = pipeline.stage(CountUnfixed { fail: false }).run(&mut b).unwrap();
+        assert_eq!(b.vias().count(), 3 - gone, "{fixed:?} {asked}");
+        assert!(b.pour_keepouts.is_empty(), "nothing thin");
+        if asked {
+            assert_eq!((&*run.stages[0].name, &*run.stages[1].name), ("clear_pour_edges", "cover_slivers"));
+            assert!(matches!(&run.stages[0].report, StageReport::ClearPourEdges(e) if e.removed == gone));
+        }
     }
 }

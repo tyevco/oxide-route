@@ -78,6 +78,15 @@ const CUT_SQUARE: Coord = 500_000;
 pub(crate) struct PourCuts(crate::fx::FxMap<(LayerId, i64, i64), u32>);
 
 impl PourCuts {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// How much has been added: grows with every cut.
+    pub fn count(&self) -> u32 {
+        self.0.values().sum()
+    }
+
     fn at(l: LayerId, p: Point) -> (LayerId, i64, i64) {
         (l, p.x.div_euclid(CUT_SQUARE), p.y.div_euclid(CUT_SQUARE))
     }
