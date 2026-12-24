@@ -319,7 +319,9 @@ centre-to-centre).** — **Done.**
   Low-speed signals also get the board checker's whole-net via budget (2 + 1 per pad past
   the second, DRC `ViaBudget`) as a soft goal: by default `budget_reroute` routes nets
   over it again alone once routing is settled (first within it, then with fewer vias),
-  never cutting another net's pour nor adding pour, jog or bend warnings near it;
+  never cutting another net's pour nor adding pour, jog or bend warnings near it; on the
+  finished board `keep_via_budgets` searches those still over it with the budget as a hard
+  limit, kept only with no DRC kind up;
   `--via-budgets` also prices it while negotiating, `--budget-ripup` also moves the
   few nets walling a net in.
 

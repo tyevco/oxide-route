@@ -439,7 +439,7 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
     Traces that leave a supply pour in one piece but slot it are found by the
     `TraceInPour` check (`drc::pour_traces`: necks between the pour's own pads and vias
     narrowed under what the rail needs, or runs of 10 mm and more; ground pours are left
-    out, as they are there to flow round traces). The pipeline's last copper stage,
+    out, as they are there to flow round traces). The pipeline's stage after the clean joins,
     `router_engine::leave_pours` (`--no-leave-pours` off), routes the flagged plain nets
     again round the pours, one at a time on the finished board, kept only with no DRC kind up,
     vias within budget and every other pour whole, also at the width the EDA tool fills to

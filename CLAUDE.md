@@ -9,7 +9,7 @@ Organize the project as a Cargo workspace:
 - `router-dsn`: Specctra `.dsn` parser and `.ses` serializer (`winnow` or `nom`), plus `constraints.toml` sidecar loader (`serde` + `toml`).
 - `router-bga`: Topological BGA grid detector, power/ground plane-drop solver, ring/quadrant classifier, dog-bone & VIPPO microvia synthesizer, and network-flow escape router.
 - `router-engine`: Coupled differential-pair ribbon router, PathFinder negotiated-congestion A* router, octilinear push-and-shove, and propagation-delay serpentine length tuner.
-- `router-pipeline`: the stage pipeline (`Pipeline` of `Stage`s: fanout, route, optimise, tune, skew rules, thermals, clean joins, leave pours, own-pour removal, unused-pad removal, custom stages) over one `Board`, observable stage by stage; the one place the stage order and inputs are decided.
+- `router-pipeline`: the stage pipeline (`Pipeline` of `Stage`s: fanout, route, optimise, tune, skew rules, thermals, clean joins, leave pours, via budgets, own-pour removal, unused-pad removal, custom stages) over one `Board`, observable stage by stage; the one place the stage order and inputs are decided.
 - `router-cli`: Headless CLI (`clap`), structured JSON progress logs (`tracing`), and a standalone SVG board visualizer for step-by-step geometric debugging.
 
 ### Data-Oriented Design & Precision
@@ -472,7 +472,7 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   a long pad squeezes nothing, and a via on the pour's edge can still be cut off. Held copper is reported like the router's. Every other stage's "no kind
   may grow" judge leaves this kind out (`router_engine::judged`), since that later stage works
   it off: counting it there cost pairs their skew.
-  `router_engine::leave_pours` (the pipeline's `LeavePours` stage, last to lay copper, with
+  `router_engine::leave_pours` (the pipeline's `LeavePours` stage, after the clean joins, with
   `--optimize`, on by default, `--no-leave-pours`) routes each flagged plain net of the run
   (nets `clean_reroute` may move as signals; no pairs, match groups, length windows, areas or
   return paths) again alone: its runs in pours one at a time, then whole, by the clean search
@@ -500,8 +500,8 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   and embedders build a `Pipeline`; never sequence fanout / route / optimise / tune by hand in
   a front end. The CLI and `bench` order them fanout, route, optimise, tune, skew rules,
   thermals (after the other copper stages so it relieves what any of them starves), clean
-  joins (transactional over every DRC kind, on the finished board), leave pours, own-pour
-  removal (once no stage lays copper any more), unused-pad removal.
+  joins (transactional over every DRC kind, on the finished board), leave pours, via
+  budgets (last to lay copper), own-pour removal (once no stage lays copper any more), unused-pad removal.
   Sidecar BGA sections become fanout options in
   `router_cli::plan::fanout`.
 - See `docs/architecture.md` for the layering and the ranked list of known gaps; update it
@@ -633,7 +633,7 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   layers without a zone and zones without fill settings (`Zone::thermal` / `min_thickness`
   `None`: every DSN zone) cover nothing. `own_pour::remove_own_pour_tracks` (the
   pipeline's `OwnPour` stage, with `--optimize`, on by default, `--no-own-pour`; after
-  leave pours) takes unlocked ones off, the run's own and by default the design's
+  the via budgets) takes unlocked ones off, the run's own and by default the design's
   (`OwnPour::held`, `Stage::takes_held`: the pipeline unlocks held copper for this stage
   only; `--keep-held-in-pour` keeps it; tracks the design locks always stay), where covered to their full width
   (slack 0, so no path gets narrower); pairs, match groups, length windows, meanders and arc
@@ -704,7 +704,8 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   class width, no partitions, net connectivity kept, other nets' pours nearby not cut
   apart (more pieces in the dejog's window by `pours::window_shape`, and more islands of their net)
   and no thermal pad nearby starved (`drc::starved_thermals_in`). `ExtraBends` is reported only where
-  `simpler_route` finds such a route (the rule's "unless no legal simpler route
+  `simpler_route_off_pads` finds such a route (one turning inside a signal net's pad would
+  trade the bend for a `StrictTee`) (the rule's "unless no legal simpler route
   exists"). `optimize::rejoin_branches` (rule 11, before the straightening) takes the
   shortest branch from a free-point or via junction to a pad off and joins that pad to
   the nearest pad of its net by a simple route (plain nets, unfixed copper, ≤ 1.5× the
@@ -761,7 +762,22 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   (`RouteOptions::budget_ripup`, opt-in `--budget-ripup`) then routes a net still over
   budget within it on a board without the other plain nets' router copper and the few
   (≤ `RIPUP_MAX_BLOCKERS`) it clashes with again round it, transactionally
-  (`RipupJudge`). Outcomes are logged at target `via_budget`. The search also honours the budget while negotiating on
+  (`RipupJudge`). What is left is worked off on the finished board by
+  `router_engine::keep_via_budgets` (the pipeline's `ViaBudgets` stage, with `--optimize`,
+  on by default, `--no-keep-via-budgets`; the last to lay copper): each plain signal net of
+  the run still over it is searched as one chain of its islands by the clean search with no
+  more vias than its budget, led by what each lattice node still costs to the goal with the
+  vias it has left (`clean::budget::Rest`, worked out per net past committed copper; a net
+  that cannot do with so few is left at once). A way is kept only if the net is no longer
+  over (or less), nothing is less connected, thinner or off a via's centre, copper is up by
+  ≤ 50 % + 2 mm plus `BUDGET_VIA_LENGTH` per via saved, every other net's pour stays whole as
+  `leave_pours` judges it (`Whole`, `Thin`, islands) and no DRC kind is up (`drc::judge`);
+  where a refusal shows is priced and the net searched again. Neighbours are only
+  straightened, by routes that do not turn inside a pad (`optimize::straighten_off_pads`);
+  a thermal pad a change starves gets the thermals stage's stub (unless
+  `--no-thermal-stubs`). With `--budget-ripup` a last round also moves the plain nets in the
+  way, each within the vias it had, judged as one change. Outcomes of all are logged at
+  target `via_budget`. The search also honours the budget while negotiating on
   request (`RouteOptions::via_budgets`, `--via-budgets`, off by default): each
   single-ended connection gets the net's budget less its board vias and its other
   connections' vias (`Env::via_budget`); a path over it is searched again with vias

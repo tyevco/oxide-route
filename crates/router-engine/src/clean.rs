@@ -50,9 +50,13 @@ use crate::pathfinder::{Job, JobRoute, RouteOptions, commit, pours_whole_as, str
 use crate::prefs::PourCuts;
 use crate::soft::SoftIndex;
 
+use budget::Bounds;
+
+mod budget;
 mod pours;
 mod stars;
 
+pub use budget::keep_via_budgets;
 pub use pours::leave_pours;
 
 /// What a jog costs the search, as track length (nm).
@@ -212,6 +216,8 @@ struct Node {
     at: (i64, i64, usize),
     /// The estimate from here to the goal.
     h: f64,
+    /// The least cost it was gone on from at.
+    best: f64,
     /// Whether it lies on the net's own pads or vias.
     on_anchor: Option<bool>,
     /// Per heading: the cost of the move there (infinite: not legal; NaN: not asked yet).
@@ -296,14 +302,14 @@ impl<'a> States<'a> {
     }
 
     /// The node (i, j) on layer `li`, `h` its estimate.
-    fn node(&mut self, i: i64, j: i64, li: usize, h: impl Fn(Point) -> f64) -> usize {
-        let g = self.grid;
+    fn node(&mut self, i: i64, j: i64, li: usize, h: impl Fn(i64, i64, usize) -> f64) -> usize {
         let at = self.cell(i, j) * self.layers + li;
         if self.place[at] == 0 {
-            let h = h(g.pt(i, j));
+            let h = h(i, j, li);
             self.nodes.push(Node {
                 at: (i, j, li),
                 h,
+                best: f64::INFINITY,
                 on_anchor: None,
                 moves: [f64::NAN; 8],
                 free: [f64::INFINITY; 8],
@@ -312,6 +318,14 @@ impl<'a> States<'a> {
             self.place[at] = self.nodes.len() as u32;
         }
         self.place[at] as usize - 1
+    }
+
+    /// The cost at (i, j) on layer `li` heading `dir` with a run long enough for anything.
+    fn free_at(&self, i: i64, j: i64, li: usize, dir: usize) -> f64 {
+        match self.place[self.cell(i, j) * self.layers + li] {
+            0 => f64::INFINITY,
+            n => self.nodes[n as usize - 1].free[dir],
+        }
     }
 
     /// Reaches `node` heading `dir` after a run of `run` that began with `last`, at cost
@@ -413,17 +427,40 @@ impl Anchors {
 
 /// Ways from access point `p` onto the lattice on routable layer `li`: the node, the
 /// points from `p` to it and their cost. Straight or with one 45° turn outside the pad.
-fn landings(env: &Env<'_>, net: NetId, li: usize, p: Point, anchors: &Anchors) -> Vec<((i64, i64), Vec<Point>, f64)> {
+/// `wide`: as far as [`LANDING_MAX`], past a neighbour's via or the end of a fine row, but
+/// over none of the net's other pads and vias, and clear of the copper given.
+fn landings(
+    env: &Env<'_>,
+    net: NetId,
+    li: usize,
+    p: Point,
+    anchors: &Anchors,
+    wide: Option<&[(LayerId, Shape, Coord)]>,
+) -> Vec<((i64, i64), Vec<Point>, f64)> {
     let layer = env.layers[li];
     if let Some(n) = env.grid.node_at(p) {
         return vec![(n, vec![p], 0.0)];
     }
-    let r = (anchors.reach(p) / env.grid.pitch + 2).min(LANDING_MAX);
+    let r = if wide.is_some() { LANDING_MAX } else { (anchors.reach(p) / env.grid.pitch + 2).min(LANDING_MAX) };
     let mut out = Vec::new();
     for (i, j) in env.grid.near(p, r) {
         for poly in doglegs(p, env.grid.pt(i, j)) {
             if poly.len() == 3 && anchors.cover(layer, poly[1]) {
                 continue;
+            }
+            if let Some(late) = wide {
+                let others = anchors.shapes.iter().filter(|(l, s)| *l == layer && !s.contains_point(p));
+                let own: Vec<(&Shape, Coord)> = others
+                    .map(|(_, s)| (s, 0))
+                    .chain(late.iter().filter(|o| o.0 == layer).map(|(_, s, gap)| (s, *gap)))
+                    .collect();
+                let meets = |w: &[Point]| {
+                    let t = Shape::track(w[0], w[1], env.width(net, layer, w[0], w[1]));
+                    own.iter().any(|(s, gap)| !t.clearance_ok(s, *gap))
+                };
+                if poly.windows(2).any(meets) {
+                    continue;
+                }
             }
             let cost: Option<f64> = poly
                 .windows(2)
@@ -443,8 +480,25 @@ fn landings(env: &Env<'_>, net: NetId, li: usize, p: Point, anchors: &Anchors) -
 /// One clean search (see the module docs) from `src` to `dst`, committed copper hard, no
 /// tentative copper about. `ground` is what searches of this connection at other prices
 /// found out.
-fn search(env: &Env<'_>, net: NetId, src: &[End], dst: &[End], ground: &Ground) -> Option<Path> {
+///
+/// With `bounds` it spends no more vias than they allow, and prices the tentative copper it
+/// crosses: a node on the way down is another one after each via, so its layer index runs
+/// over the layers once per via count.
+fn search(
+    env: &Env<'_>,
+    net: NetId,
+    src: &[End],
+    dst: &[End],
+    ground: &Ground,
+    bounds: Option<&Bounds<'_>>,
+) -> Option<Path> {
     let (board, grid) = (env.board, env.grid);
+    let nl = env.layers.len();
+    let floors = bounds.map_or(1, |b| b.room as usize + 1);
+    // Whether the goal is out of reach from a node on a floor.
+    let hopeless = |i: i64, j: i64, li: usize| {
+        bounds.is_some_and(|b| b.to.cost(i, j, li % nl, b.room as usize - li / nl).is_infinite())
+    };
     let anchors = Anchors::of(board, net);
     let pitch = grid.pitch as f64;
     let via_ps = env.via_padstack(net);
@@ -476,7 +530,7 @@ fn search(env: &Env<'_>, net: NetId, src: &[End], dst: &[End], ground: &Ground) 
             }
         };
         for li in t.layers.iter().filter_map(|l| env.layer_index(l)) {
-            for ((i, j), mut poly, c) in landings(env, net, li, t.point, &anchors) {
+            for ((i, j), mut poly, c) in landings(env, net, li, t.point, &anchors, bounds.map(|b| &b.late[..])) {
                 poly.reverse();
                 goals.entry((i, j, li)).or_default().push((poly, c + extra));
             }
@@ -487,10 +541,19 @@ fn search(env: &Env<'_>, net: NetId, src: &[End], dst: &[End], ground: &Ground) 
     }
     let targets: Vec<Point> = dst.iter().map(End::point).collect();
     let min_delay = env.delay.iter().copied().fold(f64::INFINITY, f64::min);
-    let h =
-        |p: Point| targets.iter().map(|&t| octile(p, t)).fold(f64::INFINITY, f64::min) * min_delay * env.tune.weight;
+    let h = |i: i64, j: i64, li: usize| match bounds {
+        Some(b) => b.to.cost(i, j, li % nl, b.room as usize - li / nl) * env.tune.weight,
+        None => {
+            let p = grid.pt(i, j);
+            targets.iter().map(|&t| octile(p, t)).fold(f64::INFINITY, f64::min) * min_delay * env.tune.weight
+        }
+    };
 
-    let mut states = States::new(grid, env.layers.len());
+    let mut states = States::new(grid, nl * floors);
+    // What moves and vias cost over tentative copper, whatever the floor (0: not asked yet).
+    let soft_cells = if bounds.is_some() { states.place.len() / floors } else { 0 };
+    let mut soft_moves: Vec<[f64; 8]> = vec![[0.0; 8]; soft_cells];
+    let mut soft_vias: Vec<f64> = vec![0.0; soft_cells / nl.max(1)];
     let mut open = Open::default();
     for s in src {
         let (s, extra) = match s {
@@ -502,14 +565,17 @@ fn search(env: &Env<'_>, net: NetId, src: &[End], dst: &[End], ground: &Ground) 
                     states.starts.push(vec![*at]);
                     if let Some(k) = states.reach(node, (*dir, RUN_CAP, Last::Pad), 0.0, 0.0, (NONE, Step::Start(way)))
                     {
-                        open.push(h(*at), k);
+                        open.push(states.nodes[node].h, k);
                     }
                 }
                 continue;
             }
         };
         for li in s.layers.iter().filter_map(|l| env.layer_index(l)) {
-            for ((i, j), poly, c) in landings(env, net, li, s.point, &anchors) {
+            for ((i, j), poly, c) in landings(env, net, li, s.point, &anchors, bounds.map(|b| &b.late[..])) {
+                if hopeless(i, j, li) {
+                    continue;
+                }
                 let c = c + extra;
                 let n = poly.len();
                 let (dir, run, last) = if n < 2 {
@@ -539,11 +605,16 @@ fn search(env: &Env<'_>, net: NetId, src: &[End], dst: &[End], ground: &Ground) 
     // Length of a straight and of a diagonal move.
     let steps = [0, 1].map(|d| Point::ORIGIN.dist(step_of(d, grid.pitch)));
     let mut expanded = 0usize;
+    let mut done_with: Vec<bool> = Vec::new();
+    let most = bounds.map_or(env.tune.budget, |b| env.tune.budget.min(b.left.get()));
     while let Some((f, at)) = open.pop() {
         if done.as_ref().is_some_and(|d| d.0 <= f) {
             break;
         }
         let Reached { node, dir, run, last, g: gc, .. } = states.all[at as usize];
+        if bounds.is_some() {
+            done_with.resize(states.all.len(), false);
+        }
         let (node, dir) = (node as usize, dir as usize);
         if f > gc + states.nodes[node].h + 1e-6 {
             continue; // stale
@@ -552,11 +623,30 @@ fn search(env: &Env<'_>, net: NetId, src: &[End], dst: &[End], ground: &Ground) 
         if dir < 8 && (run, last) != (RUN_CAP, Last::Pad) && states.nodes[node].free[dir] <= gc {
             continue;
         }
+        let (i, j, floor_li) = states.nodes[node].at;
+        let (li, floor) = (floor_li % nl, floor_li / nl);
+        // Nor with fewer vias.
+        if dir < 8 && (0..floor).any(|k| states.free_at(i, j, li + k * nl, dir) <= gc) {
+            continue;
+        }
+        // Its estimates are not consistent, and going on from a state again each time it is
+        // reached for a little less took most of the time.
+        if bounds.is_some() && std::mem::replace(&mut done_with[at as usize], true) {
+            continue;
+        }
+        // Nor is a node gone on from much dearer than it was first come to, whatever the
+        // heading: a step round it costs less.
+        if bounds.is_some() {
+            let best = &mut states.nodes[node].best;
+            *best = best.min(gc);
+            if gc > *best + budget::DEARER {
+                continue;
+            }
+        }
         expanded += 1;
-        if expanded > env.tune.budget {
+        if expanded > most {
             break;
         }
-        let (i, j, li) = states.nodes[node].at;
         let here = grid.pt(i, j);
         let on_anchor = *states.nodes[node].on_anchor.get_or_insert_with(|| anchors.cover(env.layers[li], here));
         for (poly, c) in goals.get(&(i, j, li)).into_iter().flatten() {
@@ -601,12 +691,31 @@ fn search(env: &Env<'_>, net: NetId, src: &[End], dst: &[End], ground: &Ground) 
                 continue;
             }
             let there = grid.pt(ni, nj);
-            let place = states.cell(i, j) * env.layers.len() + li;
+            if hopeless(ni, nj, floor_li) {
+                continue;
+            }
+            let place = states.cell(i, j) * nl + li;
             let cost = &mut states.nodes[node].moves[d];
+            if let Some(known) = soft_moves.get(place).map(|m| m[d]).filter(|_| cost.is_nan()) {
+                *cost = if known == 0.0 { f64::NAN } else { known };
+            }
             if cost.is_nan() {
                 let legal = || env.seg_eval(net, env.layers[li], here, there, 0).is_some();
-                *cost = if ground.move_ok(place, d, legal) {
-                    let c = env.move_cost(li, here, there, 0, (i, j));
+                let crossed = |b: &Bounds<'_>| {
+                    // Back over the pad or via it comes from, the route would join it twice.
+                    let onto = |(l, s): &(LayerId, Shape)| {
+                        *l == env.layers[li] && s.contains_point(there) && !s.contains_point(here)
+                    };
+                    if b.from.iter().any(onto) {
+                        return None;
+                    }
+                    let shape = Shape::track(here, there, env.width(net, env.layers[li], here, there));
+                    let clear = b.late.iter().all(|(l, s, gap)| *l != env.layers[li] || shape.clearance_ok(s, *gap));
+                    clear.then(|| env.overlaps(&shape, env.layers[li], net))
+                };
+                let over = ground.move_ok(place, d, legal).then(|| bounds.map_or(Some(0), crossed)).flatten();
+                *cost = if let Some(over) = over {
+                    let c = env.move_cost(li, here, there, over, (i, j));
                     // Near the edge of what fabs like: a last resort here, where nothing
                     // else is gained by it.
                     let fab = env.prefs.fab_edge[li];
@@ -614,6 +723,9 @@ fn search(env: &Env<'_>, net: NetId, src: &[End], dst: &[End], ground: &Ground) 
                 } else {
                     f64::INFINITY
                 };
+                if let Some(m) = soft_moves.get_mut(place) {
+                    m[d] = *cost;
+                }
             }
             let cost = *cost;
             if cost.is_infinite() {
@@ -629,35 +741,51 @@ fn search(env: &Env<'_>, net: NetId, src: &[End], dst: &[End], ground: &Ground) 
                 ng += JOG_COST;
             }
             let (run, next) = settle(run, next, via_run);
-            let to = states.node(ni, nj, li, h);
+            let to = states.node(ni, nj, floor_li, h);
             if let Some(k) = states.reach(to, (d, run, next), ng, 1e-9, (at, Step::Move)) {
                 open.push(ng + states.nodes[to].h, k);
             }
         }
         // A layer change: the run into it ends (and began) outside its pad.
         let Some(ps) = via_ps.filter(|_| dir < 8 && run > via_run) else { continue };
-        if last == Last::Via && run < RUN_CAP {
+        if last == Last::Via && run < RUN_CAP || bounds.is_some_and(|b| floor >= b.room as usize) {
             continue;
         }
         let span = board.padstack(ps).layers();
         if !span.contains(env.layers[li]) {
             continue;
         }
-        let factor = ground.via(states.cell(i, j), || {
+        let site = || {
             if anchors.cover_any(here) {
                 return None;
             }
-            env.via_eval(net, ps, here)?;
+            let over = env.via_eval(net, ps, here)?;
             let c = 1.0 + ANTIPAD_COST * env.antipad_crowding(net, ps, here) as f64;
-            Some(if env.hole_binds(ps, here) { c + HOLE_NECK_COST } else { c })
-        });
+            Some((if env.hole_binds(ps, here) { c + HOLE_NECK_COST } else { c }, over))
+        };
+        let factor = match bounds {
+            None => ground.via(states.cell(i, j), || site().map(|s| s.0)),
+            // The net's own vias count here, and they are not the ground's.
+            Some(b) => {
+                let known = &mut soft_vias[states.cell(i, j)];
+                if *known == 0.0 {
+                    let clear = b.clear_of(env, ps, here).then(site).flatten();
+                    *known = clear.map_or(f64::INFINITY, |(c, over)| c + env.cong.pf * over as f64);
+                }
+                known.is_finite().then_some(*known)
+            }
+        };
         let Some(cost) = factor.map(|c| c * env.tune.via_cost) else { continue };
         for (lj, &layer) in env.layers.iter().enumerate() {
             if lj == li || !span.contains(layer) || !stub_ok(ps, env.layers[li], layer) {
                 continue;
             }
+            let down = if bounds.is_some() { lj + (floor + 1) * nl } else { lj };
+            if hopeless(i, j, down) {
+                continue;
+            }
             let ng = gc + cost;
-            let to = states.node(i, j, lj, h);
+            let to = states.node(i, j, down, h);
             if let Some(k) = states.reach(to, (8, 0, Last::Via), ng, 1e-9, (at, Step::Via)) {
                 open.push(ng + states.nodes[to].h, k);
             }
@@ -672,6 +800,9 @@ fn search(env: &Env<'_>, net: NetId, src: &[End], dst: &[End], ground: &Ground) 
         found = done.is_some(),
         "search"
     );
+    if let Some(b) = bounds {
+        b.left.set(b.left.get().saturating_sub(expanded));
+    }
     let (_, last, tail) = done?;
     let path = build(env, net, last, &states, via_ps, tail);
     (!path.hole_clash(board)).then_some(path)
@@ -704,7 +835,8 @@ fn build(env: &Env<'_>, net: NetId, last: u32, states: &States<'_>, via: Option<
     runs.last_mut().expect("run").1.extend(tail.into_iter().skip(1));
     let mut segs = Vec::new();
     for (li, pts) in runs {
-        let layer = env.layers[li];
+        // (A search that counts vias numbers the layers on per via.)
+        let layer = env.layers[li % env.layers.len()];
         for w in pts.windows(2).filter(|w| w[0] != w[1]) {
             segs.push(Seg { layer, a: w[0], b: w[1], width: env.width(net, layer, w[0], w[1]) });
         }
@@ -857,7 +989,7 @@ fn connect(
         env.prefs.ground = ctx.pours.as_ref().filter(|_| price.ground > 1.0).map(|p| (p, price.ground));
         env.prefs.cuts = Some(&ctx.cuts);
         let ground = grounds[usize::from(narrow)].get_or_init(|| Ground::new(&ctx.grid, env.layers.len()));
-        search(&env, net, src, dst, ground)
+        search(&env, net, src, dst, ground, None)
     })?;
     if class.max_vias.is_some_and(|m| path.vias.len() > m as usize) {
         return None;

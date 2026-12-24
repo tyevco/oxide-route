@@ -86,7 +86,7 @@ struct ThinAt {
 }
 
 impl Thin {
-    fn of(board: &Board) -> Thin {
+    pub(super) fn of(board: &Board) -> Thin {
         let most = board.zones().filter_map(|(_, z)| z.min_thickness).max().unwrap_or(0);
         let widths = [most, most / 2].into_iter().filter(|&w| w > board.rules.limits.min_trace_width);
         let at = |width| ThinAt { width, memo: router_core::memo::Handle::fresh(), had: Default::default() };
@@ -141,11 +141,11 @@ const CUT_SIDE: f64 = 0.5;
 /// however a trace cuts it up.
 pub(super) struct Whole {
     start: PourPieces,
-    now: PourPieces,
+    pub(super) now: PourPieces,
 }
 
 impl Whole {
-    fn of(board: &Board) -> Whole {
+    pub(super) fn of(board: &Board) -> Whole {
         let start = PourPieces::new(board);
         Whole { now: start.clone(), start }
     }
@@ -172,10 +172,15 @@ impl Whole {
 
     /// Where `trial`, a changed copy of `board`, cuts pours apart that it leaves less whole than
     /// when the pass began (none: it leaves them whole).
-    fn cuts(&self, board: &Board, trial: &Board, bare: &PourPieces) -> Option<Vec<(LayerId, Vec<Point>)>> {
+    pub(super) fn cuts(&self, board: &Board, trial: &Board, bare: &PourPieces) -> Option<Vec<(LayerId, Vec<Point>)>> {
         let after = self.now.moved(board, trial);
         let broken = self.broken(&after);
         (!broken.is_empty()).then(|| bare.cuts(&after, |z| broken.contains(&z), CUT_SIDE))
+    }
+
+    /// Where `trial`, a changed copy of `board`, cuts any pour apart.
+    pub(super) fn all_cuts(&self, board: &Board, trial: &Board, bare: &PourPieces) -> Vec<(LayerId, Vec<Point>)> {
+        bare.cuts(&self.now.moved(board, trial), |_| true, CUT_SIDE)
     }
 
     /// Takes `trial` for `board`.

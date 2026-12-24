@@ -1243,7 +1243,7 @@ fn route_once(board: &mut Board, opts: &RouteOptions) -> RouteReport {
 
 /// Copper (nm) [`budget_reroute`] may add for each via it saves, beyond the cleanup's
 /// 10 % plus 1 mm.
-const BUDGET_VIA_LENGTH: f64 = 3_000_000.0;
+pub(crate) const BUDGET_VIA_LENGTH: f64 = 3_000_000.0;
 
 /// Rounds of [`spare_held_pours`].
 const POUR_GUARD_ROUNDS: usize = 8;

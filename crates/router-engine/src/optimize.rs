@@ -1788,6 +1788,24 @@ pub fn rejoin_branches(board: &mut Board, nets: &[NetId], snap: Coord) -> usize 
 /// [`STRAIGHTEN_THERMAL_REACH`] their spokes (`drc::starved_thermals_in`), else it is
 /// restored.
 pub fn straighten(board: &mut Board, nets: &[NetId], snap: Coord) -> usize {
+    straighten_by(board, nets, snap, router_core::drc::layout::simpler_route)
+}
+
+/// [`straighten`] by routes that do not turn inside the pads they end in: on a signal net
+/// that is a strict tee, which nothing after a finished board's stages would take out.
+pub(crate) fn straighten_off_pads(board: &mut Board, nets: &[NetId], snap: Coord) -> usize {
+    straighten_by(board, nets, snap, router_core::drc::layout::simpler_route_off_pads)
+}
+
+/// What gives a chain a simpler route.
+type Simpler = fn(
+    &Board,
+    &router_core::drc::layout::PlainChain,
+    Coord,
+    Option<&router_core::drc::SpokeGuard>,
+) -> Option<Vec<Point>>;
+
+fn straighten_by(board: &mut Board, nets: &[NetId], snap: Coord, simpler: Simpler) -> usize {
     if !board.partitions.is_empty() {
         return 0;
     }
@@ -1814,7 +1832,7 @@ pub fn straighten(board: &mut Board, nets: &[NetId], snap: Coord) -> usize {
             let g = router_core::drc::SpokeGuard::new(board);
             (!g.is_empty()).then_some(g)
         });
-        let Some(route) = router_core::drc::layout::simpler_route(board, &chain, snap, guard.as_ref()) else {
+        let Some(route) = simpler(board, &chain, snap, guard.as_ref()) else {
             continue;
         };
         if router_core::drc::layout::bends(&route).0 >= bends {
