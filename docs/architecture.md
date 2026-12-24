@@ -583,6 +583,21 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        still over budget with every movable net cleared, or behind more nets than a
        transactional move may touch. The pass still takes a minute or more on that board
        (the larger searches and the shape judges), not seconds.
+       On the finished board, last of the stages that lay copper, `keep_via_budgets`
+       (`--no-keep-via-budgets` off) then searches each net still over again with the
+       budget as a hard limit. What ended the earlier searches was the number of states:
+       every node is one more per via count, and an estimate that knows only distance
+       leads into pockets that need another via. So per net two floods over what committed
+       copper leaves come first: the fewest vias from every lattice node to each of the
+       net's islands (which orders of the islands can do at all, and which nets cannot
+       and are left at once) and the cost to go for each number of vias left. Led by
+       those the clean search takes a few hundred thousand expansions where it ran out of
+       millions, and what works mostly works at once. Pads of fine rows need ways onto the
+       lattice up to 8 steps long. Refusals are priced where they show and searched again,
+       which finds the way round a pour's neck or a sliver; too much copper is not
+       searched on. An earlier version straightened its result into turns inside pads
+       (each a strict tee) or was refused for not doing so, as `ExtraBends` asked for them;
+       both now leave such routes out.
        Branches the simple routes leave are then
        searched pad to pad on the routing lattice (`branches::reroute_branches`, in the
        optimise stage after `rejoin_branches`: one layer, no via, ending only at pads of

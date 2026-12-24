@@ -355,6 +355,8 @@ const PRICES_OF_POURS: [Price; 3] = [
 const AGAIN: usize = 6;
 /// Refusals for the same fault in the same place after which a net is left.
 const SHOWN: usize = 4;
+/// Ways that take too much copper after which a net is left.
+const LONGER: usize = 2;
 
 /// How much dearer (nm of track) than it was first come to a node is still gone on from.
 pub(super) const DEARER: f64 = MM as f64;
@@ -771,7 +773,7 @@ fn laid_out(board: &Board, found: &BTreeMap<NetId, Vec<Path>>, snap: Coord) -> B
 
 /// Expansions the searches for one net may take in each round over the nets still over their
 /// budget: little first, as most of what works does at once and makes room for the others.
-const ROUNDS: [usize; 3] = [1_000_000, 3_000_000, 400_000];
+const ROUNDS: [usize; 2] = [1_000_000, 3_000_000];
 /// Nets tried at once, each on the board as it stands.
 const TOGETHER: usize = 8;
 /// Expansions a net may take in the round that moves other nets (`RouteOptions::budget_ripup`).
@@ -791,7 +793,8 @@ type Change = (Found, Board);
 /// needs to the goal, in vias and cost. A way is kept only where nothing on the board gets
 /// worse ([`Terms::judge`]); where a refusal shows is priced and the net searched again. The
 /// nets are tried at once, each on the board as it stands, and taken in order, judged again
-/// once another was taken; rounds follow while nets are, as each makes room.
+/// once another was taken; a second round
+/// follows, as each makes room.
 ///
 /// With `RouteOptions::budget_ripup` a last round also moves plain nets in the way: their
 /// copper is crossed at a price, and those crossed are routed again round it, none with more
@@ -953,6 +956,7 @@ fn tries(
     let mut shown: BTreeMap<(LayerId, Point), usize> = BTreeMap::new();
     // Crossing prices at which the net alone has no way.
     let mut closed = f64::INFINITY;
+    let mut longer = 0;
     for (k, way) in ways.iter().enumerate() {
         if way.pf >= closed {
             continue;
@@ -985,7 +989,12 @@ fn tries(
             };
             log(k, &format!("{} nets: {}", set.len(), no.why));
             if no.long {
-                break; // with more priced it only gets longer
+                // With more priced it only gets longer; other orders and prices seldom help.
+                longer += 1;
+                if longer == LONGER {
+                    return None;
+                }
+                break;
             }
             for (l, p) in no.at.iter().flat_map(|(l, p)| p.iter().map(|p| (*l, *p))) {
                 *shown.entry((l, p)).or_insert(0) += 1;
