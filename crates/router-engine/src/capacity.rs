@@ -46,40 +46,49 @@ const STEPS: [(i32, i32, i32); 8] =
 /// See [`STEPS`].
 const PER_CELL: f64 = 34.5;
 
-/// Whether `net`'s copper on `after`, a changed copy of `before`, carries at least what it
-/// did between any two places it is fed or tapped at (see the module).
-pub(crate) fn carries_as_much(before: &Board, after: &Board, net: NetId) -> bool {
+/// Whether `net`'s copper on `after`, a changed copy of `now`, itself one of `before`, carries
+/// at least what `before`'s did between any two places it is fed or tapped at (see the
+/// module), wherever `after` is not as `now` is. Against `before`, not `now`: what one change
+/// may lose to the raster's error, many may not.
+pub(crate) fn carries_as_much(before: &Board, now: &Board, after: &Board, net: NetId) -> bool {
+    let moved: Vec<(LayerId, Rect)> = changed_rects(now, after, net)
+        .into_iter()
+        .flat_map(|(l, a, b)| a.into_iter().chain(b).map(move |r| (l, r)))
+        .collect();
+    changed_rects(before, after, net).into_iter().all(|(l, taken, laid)| {
+        // Changes near each other are one: a window each.
+        let mut windows: Vec<(Rect, bool)> = Vec::new();
+        for (mut r, mut took) in taken.into_iter().map(|r| (r, true)).chain(laid.into_iter().map(|r| (r, false))) {
+            while let Some(k) = windows.iter().position(|w| w.0.intersects(&r)) {
+                let w = windows.swap_remove(k);
+                (r, took) = (r.union(&w.0), took || w.1);
+            }
+            windows.push((r, took));
+        }
+        windows.retain(|(w, took)| *took && moved.iter().any(|m| m.0 == l && m.1.intersects(w)));
+        windows.sort_by_key(|(w, _)| (w.min.x, w.min.y));
+        windows.into_iter().all(|(w, _)| window_carries(before, after, net, l, w))
+    })
+}
+
+/// Round `net`'s tracks that `after` has no more and that it has new, by layer. Pieces a
+/// change left as they were (split, merged) are no change.
+fn changed_rects(before: &Board, after: &Board, net: NetId) -> Vec<(LayerId, Vec<Rect>, Vec<Rect>)> {
     let of = |b: &Board| -> HashMap<TrackId, Track> {
         b.tracks().filter(|(_, t)| t.net == net).map(|(id, t)| (id, t.clone())).collect()
     };
     let (was, now) = (of(before), of(after));
     let gone: Vec<&Track> = was.iter().filter(|(id, _)| !now.contains_key(id)).map(|x| x.1).collect();
     let new: Vec<&Track> = now.iter().filter(|(id, _)| !was.contains_key(id)).map(|x| x.1).collect();
-    let mut layers: Vec<LayerId> = gone.iter().map(|t| t.layer).collect();
+    let mut layers: Vec<LayerId> = gone.iter().chain(&new).map(|t| t.layer).collect();
     layers.sort();
     layers.dedup();
-    layers.into_iter().all(|l| {
-        // Pieces the change left as they were (split, merged) are no change.
-        let rest = |of: &[&Track], other: &[&Track]| -> Vec<Rect> {
-            let of = of.iter().filter(|t| t.layer == l);
-            let kept = |t: &Track| other.iter().any(|o| o.layer == l && o.width >= t.width && covers(o, t));
-            of.filter(|t| !kept(t)).map(|t| Rect::new(t.seg.a, t.seg.b).inflate(t.width + MARGIN)).collect()
-        };
-        let taken = rest(&gone, &new);
-        if taken.is_empty() {
-            return true;
-        }
-        // Changes near each other are one: a window each.
-        let mut windows: Vec<Rect> = Vec::new();
-        for mut r in taken.into_iter().chain(rest(&new, &gone)) {
-            while let Some(k) = windows.iter().position(|w| w.intersects(&r)) {
-                r = r.union(&windows.swap_remove(k));
-            }
-            windows.push(r);
-        }
-        windows.sort_by_key(|w| (w.min.x, w.min.y));
-        windows.into_iter().all(|w| window_carries(before, after, net, l, w))
-    })
+    let rest = |l: LayerId, of: &[&Track], other: &[&Track]| -> Vec<Rect> {
+        let kept = |t: &Track| other.iter().any(|o| o.layer == l && o.width >= t.width && covers(o, t));
+        let of = of.iter().filter(|t| t.layer == l && !kept(t));
+        of.map(|t| Rect::new(t.seg.a, t.seg.b).inflate(t.width + MARGIN)).collect()
+    };
+    layers.into_iter().map(|l| (l, rest(l, &gone, &new), rest(l, &new, &gone))).collect()
 }
 
 /// Whether track `a` runs all along `b`.
@@ -463,10 +472,10 @@ mod tests {
         let (p, q) = (at(5_000, 5_000), at(11_000, 5_000));
         let one = lay(&mut b, n, &[p, q], 400);
         let on_top = lay(&mut b, n, &[p, q], 400);
-        assert!(carries_as_much(&b, &without(&b, &on_top), n), "drawn twice");
+        assert!(carries_as_much(&b, &b, &without(&b, &on_top), n), "drawn twice");
         let beside = lay(&mut b, n, &[p, at(6_000, 6_000), at(10_000, 6_000), q], 400);
-        assert!(!carries_as_much(&b, &without(&b, &beside), n), "a second strand");
-        assert!(!carries_as_much(&b, &without(&b, &[one[0], on_top[0]]), n), "the first strand");
+        assert!(!carries_as_much(&b, &b, &without(&b, &beside), n), "a second strand");
+        assert!(!carries_as_much(&b, &b, &without(&b, &[one[0], on_top[0]]), n), "the first strand");
     }
 
     #[test]
@@ -477,11 +486,29 @@ mod tests {
         for (w, ok) in [(400, true), (350, false)] {
             let mut c = without(&b, &bent);
             lay(&mut c, n, &[p, q], w);
-            assert_eq!(carries_as_much(&b, &c, n), ok, "{w}");
+            assert_eq!(carries_as_much(&b, &b, &c, n), ok, "{w}");
             let mut c = without(&b, &bent);
             lay(&mut c, n, &[p, at(6_000, 4_000), at(10_000, 4_000), q], w);
-            assert_eq!(carries_as_much(&b, &c, n), ok, "{w} at 45°");
+            assert_eq!(carries_as_much(&b, &b, &c, n), ok, "{w} at 45°");
         }
+    }
+
+    /// Steps that each lose less than the raster can tell do not add up.
+    #[test]
+    fn small_losses_do_not_add_up() {
+        let (mut b, n) = rail();
+        lay(&mut b, n, &[at(5_000, 5_000), at(11_000, 5_000)], 400);
+        let twin = |b: &Board, old: &[TrackId], y: i64| {
+            let mut c = without(b, old);
+            let ids = lay(&mut c, n, &[at(5_000, 5_000 + y), at(11_000, 5_000 + y)], 400);
+            (c, ids)
+        };
+        let (b, ids) = twin(&b, &[], 60);
+        let (c, ids) = twin(&b, &ids, 35);
+        assert!(carries_as_much(&b, &b, &c, n));
+        let (d, _) = twin(&c, &ids, 10);
+        assert!(carries_as_much(&c, &c, &d, n), "the step alone passes");
+        assert!(!carries_as_much(&b, &c, &d, n));
     }
 
     /// Two strands that share a short common piece now carry what one does.
@@ -493,6 +520,6 @@ mod tests {
         let other = lay(&mut b, n, &[p, at(6_000, 6_000), at(10_000, 6_000), q], 400);
         let mut c = without(&b, &other[..1]);
         lay(&mut c, n, &[at(6_000, 5_000), at(6_000, 6_000)], 400);
-        assert!(!carries_as_much(&b, &c, n));
+        assert!(!carries_as_much(&b, &b, &c, n));
     }
 }

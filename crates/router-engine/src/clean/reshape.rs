@@ -112,6 +112,8 @@ struct Judged {
     /// The board's DRC kinds as it stands, and as the pass began: none may end above that.
     cur: Kinds,
     start: Kinds,
+    /// The board as the pass began: no net may carry less than it did on that.
+    begin: Board,
     whole: pours::Whole,
     /// [`off_centre`] over all nets as the board stands, and the most of it there may be.
     off: usize,
@@ -173,7 +175,7 @@ impl Judged {
         if !led_pads(board, net).is_subset(&led_pads(trial, net)) {
             return Err("pad left".into());
         }
-        if !carries_as_much(board, trial, net) {
+        if !carries_as_much(&self.begin, board, trial, net) {
             return Err("capacity".into());
         }
         if !pours_whole_as(|n| islands_of(board, n), trial, net) || !self.whole.kept(board, trial) {
@@ -377,6 +379,7 @@ fn reshape(board: &mut Board, nets: &[NetId], snap: Coord, own_pour: bool) -> us
     let mut judge = Judged {
         cur: start.clone(),
         start,
+        begin: board.clone(),
         whole: pours::Whole::of(board),
         off,
         off_most: off,
@@ -838,7 +841,7 @@ mod tests {
         clean_held(b, 1_000, false);
         assert!(copper_islands_of(b, n) <= copper_islands_of(&before, n));
         assert!(thinnest(b, n) >= thinnest(&before, n));
-        assert!(carries_as_much(&before, b, n));
+        assert!(carries_as_much(&before, &before, b, n));
         let was = kinds(&before);
         for (k, v) in kinds(b) {
             assert!(v <= was.get(&k).copied().unwrap_or(0), "{:?}", k.1);

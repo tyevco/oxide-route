@@ -136,18 +136,8 @@ mod tests {
 
     #[test]
     fn clocks_are_told_by_name() {
-        for n in [
-            "REFCLK",
-            "/a/MCLK",
-            "MEM_SCK",
-            "BUS_SCL",
-            "DDR_CK0",
-            "CLKREQ_L",
-            "XTAL_IN",
-            "OSC32K",
-            "XIN",
-            "CK2A",
-        ] {
+        for n in ["REFCLK", "/a/MCLK", "MEM_SCK", "BUS_SCL", "DDR_CK0", "CLKREQ_L", "XTAL_IN", "OSC32K", "XIN", "CK2A"]
+        {
             assert!(names_clock(n), "{n}");
         }
         for n in ["VDD", "GND", "LOCK_DET", "BACK_EN", "SDA", "JACK", "SW_NODE", "MAXIN", "EN_5V"] {

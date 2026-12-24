@@ -733,6 +733,19 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
 
 ## Closed
 
+* Faults in the design's own copper (a partial run holds it, so its odd angles, doubled and
+  dangling pieces and branches between pads stayed) → opt-in: `--clean-held`, the pipeline's
+  `CleanHeld` stage (`router_engine::clean_held`), on power and plain signal nets only
+  (`router_engine::keeps_shape`, `reshape_plain`). On a real 6-layer board's partial run, of
+  the faults in copper it may touch it took the off-angle tracks from 103 to 3, overlaps
+  from 68 to 5, strict tees from 33 to 9, dangling ends from 31 to 7 and
+  branches between pads from 54 to 37, with no DRC kind of ours or KiCad's up, no via
+  changed and every protected net's copper byte for byte as it was, in about seven minutes. What stays:
+  a net's branches at vias, which feed several layers and have no pad to move to without
+  taking copper off a way that carries current; doubled strands that together are wider than
+  one of them; vias left on one layer (only tracks may change); hairpins no simple route
+  replaces. Most strict tees, hairpins and dangling ends of that board are in differential
+  pairs, which it never touches.
 * Supply and ground tracks left inside their own net's pour (they add no copper, only tees
   and jogs) → DRC warning `TrackInOwnPour` (`drc::tracks_in_own_pour`, exact distances on
   the safe side) and the pipeline's `OwnPour` stage (`own_pour::remove_own_pour_tracks`,

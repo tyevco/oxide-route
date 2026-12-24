@@ -679,8 +679,8 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   ends above its count when the stage began, `TrackInOwnPour` included, and the net carries
   as much (`capacity::carries_as_much`: round the change its copper is rastered before and
   after, and between the pads, vias and window edges it is fed at, split in two sides every
-  way, the largest flow may be less only by the raster's error: so true parallel strands stay
-  and doubled copper counts once). `heal` puts tracks a trial only split back whole, so
+  way, the largest flow may be less than when the pass began only by the raster's error:
+  so true parallel strands stay and doubled copper counts once). `heal` puts tracks a trial only split back whole, so
   untouched copper is written back byte for byte. Covered tracks are taken off after each
   round, at most `ROUNDS`; a fault is tried again only when copper within 3 mm of it changed.
   Arc chords and meanders stay. Log target `clean_held` (debug: what stays; trace: why).
