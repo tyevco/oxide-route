@@ -9,7 +9,7 @@ Organize the project as a Cargo workspace:
 - `router-dsn`: Specctra `.dsn` parser and `.ses` serializer (`winnow` or `nom`), plus `constraints.toml` sidecar loader (`serde` + `toml`).
 - `router-bga`: Topological BGA grid detector, power/ground plane-drop solver, ring/quadrant classifier, dog-bone & VIPPO microvia synthesizer, and network-flow escape router.
 - `router-engine`: Coupled differential-pair ribbon router, PathFinder negotiated-congestion A* router, octilinear push-and-shove, and propagation-delay serpentine length tuner.
-- `router-pipeline`: the stage pipeline (`Pipeline` of `Stage`s: fanout, route, optimise, tune, skew rules, thermals, clean joins, leave pours, own-pour removal, via budgets, own-pour removal again, clean-up of existing copper (opt-in), unused-pad removal, custom stages) over one `Board`, observable stage by stage; the one place the stage order and inputs are decided.
+- `router-pipeline`: the stage pipeline (`Pipeline` of `Stage`s: fanout, route, optimise, tune, skew rules, thermals, clean joins, leave pours, own-pour removal, clean-up of existing copper (opt-in), via budgets, own-pour removal again, unused-pad removal, custom stages) over one `Board`, observable stage by stage; the one place the stage order and inputs are decided.
 - `router-cli`: Headless CLI (`clap`), structured JSON progress logs (`tracing`), and a standalone SVG board visualizer for step-by-step geometric debugging.
 
 ### Data-Oriented Design & Precision
@@ -515,9 +515,9 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   a front end. The CLI and `bench` order them fanout, route, optimise, tune, skew rules,
   thermals (after the other copper stages so it relieves what any of them starves), clean
   joins (transactional over every DRC kind, on the finished board), leave pours, own-pour
-  removal, via budgets (last to lay new routes; after the removal, whose tracks were in its
-  way), own-pour removal again (for what that left covered), the clean-up of existing
-  copper where asked for, unused-pad removal.
+  removal, the clean-up of existing copper where asked for, via budgets (last to lay new
+  routes; after those two, whose tracks were in its way), own-pour removal again (for what
+  that left covered), unused-pad removal.
   Sidecar BGA sections become fanout options in
   `router_cli::plan::fanout`.
 - See `docs/architecture.md` for the layering and the ranked list of known gaps; update it

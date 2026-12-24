@@ -782,15 +782,16 @@ fn build_pipeline(
     if args.optimize && !args.no_own_pour {
         p = p.own_pour(own_pour);
     }
+    // Existing copper is cleaned up first: the via budgets have the room it leaves.
+    if args.clean_held {
+        p = p.clean_held(router_pipeline::CleanHeld { own_pour: !args.no_own_pour && !args.keep_held_in_pour });
+    }
     // Last to lay copper: the fewest vias the finished pours and joins allow.
     if args.optimize && !args.no_keep_via_budgets {
         p = p.via_budgets(router_pipeline::ViaBudgets { options: route_opts, stubs: !args.no_thermal_stubs });
         if !args.no_own_pour {
             p = p.own_pour(own_pour);
         }
-    }
-    if args.clean_held {
-        p = p.clean_held(router_pipeline::CleanHeld { own_pour: !args.no_own_pour && !args.keep_held_in_pour });
     }
     if args.remove_unused_pads || board.rules.limits.remove_unused_pads {
         p = p.remove_unused_pads();
