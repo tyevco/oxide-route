@@ -113,7 +113,7 @@ All are DRC warnings in `crates/router-core/src/drc/layout.rs` unless noted.
 | 10 | MID_TRACK_TEE (hard) | Done |
 | 11 | Daisy chain / branches (`BranchOffPad`) | Partly done. `rejoin_branches` (simple routes) plus the cleanup reroute. Dense boards need a lattice search that ends only at pads. |
 | 12 | POWER_BRANCH | Reported |
-| 13 | VIA_BUDGET | Reported. The cleanup and budget reroutes and, on the finished board, the via-budget stage (`keep_via_budgets`) reduce it; the rest has no way within the budget that keeps every pour whole (see `docs/architecture.md` gap 17). |
+| 13 | VIA_BUDGET | Reported. The cleanup and budget reroutes and, on the finished board, the via-budget stage (`keep_via_budgets`) reduce it; the rest needs several plain nets moved together or its way cuts a pour (see `docs/architecture.md` gap 17). |
 | 14 | HS_PAIR_CLEANLINESS | Partly done. Unequal leg vias warn, and meanders are tagged. Pad-pitch and symmetry checks don't exist yet. |
 | 15 | Route order / roll back after optimise steps | Every optimiser pass is transactional. Planned daisy chains were tried and failed (see `docs/architecture.md` gap 17). |
 | 16 | POUR_EDGE_WRAP | Done (zone outline, report only). Outline straight/45° edges aren't checked. |

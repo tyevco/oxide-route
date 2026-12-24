@@ -597,7 +597,21 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        which finds the way round a pour's neck or a sliver; too much copper is not
        searched on. An earlier version straightened its result into turns inside pads
        (each a strict tee) or was refused for not doing so, as `ExtraBends` asked for them;
-       both now leave such routes out.
+       both now leave such routes out. A thermal pad a change starves gets a stub, but only
+       one that ends on copper the EDA tool's fill keeps. Tracks inside their own pour go
+       before the stage, whose way they blocked, and once more after it.
+       On a real board, nets over budget went from 36 to 27 with the signals routed round
+       held copper and from 33 to 23 on a full re-route, no kind of ours or the EDA tool's
+       up but two unchanged tracks the freed pour now covers whole; the stage took 119 s and
+       72 s with 3 threads on a busy machine. Which nets succeed depends on the order of the
+       refusals (9 to 12 of the same 36 over variants of the search).
+       What is left: against all other copper as it lies, 8 of the 27 and 12 of the 23 have
+       no way with so few vias; the others' ways cut a pour, take far more copper, or run
+       out of expansions. Past the copper that may not move alone (locked, held, pairs,
+       tuned nets) every one of them has a way, but mostly through more than four other
+       plain nets. The round that moves up to six (`--budget-ripup`) kept none of the 27 and
+       one of the 23 in over three minutes each, so it stays opt-in. Bringing the rest in
+       needs a joint reroute of a congested region, not one net at a time.
        Branches the simple routes leave are then
        searched pad to pad on the routing lattice (`branches::reroute_branches`, in the
        optimise stage after `rejoin_branches`: one layer, no via, ending only at pads of

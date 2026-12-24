@@ -229,7 +229,8 @@ struct RouteArgs {
     /// After the via budget pass, route a few other plain signal nets again to make room
     /// for a net still over its via budget: each such net whose within-budget route a few
     /// other nets' routes wall in is routed within it and those nets again round it, kept
-    /// only where nothing gets worse (slow; on dense boards it rarely finds a move).
+    /// only where nothing gets worse (slow; on dense boards it rarely finds a move). Tried
+    /// again on the finished board, after its via budget stage's other rounds.
     #[arg(long)]
     budget_ripup: bool,
     /// Leave multi-pad signal nets as the router's spanning trees: no daisy-chain

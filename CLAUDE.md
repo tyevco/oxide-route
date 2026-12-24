@@ -775,8 +775,8 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   `leave_pours` judges it (`Whole`, `Thin`, islands) and no DRC kind is up (`drc::judge`);
   where a refusal shows is priced and the net searched again. Neighbours are only
   straightened, by routes that do not turn inside a pad (`optimize::straighten_off_pads`);
-  a thermal pad a change starves gets the thermals stage's stub (unless
-  `--no-thermal-stubs`). With `--budget-ripup` a last round also moves the plain nets in the
+  a thermal pad a change starves gets the thermals stage's stub, if it ends on copper the
+  refilled pour keeps (unless `--no-thermal-stubs`). With `--budget-ripup` a last round also moves the plain nets in the
   way, each within the vias it had, judged as one change. Outcomes of all are logged at
   target `via_budget`. The search also honours the budget while negotiating on
   request (`RouteOptions::via_budgets`, `--via-budgets`, off by default): each

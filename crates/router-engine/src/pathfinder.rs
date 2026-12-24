@@ -129,7 +129,8 @@ pub struct RouteOptions {
     /// those nets again round it (`budget_ripup`), kept only where nothing gets worse.
     /// Opt-in (`--budget-ripup`): on a real board's partial and full runs it kept nothing
     /// (a within-budget route crossed more nets than it may move, or the moved nets ended
-    /// further over their own budgets) and cost minutes.
+    /// further over their own budgets) and cost minutes. Also adds the round that moves
+    /// other nets to [`crate::keep_via_budgets`], on the finished board.
     pub budget_ripup: bool,
     /// With `via_budgets`, a path still over the budget is searched again within it and
     /// kept if one exists (`Env::via_budget_cap`). Set by [`cleanup_reroute`] for the nets
