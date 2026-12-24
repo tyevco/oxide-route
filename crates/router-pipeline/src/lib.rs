@@ -72,8 +72,9 @@ pub struct Context {
 }
 
 /// One step of the pipeline. Built-in stages are [`Fanout`], [`Route`], [`Optimize`],
-/// [`Tune`], [`SkewRules`], [`Thermals`], [`CleanJoins`], [`LeavePours`], [`OwnPour`] and [`RemoveUnusedPads`] (in that order when
-/// built by the CLI or `bench`); anything else implementing this runs the same way.
+/// [`Tune`], [`SkewRules`], [`Thermals`], [`CleanJoins`], [`LeavePours`],
+/// [`OwnPour`], [`ViaBudgets`], [`OwnPour`] again and [`RemoveUnusedPads`] (in that order
+/// when built by the CLI or `bench`); anything else implementing this runs the same way.
 pub trait Stage: Send {
     /// Short name for reports and logs.
     fn name(&self) -> &str;
@@ -119,6 +120,8 @@ pub enum StageReport {
     Thermals(ThermalsRun),
     /// Nets routed again out of other nets' supply pours.
     LeavePours(usize),
+    /// Signal nets brought within their via budget.
+    ViaBudgets(usize),
     /// Pieces of nets routed again without strict tees or jogs.
     CleanJoins(usize),
     /// Tracks inside their own net's pour removed.
@@ -281,6 +284,11 @@ impl Pipeline {
     /// Appends the reroute of nets that hurt other nets' supply pours ([`LeavePours`]).
     pub fn leave_pours(self, l: LeavePours) -> Self {
         self.stage(l)
+    }
+
+    /// Appends the reroute of signal nets over their via budget ([`ViaBudgets`]).
+    pub fn via_budgets(self, v: ViaBudgets) -> Self {
+        self.stage(v)
     }
 
     /// Appends the last clean-up of strict tees and jogs over every net ([`CleanJoins`]).
@@ -525,6 +533,31 @@ impl Stage for LeavePours {
         let (pitch, grid_origin) = ctx.lattice.resolve(board, ctx.snap);
         let opts = RouteOptions { pitch, grid_origin, snap: ctx.snap, ..self.options.clone() };
         Ok(StageReport::LeavePours(router_engine::leave_pours(board, &opts)))
+    }
+}
+
+/// Plain signal nets still over their via budget (DRC `ViaBudget`) routed again within it
+/// (`router_engine::keep_via_budgets`, transactional: no DRC kind grows, no pour is cut
+/// apart and no net loses a connection or width). After [`LeavePours`] and [`OwnPour`], so
+/// the pours and joins it is judged on are the finished ones and it has the room of the
+/// tracks taken off; [`OwnPour`] runs once more after it, for tracks it left covered. `options.pitch`, `grid_origin` and `snap`
+/// are taken from the pipeline.
+#[derive(Clone, Debug, Default)]
+pub struct ViaBudgets {
+    pub options: RouteOptions,
+    /// A thermal pad a change starves gets a stub, as [`Thermals::stubs`] gives one.
+    pub stubs: bool,
+}
+
+impl Stage for ViaBudgets {
+    fn name(&self) -> &str {
+        "keep_via_budgets"
+    }
+
+    fn run(&mut self, board: &mut Board, ctx: &Context) -> Result<StageReport, StageError> {
+        let (pitch, grid_origin) = ctx.lattice.resolve(board, ctx.snap);
+        let opts = RouteOptions { pitch, grid_origin, snap: ctx.snap, ..self.options.clone() };
+        Ok(StageReport::ViaBudgets(router_engine::keep_via_budgets(board, &opts, self.stubs)))
     }
 }
 

@@ -44,7 +44,7 @@ mod via_array;
 mod widen;
 mod wrap;
 
-pub use clean::{clean_held, clean_reroute, leave_pours};
+pub use clean::{clean_held, clean_reroute, keep_via_budgets, leave_pours};
 pub use delay::{NetDelay, WindowNet, WindowReport, length_windows, net_delay, net_delays};
 pub use elongate::DetourReport;
 pub use optimize::{OptimizeReport, optimize, optimize_on};

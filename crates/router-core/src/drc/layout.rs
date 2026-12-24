@@ -886,6 +886,28 @@ pub fn simpler_route(
     snap: Coord,
     spokes: Option<&super::SpokeGuard>,
 ) -> Option<Vec<Point>> {
+    simpler_routes(board, chain, snap, spokes, |_| true)
+}
+
+/// [`simpler_route`] among those that make no strict tee by turning inside a pad they end in
+/// (`ExtraBends` only asks for these).
+pub fn simpler_route_off_pads(
+    board: &Board,
+    chain: &PlainChain,
+    snap: Coord,
+    spokes: Option<&super::SpokeGuard>,
+) -> Option<Vec<Point>> {
+    simpler_routes(board, chain, snap, spokes, |r| !turns_in_pad(board, chain.net, chain.layer, r))
+}
+
+/// [`simpler_route`] among those `fits` takes.
+fn simpler_routes(
+    board: &Board,
+    chain: &PlainChain,
+    snap: Coord,
+    spokes: Option<&super::SpokeGuard>,
+    fits: impl Fn(&[Point]) -> bool,
+) -> Option<Vec<Point>> {
     let (net, layer, pts, ids) = (chain.net, chain.layer, &chain.pts, &chain.tracks);
     if pts.len() < 2 {
         return None;
@@ -898,6 +920,7 @@ pub fn simpler_route(
     simple_routes(a, b, snap, width).into_iter().find(|r| {
         let rb = bends(r).0;
         (rb < n_bends || long && rb <= n_bends && poly_len(r) <= (1.0 + EXTRA_LENGTH) * oct + 1_000.0)
+            && fits(r)
             && route_legal(board, net, layer, width, ids, r)
             && spokes.is_none_or(|g| !r.windows(2).any(|w| g.hits(layer, w[0], w[1], 0, &[net])))
     })
@@ -1014,6 +1037,20 @@ pub fn turns_in_via(board: &Board, net: NetId, layer: LayerId, route: &[Point]) 
     })
 }
 
+/// Whether `route` (on `layer`, for a signal net) turns inside a pad of `net` that one of its
+/// ends sits in: a `StrictTee` there, as in a via ([`turns_in_via`]).
+fn turns_in_pad(board: &Board, net: NetId, layer: LayerId, route: &[Point]) -> bool {
+    if route.len() < 3 || strict_power(board, net) {
+        return false;
+    }
+    let n = route.len();
+    let pads = &board.net(net).pads;
+    [(route[0], route[1]), (route[n - 1], route[n - 2])].iter().any(|&(e, next)| {
+        let on = |s: &Shape| s.contains_point(e) && s.contains_point(next);
+        pads.iter().any(|&p| board.pad(p).shape_on(layer).is_some_and(on))
+    })
+}
+
 /// Bends of a polyline (turns and reversals at inner vertices), and the fewest an
 /// octilinear route between its ends needs (0 straight, else 1).
 pub fn bends(pts: &[Point]) -> (usize, usize) {
@@ -1125,7 +1162,7 @@ fn chain_rules(board: &Board, nets: &NetTracks, extra_bends: Option<&LazySpokes>
         let extra = len - octile;
         let chain = PlainChain { net: c.net, layer: c.layer, pts: c.pts.clone(), tracks: c.tracks.clone() };
         if (bends > least + 1 || extra > EXTRA_LENGTH * octile + 1_000.0)
-            && let Some(r) = simpler_route(
+            && let Some(r) = simpler_route_off_pads(
                 board,
                 &chain,
                 1,

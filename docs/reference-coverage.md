@@ -307,7 +307,7 @@ centre-to-centre).** — **Done.**
   Coupled pairs' legs have such turns slid out of their vias and pads before phase
   matching (`pair_anchors`), within the pair's uncoupled limit.
   Steps and jogs those leave are routed again piece by piece with straight joins
-  (`clean::clean_reroute`, the pipeline's last copper stage), at another pad or via of the net
+  (`clean::clean_reroute`, a late pipeline stage), at another pad or via of the net
   where a third run ends on one, kept only where no DRC kind grows. A supply's tees off its
   pads and vias are moved onto one (`clean::stars`), never behind thinner copper.
 
@@ -319,7 +319,9 @@ centre-to-centre).** — **Done.**
   Low-speed signals also get the board checker's whole-net via budget (2 + 1 per pad past
   the second, DRC `ViaBudget`) as a soft goal: by default `budget_reroute` routes nets
   over it again alone once routing is settled (first within it, then with fewer vias),
-  never cutting another net's pour nor adding pour, jog or bend warnings near it;
+  never cutting another net's pour nor adding pour, jog or bend warnings near it; on the
+  finished board `keep_via_budgets` searches those still over it with the budget as a hard
+  limit, kept only with no DRC kind up;
   `--via-budgets` also prices it while negotiating, `--budget-ripup` also moves the
   few nets walling a net in.
 

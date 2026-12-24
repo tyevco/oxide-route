@@ -1,13 +1,13 @@
 //! `clean_reroute`: strict tees and jogs left on settled signal nets, routed again clean.
 
-use router_core::board::{Footprint, FootprintPin, Padstack, Placement, Zone};
+use router_core::board::{Footprint, FootprintPin, Keepout, KeepoutKind, Padstack, Placement, Zone};
 use router_core::connectivity::ratsnest;
-use router_core::layer::LayerKind;
+use router_core::layer::{LayerKind, LayerSet};
 use router_core::pieces::PourPieces;
 use router_core::rules::{LayerRule, NetClass, Rules};
 use router_core::units::UM;
 use router_core::{Board, FixedState, LayerId, NetId, Point, Polygon, Rect, Shape, Stackup, drc};
-use router_engine::{RouteOptions, clean_reroute, leave_pours};
+use router_engine::{RouteOptions, clean_reroute, keep_via_budgets, leave_pours};
 
 fn mm(x: f64, y: f64) -> Point {
     Point::new((x * 1e6).round() as i64, (y * 1e6).round() as i64)
@@ -451,4 +451,184 @@ fn a_slot_in_a_ground_pour_is_allowed() {
     assert_eq!(count(&b, drc::ViolationKind::TraceInPour), 0);
     assert!(b.tracks().any(|(_, t)| t.net == a && t.layer == LayerId(2)));
     assert_eq!(ground_parts(&b, 1.0), 1);
+}
+
+fn within_budgets(b: &mut Board, nets: Option<Vec<NetId>>, budget_ripup: bool) -> usize {
+    let opts = RouteOptions { nets, budget_ripup, snap: 10 * UM, pitch: 200 * UM, ..RouteOptions::default() };
+    keep_via_budgets(b, &opts, true)
+}
+
+fn vias_of(b: &Board, net: NetId) -> usize {
+    b.vias().filter(|(_, v)| v.net == net).count()
+}
+
+fn keepout(b: &mut Board, layer: LayerId, from: (f64, f64), to: (f64, f64)) {
+    b.add_keepout(Keepout {
+        name: None,
+        shape: Shape::rect(Rect::new(mm(from.0, from.1), mm(to.0, to.1))),
+        layers: LayerSet::single(layer),
+        kind: KeepoutKind::All,
+        holes: Vec::new(),
+        net: None,
+    })
+    .unwrap();
+}
+
+/// Two walls on the top layer from edge to edge between the pads of `A`: two vias are its
+/// budget and all it needs, but it comes up between the walls and goes down again. `X` runs
+/// between the walls on the bottom from edge to edge (`x`: how it is held), so while it stays
+/// that hop is `A`'s only way.
+fn hopping(x: Option<FixedState>) -> (Board, NetId, NetId) {
+    let mut b = board();
+    let via = b.rules.class(b.rules.default_class()).via_padstack.unwrap();
+    let (a, n) = (b.add_net("A", None).unwrap(), b.add_net("X", None).unwrap());
+    pad(&mut b, "A1", mm(2.0, 10.0), a);
+    pad(&mut b, "A2", mm(18.0, 10.0), a);
+    for x in [6.0, 13.0] {
+        keepout(&mut b, TOP, (x, 0.0), (x + 1.0, 20.0));
+    }
+    let free = FixedState::Unfixed;
+    for (l, x0, x1) in [(TOP, 2.0, 4.0), (BOTTOM, 4.0, 8.0), (TOP, 8.0, 12.0), (BOTTOM, 12.0, 16.0), (TOP, 16.0, 18.0)]
+    {
+        run(&mut b, a, l, &[(x0, 10.0), (x1, 10.0)], free);
+    }
+    for x in [4.0, 8.0, 12.0, 16.0] {
+        b.add_via(a, mm(x, 10.0), via, None, free).unwrap();
+    }
+    if let Some(x) = x {
+        pad(&mut b, "X1", mm(10.0, 1.0), n);
+        pad(&mut b, "X2", mm(10.0, 19.0), n);
+        run(&mut b, n, TOP, &[(10.0, 1.0), (10.0, 2.0)], x);
+        run(&mut b, n, BOTTOM, &[(10.0, 2.0), (10.0, 18.0)], x);
+        run(&mut b, n, TOP, &[(10.0, 18.0), (10.0, 19.0)], x);
+        for y in [2.0, 18.0] {
+            b.add_via(n, mm(10.0, y), via, None, x).unwrap();
+        }
+        // The bottom is closed past its vias.
+        keepout(&mut b, BOTTOM, (9.6, 0.0), (10.4, 1.6));
+        keepout(&mut b, BOTTOM, (9.6, 18.4), (10.4, 20.0));
+    }
+    (b, a, n)
+}
+
+/// A finished net over its via budget is routed again within it; one within it is let be.
+#[test]
+fn a_finished_net_over_its_via_budget_is_routed_again_within_it() {
+    let (mut b, a, _) = hopping(None);
+    assert_eq!(count(&b, drc::ViolationKind::ViaBudget), 1);
+    let before = drc::check(&b);
+    let copper_mm = |b: &Board| b.tracks().map(|(_, t)| t.seg.a.dist(t.seg.b)).sum::<f64>() / 1e6;
+    let was = copper_mm(&b);
+    assert_eq!(within_budgets(&mut b, None, false), 1);
+    assert_sound(&b);
+    assert_eq!(vias_of(&b, a), 2);
+    assert!(copper_mm(&b) <= was + 0.1);
+    let after = drc::check(&b);
+    for v in &after.warnings {
+        let n = |r: &drc::DrcReport| r.warnings.iter().filter(|w| w.kind == v.kind).count();
+        assert!(n(&after) <= n(&before), "{v:?}");
+    }
+    let done = copper(&b);
+    assert_eq!(within_budgets(&mut b, None, false), 0);
+    assert_eq!(copper(&b), done);
+}
+
+/// Locked copper and nets outside the run keep their vias.
+#[test]
+fn a_via_budget_never_moves_what_is_held() {
+    let (mut b, _, x) = hopping(None);
+    let was = copper(&b);
+    assert_eq!(within_budgets(&mut b, Some(vec![x]), false), 0);
+    assert_eq!(copper(&b), was);
+    let vias: Vec<_> = b.vias().map(|(id, _)| id).collect();
+    for v in vias {
+        b.set_via_fixed(v, FixedState::UserFixed);
+    }
+    let was = copper(&b);
+    assert_eq!(within_budgets(&mut b, None, false), 0);
+    assert_eq!(copper(&b), was);
+}
+
+/// A way within the budget that cuts a supply pour apart is not taken.
+#[test]
+fn a_via_budget_never_cuts_a_pour_apart() {
+    let (mut b, a, _) = hopping(None);
+    let r = b.add_net("VCC3V3", None).unwrap();
+    b.add_zone(Zone {
+        name: None,
+        net: r,
+        layer: BOTTOM,
+        outline: Polygon::from_rect(&Rect::new(mm(9.0, 0.5), mm(11.0, 19.5))),
+        priority: 0,
+        holes: vec![],
+        thermal: None,
+        hatched: false,
+        clearance: None,
+        min_thickness: None,
+        remove_islands: None,
+    })
+    .unwrap();
+    // Its loads at both ends, joined by the pour alone.
+    let via = b.rules.class(b.rules.default_class()).via_padstack.unwrap();
+    for y in [2.0, 18.0] {
+        pad(&mut b, &format!("R{y}"), mm(10.0, y), r);
+        b.add_via(r, mm(10.0, y), via, None, FixedState::UserFixed).unwrap();
+    }
+    assert_eq!(ratsnest(&b).incomplete_nets, 0);
+    let was = copper(&b);
+    assert_eq!(within_budgets(&mut b, None, false), 0);
+    assert_eq!(copper(&b), was);
+    assert_eq!(vias_of(&b, a), 4);
+}
+
+/// On request a plain net in the way is moved, but only the run's own copper.
+#[test]
+fn a_net_in_the_way_of_a_via_budget_is_moved() {
+    let (mut b, a, x) = hopping(Some(FixedState::Unfixed));
+    assert_sound(&b);
+    let was = copper(&b);
+    assert_eq!(within_budgets(&mut b, None, false), 0);
+    assert_eq!(copper(&b), was);
+    assert_eq!(within_budgets(&mut b, None, true), 1);
+    assert_sound(&b);
+    assert!(vias_of(&b, a) <= 2 && vias_of(&b, x) <= 2);
+    let (mut b, a, _) = hopping(Some(FixedState::UserFixed));
+    let was = copper(&b);
+    assert_eq!(within_budgets(&mut b, None, true), 0);
+    assert_eq!(copper(&b), was);
+    assert_eq!(vias_of(&b, a), 4);
+}
+
+/// Two pads of `r` side by side and a trace between them with three bends more than it needs,
+/// round copper that leaves only one simpler way: at 45° out of the first pad, turning 0.71 mm
+/// from its centre.
+fn bent_round(r: i64) -> Board {
+    let mut b = board();
+    let (a, c) = (b.add_net("A", None).unwrap(), b.add_net("C", None).unwrap());
+    let ps = b.add_padstack(Padstack::smd("wide", TOP, Shape::circle(Point::ORIGIN, r)));
+    let fp = b.add_footprint(Footprint {
+        name: "P".into(),
+        pins: vec![FootprintPin { name: "1".into(), padstack: ps, offset: Point::ORIGIN, rotation_mdeg: 0 }],
+        courtyard: None,
+    });
+    for (name, at) in [("A1", mm(5.0, 5.0)), ("A2", mm(8.0, 5.5))] {
+        let part = b.place_component(name, fp, Placement::front(at, 0)).unwrap();
+        let p = b.component(part).pads[0];
+        b.connect_pad(p, a).unwrap();
+    }
+    run(&mut b, c, TOP, &[(6.4, 5.0), (6.8, 5.0)], FixedState::UserFixed);
+    let way = [(5.0, 5.0), (5.0, 6.8), (5.2, 7.0), (7.8, 7.0), (8.0, 6.8), (8.0, 5.5)];
+    run(&mut b, a, TOP, &way, FixedState::Unfixed);
+    b
+}
+
+/// A route that turns inside the pad it ends in would trade a bend for a strict tee: it is no
+/// simpler one.
+#[test]
+fn extra_bends_do_not_ask_for_a_turn_inside_a_pad() {
+    assert_eq!(count(&bent_round(300 * UM), drc::ViolationKind::ExtraBends), 1);
+    let b = bent_round(900 * UM);
+    assert_eq!(count(&b, drc::ViolationKind::ExtraBends), 0);
+    let chain = &drc::layout::plain_chains(&b).into_iter().find(|c| c.pts.len() > 3).unwrap();
+    assert!(drc::layout::simpler_route(&b, chain, 1, None).is_some());
 }

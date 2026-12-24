@@ -439,7 +439,7 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
     Traces that leave a supply pour in one piece but slot it are found by the
     `TraceInPour` check (`drc::pour_traces`: necks between the pour's own pads and vias
     narrowed under what the rail needs, or runs of 10 mm and more; ground pours are left
-    out, as they are there to flow round traces). The pipeline's last copper stage,
+    out, as they are there to flow round traces). The pipeline's stage after the clean joins,
     `router_engine::leave_pours` (`--no-leave-pours` off), routes the flagged plain nets
     again round the pours, one at a time on the finished board, kept only with no DRC kind up,
     vias within budget and every other pour whole, also at the width the EDA tool fills to
@@ -583,6 +583,39 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        still over budget with every movable net cleared, or behind more nets than a
        transactional move may touch. The pass still takes a minute or more on that board
        (the larger searches and the shape judges), not seconds.
+       On the finished board, last of the stages that lay copper, `keep_via_budgets`
+       (`--no-keep-via-budgets` off) then searches each net still over again with the
+       budget as a hard limit. What ended the earlier searches was the number of states:
+       every node is one more per via count, and an estimate that knows only distance
+       leads into pockets that need another via. So per net two floods over what committed
+       copper leaves come first: the fewest vias from every lattice node to each of the
+       net's islands (which orders of the islands can do at all, and which nets cannot
+       and are left at once) and the cost to go for each number of vias left. Led by
+       those the clean search takes a few hundred thousand expansions where it ran out of
+       millions, and what works mostly works at once. Pads of fine rows need ways onto the
+       lattice up to 8 steps long. Refusals are priced where they show and searched again,
+       which finds the way round a pour's neck or a sliver; too much copper is not
+       searched on. An earlier version straightened its result into turns inside pads
+       (each a strict tee) or was refused for not doing so, as `ExtraBends` asked for them;
+       both now leave such routes out. A thermal pad a change starves gets a stub, but only
+       one that ends on copper the EDA tool's fill keeps. Tracks inside their own pour go
+       before the stage, whose way they blocked, and once more after it. Two things no DRC
+       count shows are refused too: a net that already hurts a supply pour running further
+       through it (one `TraceInPour` per net and zone, and nothing after this stage takes it
+       out), and a thermal pad left on one spoke into a piece of pour nothing else joins
+       (`PourPieces::cut_off`), which the EDA tool calls starved though a track joins the pad.
+       On a real board, nets over budget went from 36 to 27 with the signals routed round
+       held copper and from 33 to 23 on a full re-route, no kind of ours or the EDA tool's
+       up but one unchanged track the freed pour now covers whole; the stage took 128 s and
+       85 s with 2 threads on a busy machine. Which nets succeed depends on the order of the
+       refusals (9 to 12 of the same 36 over variants of the search).
+       What is left: against all other copper as it lies, 8 of the 27 and 12 of the 23 have
+       no way with so few vias; the others' ways cut a pour, take far more copper, or run
+       out of expansions. Past the copper that may not move alone (locked, held, pairs,
+       tuned nets) every one of them has a way, but mostly through more than four other
+       plain nets. The round that moves up to six (`--budget-ripup`) kept none of the 27 and
+       one of the 23 in over three minutes each, so it stays opt-in. Bringing the rest in
+       needs a joint reroute of a congested region, not one net at a time.
        Branches the simple routes leave are then
        searched pad to pad on the routing lattice (`branches::reroute_branches`, in the
        optimise stage after `rejoin_branches`: one layer, no via, ending only at pads of

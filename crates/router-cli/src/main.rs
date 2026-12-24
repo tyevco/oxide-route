@@ -229,7 +229,8 @@ struct RouteArgs {
     /// After the via budget pass, route a few other plain signal nets again to make room
     /// for a net still over its via budget: each such net whose within-budget route a few
     /// other nets' routes wall in is routed within it and those nets again round it, kept
-    /// only where nothing gets worse (slow; on dense boards it rarely finds a move).
+    /// only where nothing gets worse (slow; on dense boards it rarely finds a move). Tried
+    /// again on the finished board, after its via budget stage's other rounds.
     #[arg(long)]
     budget_ripup: bool,
     /// Leave multi-pad signal nets as the router's spanning trees: no daisy-chain
@@ -315,6 +316,11 @@ struct RouteArgs {
     /// are routed again round it (each kept only if no warning kind grows).
     #[arg(long)]
     no_leave_pours: bool,
+    /// Leave plain signal nets over their via budget (`ViaBudget`) as they are: by
+    /// default, with `--optimize`, each is routed again within it on the finished board
+    /// (kept only if no warning kind grows and no pour is cut apart).
+    #[arg(long)]
+    no_keep_via_budgets: bool,
     /// Keep tracks that lie wholly inside their own net's pour: by default, with
     /// `--optimize`, unlocked ones are taken off at the end (they add no copper, only
     /// tees and jogs), only where the net stays joined and no warning kind grows.
@@ -766,13 +772,22 @@ fn build_pipeline(
     if args.optimize && !args.no_clean_joins {
         p = p.clean_joins();
     }
-    // Last to lay copper: it lets no warning kind grow past what the clean-up left.
+    // It lets no warning kind grow past what the clean-up left.
     if args.optimize && !args.no_leave_pours {
-        p = p.leave_pours(router_pipeline::LeavePours { options: route_opts });
+        p = p.leave_pours(router_pipeline::LeavePours { options: route_opts.clone() });
     }
-    // Last of the copper stages: it only takes copper off.
+    // Tracks inside their own pour go before the last stage that lays copper, which has their
+    // room then, and again after it for what it left covered.
+    let own_pour = router_pipeline::OwnPour { held: !args.keep_held_in_pour };
     if args.optimize && !args.no_own_pour {
-        p = p.own_pour(router_pipeline::OwnPour { held: !args.keep_held_in_pour });
+        p = p.own_pour(own_pour);
+    }
+    // Last to lay copper: the fewest vias the finished pours and joins allow.
+    if args.optimize && !args.no_keep_via_budgets {
+        p = p.via_budgets(router_pipeline::ViaBudgets { options: route_opts, stubs: !args.no_thermal_stubs });
+        if !args.no_own_pour {
+            p = p.own_pour(own_pour);
+        }
     }
     if args.clean_held {
         p = p.clean_held(router_pipeline::CleanHeld { own_pour: !args.no_own_pour && !args.keep_held_in_pour });
@@ -823,6 +838,7 @@ fn run_stages(
             | StageReport::UnusedPads(_)
             | StageReport::Thermals(_)
             | StageReport::LeavePours(_)
+            | StageReport::ViaBudgets(_)
             | StageReport::CleanJoins(_)
             | StageReport::OwnPour(_)
             | StageReport::CleanHeld(_)
@@ -924,6 +940,9 @@ impl Observer for StageLog {
             ),
             StageReport::LeavePours(n) => {
                 info!(phase = "leave_pours", rerouted = n, elapsed_ms = ms, "nets routed again out of supply pours")
+            }
+            StageReport::ViaBudgets(n) => {
+                info!(phase = "keep_via_budgets", kept = n, elapsed_ms = ms, "nets brought within their via budget")
             }
             StageReport::CleanJoins(n) => {
                 info!(phase = "clean", rerouted = n, elapsed_ms = ms, "strict tees and jogs routed again")
