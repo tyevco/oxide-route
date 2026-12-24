@@ -9,7 +9,7 @@ Organize the project as a Cargo workspace:
 - `router-dsn`: Specctra `.dsn` parser and `.ses` serializer (`winnow` or `nom`), plus `constraints.toml` sidecar loader (`serde` + `toml`).
 - `router-bga`: Topological BGA grid detector, power/ground plane-drop solver, ring/quadrant classifier, dog-bone & VIPPO microvia synthesizer, and network-flow escape router.
 - `router-engine`: Coupled differential-pair ribbon router, PathFinder negotiated-congestion A* router, octilinear push-and-shove, and propagation-delay serpentine length tuner.
-- `router-pipeline`: the stage pipeline (`Pipeline` of `Stage`s: fanout, route, optimise, tune, skew rules, thermals, clean joins, leave pours, via budgets, own-pour removal, unused-pad removal, custom stages) over one `Board`, observable stage by stage; the one place the stage order and inputs are decided.
+- `router-pipeline`: the stage pipeline (`Pipeline` of `Stage`s: fanout, route, optimise, tune, skew rules, thermals, clean joins, leave pours, own-pour removal, via budgets, own-pour removal again, unused-pad removal, custom stages) over one `Board`, observable stage by stage; the one place the stage order and inputs are decided.
 - `router-cli`: Headless CLI (`clap`), structured JSON progress logs (`tracing`), and a standalone SVG board visualizer for step-by-step geometric debugging.
 
 ### Data-Oriented Design & Precision
@@ -500,8 +500,9 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   and embedders build a `Pipeline`; never sequence fanout / route / optimise / tune by hand in
   a front end. The CLI and `bench` order them fanout, route, optimise, tune, skew rules,
   thermals (after the other copper stages so it relieves what any of them starves), clean
-  joins (transactional over every DRC kind, on the finished board), leave pours, via
-  budgets (last to lay copper), own-pour removal (once no stage lays copper any more), unused-pad removal.
+  joins (transactional over every DRC kind, on the finished board), leave pours, own-pour
+  removal, via budgets (last to lay copper; after the removal, whose tracks were in its
+  way), own-pour removal again (for what that left covered), unused-pad removal.
   Sidecar BGA sections become fanout options in
   `router_cli::plan::fanout`.
 - See `docs/architecture.md` for the layering and the ranked list of known gaps; update it
@@ -633,7 +634,7 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   layers without a zone and zones without fill settings (`Zone::thermal` / `min_thickness`
   `None`: every DSN zone) cover nothing. `own_pour::remove_own_pour_tracks` (the
   pipeline's `OwnPour` stage, with `--optimize`, on by default, `--no-own-pour`; after
-  the via budgets) takes unlocked ones off, the run's own and by default the design's
+  leave pours, and again after the via budgets) takes unlocked ones off, the run's own and by default the design's
   (`OwnPour::held`, `Stage::takes_held`: the pipeline unlocks held copper for this stage
   only; `--keep-held-in-pour` keeps it; tracks the design locks always stay), where covered to their full width
   (slack 0, so no path gets narrower); pairs, match groups, length windows, meanders and arc
@@ -645,7 +646,7 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   splitting one (at most `MAX_JUDGED` whole-board DRC runs), kept only with no net in more
   islands and no DRC kind up. What stays is reported. Stages judge their changes with `drc::judge`, which is
   `drc::check` without this check: a stub into the net's own pour (a drop slid off a pour
-  edge) is no reason to refuse a change, as the last stage takes it off.
+  edge) is no reason to refuse a change, as the own-pour stage takes it off.
   `PourEdgeAngle` (own check `pour_edge_angles`) flags outline / cut-out edges off
   0/45/90° by over 0.5°, runs of gently turning chords within an arc sagitta (flattened arcs) exempt.
   `drc::starved_thermals` (`StarvedThermal`, KiCad `starved_thermal`) counts as KiCad

@@ -73,8 +73,8 @@ pub struct Context {
 
 /// One step of the pipeline. Built-in stages are [`Fanout`], [`Route`], [`Optimize`],
 /// [`Tune`], [`SkewRules`], [`Thermals`], [`CleanJoins`], [`LeavePours`],
-/// [`ViaBudgets`], [`OwnPour`] and [`RemoveUnusedPads`] (in that order when built by the
-/// CLI or `bench`); anything else implementing this runs the same way.
+/// [`OwnPour`], [`ViaBudgets`], [`OwnPour`] again and [`RemoveUnusedPads`] (in that order
+/// when built by the CLI or `bench`); anything else implementing this runs the same way.
 pub trait Stage: Send {
     /// Short name for reports and logs.
     fn name(&self) -> &str;
@@ -519,8 +519,9 @@ impl Stage for LeavePours {
 
 /// Plain signal nets still over their via budget (DRC `ViaBudget`) routed again within it
 /// (`router_engine::keep_via_budgets`, transactional: no DRC kind grows, no pour is cut
-/// apart and no net loses a connection or width). After [`LeavePours`], so the pours and
-/// joins it is judged on are the finished ones. `options.pitch`, `grid_origin` and `snap`
+/// apart and no net loses a connection or width). After [`LeavePours`] and [`OwnPour`], so
+/// the pours and joins it is judged on are the finished ones and it has the room of the
+/// tracks taken off; [`OwnPour`] runs once more after it, for tracks it left covered. `options.pitch`, `grid_origin` and `snap`
 /// are taken from the pipeline.
 #[derive(Clone, Debug, Default)]
 pub struct ViaBudgets {

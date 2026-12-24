@@ -335,6 +335,7 @@ fn measure(
         options: router_engine::RouteOptions { nets: net_ids.clone(), ..Default::default() },
     });
     pipeline = pipeline
+        .own_pour(router_pipeline::OwnPour::default())
         .via_budgets(router_pipeline::ViaBudgets {
             options: router_engine::RouteOptions { nets: net_ids.clone(), ..Default::default() },
             stubs: true,

@@ -767,13 +767,18 @@ fn build_pipeline(
     if args.optimize && !args.no_leave_pours {
         p = p.leave_pours(router_pipeline::LeavePours { options: route_opts.clone() });
     }
+    // Tracks inside their own pour go before the last stage that lays copper, which has their
+    // room then, and again after it for what it left covered.
+    let own_pour = router_pipeline::OwnPour { held: !args.keep_held_in_pour };
+    if args.optimize && !args.no_own_pour {
+        p = p.own_pour(own_pour);
+    }
     // Last to lay copper: the fewest vias the finished pours and joins allow.
     if args.optimize && !args.no_keep_via_budgets {
         p = p.via_budgets(router_pipeline::ViaBudgets { options: route_opts, stubs: !args.no_thermal_stubs });
-    }
-    // Last of the copper stages: it only takes copper off.
-    if args.optimize && !args.no_own_pour {
-        p = p.own_pour(router_pipeline::OwnPour { held: !args.keep_held_in_pour });
+        if !args.no_own_pour {
+            p = p.own_pour(own_pour);
+        }
     }
     if args.remove_unused_pads || board.rules.limits.remove_unused_pads {
         p = p.remove_unused_pads();
