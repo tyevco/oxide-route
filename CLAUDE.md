@@ -281,8 +281,12 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   the class replaces it and is matched in delay. DRC `SkewOutOfRange` (`drc::skew_out_of_range`)
   mirrors KiCad's `skew_out_of_range` over `Board::skew_rules`: each net is checked
   against its last matching `skew` rule only (KiCad's precedence: a later lane-group rule
-  takes the pair rule's nets), lengths are copper plus the via barrels used, and runs
-  into pads are not clipped (KiCad passes designed boards that clipping would fail).
+  takes the pair rule's nets), and lengths are KiCad's: copper plus the via barrels used
+  (an outer layer's copper in full, an inner one's to its middle), where a run of one
+  layer's tracks that ends on a via's or pad's centre counts, inside that copper, as the
+  straight way from the centre to where the run first leaves it (a turn hidden in a via
+  counts for less than is drawn); an end off the centre is not clipped. The tuner measures
+  `by_length` groups the same way.
   A pair whose nets a later lane-group rule takes is phase matched in that length model
   to a quarter of the group's limit (or its class's pair limit if tighter), since the
   group compares its legs too; per-layer phase bumps may not take a length-held pair
@@ -882,8 +886,10 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   single-ended and listed `coupled: false` with the reason. Unequal leg via counts warn.
   A pair's uncoupled length is also measured as KiCad does (`drc::uncoupled_length`:
   `max(P, N)` length minus, from P's side, the clipped length of every parallel N segment
-  on its layer whose gap is within the pair's declared `diff_pair_gap` min / max
-  (`NetClass::pair_gap_limits`) with nothing between; reported per pair
+  on its layer (parallel to KiCad's 1.2e-4 rad: a short 45° leg a snap step off is uncoupled) whose
+  gap is within the pair's declared `diff_pair_gap` min / max
+  (`NetClass::pair_gap_limits`) with nothing between at the stretch's start (as KiCad
+  probes; copper that only touches is not between); reported per pair
   on the finished board, `uncoupled_total_mm`, and DRC warning `PairUncoupled` above twice
   the per-end limit).
   Each pair end's breakouts (pad, or the end of the locked escape, to the nearest point

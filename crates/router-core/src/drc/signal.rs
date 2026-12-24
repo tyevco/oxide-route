@@ -114,14 +114,21 @@ pub(super) fn point_to_point(board: &Board, pair: &crate::board::DiffPair) -> bo
     board.net(pair.p).pads.len() <= 2 && board.net(pair.n).pads.len() <= 2
 }
 
+/// Sine of the largest angle between two tracks KiCad (10) still takes as parallel when it
+/// looks for coupled pieces, measured with `kicad-cli` on tracks of 0.2 to 20 mm: 0.1155 µm
+/// per millimetre at 45°, 0.139 along an axis. The smaller serves for both, so no pair
+/// measures shorter here than there. An offset 45° leg on a 0.1 µm grid is off its partner
+/// by about that much and must count.
+const KICAD_PARALLEL_SIN: f64 = 1.155e-4;
+
 /// Uncoupled length of a pair as KiCad measures it (`diff_pair_uncoupled`), in nm:
 /// `max(P length, N length)` minus the coupled length. From P's side, every N track on
-/// the same layer that is parallel to a P track (N's ends within 1 nm of one offset from
-/// P's line), does not cross it and whose projection overlaps it adds the length of its
-/// clipped part, when the edge-to-edge gap there is within the pair's declared
-/// `diff_pair_gap` min / max (`NetClass::pair_gap_range`) and no other copper lies between
-/// them (the two tracks, tracks and vias touching the clipped ends, and pads either track
-/// leaves are exempt). Returns (uncoupled, total).
+/// the same layer that is parallel to a P track (within `KICAD_PARALLEL_SIN`), does not
+/// cross it and whose projection overlaps it adds the length of its clipped part, when the
+/// edge-to-edge gap there is within the pair's declared `diff_pair_gap` min / max
+/// (`NetClass::pair_gap_range`) and no other copper lies between them where that part starts
+/// (the two tracks, tracks and vias touching the clipped ends, and pads either track leaves
+/// are exempt). Returns (uncoupled, total).
 pub fn uncoupled_length(board: &Board, p: crate::ids::NetId, n: crate::ids::NetId) -> (f64, f64) {
     type Seg = (LayerId, (f64, f64), (f64, f64), f64, crate::ids::TrackId);
     let segs = |net| -> Vec<Seg> {
@@ -164,7 +171,7 @@ pub fn uncoupled_length(board: &Board, p: crate::ids::NetId, n: crate::ids::NetI
                 continue;
             }
             // Parallel partners only (counting every angle matches KiCad's figures far worse).
-            if (off(c) - off(e)).abs() > 1.0 {
+            if (off(c) - off(e)).abs() > KICAD_PARALLEL_SIN * len(sn) {
                 continue;
             }
             let (tc, te) = (t(c), t(e));
@@ -179,15 +186,15 @@ pub fn uncoupled_length(board: &Board, p: crate::ids::NetId, n: crate::ids::NetI
             let (p0, p1) = (at(lo, a, b), at(hi, a, b));
             let s_of = |tt: f64| (tt - tc) / (te - tc);
             let (n0, n1) = (at(s_of(lo), c, e), at(s_of(hi), c, e));
-            let (np, nn, dist) = nearest(p0, p1, n0, n1);
-            let gap = dist - (sp.3 + sn.3) / 2.0;
+            let gap = nearest(p0, p1, n0, n1).2 - (sp.3 + sn.3) / 2.0;
             if gmin.is_some_and(|m| gap < m as f64 - eps) || gmax.is_some_and(|m| gap > m as f64 + eps) {
                 continue;
             }
-            // Nothing else between the legs (only the two tracks themselves, tracks and vias
-            // touching the clipped ends, and pads either track leaves are exempt).
+            // Nothing else between the legs where the P track's part starts, the one place
+            // KiCad looks (only the two tracks themselves, tracks and vias touching the
+            // clipped ends, and pads either track leaves are exempt).
             let pt = |q: (f64, f64)| crate::Point::new(q.0.round() as Coord, q.1.round() as Coord);
-            let probe = crate::Shape::track(pt(np), pt(nn), 0);
+            let probe = crate::Shape::track(pt(p0), pt(n0), 0);
             let ends = [pt(p0), pt(p1), pt(n0), pt(n1)];
             let parents = [ItemRef::Track(sp.4), ItemRef::Track(sn.4)];
             let blocked = board.query_rect(sp.0, probe.bbox()).any(|it| {
@@ -204,7 +211,9 @@ pub fn uncoupled_length(board: &Board, p: crate::ids::NetId, n: crate::ids::NetI
                     }
                     ItemRef::Keepout(_) => true,
                 };
-                !exempt && shape.intersects(&probe)
+                // Just touching is not between; a shape without a radius only tells touching
+                // from apart.
+                !exempt && if shape.inflate > 0 { !shape.clearance_ok(&probe, 0) } else { shape.intersects(&probe) }
             });
             if !blocked {
                 coupled += ((n1.0 - n0.0).powi(2) + (n1.1 - n0.1).powi(2)).sqrt();
