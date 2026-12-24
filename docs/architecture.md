@@ -770,10 +770,14 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
        capacitor, the board edge's fence, a pad or a high-speed net's via, which is most of
        them; only another outline of the rail clears those. Most of its thin pieces (49 as the board
        checker counts, 45 after) are ground pieces hanging together by several necks, up to tens
-       of them, which a zone minimum width of 0.4 mm would rule out in one number (not tried), or
+       of them, or
        pieces KiCad's outline puts micrometres under or over 0.4 mm, finer than the 0.05 mm
        raster (`pieces::refilled`) tells. The refill model also misjudges a thermal spoke now and then, so
        both stages keep 1 mm off pads that can spare none.
+       A wider minimum width on the outer ground zones is no way round it: tried in KiCad on
+       that board (0.2 mm as drawn, 3 connections open), 0.25 / 0.3 / 0.4 mm took the checker's
+       count from 52 to 51 / 50 / 36 but left 5 / 11 / 209 connections open, as it drops thermal
+       spokes and ground necks that parts hang on.
 
 ## Closed
 
