@@ -49,8 +49,6 @@ pub struct Neck {
     pub along: Vec<Point>,
     /// The smaller of the two parts (mm²).
     pub part: f64,
-    /// Whether copper of the net joins both parts, so current may flow through the neck.
-    pub carries: bool,
 }
 
 /// A zone's pour as the EDA tool refills it, more closely than [`PourPieces`] has it: zones that
@@ -228,14 +226,6 @@ fn refill_of(board: &Board, ground: &Ground, [open, wide, sure]: [FillMask; 3], 
             }
         }
     }
-    let mut joined = vec![false; parts.pieces() + 1];
-    for &p in &joints {
-        let (i, j) = ((p.x - origin.x).div_euclid(REFILL_CELL), (p.y - origin.y).div_euclid(REFILL_CELL));
-        if (0..nx).contains(&i) && (0..ny).contains(&j) {
-            let k = (j * nx + i) as usize;
-            step(k, ROUND).chain([k]).for_each(|n| joined[part[n] as usize] = true);
-        }
-    }
     // Necks: cells where two parts' ground meets, in connected runs per pair of parts.
     let mut meet: BTreeMap<usize, (u32, u32)> = BTreeMap::new();
     for k in (0..part.len()).filter(|&k| part[k] != 0) {
@@ -275,7 +265,6 @@ fn refill_of(board: &Board, ground: &Ground, [open, wide, sure]: [FillMask; 3], 
             across: run.into_iter().map(at).collect(),
             along: along.into_iter().map(at).collect(),
             part: size(pair.0).min(size(pair.1)),
-            carries: joined[pair.0 as usize] && joined[pair.1 as usize],
         });
     }
     // Whether the copper round the centres `all` is more than a speck.
@@ -302,7 +291,7 @@ fn refill_of(board: &Board, ground: &Ground, [open, wide, sure]: [FillMask; 3], 
                 if !more(&all) {
                     continue;
                 }
-                vec![Neck { across: all.clone(), along: all, part: area_mm2, carries: false }]
+                vec![Neck { across: all.clone(), along: all, part: area_mm2 }]
             }
             _ => necks.remove(&id).unwrap_or_default(),
         };

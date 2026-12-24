@@ -87,9 +87,9 @@ pub enum Role {
 pub struct EdgeVias {
     /// Free stitching vias taken off.
     pub removed: usize,
-    /// Free stitching vias moved.
+    /// Free stitching vias moved (each once, however many steps it took).
     pub slid: usize,
-    /// Ground drops moved.
+    /// Ground drops moved, counted likewise.
     pub drops: usize,
     /// `PourEdgeWrap` before and after: at an edge, in mid-pour.
     pub before: (usize, usize),
@@ -126,6 +126,9 @@ struct Pass {
     roles: HashMap<ViaId, Role>,
     whole: Whole,
     tight: Vec<(NetId, LayerId, Shape)>,
+    /// Every via moved, by what stands there now, as it was before its first move: a second one
+    /// is measured from there, so steps do not add up to more than one may be.
+    homes: HashMap<ViaId, Via>,
     /// Ground's pours on the signal layers, as they are.
     poured: Vec<Refilled>,
     cur: Kinds,
@@ -270,6 +273,7 @@ impl Pass {
             roles: roles(board, &grounds),
             whole: Whole::of(board),
             tight: tight_pads(board, 0),
+            homes: HashMap::new(),
             poured: ground_pours(board),
             cur: kinds_of(&report),
             wraps: count(&report.warnings),
@@ -285,24 +289,28 @@ impl Pass {
         let started = std::time::Instant::now();
         let mut out = EdgeVias { before: self.wraps, ..EdgeVias::default() };
         for round in 0..ROUNDS {
-            let was = out.changes();
+            let mut moves = 0;
             for edge in [true, false] {
                 let vias = |b: &Board, role: Role, roles: &HashMap<ViaId, Role>| -> Vec<ViaId> {
                     let all = wrapped(&drc::check(b).warnings).into_iter().filter(|&(_, e)| e == edge);
                     all.map(|x| x.0).filter(|v| roles.get(v) == Some(&role)).collect()
                 };
                 let free: Vec<Move> = vias(board, Role::Stitching, &self.roles).into_iter().map(Move::Remove).collect();
-                out.removed += self.settle(board, &free);
+                let gone = self.settle(board, &free);
+                out.removed += gone;
+                moves += gone;
                 for site in 0..SITES {
                     let left = vias(board, Role::Stitching, &self.roles).into_iter();
-                    out.slid += self.settle(board, &left.map(|v| Move::Slide(v, site)).collect::<Vec<_>>());
+                    moves += self.settle(board, &left.map(|v| Move::Slide(v, site)).collect::<Vec<_>>());
                     let left = vias(board, Role::Drop, &self.roles).into_iter();
-                    out.drops += self.settle(board, &left.map(|v| Move::Drop(v, site)).collect::<Vec<_>>());
+                    moves += self.settle(board, &left.map(|v| Move::Drop(v, site)).collect::<Vec<_>>());
                 }
             }
+            let drops = self.homes.keys().filter(|v| self.roles.get(v) == Some(&Role::Drop)).count();
+            (out.slid, out.drops) = (self.homes.len() - drops, drops);
             tracing::debug!(target: "pour_edges", round, removed = out.removed, slid = out.slid, drops = out.drops,
                 runs = self.runs, "round");
-            if out.changes() == was {
+            if moves == 0 {
                 break;
             }
         }
@@ -333,13 +341,16 @@ impl Pass {
     fn settle(&mut self, board: &mut Board, moves: &[Move]) -> usize {
         // Each on top of those before it, by what needs no DRC.
         let mut trial = board.clone();
-        let mut roles = self.roles.clone();
+        let (mut roles, mut homes) = (self.roles.clone(), self.homes.clone());
         let mut made = Vec::new();
         for &m in moves {
             let was = trial.clone();
             if let Some(new) = self.make(&mut trial, m) {
+                let id = via_of(m);
+                let home = homes.remove(&id);
                 if let Some(new) = new {
-                    roles.insert(new, roles[&via_of(m)]);
+                    roles.insert(new, roles[&id]);
+                    homes.insert(new, home.unwrap_or_else(|| was.via(id).clone()));
                 }
                 made.push(m);
             } else {
@@ -355,7 +366,7 @@ impl Pass {
                 self.islands = islands(&trial, &self.grounds);
                 self.whole.moved(board, &trial);
                 self.poured = ground_pours(&trial);
-                self.roles = roles;
+                (self.roles, self.homes) = (roles, homes);
                 *board = trial;
                 made.len()
             }
@@ -407,16 +418,19 @@ impl Pass {
         if v.layers.iter().any(|l| by_tight_pad(&self.tight, v.net, l, &dot)) {
             return None;
         }
+        let home = self.homes.get(&id).unwrap_or(&v);
         match m {
             Move::Remove(_) => {
                 board.remove_via(id);
-                self.served(board, &v, None).then_some(None)
+                self.served(board, home, None).then_some(None)
             }
             Move::Slide(_, skip) => {
                 let was = board.clone();
                 board.remove_via(id);
-                let site = self.site(&was, board, &v, skip)?;
-                Some(Some(wrap::put(board, &v, site)?))
+                let site = self.site(&was, board, &v, home.position, skip)?;
+                let new = wrap::put(board, &v, site)?;
+                board.set_via_finish(new, v.finish);
+                Some(Some(new))
             }
             Move::Drop(_, skip) => {
                 let d = wrap::drop_of(board, id)?;
@@ -458,9 +472,10 @@ impl Pass {
         })
     }
 
-    /// The nearest place for the free via `v`, taken off `base`, that serves what it did on
-    /// `was`, or the one after `skip` nearer.
-    fn site(&self, was: &Board, base: &Board, v: &Via, skip: usize) -> Option<Point> {
+    /// The place nearest `home`, where the free via `v` (taken off `base`) stood at first, that
+    /// serves what it did there and stands clearer than it does on `was`, or the one after `skip`
+    /// nearer.
+    fn site(&self, was: &Board, base: &Board, v: &Via, home: Point, skip: usize) -> Option<Point> {
         let r = layout::padstack_radius(base, v.padstack);
         let stand = self.stand(was);
         let now = stand(v.position, r);
@@ -469,15 +484,16 @@ impl Pass {
             let d = k * SLIDE_STEP;
             (0..16).map(move |a| {
                 let a = std::f64::consts::PI * f64::from(a) / 8.0;
-                v.position + Point::new(to((d as f64 * a.cos()) as Coord), to((d as f64 * a.sin()) as Coord))
+                home + Point::new(to((d as f64 * a.cos()) as Coord), to((d as f64 * a.sin()) as Coord))
             })
         });
+        let first = Via { position: home, ..v.clone() };
         let good = |&q: &Point| {
             stand(q, r) < now
                 && wrap::fits(base, v, q)
                 && v.layers.iter().all(|l| wrap::track_ends(base, v.net, l, q).is_empty())
                 && self.roomy(base, q, r)
-                && self.served(base, v, Some(q))
+                && self.served(base, &first, Some(q))
         };
         // Refused places are often beside each other: the next is at least two steps off.
         let mut seen: Vec<Point> = Vec::new();

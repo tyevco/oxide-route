@@ -702,7 +702,8 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   others, or within 1 mm of a pad that can spare no thermal spoke (`tight_pads`: a pour that
   fills the room may take one, and the raster misjudges a spoke now and then). A stitch goes only where every place of its ground pours (planes aside) within half of
   `drc::widest_stitching` (λ/20) of it has another in the same piece as near; one slid 1 mm or
-  less still serves what it served. Judged in one batch, then by halves: islands, `clean::pours::Whole`,
+  less from where it first stood still serves what it served there, and no steps take one farther than
+  2 mm from there. Judged in one batch, then by halves: islands, `clean::pours::Whole`,
   no pour down by over 0.2 mm², no `drc::check` kind up, fewer wraps.
   `cover_slivers` (the `CoverSlivers` stage, `--cover-slivers`, off by default, after it) works on
   the pours as the EDA tool refills them (`router_core::pieces::refilled`: `PourPieces` on a

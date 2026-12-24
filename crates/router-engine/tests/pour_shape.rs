@@ -1,7 +1,7 @@
 //! `clear_pour_edges` and `cover_slivers`: ground vias off supply pours' edges and thin copper
 //! out of the pours, only where nothing needs them.
 
-use router_core::board::{Footprint, FootprintPin, Padstack, Placement, Zone};
+use router_core::board::{Footprint, FootprintPin, Padstack, Placement, ViaFinish, Zone};
 use router_core::drc::{ViolationKind, check, layout::at_pour_edge};
 use router_core::ids::PadstackId;
 use router_core::pieces::refilled;
@@ -116,10 +116,14 @@ fn mid_pour_vias_are_told_apart() {
 fn a_needed_stitch_slides_clear() {
     let (mut b, n) = rail();
     stitch(&mut b, &n, mm(EDGE.0, EDGE.1));
+    let finish = ViaFinish { filled: Some(true), ..ViaFinish::default() };
+    let id = b.vias().next().unwrap().0;
+    b.set_via_finish(id, finish);
     let out = clear_pour_edges(&mut b, 100);
     assert_eq!((out.removed, out.slid, out.after), (0, 1, (0, 0)));
-    let at = b.vias().find(|(_, v)| v.net == n.gnd).unwrap().1.position;
-    assert!(at.dist(mm(EDGE.0, EDGE.1)) <= 2.1e6, "{at:?}");
+    let via = b.vias().find(|(_, v)| v.net == n.gnd).unwrap().1;
+    assert!(via.position.dist(mm(EDGE.0, EDGE.1)) <= 2.0e6, "{:?}", via.position);
+    assert_eq!(via.finish, finish, "its hole is finished as it was");
 }
 
 /// Vias something needs keep their place, however many stitches are near.

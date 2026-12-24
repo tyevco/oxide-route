@@ -223,20 +223,6 @@ impl PourPieces {
         })
     }
 
-    /// The piece of the zone at `n` (in [`PourPieces::zones`]) at `p`, or within a cell of it
-    /// (`None`: no copper the net joins).
-    pub fn piece_at(&self, n: usize, p: Point) -> Option<u32> {
-        let (g, poured) = &self.zones[n];
-        let (open, nx, origin) = g.open.raster();
-        let (i, j) = ((p.x - origin.x).div_euclid(CELL), (p.y - origin.y).div_euclid(CELL));
-        let near = [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1)];
-        near.into_iter().find_map(|(di, dj)| {
-            let (i, j) = (i + di, j + dj);
-            let k = (j * nx as i64 + i) as usize;
-            (i >= 0 && j >= 0 && i < nx as i64 && k < open.len()).then(|| poured.of[k]).filter(|&p| p != 0)
-        })
-    }
-
     /// Thermal pads with too few kept spokes (`drc::thermal_pads`, under
     /// `drc::MIN_RESOLVED_SPOKES`), all to pieces nothing else of the net joins: the EDA tool
     /// calls such a pad starved ("connected to isolated island") whatever tracks join it to the
@@ -582,7 +568,7 @@ mod tests {
         assert_ne!(bare.piece_near(mm(3.0, 5.0), CELL), bare.piece_near(mm(8.0, 5.0), CELL));
     }
 
-    /// The necks [`refilled`] names: under the width asked, not above, with both parts' joints.
+    /// The necks [`refilled`] names: under the width asked, not above.
     #[test]
     fn necks_are_named_where_they_are() {
         for (way, found) in [(0.3, 1), (0.36, 1), (0.5, 0), (0.1, 0)] {
@@ -593,7 +579,7 @@ mod tests {
             let z = &refilled(&b, 400 * UM, None)[0];
             assert_eq!(z.thin.len(), found, "{way}");
             for t in &z.thin {
-                assert_eq!((t.parts, t.necks.len(), t.necks[0].carries), (2, 1, true));
+                assert_eq!((t.parts, t.necks.len()), (2, 1));
                 let near = |p: &Point| p.dist(mm(10.0, 10.0)) < 0.6e6;
                 assert!(t.necks[0].across.iter().all(near), "{:?}", t.necks[0].across);
             }
