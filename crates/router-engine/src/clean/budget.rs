@@ -903,16 +903,24 @@ fn alone_within(
 
 /// `board` with `found` laid out, and why it is not taken (`None`: it is). Where all that is
 /// wrong with it is a starved thermal pad, the pad gets a stub onto its pour, as in the
-/// thermals stage.
+/// thermals stage, where the pour still has copper there once poured again.
 fn settled(board: &Board, found: &Found, net: NetId, terms: &Terms, snap: Coord) -> (Board, Option<Refused>) {
     let mut trial = laid_out(board, found, snap);
     let set: BTreeSet<NetId> = found.keys().copied().collect();
     let mut no = terms.judge(board, &trial, net, &set).err();
+    let bare = trial.clone();
     if terms.stubs
         && no.as_ref().is_some_and(|r| r.starved)
         && crate::thermals::stub_starved_thermals(&mut trial, snap) > 0
     {
-        no = terms.judge(board, &trial, net, &set).err();
+        let pours = terms.whole.now.moved(board, &trial);
+        let lands = |t: &router_core::board::Track| {
+            [t.seg.a, t.seg.b].iter().any(|&e| pours.covers(t.layer, e, |n| n == t.net))
+        };
+        let mut stubs = trial.tracks().filter(|(id, t)| bare.get_track(*id) != Some(*t));
+        if stubs.all(|(_, t)| lands(t)) {
+            no = terms.judge(board, &trial, net, &set).err();
+        }
     }
     (trial, no)
 }
