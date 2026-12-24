@@ -7,8 +7,9 @@
 //! copper goes on past the window) are split in two sides, every way there is, and the
 //! narrowest cut between the sides, all ways together, is compared: the largest flow through
 //! the cells. What is outside the window did not change, so no cut of the net anywhere gets
-//! narrower where none in the window does. With more than [`ALL_SPLITS`] such places only one
-//! or two of them against the rest, and every one against every other, are compared.
+//! narrower where none in the window does. With more than [`ALL_SPLITS`] such places every one
+//! against every other is compared, and of the [`MAX_TERMINALS`] nearest the change one or two
+//! against the rest.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -32,7 +33,8 @@ const MARGIN: Coord = 300_000;
 /// a half cells on tracks of the same width laid at another angle. (Its caller holds
 /// the widths themselves.)
 const SLACK: (f64, f64) = (0.04, 32_500.0);
-/// Places fed or tapped compared, the nearest to the change first.
+/// Most places fed or tapped of which one or two are split from the rest, the nearest to the
+/// middle of the change first.
 const MAX_TERMINALS: usize = 8;
 
 /// Most places fed or tapped of which every split in two sides is compared.
@@ -114,9 +116,8 @@ fn window_carries(before: &Board, after: &Board, net: NetId, l: LayerId, w: Rect
     let mut taps: Vec<(f64, Vec<u32>)> =
         taps.into_iter().map(|t| (t.iter().map(|&c| grid.at(c).dist(mid)).fold(f64::INFINITY, f64::min), t)).collect();
     taps.sort_by(|x, y| x.0.total_cmp(&y.0).then_with(|| x.1.cmp(&y.1)));
-    taps.truncate(MAX_TERMINALS);
     let taps: Vec<Vec<u32>> = taps.into_iter().map(|t| t.1).collect();
-    let n = taps.len();
+    let (all, n) = (taps.len(), taps.len().min(MAX_TERMINALS));
     let holds = |was: f64, now: f64| {
         let least = was - (SLACK.0 * was).max(SLACK.1 / grid.cell as f64);
         let ok = least <= 0.0 || now >= least;
@@ -133,7 +134,8 @@ fn window_carries(before: &Board, after: &Board, net: NetId, l: LayerId, w: Rect
     };
     // The first tap is always on the second side: the other way round is the same split.
     let few = |side: u32| n <= ALL_SPLITS || side.count_ones() <= 2 || side.count_ones() as usize >= n - 2;
-    (n <= ALL_SPLITS || both(&|f| f.cuts(n)))
+    // Every two of them all: a strand's own ends may be far from the middle.
+    (all <= ALL_SPLITS || both(&|f| f.cuts(all)))
         && (1..1u32 << n.saturating_sub(1)).filter(|&k| few(k)).all(|k| both(&|f| vec![f.split(n, k << 1)]))
 }
 
@@ -509,6 +511,20 @@ mod tests {
         let (d, _) = twin(&c, &ids, 10);
         assert!(carries_as_much(&c, &c, &d, n), "the step alone passes");
         assert!(!carries_as_much(&b, &c, &d, n));
+    }
+
+    /// A strand is missed however many places the net has nearer the middle of the change.
+    #[test]
+    fn a_strand_past_many_other_vias_counts() {
+        let (mut b, n) = rail();
+        let ps = b.vias().next().unwrap().1.padstack;
+        for k in 1..12 {
+            b.add_via(n, at(5_300 + 450 * k, 5_600), ps, None, FixedState::Unfixed).unwrap();
+        }
+        let (p, q) = (at(5_000, 5_000), at(11_000, 5_000));
+        lay(&mut b, n, &[p, q], 400);
+        let beside = lay(&mut b, n, &[p, at(5_000, 6_200), at(11_000, 6_200), q], 400);
+        assert!(!carries_as_much(&b, &b, &without(&b, &beside), n));
     }
 
     /// Two strands that share a short common piece now carry what one does.

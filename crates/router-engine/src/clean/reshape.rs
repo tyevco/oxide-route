@@ -419,11 +419,13 @@ fn reshape(board: &mut Board, nets: &[NetId], snap: Coord, own_pour: bool) -> us
         }
         let changed = done > before;
         if own_pour {
+            let was = board.clone();
             let removed = crate::remove_own_pour_tracks(board);
             if removed > 0 {
                 done += removed;
                 judge.cur = kinds_of(&router_core::drc::check(board));
-                judge.whole = pours::Whole::of(board);
+                // Pours are judged against the start still.
+                judge.whole.moved(&was, board);
                 judge.off = off_all(board);
                 for key in std::mem::take(&mut judge.covered) {
                     judge.tried.remove(&key);

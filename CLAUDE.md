@@ -156,11 +156,11 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   never a pair's, a match group's (its reference included), one with a length window or in a
   skew rule, one of a class with an impedance target, rise time or other high-speed rule, nor
   a clock (told by the name of the net or class, since no board file says: `CLK`, `CLOCK`,
-  `XTAL`, `OSC` anywhere, or a word such as `SCK`, `SCL`, `CK`, `XIN`; rather one net too
-  many). `router_engine::reshape_plain` (the pipeline runs a stage with
+  `XTAL`, `OSC` anywhere, a word such as `CK`, `XIN`, or one ending in `SCK`, `SCL`; rather
+  one net too many). `router_engine::reshape_plain` (the pipeline runs a stage with
   `Stage::reshapes_plain` inside it) unlocks just those, locks every other net's unlocked
   copper, and undoes the whole stage if any track or via out of bounds, or locked by the
-  design on any net, is not exactly as it was.
+  design on any net, is not exactly as it was, or a net out of bounds has any more.
   A held via that its island's copper joins on one layer only (a kept fan-out escape:
   pad, stub, via) is where that island is routed from, on the via's other layers
   (`access::open_held_vias`; loose track ends of the island stay accessible too), so
@@ -678,10 +678,11 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   most half the length replaced + 1 mm (not at all on a switch node), no `drc::check` kind
   ends above its count when the stage began, `TrackInOwnPour` included, and the net carries
   as much (`capacity::carries_as_much`: round the change its copper is rastered before and
-  after, and between the pads, vias and window edges it is fed at, split in two sides every
-  way, the largest flow may be less than when the pass began only by the raster's error:
-  so true parallel strands stay and doubled copper counts once). `heal` puts tracks a trial only split back whole, so
-  untouched copper is written back byte for byte. Covered tracks are taken off after each
+  after, and between any two of the pads, vias and window edges it is fed at, and between
+  sides of them where they are few, the largest flow may be less than when the pass began
+  only by the raster's error: so true parallel strands stay and doubled copper counts once).
+  `heal` puts tracks a trial only split back whole, so untouched copper is written back byte
+  for byte. Covered tracks are taken off after each
   round, at most `ROUNDS`; a fault is tried again only when copper within 3 mm of it changed.
   Arc chords and meanders stay. Log target `clean_held` (debug: what stays; trace: why).
   `PourEdgeAngle` (own check `pour_edge_angles`) flags outline / cut-out edges off

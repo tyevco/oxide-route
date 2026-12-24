@@ -66,7 +66,8 @@ fn high_speed_rule(class: &NetClass) -> bool {
 
 /// `true` if `name` (of a net or class) names a clock or crystal: it holds `CLK`, `CLOCK`,
 /// `XTAL` or `OSC`, or one of its words, numbers aside, is a short form of one (`CK`,
-/// `SCK`, `SCL`, `XIN`, …). Rather one net too many: such a net only keeps its copper.
+/// `SCK`, `SCL`, `XIN`, …) or ends in `SCK` or `SCL` (`SPISCK`). Rather one net too many:
+/// such a net only keeps its copper.
 fn names_clock(name: &str) -> bool {
     const WORDS: [&str; 17] = [
         "CK", "CKE", "SCK", "SCL", "MCK", "BCK", "LRCK", "TCK", "SWCK", "HCK", "PCK", "XI", "XO", "XIN", "XOUT", "XTI",
@@ -76,7 +77,11 @@ fn names_clock(name: &str) -> bool {
     ["CLK", "CLOCK", "XTAL", "OSC"].iter().any(|k| name.contains(k))
         || name.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| {
             let digit = |c: char| c.is_ascii_digit();
-            WORDS.contains(&w.trim_matches(digit)) || w.split(digit).any(|p| p.len() > 1 && WORDS.contains(&p))
+            let short = w.trim_matches(digit);
+            WORDS.contains(&short)
+                || short.ends_with("SCK")
+                || short.ends_with("SCL")
+                || w.split(digit).any(|p| p.len() > 1 && WORDS.contains(&p))
         })
 }
 
@@ -84,8 +89,8 @@ fn names_clock(name: &str) -> bool {
 /// ([`crate::hold_other_nets`]) of the nets [`keeps_shape`] has nothing against, and what
 /// the run itself laid on them. All unlocked copper of the other nets is locked meanwhile.
 /// Afterwards every track and via out of bounds (those nets', and any net's that the design
-/// locks) has to be there still, unchanged; if one is not, the board is put back as it was
-/// and the result is `None`.
+/// locks) has to be there still, unchanged, and the nets out of bounds may have no copper
+/// more; if not, the board is put back as it was and the result is `None`.
 pub fn reshape_plain<T>(board: &mut Board, held: Option<&Held>, f: impl FnOnce(&mut Board) -> T) -> Option<T> {
     let kept: HashSet<NetId> = board.nets().map(|(n, _)| n).filter(|&n| keeps_shape(board, n).is_some()).collect();
     let before = board.clone();
@@ -110,6 +115,7 @@ pub fn reshape_plain<T>(board: &mut Board, held: Option<&Held>, f: impl FnOnce(&
 
 /// The copper out of a clean-up's bounds, item by item.
 struct Bounds {
+    nets: HashSet<NetId>,
     tracks: Vec<(TrackId, Track)>,
     vias: Vec<(ViaId, Via)>,
 }
@@ -119,25 +125,32 @@ impl Bounds {
         let out =
             |n: NetId, f: FixedState| kept.contains(&n) || matches!(f, FixedState::UserFixed | FixedState::System);
         Bounds {
+            nets: kept.clone(),
             tracks: board.tracks().filter(|(_, t)| out(t.net, t.fixed)).map(|(id, t)| (id, t.clone())).collect(),
             vias: board.vias().filter(|(_, v)| out(v.net, v.fixed)).map(|(id, v)| (id, v.clone())).collect(),
         }
     }
 
     fn kept_on(&self, board: &Board) -> bool {
+        let of = |n: NetId| self.nets.contains(&n);
         self.tracks.iter().all(|(id, t)| board.get_track(*id) == Some(t))
             && self.vias.iter().all(|(id, v)| board.get_via(*id) == Some(v))
+            && board.tracks().filter(|(_, t)| of(t.net)).count() == self.tracks.iter().filter(|x| of(x.1.net)).count()
+            && board.vias().filter(|(_, v)| of(v.net)).count() == self.vias.iter().filter(|x| of(x.1.net)).count()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use router_core::{LayerId, Point};
 
     #[test]
     fn clocks_are_told_by_name() {
-        for n in ["REFCLK", "/a/MCLK", "MEM_SCK", "BUS_SCL", "DDR_CK0", "CLKREQ_L", "XTAL_IN", "OSC32K", "XIN", "CK2A"]
-        {
+        for n in [
+            "REFCLK", "/a/MCLK", "MEM_SCK", "BUS_SCL", "DDR_CK0", "CLKREQ_L", "XTAL_IN", "OSC32K", "XIN", "CK2A",
+            "SpiSck1",
+        ] {
             assert!(names_clock(n), "{n}");
         }
         for n in ["VDD", "GND", "LOCK_DET", "BACK_EN", "SDA", "JACK", "SW_NODE", "MAXIN", "EN_5V"] {
@@ -149,7 +162,7 @@ mod tests {
     fn kinds() -> (Board, Vec<(NetId, Option<&'static str>)>) {
         use router_core::board::{LengthWindow, MatchGroup, SkewRule};
         use router_core::rules::{LayerRule, Rules};
-        use router_core::{LayerId, Point, Polygon, Rect, Stackup};
+        use router_core::{Polygon, Rect, Stackup};
         let class = |name: &str| NetClass::new(name, LayerRule::new(150_000, 150_000));
         let edge = Polygon::from_rect(&Rect::new(Point::ORIGIN, Point::new(30_000_000, 30_000_000)));
         let mut b = Board::new("t", Stackup::kicad_signal(2), Rules::new(class("default")), edge);
@@ -242,6 +255,13 @@ mod tests {
                 });
                 assert_eq!(done.is_some(), may, "{}", b.net(net).name);
                 assert_eq!(c.tracks().count(), before.len() - usize::from(may));
+                // Nor may it lay any on a net that keeps its copper.
+                let (a, z) = (Point::new(20_000_000, 20_000_000), Point::new(25_000_000, 20_000_000));
+                let mut c = b.clone();
+                let done = reshape_plain(&mut c, held.as_ref(), |b| {
+                    b.add_track(net, LayerId(0), a, z, 150_000, FixedState::Unfixed).unwrap();
+                });
+                assert_eq!(done.is_some(), keeps_shape(&b, net).is_none(), "{}", b.net(net).name);
             }
         }
     }
