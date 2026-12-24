@@ -5,7 +5,7 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
 
-use super::pours::{Thin, Whole, off_centre};
+use super::pours::{Thin, Whole, hurts_more, off_centre};
 use super::*;
 use crate::pathfinder::{BUDGET_VIA_LENGTH, register};
 
@@ -706,6 +706,21 @@ impl Terms {
         if !self.whole.kept(board, trial) {
             return Err("a pour in parts".into());
         }
+        // A thermal pad's last spoke onto copper that leads on: the EDA tool counts none into
+        // a piece the pad alone joins, whatever else joins the pad.
+        let at = self.whole.now.cut_off(board, &self.whole.now.moved(board, trial), trial);
+        if !at.is_empty() {
+            let why = format!("{} thermal pads on spokes that lead nowhere", at.len());
+            return Err(Refused { why, long: false, starved: false, at });
+        }
+        // `leave_pours` has been: nothing takes a trace out of a supply pour after this.
+        for &n in nets {
+            if let Some(at) = hurts_more(board, trial, n) {
+                let why = format!("{} further through a supply pour", name(n));
+                let at = at.into_iter().map(|(l, p)| (l, vec![p])).collect();
+                return Err(Refused { why, long: false, starved: false, at });
+            }
+        }
         let report = router_core::drc::judge(trial);
         let now = kinds_of(&report);
         let up = |k: &(bool, K)| now[k] > self.start.get(k).copied().unwrap_or(0);
@@ -926,7 +941,7 @@ fn settled(board: &Board, found: &Found, net: NetId, terms: &Terms, snap: Coord)
 }
 
 /// Where the movable copper of `net` runs, a point every half millimetre.
-fn copper_at(board: &Board, net: NetId) -> Vec<(LayerId, Vec<Point>)> {
+pub(super) fn copper_at(board: &Board, net: NetId) -> Vec<(LayerId, Vec<Point>)> {
     let tracks = board.tracks().map(|(_, t)| t).filter(|t| t.net == net && t.fixed == FixedState::Unfixed);
     tracks
         .map(|t| {

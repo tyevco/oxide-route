@@ -8,25 +8,29 @@
 //! then takes a copy of the board that differs in some tracks and vias, pouring again only
 //! round those.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::Board;
 use crate::board::{CopperArea, Track, Via};
+use crate::drc::ThermalPad;
 use crate::fill::{CELL, Fill, FillMask};
 use crate::geom::{Core, Point, Shape};
-use crate::ids::{ItemRef, NetId, ZoneId};
+use crate::ids::{ItemRef, NetId, PadId, ZoneId};
 use crate::layer::LayerId;
 
 /// What of one zone's pour no track or via decides.
 #[derive(Debug)]
 struct Ground {
     area: CopperArea,
+    /// Its place in `Board::copper_areas`.
+    index: usize,
     zone: ZoneId,
     /// The cells no pad, keepout, relief or zone that fills first takes, the zone's minimum
     /// width allowed for.
     open: FillMask,
     /// Per thermal pad: the ends of its spokes, just past them.
-    spokes: Vec<Vec<Point>>,
+    spokes: Vec<(PadId, Vec<Point>)>,
     /// Pads the pour flows over.
     pads: Vec<Point>,
 }
@@ -40,6 +44,9 @@ struct Poured {
     of: Vec<u32>,
     /// Cells of each such piece, the largest first.
     pieces: Vec<u32>,
+    /// Per thermal pad, per spoke: whether nothing else of the net joins the piece it leads to
+    /// (`None`: it leads to none here).
+    alone: Vec<Vec<Option<bool>>>,
 }
 
 /// Every zone's pour as the EDA tool refills it (see the module).
@@ -89,7 +96,7 @@ impl PourPieces {
         let mut zones = Vec::new();
         for (k, area) in areas.iter().enumerate() {
             let Some(zone) = area.zone else { continue };
-            let ground = Arc::new(Ground::of(board, zone, area, thermal.iter().filter(|t| t.area == k)));
+            let ground = Arc::new(Ground::of(board, zone, (k, area), thermal.iter().filter(|t| t.area == k)));
             let mut taken = vec![0u16; ground.open.raster().0.len()];
             for it in board.query_rect(area.layer, ground.open.reach(board, area)) {
                 ground.mark(board, it, |c| taken[c] += 1);
@@ -133,7 +140,7 @@ impl PourPieces {
         if Arc::ptr_eq(was, now) {
             return false;
         }
-        let mut parts: std::collections::HashMap<(u32, u32), u32> = std::collections::HashMap::new();
+        let mut parts: HashMap<(u32, u32), u32> = HashMap::new();
         // Along the rows: cells beside each other are mostly of the same pieces.
         let mut run = ((0, 0), 0);
         for pair in was.of.iter().copied().zip(now.of.iter().copied()).chain([(0, 0)]) {
@@ -145,7 +152,7 @@ impl PourPieces {
             }
             run.1 += 1;
         }
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         parts.iter().filter(|&(_, &c)| mm2(c) >= least).any(|((a, _), _)| !seen.insert(*a))
     }
 
@@ -204,6 +211,58 @@ impl PourPieces {
         })
     }
 
+    /// Thermal pads with too few kept spokes (`drc::thermal_pads`, under
+    /// `drc::MIN_RESOLVED_SPOKES`), all to pieces nothing else of the net joins: the EDA tool
+    /// calls such a pad starved ("connected to isolated island") whatever tracks join it to the
+    /// rest, which `StarvedThermal` counts as spokes. `board`: the one these pours are of.
+    fn alone(&self, board: &Board) -> Vec<ThermalPad> {
+        let mut out = crate::drc::thermal_pads(board);
+        let thermal: HashMap<(usize, PadId), &Vec<Option<bool>>> = self
+            .zones
+            .iter()
+            .flat_map(|(g, p)| g.spokes.iter().zip(&p.alone).map(|((pad, _), leads)| ((g.index, *pad), leads)))
+            .collect();
+        out.retain(|t| {
+            let Some(leads) = thermal.get(&(t.area, t.pad)) else { return false };
+            if !(1..crate::drc::MIN_RESOLVED_SPOKES).contains(&t.fill_spokes()) {
+                return false;
+            }
+            // Other copper of the net on the spoke is on its piece too.
+            let met = |s: &Shape| {
+                board.query_rect(t.layer, s.bbox()).into_iter().any(|it| {
+                    matches!(it, ItemRef::Track(_) | ItemRef::Via(_))
+                        && board.item_net(it) == Some(t.net)
+                        && board.item_shape(it, t.layer).is_some_and(|o| o.intersects(s))
+                })
+            };
+            let kept = t.spokes.iter().zip(&t.resolved).zip(*leads).filter(|((_, r), _)| **r);
+            kept.into_iter().all(|((s, _), lead)| *lead == Some(true) && !met(&s.shape()))
+        });
+        out
+    }
+
+    /// Thermal pads `after`, the pours of `trial`, leaves on spokes that lead nowhere
+    /// ([`PourPieces::alone`]) and these, the pours of `board`, do not: per pad its layer and
+    /// where the spokes ended that it had. (One that had none has not lost by it.)
+    pub fn cut_off(&self, board: &Board, after: &PourPieces, trial: &Board) -> Vec<(LayerId, Vec<Point>)> {
+        let mut now = after.alone(trial);
+        if now.is_empty() {
+            return Vec::new();
+        }
+        let had: HashSet<(usize, PadId)> = self.alone(board).iter().map(|t| (t.area, t.pad)).collect();
+        now.retain(|t| !had.contains(&(t.area, t.pad)));
+        let before = if now.is_empty() { Vec::new() } else { crate::drc::thermal_pads(board) };
+        let was = |t: &ThermalPad| before.iter().find(|b| (b.area, b.pad) == (t.area, t.pad));
+        now.iter()
+            .filter_map(was)
+            .filter(|t| t.fill_spokes() > 0)
+            .map(|t| {
+                let kept = t.spokes.iter().zip(&t.resolved).filter(|(_, r)| **r);
+                (t.layer, kept.map(|(s, _)| s.end).collect())
+            })
+            .collect()
+    }
+
     /// Each zone's pieces, in the order of `Board::copper_areas`.
     pub fn zones(&self) -> impl Iterator<Item = ZonePieces<'_>> {
         self.zones.iter().map(|(g, p)| ZonePieces {
@@ -228,7 +287,7 @@ impl Ground {
     fn of<'a>(
         board: &Board,
         zone: ZoneId,
-        area: &CopperArea,
+        (index, area): (usize, &CopperArea),
         thermal: impl Iterator<Item = &'a crate::drc::ThermalPad>,
     ) -> Ground {
         let z = board.zone(zone);
@@ -239,7 +298,7 @@ impl Ground {
         let half = width / 2;
         let gap = z.thermal.map_or(0, |t| t.gap.max(0));
         let mut spokes = Vec::new();
-        let mut relieved = std::collections::HashSet::new();
+        let mut relieved = HashSet::new();
         for t in thermal {
             relieved.insert(t.pad);
             if let Some(s) = board.pad(t.pad).shape_on(area.layer) {
@@ -250,7 +309,7 @@ impl Ground {
                 let on = |v: i64| (v as f64 * CELL as f64 / len / 2.0).round() as i64;
                 Point::new(s.end.x + on(d.x), s.end.y + on(d.y))
             };
-            spokes.push(t.spokes.iter().map(past).collect());
+            spokes.push((t.pad, t.spokes.iter().map(past).collect()));
         }
         for (_, o) in
             board.zones().filter(|(_, o)| o.layer == area.layer && o.net != area.net && o.priority > z.priority)
@@ -261,7 +320,7 @@ impl Ground {
         }
         let on = |&p: &crate::ids::PadId| !relieved.contains(&p) && board.pad(p).layers.contains(area.layer);
         let pads = board.net(area.net).pads.iter().copied().filter(on).map(|p| board.pad(p).position).collect();
-        Ground { area: area.clone(), zone, open, spokes, pads }
+        Ground { area: area.clone(), index, zone, open, spokes, pads }
     }
 
     /// Calls `on` with each open cell track or via `it` takes.
@@ -285,9 +344,13 @@ impl Ground {
             }
             k
         }
-        for ends in &self.spokes {
-            let on: Vec<u32> = ends.iter().filter_map(|&p| fill.piece_near(p, CELL)).collect();
-            for &p in &on {
+        let leads = |(_, ends): &(PadId, Vec<Point>)| -> Vec<Option<u32>> {
+            ends.iter().map(|&p| fill.piece_near(p, CELL)).collect()
+        };
+        let leads: Vec<Vec<Option<u32>>> = self.spokes.iter().map(leads).collect();
+        let spokes: Vec<Vec<u32>> = leads.iter().map(|l| l.iter().copied().flatten().collect()).collect();
+        for on in &spokes {
+            for &p in on {
                 let (a, b) = (root(&up, on[0]), root(&up, p));
                 up[a.max(b) as usize] = a.min(b);
                 held[p as usize] = true;
@@ -297,11 +360,19 @@ impl Ground {
         let l = self.area.layer;
         let vias = board.vias().filter(|(_, v)| v.net == net && v.layers.contains(l)).map(|(_, v)| v.position);
         let tracks = board.tracks().filter(|(_, t)| t.net == net && t.layer == l).flat_map(|(_, t)| [t.seg.a, t.seg.b]);
+        // How many of the net's pads, vias and tracks join each piece.
+        let mut joined = vec![0u32; up.len()];
         for p in self.pads.iter().copied().chain(vias).chain(tracks) {
             if let Some(k) = fill.piece_near(p, CELL) {
                 held[k as usize] = true;
+                joined[k as usize] += 1;
             }
         }
+        for on in &spokes {
+            let on: std::collections::BTreeSet<u32> = on.iter().copied().collect();
+            on.into_iter().for_each(|k| joined[k as usize] += 1);
+        }
+        let alone = leads.iter().map(|l| l.iter().map(|k| k.map(|k| joined[k as usize] == 1)).collect()).collect();
         let mut sizes = vec![(0u32, false); up.len()];
         for (k, &held) in held.iter().enumerate().skip(1) {
             let r = root(&up, k as u32) as usize;
@@ -313,7 +384,7 @@ impl Ground {
         let of = fill.piece_cells().iter().map(|&k| piece[k as usize]).collect();
         let mut pieces: Vec<u32> = sizes.iter().filter(|s| s.1).map(|s| s.0).collect();
         pieces.sort_unstable_by(|a, b| b.cmp(a));
-        Poured { taken, of, pieces }
+        Poured { taken, of, pieces, alone }
     }
 }
 
@@ -376,7 +447,7 @@ mod tests {
         assert_eq!(a.zones.len(), b.zones.len());
         for ((_, x), (_, y)) in a.zones.iter().zip(&b.zones) {
             assert_eq!((&x.taken, &x.pieces), (&y.taken, &y.pieces));
-            assert_eq!(x.of, y.of);
+            assert_eq!((&x.of, &x.alone), (&y.of, &y.alone));
         }
     }
 
@@ -409,6 +480,36 @@ mod tests {
         let back = cut.moved(&b, &c);
         same(&back, &PourPieces::new(&c));
         assert_eq!(count(&back), 1);
+    }
+
+    /// A pad whose one spoke leads into a pocket nothing else joins.
+    #[test]
+    fn a_pad_alone_on_its_piece_is_found() {
+        let relief = ThermalRelief { gap: 250 * UM, spoke_width: 300 * UM, connection: ZoneConnection::Thermal };
+        let (before, gnd, s) = board(Some(relief));
+        let was = PourPieces::new(&before);
+        let mut b = before.clone();
+        // The left pad keeps two of its (diagonal) spokes with the upper ones blocked; with
+        // another, one, into the half the track cuts off.
+        track(&mut b, s, (10.0, 1.0), (10.0, 19.0));
+        track(&mut b, s, (4.2, 10.8), (5.8, 10.8));
+        assert!(was.cut_off(&before, &was.moved(&before, &b), &b).is_empty());
+        track(&mut b, s, (5.7, 9.2), (5.9, 9.2));
+        let cut = was.moved(&before, &b);
+        same(&cut, &PourPieces::new(&b));
+        let left = was.cut_off(&before, &cut, &b);
+        assert_eq!(left.len(), 1);
+        assert!(left[0].0 == TOP && left[0].1.len() == 4);
+        assert!(left[0].1.iter().all(|p| p.dist(mm(5.0, 10.0)) < 1_500_000.0));
+        assert!(cut.cut_off(&b, &cut, &b).is_empty(), "it was so before");
+        // Vias of the net join it: in that half, or on the spoke that is left.
+        let round = Shape::circle(Point::ORIGIN, 150 * UM);
+        let ps = b.add_padstack(Padstack::through("v", b.stackup().all(), round, 150 * UM));
+        for at in [mm(5.0, 5.0), mm(4.5, 9.5)] {
+            let mut c = b.clone();
+            c.add_via(gnd, at, ps, None, FixedState::Unfixed).unwrap();
+            assert!(was.cut_off(&before, &PourPieces::new(&c), &c).is_empty());
+        }
     }
 
     /// Two tracks with a way between their voids the fab could make, but narrower than the

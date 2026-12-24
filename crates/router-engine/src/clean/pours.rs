@@ -204,6 +204,29 @@ fn hurts(board: &Board, net: NetId) -> bool {
     pour_traces(board).iter().any(|t| t.net == net && t.hurts())
 }
 
+/// Where the traces of `net` that hurt supply pours on `trial` run, on whose layers, if they hurt
+/// them materially more than on `board`: `TraceInPour` is counted once per net and zone, however
+/// far the trace runs there.
+pub(super) fn hurts_more(board: &Board, trial: &Board, net: NetId) -> Option<Vec<(LayerId, Point)>> {
+    let of =
+        |b: &Board| -> Vec<PourTrace> { pour_traces(b).into_iter().filter(|t| t.net == net && t.hurts()).collect() };
+    let now = of(trial);
+    if now.is_empty() {
+        return None;
+    }
+    let (was, is) = (Harm::sum(&of(board), net), Harm::sum(&now, net));
+    let more = is.run > was.run + GAIN.0.max(GAIN.1 * was.run) || is.lack > was.lack;
+    more.then(|| {
+        let mut at = Vec::new();
+        for (l, points) in super::budget::copper_at(trial, net) {
+            let zones = now.iter().filter(|t| t.layer == l).map(|t| trial.zone(t.zone));
+            let zones: Vec<&Zone> = zones.collect();
+            at.extend(points.into_iter().filter(|p| zones.iter().any(|z| z.outline.contains(*p))).map(|p| (l, p)));
+        }
+        at
+    })
+}
+
 /// Nets with a trace that hurts a supply pour and that may be routed again, the most first.
 fn flagged(board: &Board, opts: &RouteOptions) -> Vec<NetId> {
     let traces = pour_traces(board);
@@ -604,6 +627,43 @@ mod tests {
         assert_eq!(off_centre(&b, s), 0);
         b.add_track(s, TOP, mm(12.1, 12.0), mm(14.0, 12.0), 150 * UM, FixedState::Unfixed).unwrap();
         assert_eq!(off_centre(&b, s), 1);
+    }
+
+    /// One warning per net and pour is no licence to run further in it.
+    #[test]
+    fn a_trace_further_through_a_supply_pour_hurts_it_more() {
+        let board = |ways: &[(f64, f64)]| {
+            let (mut b, s) = pocket(1.0);
+            let old: Vec<_> = b.tracks().map(|(id, _)| id).collect();
+            old.into_iter().for_each(|id| {
+                b.remove_track(id);
+            });
+            let rail = b.add_net("VCC3V3", None).unwrap();
+            let zone = Zone { net: rail, layer: LayerId(1), ..b.zones().next().unwrap().1.clone() };
+            b.add_zone(zone).unwrap();
+            let round = Shape::circle(Point::ORIGIN, 300 * UM);
+            let ps = b.add_padstack(Padstack::through("v", b.stackup().all(), round, 300 * UM));
+            for y in [2.0, 18.0] {
+                b.add_via(rail, mm(10.0, y), ps, None, FixedState::UserFixed).unwrap();
+            }
+            for &(x, y) in ways {
+                b.add_track(s, LayerId(1), mm(x, y), mm(17.0, y), 150 * UM, FixedState::Unfixed).unwrap();
+            }
+            let warnings = router_core::drc::traces_in_pours(&b).len();
+            (b, s, warnings)
+        };
+        let (short, s, n) = board(&[(5.0, 5.0)]);
+        let (long, _, m) = board(&[(5.0, 5.0), (8.0, 8.0)]);
+        assert_eq!((n, m), (1, 1), "the check counts both alike");
+        assert!(hurts_more(&short, &short, s).is_none());
+        assert!(hurts_more(&long, &short, s).is_none());
+        let at = hurts_more(&short, &long, s).expect("9 mm more");
+        assert!(at.iter().all(|a| a.0 == LayerId(1)) && at.iter().any(|a| a.1.y == mm(0.0, 8.0).y));
+        // Too short to hurt the pour, a trace may cross it.
+        let (none, _, _) = board(&[]);
+        let (across, _, k) = board(&[(14.0, 5.0)]);
+        assert_eq!(k, 0);
+        assert!(hurts_more(&none, &across, s).is_none());
     }
 
     /// A ground pour of 18 × 18 mm on the bottom, joined to one on top at its four corners, and

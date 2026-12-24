@@ -772,7 +772,12 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   that cannot do with so few is left at once). A way is kept only if the net is no longer
   over (or less), nothing is less connected, thinner or off a via's centre, copper is up by
   ≤ 50 % + 2 mm plus `BUDGET_VIA_LENGTH` per via saved, every other net's pour stays whole as
-  `leave_pours` judges it (`Whole`, `Thin`, islands) and no DRC kind is up (`drc::judge`);
+  `leave_pours` judges it (`Whole`, `Thin`, islands), its traces that hurt a supply pour
+  (`TraceInPour`, counted once per net and zone) run no further there (over 1 mm and 10 %)
+  nor squeeze it more (`pours::hurts_more`; no later stage takes them out), no thermal pad
+  is left on one spoke into a piece nothing else of its net joins (`PourPieces::cut_off`,
+  KiCad's "connected to isolated island", which `StarvedThermal` misses where a track joins
+  the pad) and no DRC kind is up (`drc::judge`);
   where a refusal shows is priced and the net searched again. Neighbours are only
   straightened, by routes that do not turn inside a pad (`optimize::straighten_off_pads`);
   a thermal pad a change starves gets the thermals stage's stub, if it ends on copper the
