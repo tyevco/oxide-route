@@ -269,6 +269,37 @@ fn written_board_reads_back_identically() {
     }
 }
 
+/// Areas without pours laid on the board are added to the file as rule areas that forbid only
+/// pours: the rest stays byte for byte, they read back as they were, a second write adds none
+/// again and a later one gets an id of its own.
+#[test]
+fn areas_without_pours_are_written_as_rule_areas() {
+    use router_core::{LayerId, LayerSet, Polygon, Rect};
+    use router_dsn::{read_kicad, write_kicad};
+    for name in ["mini.kicad_pcb", "mini_v9.kicad_pcb"] {
+        let src = std::fs::read_to_string(fixture(name)).unwrap();
+        let mut kb = load(name);
+        let had = kb.board.pour_keepouts.len();
+        let area = |x: f64| Polygon::from_rect(&Rect::new(kc(x, 6.0), kc(x + 1.0, 5.0)));
+        kb.board.add_pour_area("NO_POUR_SLIVER_1", area(5.0), LayerSet::single(LayerId(0))).unwrap();
+        let once = write_kicad(&kb.board, &kb.context, &src).unwrap().text;
+        let body = src.trim_end().strip_suffix(')').unwrap().trim_end();
+        let added = once.strip_prefix(body).expect("the source as it was");
+        assert_eq!(added.matches("(copperpour not_allowed)").count(), 1);
+        assert_eq!(added.matches("(net 0)").count(), usize::from(name.contains("v9")));
+        let pro = std::fs::read_to_string(fixture(name).with_extension("kicad_pro")).unwrap();
+        let mut back = read_kicad(&once, Some(&pro), &KicadOptions::default()).unwrap();
+        assert_eq!(back.board.pour_keepouts.len(), had + 1);
+        let (a, b) = (back.board.pour_keepouts.last().unwrap(), kb.board.pour_keepouts.last().unwrap());
+        assert_eq!((&a.name, &a.layers, a.shape.bbox()), (&b.name, &b.layers, b.shape.bbox()));
+        assert_eq!(write_kicad(&back.board, &back.context, &once).unwrap().text.trim_end(), once.trim_end());
+        back.board.add_pour_area("NO_POUR_SLIVER_2", area(7.0), LayerSet::single(LayerId(0))).unwrap();
+        let twice = write_kicad(&back.board, &back.context, &once).unwrap().text;
+        assert_eq!(twice.matches("0e000001-0000-4000-8000-000000000001").count(), 1);
+        assert_eq!(twice.matches("0e000001-0000-4000-8000-000000000002").count(), 1);
+    }
+}
+
 /// A via that asks for teardrops keeps asking after a re-route (its class carries it to
 /// every written via of its nets), and the source's teardrop zones, built for the old
 /// tracks, are dropped (KiCad rebuilds them on refill).

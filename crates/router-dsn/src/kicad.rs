@@ -65,6 +65,9 @@ pub struct KicadContext {
     /// Net codes (KiCad ≤ 9 files declare `(net CODE "NAME")`); empty for KiCad 10, which
     /// references nets by name.
     pub net_codes: HashMap<String, i64>,
+    /// How many of `Board::pour_keepouts` the file gave: those after them are written as rule
+    /// areas.
+    pub pour_keepouts: usize,
 }
 
 /// A loaded KiCad board.
@@ -168,7 +171,8 @@ pub fn read_kicad_with_rules(
     if let Some(setup) = root.child("setup") {
         r.setup(setup, &mut board);
     }
-    let mut ctx = KicadContext { version, layer_names: layer_names.clone(), net_codes: HashMap::new() };
+    let mut ctx =
+        KicadContext { version, layer_names: layer_names.clone(), net_codes: HashMap::new(), pour_keepouts: 0 };
     let layers = Layers { all: board.stackup().ids().collect(), names: layer_names };
     add_class_vias(&mut board, &classes, &layers);
 
@@ -227,6 +231,7 @@ pub fn read_kicad_with_rules(
     }
     raise_class_vias(&mut r, &mut board, ing.layers.names.len());
 
+    ctx.pour_keepouts = board.pour_keepouts.len();
     Ok(KicadBoard {
         board,
         context: ctx,
@@ -1932,6 +1937,7 @@ pub fn write_kicad(board: &Board, ctx: &KicadContext, src: &str) -> Result<Kicad
     let mut o = Out { board, ctx, serial: 0 };
     let segments = write_tracks(&mut out, &mut o, &m.kept_tracks);
     let vias = write_vias(&mut out, &mut o, &m.kept_vias);
+    write_pour_areas(&mut out, &o, src);
     out.push_str("\n)\n");
     Ok(KicadWrite { text: out, segments, vias, replaced })
 }
@@ -2245,6 +2251,33 @@ fn write_vias(out: &mut String, o: &mut Out<'_>, kept: &std::collections::HashSe
         ));
     }
     vias
+}
+
+/// Writes the areas without pours laid since the file was read (`Board::add_pour_area`) as rule
+/// areas that forbid nothing else.
+fn write_pour_areas(out: &mut String, o: &Out<'_>, src: &str) {
+    // A file written before has areas of this kind already, with their own ids.
+    let mut ids = (1u64..).map(|k| format!("0e000001-0000-4000-8000-{k:012x}")).filter(|id| !src.contains(id));
+    for k in o.board.pour_keepouts.iter().skip(o.ctx.pour_keepouts) {
+        let router_core::geom::Core::Polygon(outline) = &k.shape.core else { continue };
+        let layers: Vec<String> = k.layers.iter().map(|l| format!("\"{}\"", o.layer_name(l))).collect();
+        let layers = match layers.as_slice() {
+            [one] => format!("(layer {one})"),
+            many => format!("(layers {})", many.join(" ")),
+        };
+        let pts: String = outline.points().iter().map(|&p| format!("\n\t\t\t\t(xy {})", o.pt(p))).collect();
+        // Before KiCad 10 every zone names its net, a rule area none.
+        let net = if o.ctx.net_codes.is_empty() { "" } else { "\n\t\t(net 0)\n\t\t(net_name \"\")" };
+        out.push_str(&format!(
+            "\n\t(zone{net}\n\t\t{layers}\n\t\t(uuid \"{}\")\n\t\t(name \"{}\")\n\t\t(hatch edge 0.5)\n\t\t\
+             (connect_pads\n\t\t\t(clearance 0)\n\t\t)\n\t\t(min_thickness 0.25)\n\t\t(keepout\n\t\t\t\
+             (tracks allowed)\n\t\t\t(vias allowed)\n\t\t\t(pads allowed)\n\t\t\t(copperpour not_allowed)\n\t\t\t\
+             (footprints allowed)\n\t\t)\n\t\t(fill\n\t\t\t(thermal_gap 0.5)\n\t\t\t(thermal_bridge_width 0.5)\n\t\t)\n\t\t\
+             (polygon\n\t\t\t(pts{pts}\n\t\t\t)\n\t\t)\n\t)",
+            ids.next().unwrap_or_default(),
+            k.name.as_deref().unwrap_or("").replace('"', "\\\""),
+        ));
+    }
 }
 
 /// A pad's clearance override and its per-layer padstack ones (layer name, clearance).

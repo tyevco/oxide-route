@@ -322,8 +322,10 @@ impl<'a> PourTest<'a> {
                 match it {
                     ItemRef::Keepout(k) => {
                         let k = board.keepout(k);
-                        (!k.exempts(Some(area.net)) && matches!(k.kind, KeepoutKind::All) && k.holes.is_empty())
-                            .then_some((shape, None))
+                        (!k.exempts(Some(area.net))
+                            && matches!(k.kind, KeepoutKind::All | KeepoutKind::Pour)
+                            && k.holes.is_empty())
+                        .then_some((shape, None))
                     }
                     _ => pour_void(board, area, it).filter(|&d| near(&shape, slack(d))).map(|d| (shape, Some(d))),
                 }
@@ -393,8 +395,10 @@ fn spoke_survives(
             match it {
                 ItemRef::Keepout(k) => {
                     let k = board.keepout(k);
-                    (!k.exempts(Some(area.net)) && matches!(k.kind, KeepoutKind::All) && k.holes.is_empty())
-                        .then_some((shape, 0))
+                    (!k.exempts(Some(area.net))
+                        && matches!(k.kind, KeepoutKind::All | KeepoutKind::Pour)
+                        && k.holes.is_empty())
+                    .then_some((shape, 0))
                 }
                 _ => pour_void(board, area, it).map(|d| (shape, d)),
             }

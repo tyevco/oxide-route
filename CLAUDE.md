@@ -115,6 +115,10 @@ cargo run -p router-cli --release -- load board.kicad_pcb --strip-routing --infe
 # after the other stages); pairs, high-speed nets, clocks and locked copper are never touched:
 cargo run -p router-cli --release -- load board.kicad_pcb --infer-planes --clean-held \
     --kicad-out out/board_clean.kicad_pcb --drc-out out/drc.txt --out-dir out
+# Take ground vias off supply pours' edges and thin copper out of the pours (each opt-in; both
+# change the design's own unlocked copper, the second adds rule areas without pours):
+cargo run -p router-cli --release -- load board.kicad_pcb --infer-planes --clear-pour-edges \
+    --cover-slivers --kicad-out out/board_pours.kicad_pcb --drc-out out/drc.txt --out-dir out
 # Impedance of every class on every routable layer (2D field solution from the stackup):
 cargo run -p router-cli --release -- load board.kicad_pcb --infer-planes --impedance --out-dir out
 # Reader check on real KiCad boards outside the repo (connected + DRC-clean as designed):
@@ -152,7 +156,8 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   but for its unlocked tracks lying wholly inside their own net's pour, which the own-pour
   stage takes off (below), and, only where the user asks for it (`--clean-held`, off by
   default), the unlocked tracks of power and plain signal nets, which the `CleanHeld` stage
-  reshapes. Which nets those are is `router_engine::keeps_shape`'s alone to say (`scope`):
+  reshapes, and likewise (`--clear-pour-edges`, `--cover-slivers`) the free ground vias and
+  drops, and the plain tracks beside a neck, which the pour stages move (below). Which nets those are is `router_engine::keeps_shape`'s alone to say (`scope`):
   never a pair's, a match group's (its reference included), one with a length window or in a
   skew rule, one of a class with an impedance target, rise time or other high-speed rule, nor
   a clock (told by the name of the net or class, since no board file says: `CLK`, `CLOCK`,
@@ -686,6 +691,33 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   for byte. Covered tracks are taken off after each
   round, at most `ROUNDS`; a fault is tried again only when copper within 3 mm of it changed.
   Arc chords and meanders stay. Log target `clean_held` (debug: what stays; trace: why).
+  `clear_pour_edges` (the pipeline's `ClearPourEdges` stage, `--clear-pour-edges`, off by
+  default, after `CleanHeld`) works off `PourEdgeWrap`, those at a pour's outer edge before those
+  in mid-pour (`drc::layout::at_pour_edge`, told by the message; the check counts both, as the
+  board checker does). Only a ground via whose `pour_edges::Role` is `Stitching` (unlocked, in no
+  pad, no track on it) is taken off, or slid within 2 mm, and only a `Drop` (a via on one stub
+  from a pad) is slid as `slide_wrapped_drops` does; never one within 1.6 mm (or the class's
+  stitching radius) of a via of a net `keeps_shape` names, nor the nearest to one, within 1 mm of
+  a capacitor's ground pad or its nearest, within 2.5 mm of the board's edge, in a pad with
+  others, or within 1 mm of a pad that can spare no thermal spoke (`tight_pads`: a pour that
+  fills the room may take one, and the raster misjudges a spoke now and then). A stitch goes only where every place of its ground pours (planes aside) within half of
+  `drc::widest_stitching` (λ/20) of it has another in the same piece as near; one slid 1 mm or
+  less still serves what it served. Judged in one batch, then by halves: islands, `clean::pours::Whole`,
+  no pour down by over 0.2 mm², no `drc::check` kind up, fewer wraps.
+  `cover_slivers` (the `CoverSlivers` stage, `--cover-slivers`, off by default, after it) works on
+  the pours as the EDA tool refills them (`router_core::pieces::refilled`: `PourPieces` on a
+  0.05 mm raster, zones that fill first by the copper they pour and not their outline), and first
+  heeds the design's own rule areas without pours (`Board::heed_pour_areas`). A piece with a
+  neck under 0.4 mm gets a plain track beside it shoved off, else an area without pours
+  (`KeepoutKind::Pour`, `Board::add_pour_area`, named `NO_POUR_SLIVER_n`: cuts pours, never
+  tracks or vias) over the neck, and one thin all over an area over all of it; at most
+  `MAX_NECKS` per piece and `MAX_AREAS` in all, never on a reference plane, inner ground, by a
+  track of a net that keeps its shape, nor over a supply's neck, nor where it would cut a
+  speck off or come within 1 mm of a pad with at most one spoke to spare; kept only with fewer thin
+  pieces and none more that a width 0.05 mm above would find, no island more, no pour losing
+  more than the area covers, no `drc::check` kind up. `write_kicad` writes the areas laid since
+  the file was read (`KicadContext::pour_keepouts`) as rule areas that forbid only pours.
+  Both report what they leave by cause (log targets `pour_edges`, `slivers`).
   `PourEdgeAngle` (own check `pour_edge_angles`) flags outline / cut-out edges off
   0/45/90° by over 0.5°, runs of gently turning chords within an arc sagitta (flattened arcs) exempt.
   `drc::starved_thermals` (`StarvedThermal`, KiCad `starved_thermal`) counts as KiCad

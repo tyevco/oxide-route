@@ -338,6 +338,21 @@ struct RouteArgs {
     /// design locks are never touched. Off by default: existing copper is the design's.
     #[arg(long)]
     clean_held: bool,
+    /// Clear ground vias, the design's unlocked ones included, off the edges of supply pours,
+    /// which bend round them: free stitching vias are taken off where ground stays stitched as
+    /// closely as λ/20 asks, others slide to a place near by, drops along their stub. Vias that
+    /// serve a high-speed net's via, a capacitor, a thermal pad or the board edge's fence stay
+    /// (each change kept only if ground stays joined and no pour or warning kind gets worse).
+    /// Off by default: existing copper is the design's.
+    #[arg(long)]
+    clear_pour_edges: bool,
+    /// Get rid of places where a pour is narrower than 0.4 mm as KiCad refills it: a plain
+    /// unlocked track beside one is shoved off, else a rule area that only keeps pours out
+    /// (named `NO_POUR_SLIVER_n`, written with `--kicad-out`) is laid over the thin copper.
+    /// Never on a reference plane or beside a high-speed trace, and only where no island,
+    /// starved thermal pad or other warning results. Off by default: it draws into the design.
+    #[arg(long)]
+    cover_slivers: bool,
 }
 
 #[derive(Args, Debug)]
@@ -690,7 +705,7 @@ fn build_pipeline(
         p = p.fanout(router_cli::plan::fanout(cfg, (!only.is_empty()).then_some(only), style, fan.surface_rings));
     }
     let nets = routed_nets(board, args)?;
-    if args.route || args.optimize || args.tune || args.clean_held {
+    if args.route || args.optimize || args.tune || args.clean_held || args.clear_pour_edges || args.cover_slivers {
         if keep_existing {
             p = p.hold(Vec::new());
         } else if !nets.is_empty() {
@@ -792,6 +807,14 @@ fn build_pipeline(
     if args.clean_held {
         p = p.clean_held(router_pipeline::CleanHeld { own_pour: !args.no_own_pour && !args.keep_held_in_pour });
     }
+    // After the copper that could still use their room.
+    if args.clear_pour_edges {
+        p = p.clear_pour_edges();
+    }
+    // On the pours as they will be.
+    if args.cover_slivers {
+        p = p.cover_slivers();
+    }
     if args.remove_unused_pads || board.rules.limits.remove_unused_pads {
         p = p.remove_unused_pads();
     }
@@ -842,6 +865,8 @@ fn run_stages(
             | StageReport::CleanJoins(_)
             | StageReport::OwnPour(_)
             | StageReport::CleanHeld(_)
+            | StageReport::ClearPourEdges(_)
+            | StageReport::CoverSlivers(_)
             | StageReport::Custom(_) => {}
         }
     }
@@ -958,6 +983,22 @@ impl Observer for StageLog {
                     "existing power and plain signal copper cleaned up"
                 )
             }
+            StageReport::ClearPourEdges(e) => info!(
+                phase = "clear_pour_edges",
+                removed = e.removed,
+                moved = e.slid + e.drops,
+                elapsed_ms = ms,
+                "ground vias cleared off supply pours' edges"
+            ),
+            StageReport::CoverSlivers(s) => info!(
+                phase = "cover_slivers",
+                shoved = s.shoved,
+                areas = s.areas,
+                thin_before = s.before,
+                thin_left = s.after,
+                elapsed_ms = ms,
+                "thin places of the pours widened or covered"
+            ),
             StageReport::Custom(_) => info!(phase = %run.name, elapsed_ms = ms, "stage complete"),
         }
     }

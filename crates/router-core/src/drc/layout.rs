@@ -1601,10 +1601,11 @@ fn pours_scan(
             && !removed.contains(&id)
     };
     let points: Vec<(Point, Coord)> = vias.iter().map(|&(_, p, r)| (p, r + POUR_EDGE_MARGIN + half)).collect();
-    for (_, n) in fill.outer_near(&points, &keep) {
+    for (_, n, edge) in fill.outer_near(&points, 2 * half, &keep) {
         count += 1;
         if let Some(out) = out.as_deref_mut() {
-            let (vid, at, _) = vias[n];
+            let (vid, at, r) = vias[n];
+            let of = net_name(board, board.via(vid).net);
             out.push(warn(
                 board,
                 ViolationKind::PourEdgeWrap,
@@ -1612,12 +1613,23 @@ fn pours_scan(
                 ItemRef::Via(vid),
                 Some(item),
                 at,
-                0.0,
-                format!("{name}'s pour edge wraps around a via of {}", net_name(board, board.via(vid).net)),
+                if edge { 0.0 } else { (r + POUR_EDGE_MARGIN) as f64 },
+                if edge {
+                    format!("{name}'s pour edge wraps around a via of {of}")
+                } else {
+                    format!("{name}'s pour stands all round a via of {of} (in mid-pour, clear of its edge)")
+                },
             ));
         }
     }
     count
+}
+
+/// `true` for a `PourEdgeWrap` whose via is at the pour's outer edge, which bends round it.
+/// The others stand in mid-pour, `actual` nm or more from that edge: the board checker counts
+/// them too, as it reads the fill with its holes slit open to the outline.
+pub fn at_pour_edge(v: &Violation) -> bool {
+    v.kind == ViolationKind::PourEdgeWrap && v.actual == 0.0
 }
 
 /// The outlines of zones of nets other than ground, on any layer (one per distinct

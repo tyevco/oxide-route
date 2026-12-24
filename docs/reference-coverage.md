@@ -492,7 +492,10 @@ them).** — **Done (board review rule).**
   a non-ground zone, once per piece (`Fill::outer_near`). The optimiser slides router
   ground drops off non-ground zone outlines where a legal site is near and DRC is no
   worse (`wrap::slide_wrapped_drops`); pricing such via sites in the search is opt-in
-  (`--wrap-vias`). Vias of held copper are the design's.
+  (`--wrap-vias`). The message tells a via at the pour's edge from one in mid-pour, which the
+  checker counts too. Vias of held copper are the design's, unless `--clear-pour-edges` is given
+  (`router_engine::clear_pour_edges`): then ground stitching that nothing needs goes or moves,
+  while return, capacitor, thermal and edge-fence vias stay.
 
 **Other nets' traces do not slot a supply pour (its current keeps a way as wide as it
 needs).** — **Partial (board review request).**
