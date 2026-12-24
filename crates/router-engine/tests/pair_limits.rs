@@ -3,6 +3,7 @@
 
 use router_core::board::{Footprint, FootprintPin, MatchGroup, Padstack, Placement, SkewRule};
 use router_core::connectivity::ratsnest;
+use router_core::layer::Layer;
 use router_core::rules::{LayerRule, NetClass, Rules};
 use router_core::units::UM;
 use router_core::{Board, FixedState, LayerId, NetId, Point, Polygon, Rect, Shape, Stackup, drc};
@@ -18,9 +19,13 @@ const W: i64 = 100 * UM;
 
 /// `w` × `h` mm, two signal layers, 0.1 mm legs 0.15 mm apart, 0.45/0.2 mm via.
 fn board(w: f64, h: f64) -> Board {
+    on(Stackup::kicad_signal(2), w, h)
+}
+
+fn on(stackup: Stackup, w: f64, h: f64) -> Board {
     let rules = Rules::new(NetClass::new("default", LayerRule::diff(W, 100 * UM, 150 * UM)));
     let outline = Polygon::from_rect(&Rect::new(Point::ORIGIN, mm(w, h)));
-    let mut b = Board::new("t", Stackup::kicad_signal(2), rules, outline);
+    let mut b = Board::new("t", stackup, rules, outline);
     let all = b.stackup().all();
     let via = b.add_padstack(Padstack::through("Via", all, Shape::circle(Point::ORIGIN, 225 * UM), 200 * UM));
     let d = b.rules.default_class();
@@ -29,9 +34,14 @@ fn board(w: f64, h: f64) -> Board {
 }
 
 fn pad(b: &mut Board, name: &str, at: Point, net: NetId) {
-    let ps = match b.padstack_by_name("tp") {
+    pad_on(b, name, at, TOP, net);
+}
+
+fn pad_on(b: &mut Board, name: &str, at: Point, l: LayerId, net: NetId) {
+    let kind = format!("p{}", l.0);
+    let ps = match b.padstack_by_name(&kind) {
         Some(p) => p,
-        None => b.add_padstack(Padstack::smd("tp", TOP, Shape::circle(Point::ORIGIN, 75 * UM))),
+        None => b.add_padstack(Padstack::smd(kind, l, Shape::circle(Point::ORIGIN, 75 * UM))),
     };
     let fp = b.add_footprint(Footprint {
         name: name.into(),
@@ -49,17 +59,18 @@ fn run(b: &mut Board, net: NetId, l: LayerId, pts: &[(f64, f64)], fixed: FixedSt
     }
 }
 
-/// Pair `name` between pads `±0.125` mm beside `y` at `x0` and `x1`, `limit` mm uncoupled.
-fn pair(b: &mut Board, name: &str, (x0, x1): (f64, f64), y: f64, limit: f64) -> (NetId, NetId) {
+/// Pair `name` between pads `±0.125` mm beside `y` at `x0` on the top and `x1` on `far`,
+/// `limit` mm uncoupled.
+fn pair(b: &mut Board, name: &str, (x0, x1): (f64, f64), far: LayerId, y: f64, limit: f64) -> (NetId, NetId) {
     let (p, n) = (b.add_net(format!("{name}_P"), None).unwrap(), b.add_net(format!("{name}_N"), None).unwrap());
     b.add_diff_pair(name, p, n, None).unwrap();
     let class = b.net(p).class;
     let c = b.rules.class_mut(class);
     c.max_uncoupled_length = Some((limit * 5e5) as i64);
     c.intra_pair_skew_nm = Some(150 * UM);
-    for (k, x) in [x0, x1].into_iter().enumerate() {
-        pad(b, &format!("{name}P{k}"), mm(x, y + 0.125), p);
-        pad(b, &format!("{name}N{k}"), mm(x, y - 0.125), n);
+    for (k, (x, l)) in [(x0, TOP), (x1, far)].into_iter().enumerate() {
+        pad_on(b, &format!("{name}P{k}"), mm(x, y + 0.125), l, p);
+        pad_on(b, &format!("{name}N{k}"), mm(x, y - 0.125), l, n);
     }
     b.skew_rules.push(SkewRule {
         name: format!("{name} intra"),
@@ -107,7 +118,7 @@ fn meet(b: &mut Board) -> PairLimitsReport {
 /// A pair hopping splayed under a plain net that crosses its straight way.
 fn crossed(pair_fixed: FixedState, plain_fixed: FixedState) -> (Board, (NetId, NetId), NetId) {
     let mut b = board(18.0, 8.0);
-    let d = pair(&mut b, "D", (2.0, 16.0), 4.0, 0.7);
+    let d = pair(&mut b, "D", (2.0, 16.0), TOP, 4.0, 0.7);
     under(&mut b, d, (2.0, 16.0), 4.0, pair_fixed);
     let s = b.add_net("S", None).unwrap();
     pad(&mut b, "S0", mm(9.0, 1.5), s);
@@ -155,6 +166,53 @@ fn held_copper_is_never_moved() {
     assert_sound(&b);
 }
 
+/// A pair routed again keeps its return path: where its class asks for ground vias beside a
+/// change of return plane, the new layer changes have theirs.
+#[test]
+fn new_layer_changes_get_their_return_vias() {
+    let st = Stackup::new(vec![
+        Layer::signal("F.Cu").with_thickness_below(200 * UM),
+        Layer::plane("In1.Cu", Some("GND")).with_thickness_below(1_000 * UM),
+        Layer::plane("In2.Cu", Some("GND")).with_thickness_below(200 * UM),
+        Layer::signal("B.Cu"),
+    ]);
+    let (radius, back) = (1_000 * UM, LayerId(3));
+    let mut b = on(st, 18.0, 8.0);
+    let gnd = b.add_net("GND", None).unwrap();
+    // The far ends are on the other side: any route changes layer.
+    let (p, n) = pair(&mut b, "D", (2.0, 16.0), back, 4.0, 1.6);
+    // The holes of vias this close merge in the planes whichever way they lie.
+    b.drc.skip.insert("antipad_webs".into());
+    let class = b.net(p).class;
+    b.rules.class_mut(class).require_stitching_via_radius = Some(radius);
+    let ps = b.padstack_by_name("Via").unwrap();
+    for (net, s) in [(p, 1.0), (n, -1.0)] {
+        let (a, c) = (4.0 + s * 0.125, 4.0 + s * 0.475);
+        // Turns enough to take it past its limit.
+        let mut way = vec![(2.0, a)];
+        for x in [3.0, 5.0, 7.0, 9.0] {
+            way.extend([(x, a), (x + 0.35, c), (x + 1.0, c), (x + 1.35, a)]);
+        }
+        way.extend([(11.0, a), (11.35, c), (13.0, c)]);
+        run(&mut b, net, TOP, &way, FixedState::Unfixed);
+        run(&mut b, net, back, &[(13.0, c), (14.65, c), (15.0, a), (16.0, a)], FixedState::Unfixed);
+        b.add_via(net, mm(13.0, c), ps, None, FixedState::Unfixed).unwrap();
+    }
+    b.add_via(gnd, mm(13.4, 4.0), ps, None, FixedState::Unfixed).unwrap();
+    assert_sound(&b);
+    let r = meet(&mut b);
+    assert_eq!((r.over_before, r.over_after, r.rerouted.len()), (1, 0, 1), "{r:?}");
+    assert_sound(&b);
+    let of = |k: fn(NetId, NetId) -> bool, x: NetId| -> Vec<Point> {
+        b.vias().filter(|(_, v)| k(v.net, x)).map(|(_, v)| v.position).collect()
+    };
+    let (legs, ground) = (of(|a, g| a != g, gnd), of(|a, g| a == g, gnd));
+    assert!(legs.len() >= 2);
+    for v in &legs {
+        assert!(ground.iter().any(|g| g.dist(*v) <= radius as f64), "{v:?}: {ground:?}");
+    }
+}
+
 /// A run that routes only some nets leaves every other pair and plain net alone.
 #[test]
 fn only_the_nets_of_the_run_move() {
@@ -174,8 +232,8 @@ fn only_the_nets_of_the_run_move() {
 #[test]
 fn a_lane_without_room_for_meanders_takes_another_way() {
     let mut b = board(40.0, 24.0);
-    let short = pair(&mut b, "A", (6.0, 34.0), 6.0, 12.0);
-    let long = pair(&mut b, "B", (3.0, 37.0), 19.0, 12.0);
+    let short = pair(&mut b, "A", (6.0, 34.0), TOP, 6.0, 12.0);
+    let long = pair(&mut b, "B", (3.0, 37.0), TOP, 19.0, 12.0);
     under(&mut b, short, (6.0, 34.0), 6.0, FixedState::Unfixed);
     for (net, s) in [(long.0, 1.0), (long.1, -1.0)] {
         let (a, c) = (19.0 + s * 0.25, 19.0 + s * 0.125);

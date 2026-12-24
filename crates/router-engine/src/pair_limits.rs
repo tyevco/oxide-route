@@ -23,9 +23,9 @@
 //!    its lane group tuned;
 //! 3. the candidates that bring the unit nearer its limits are tried best first (at most
 //!    [`MAX_JUDGED`] a round): the plain nets in the way (at most [`MAX_MOVED`]) are routed
-//!    again round the new pair and optimised, and the board is kept only if nothing is worse
-//!    ([`Judge`]): no connection, skew rule, uncoupled limit, pour, `drc::check` kind or
-//!    width.
+//!    again round the new pair and optimised, its layer changes get the ground vias their
+//!    class asks for, and the board is kept only if nothing is worse ([`Judge`]): no
+//!    connection, return via, skew rule, uncoupled limit, pour, `drc::check` kind or width.
 //!
 //! Only `Unfixed` copper moves, and only of pairs matched in length
 //! ([`crate::skew::length_held`]): held pairs, pairs matched in delay or held in a length
@@ -769,6 +769,17 @@ fn runs_in_pours(board: &Board, unit: &Unit, found: &[router_core::drc::Violatio
     out
 }
 
+/// Gives the new layer changes of the unit's pairs the ground vias their return current
+/// needs, as `route_board` does (`stitch`); how many layer changes of theirs have none.
+fn stitch(board: &mut Board, unit: &Unit, opts: &RouteOptions, grid: &Grid) -> usize {
+    let nets: Vec<NetId> = unit.pairs.iter().flat_map(|&(p, n)| [p, n]).collect();
+    if opts.stitching_vias {
+        crate::stitch::stitch(board, grid, &nets, opts.stitch_radius, opts.stitch_all).1
+    } else {
+        0
+    }
+}
+
 /// Routes the plain nets of `moved` again round the unit's new pairs and optimises them.
 fn settle(board: &mut Board, moved: &BTreeSet<NetId>, opts: &RouteOptions, (via_cost, careful): (f64, bool)) {
     if moved.is_empty() {
@@ -849,6 +860,7 @@ fn reroute(
         excess: excesses(board),
         over: uncoupled_over(board),
     };
+    let unstitched = stitch(&mut board.clone(), unit, opts, grid);
     let mut why = "no other route".to_owned();
     let alone = sweep == 0 && unit.pairs.len() == 1;
     let mut room = Room::new(board, unit, opts, tune, grid, !alone);
@@ -862,6 +874,10 @@ fn reroute(
             return None;
         }
         let mut b = c.board.clone();
+        if stitch(&mut b, unit, opts, grid) > unstitched {
+            why = "a layer change without its return via".to_owned();
+            return None;
+        }
         settle(&mut b, &c.blockers, opts, way);
         router_core::drc::seal_vias_in_pads(&mut b, |id, _| board.get_via(id).is_none());
         let refused = judge.why(&mut b, unit, &c.blockers);

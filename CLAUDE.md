@@ -347,10 +347,11 @@ OXIDE_KICAD_BOARDS=/path/to/boards cargo test --release -p router-dsn --test kic
   (`ease_corners` where a step is too short for a mitre), redrawn and tuned. The first of its
   two sweeps moves no other net for a pair alone, so one pair's hard way does not take another's
   easy one; in the second, candidates have at most `MAX_MOVED` plain nets in the way routed
-  again round them within their via budgets. Candidates are judged best first and kept only if a
-  limit or rule is met more nearly and no connection, rule's excess, pair's limit, pour,
-  `drc::check` kind (`TraceInPour` counted for its own pairs only) or moved net's width gets
-  worse (moved nets' copper up by ≤ 50 % + 2 mm). Where refused candidates cut a pour, the next
+  again round them within their via budgets. New layer changes get the return vias `stitch`
+  gives them while routing (a candidate leaving more of them without one is refused). Candidates
+  are judged best first and kept only if a limit or rule is met more nearly and no
+  connection, rule's excess, pair's limit, pour, `drc::check` kind (`TraceInPour` counted
+  for its own pairs only) or moved net's width gets worse (moved nets' copper up by ≤ 50 % + 2 mm). Where refused candidates cut a pour, the next
   round prices those places (`PourCuts`). Pairs with locked or held copper, matched in delay or
   held in a length window are never touched, nor is a board whose pairs are within their limits.
 - Push-and-shove only moves `Unfixed` single-ended tracks (never diff-pair legs, pads, vias

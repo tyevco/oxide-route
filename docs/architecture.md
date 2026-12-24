@@ -487,9 +487,10 @@ tracked in issue #2. It closes gaps 4, 5, 6 and 7 below for KiCad designs.
     the two left has pins 2.9 mm apart in its connector and four to five nets in every way
     found, one of which always ends thinner or too long; the other's good routes slot a
     supply pour. The stage itself lets no DRC kind grow, but the later ones settle plain nets
-    round the new pairs: there four more nets ended a via over budget and one ran three
-    tracks nearer the edge than the fab likes. Run on the finished board instead, its
-    first sweep kept one route where it keeps five here: the later stages have taken the room.
+    round the new pairs: there four more nets ended over their via budget, and three
+    tracks and a via lay nearer the edge than the fab likes. Run on the finished
+    board instead, its first sweep kept one route where it keeps five here: the later stages
+    have taken the room.
 14. **Current on inner layers.** `--infer-current` draws every layer at the IPC width of
     an outer-only width rule's current (at most 3× the outer width) and falls back to the
     declared minimum where that does not fit; where the design carries such a current in
