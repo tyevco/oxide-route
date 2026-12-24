@@ -53,7 +53,7 @@ use crate::soft::SoftIndex;
 use budget::Bounds;
 
 mod budget;
-mod pours;
+pub(crate) mod pours;
 mod reshape;
 mod stars;
 
@@ -1394,7 +1394,7 @@ fn faults(board: &Board, net: NetId) -> (usize, usize) {
 }
 
 /// Violations and warnings by kind (errors apart).
-type Kinds = BTreeMap<(bool, K), usize>;
+pub(crate) type Kinds = BTreeMap<(bool, K), usize>;
 
 /// Whole-board DRC, by kind.
 fn kinds(b: &Board) -> Kinds {
@@ -1404,7 +1404,7 @@ fn kinds(b: &Board) -> Kinds {
 /// The checks (`drc::CHECKS`) a reroute most often fails: judged first.
 const FIRST_CHECKS: &[&str] = &["layout_rules", "starved_thermals"];
 
-fn kinds_of(r: &router_core::drc::DrcReport) -> Kinds {
+pub(crate) fn kinds_of(r: &router_core::drc::DrcReport) -> Kinds {
     let mut out = BTreeMap::new();
     for (e, v) in r.violations.iter().map(|v| (true, v)).chain(r.warnings.iter().map(|v| (false, v))) {
         *out.entry((e, v.kind)).or_insert(0) += 1;

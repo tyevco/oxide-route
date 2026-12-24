@@ -30,12 +30,14 @@ mod own_pour;
 mod pair;
 mod pair_anchors;
 mod pathfinder;
+mod pour_edges;
 mod pours;
 mod prefs;
 mod respan;
 mod scope;
 mod shove;
 mod skew;
+mod slivers;
 mod soft;
 mod stitch;
 mod thermals;
@@ -54,8 +56,10 @@ pub use pathfinder::{
     ConnReport, IterationReport, PairReport, RouteOptions, RouteReport, budget_reroute, chain_reroute, cleanup_reroute,
     route_board,
 };
+pub use pour_edges::{EdgeVias, Role, clear_pour_edges};
 pub use scope::{keeps_shape, reshape_plain};
 pub use skew::{PairRedraw, PairSkewFix, SkewReport, match_skew_rules};
+pub use slivers::{Kept, Slivers, cover_slivers};
 pub use thermals::{relieve_settled, relieve_starved_thermals, stub_starved_thermals};
 
 /// Unlocked copper of the nets a run does not route, locked for the run

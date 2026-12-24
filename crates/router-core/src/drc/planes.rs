@@ -5,6 +5,27 @@ use super::*;
 /// Widest band along the edge in which a via counts as part of the perimeter fence.
 pub(super) const FENCE_BAND: Coord = 5_000_000;
 
+/// The highest frequency of concern (GHz): `Rules::emc_frequency_ghz`, else the knee of the
+/// fastest class rise time; `None` where neither is given.
+fn concern_ghz(board: &Board) -> Option<f64> {
+    let rules = &board.rules;
+    let f = rules
+        .emc_frequency_ghz
+        .or_else(|| rules.classes().filter_map(|(_, c)| c.rise_time_ps).map(crate::loss::knee_ghz).reduce(f64::max));
+    f.filter(|&f| f > 0.0)
+}
+
+/// λ/20 (nm) in the board's dielectric at `f` GHz.
+fn stitch_spacing(board: &Board, f: f64) -> f64 {
+    crate::layer::C_MM_PER_PS * 1e6 * (1000.0 / f) / board.stackup().via_dk().sqrt() / 20.0
+}
+
+/// The widest spacing (nm) of ground stitching vias: λ/20 at the highest frequency of concern,
+/// as [`via_fence`] asks of the board's edge, and never wider than at 1 GHz.
+pub fn widest_stitching(board: &Board) -> Coord {
+    stitch_spacing(board, concern_ghz(board).unwrap_or(1.0).max(1.0)).round() as Coord
+}
+
 /// Perimeter stitching. The net poured on the most layers (at least two: the ground) must
 /// be tied together along the board edge by vias at most λ/20 apart at the highest
 /// frequency of concern (`Rules::emc_frequency_ghz`, else the knee of the fastest class
@@ -16,12 +37,7 @@ pub(super) const FENCE_BAND: Coord = 5_000_000;
 /// is nothing to space for.
 pub fn via_fence(board: &Board) -> Vec<Violation> {
     use std::collections::BTreeMap;
-    let rules = &board.rules;
-    let f = rules
-        .emc_frequency_ghz
-        .or_else(|| rules.classes().filter_map(|(_, c)| c.rise_time_ps).map(crate::loss::knee_ghz).reduce(f64::max));
-    let Some(f) = f.filter(|&f| f > 0.0) else { return Vec::new() };
-    let st = board.stackup();
+    let Some(f) = concern_ghz(board) else { return Vec::new() };
     let mut layers: BTreeMap<crate::ids::NetId, crate::layer::LayerSet> = BTreeMap::new();
     for a in board.copper_areas() {
         let e = layers.entry(a.net).or_default();
@@ -32,8 +48,7 @@ pub fn via_fence(board: &Board) -> Vec<Violation> {
     else {
         return Vec::new();
     };
-    let lambda = crate::layer::C_MM_PER_PS * 1e6 * (1000.0 / f) / st.via_dk().sqrt();
-    let spacing = lambda / 20.0;
+    let spacing = stitch_spacing(board, f);
     let band = (spacing as Coord).min(FENCE_BAND);
     let outline = board.outline();
     let edges: Vec<crate::geom::Segment> = outline.edges().collect();

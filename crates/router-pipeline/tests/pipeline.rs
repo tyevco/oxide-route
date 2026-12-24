@@ -310,3 +310,50 @@ fn clean_held_reshapes_plain_nets_only_and_on_request() {
         }
     }
 }
+
+/// The stages that reshape pours reach the design's unlocked ground vias although the run holds
+/// them, and only where asked for.
+#[test]
+fn pour_shape_stages_take_held_copper_on_request() {
+    use router_core::FixedState::{Unfixed, UserFixed};
+    use router_core::{Point, Polygon, Rect, Shape};
+    let at = |x: i64, y: i64| Point::new(x * 100_000, y * 100_000);
+    for (fixed, asked, gone) in [(Unfixed, true, 1), (Unfixed, false, 0), (UserFixed, true, 0)] {
+        // Ground over the board and a rail over its right half, with a pad of each.
+        let small = poured(Unfixed);
+        let edge = Polygon::from_rect(&Rect::new(at(0, 0), at(300, 200)));
+        let mut b = Board::new("t", small.stackup().clone(), small.rules.clone(), edge);
+        let zone = small.zones().next().unwrap().1.clone();
+        let round = Shape::circle(Point::ORIGIN, 225_000);
+        let ps = b.add_padstack(router_core::board::Padstack::through("v", b.stackup().all(), round, 200_000));
+        for (k, (name, x)) in [("GND", 1), ("VCC", 100)].into_iter().enumerate() {
+            let net = b.add_net(name, None).unwrap();
+            let outline = Polygon::from_rect(&Rect::new(at(x, 1), at(299, 199)));
+            b.add_zone(router_core::board::Zone { net, priority: k as u32, outline, ..zone.clone() }).unwrap();
+            let pin = router_core::board::FootprintPin {
+                name: "1".into(),
+                padstack: ps,
+                offset: Point::ORIGIN,
+                rotation_mdeg: 0,
+            };
+            let fp = router_core::board::Footprint { name: name.into(), pins: vec![pin], courtyard: None };
+            let fp = b.add_footprint(fp);
+            let place = router_core::board::Placement::front(at(x + 50, 100), 0);
+            let c = b.place_component(format!("U{k}"), fp, place).unwrap();
+            b.connect_pad(b.component(c).pads[0], net).unwrap();
+        }
+        let gnd = b.nets().find(|(_, n)| n.name == "GND").unwrap().0;
+        for (p, fixed) in [(at(80, 90), UserFixed), (at(80, 110), UserFixed), (at(96, 100), fixed)] {
+            b.add_via(gnd, p, ps, None, fixed).unwrap();
+        }
+        let pipeline = Pipeline::new(100).hold(Vec::new());
+        let pipeline = if asked { pipeline.clear_pour_edges().cover_slivers() } else { pipeline };
+        let run = pipeline.stage(CountUnfixed { fail: false }).run(&mut b).unwrap();
+        assert_eq!(b.vias().count(), 3 - gone, "{fixed:?} {asked}");
+        assert!(b.pour_keepouts.is_empty(), "nothing thin");
+        if asked {
+            assert_eq!((&*run.stages[0].name, &*run.stages[1].name), ("clear_pour_edges", "cover_slivers"));
+            assert!(matches!(&run.stages[0].report, StageReport::ClearPourEdges(e) if e.removed == gone));
+        }
+    }
+}

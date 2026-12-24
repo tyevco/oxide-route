@@ -398,6 +398,9 @@ pub enum KeepoutKind {
     Track,
     /// Vias only.
     Via,
+    /// Zone fills only: copper is laid across it as anywhere else (a rule area that keeps
+    /// just pours out, [`Board::add_pour_area`]).
+    Pour,
 }
 
 /// A copper zone: a pour or plane area of one net on one layer (KiCad `zone`).
@@ -836,7 +839,7 @@ pub struct Board {
     pub rule_areas: Vec<RuleArea>,
     /// Regions no pour enters although copper may be laid there (rule areas that forbid
     /// pours, corners a zone's smoothing rounds off): `drc::tracks_in_own_pour` reads them,
-    /// the raster fill does not.
+    /// the raster fill does not, unless told to ([`Board::heed_pour_areas`]).
     pub pour_keepouts: Vec<Keepout>,
     /// Plain (non-plated) footprint holes.
     pub plain_holes: Vec<PlainHole>,
@@ -1599,6 +1602,41 @@ impl Board {
         Ok(id)
     }
 
+    /// Adds a rule area that keeps only pours out of `outline` on `layers`: on the list of the
+    /// design's own ([`Board::pour_keepouts`]) and, unlike those, as a keepout the pours'
+    /// raster is cut by.
+    pub fn add_pour_area(&mut self, name: &str, outline: Polygon, layers: LayerSet) -> Result<KeepoutId, BoardError> {
+        let area = Keepout {
+            name: Some(name.to_owned()),
+            shape: Shape::polygon(outline),
+            layers,
+            kind: KeepoutKind::Pour,
+            holes: Vec::new(),
+            net: None,
+        };
+        let id = self.add_keepout(area.clone())?;
+        self.pour_keepouts.push(area);
+        Ok(id)
+    }
+
+    /// Lets the pours' raster be cut by the areas the design keeps pours out of (the named
+    /// ones of [`Board::pour_keepouts`]), which it leaves out by default; how many it had not
+    /// been cut by.
+    pub fn heed_pour_areas(&mut self) -> usize {
+        let there = |b: &Board, a: &Keepout| {
+            b.keepouts.values().any(|k| {
+                matches!(k.kind, KeepoutKind::All | KeepoutKind::Pour) && k.shape == a.shape && k.layers == a.layers
+            })
+        };
+        let areas: Vec<Keepout> =
+            self.pour_keepouts.iter().filter(|a| a.name.is_some() && !there(self, a)).cloned().collect();
+        let mut n = 0;
+        for a in areas {
+            n += usize::from(self.add_keepout(Keepout { kind: KeepoutKind::Pour, ..a }).is_ok());
+        }
+        n
+    }
+
     /// Takes off the keepouts this copy of `base` was given for a time. Its keepouts are
     /// then `base`'s own again (one [`Design`]), so what is remembered of one board
     /// (`memo`) still serves the other.
@@ -2249,6 +2287,7 @@ impl Board {
                     KeepoutKind::All => true,
                     KeepoutKind::Track => kind == ProbeKind::Track,
                     KeepoutKind::Via => kind == ProbeKind::Via,
+                    KeepoutKind::Pour => false,
                 };
                 return applies && !self.keepouts[k].exempts(net) && self.keepouts[k].blocks(shape);
             }

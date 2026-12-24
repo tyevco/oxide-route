@@ -8,6 +8,10 @@
 //! then takes a copy of the board that differs in some tracks and vias, pouring again only
 //! round those.
 
+mod thin;
+
+pub use thin::{Neck, REFILL_CELL, Refilled, ThinPour, refilled};
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -18,6 +22,7 @@ use crate::fill::{CELL, Fill, FillMask};
 use crate::geom::{Core, Point, Shape};
 use crate::ids::{ItemRef, NetId, PadId, ZoneId};
 use crate::layer::LayerId;
+use crate::units::Coord;
 
 /// What of one zone's pour no track or via decides.
 #[derive(Debug)]
@@ -96,7 +101,14 @@ impl PourPieces {
         let mut zones = Vec::new();
         for (k, area) in areas.iter().enumerate() {
             let Some(zone) = area.zone else { continue };
-            let ground = Arc::new(Ground::of(board, zone, (k, area), thermal.iter().filter(|t| t.area == k)));
+            let ground = Arc::new(Ground::of(
+                board,
+                zone,
+                (k, area),
+                thermal.iter().filter(|t| t.area == k),
+                (0, 0, CELL),
+                true,
+            ));
             let mut taken = vec![0u16; ground.open.raster().0.len()];
             for it in board.query_rect(area.layer, ground.open.reach(board, area)) {
                 ground.mark(board, it, |c| taken[c] += 1);
@@ -274,6 +286,11 @@ impl PourPieces {
     }
 }
 
+/// Whether zone `o` of another net fills before `z` on its layer.
+fn fills_first(o: &crate::board::Zone, z: &crate::board::Zone) -> bool {
+    o.layer == z.layer && o.net != z.net && o.priority > z.priority
+}
+
 /// Tracks and vias of `a` that `b` has not, or has otherwise.
 fn only(a: &Board, b: &Board) -> Vec<ItemRef> {
     let same_t = |x: &Track, y: Option<&Track>| y == Some(x);
@@ -284,17 +301,22 @@ fn only(a: &Board, b: &Board) -> Vec<ItemRef> {
 }
 
 impl Ground {
+    /// `least`: the narrowest copper to count where the zone would keep narrower; `slack`: how
+    /// much less still counts (a raster of side `cell` misses the middle of a neck by up to
+    /// that). `outlines`: whether zones that fill first take their whole outline here.
     fn of<'a>(
         board: &Board,
         zone: ZoneId,
         (index, area): (usize, &CopperArea),
         thermal: impl Iterator<Item = &'a crate::drc::ThermalPad>,
+        (least, slack, cell): (Coord, Coord, Coord),
+        outlines: bool,
     ) -> Ground {
         let z = board.zone(zone);
-        let width = z.min_thickness.unwrap_or(0).max(board.rules.limits.min_trace_width);
+        let width = z.min_thickness.unwrap_or(0).max(board.rules.limits.min_trace_width).max(least) - slack;
         let mut b = board.clone();
         b.rules.limits.min_trace_width = width;
-        let mut open = FillMask::without(&b, area, &|it| matches!(it, ItemRef::Track(_) | ItemRef::Via(_)));
+        let mut open = FillMask::finer(&b, area, &|it| matches!(it, ItemRef::Track(_) | ItemRef::Via(_)), cell);
         let half = width / 2;
         let gap = z.thermal.map_or(0, |t| t.gap.max(0));
         let mut spokes = Vec::new();
@@ -311,9 +333,8 @@ impl Ground {
             };
             spokes.push((t.pad, t.spokes.iter().map(past).collect()));
         }
-        for (_, o) in
-            board.zones().filter(|(_, o)| o.layer == area.layer && o.net != area.net && o.priority > z.priority)
-        {
+        let first = |o: &crate::board::Zone| outlines && fills_first(o, z);
+        for (_, o) in board.zones().filter(|(_, o)| first(o)) {
             let d = board.area_clearance(area).max(o.clearance.unwrap_or(0)) + half;
             let shape = Shape { core: Core::Polygon(o.outline.clone()), inflate: 0 };
             open.block_shape(&shape, d, &|p| o.holes.iter().any(|h| h.contains(p)));
@@ -545,5 +566,55 @@ mod tests {
         open.keep_cells(|k| p.taken[k] == 0);
         let bare = Fill::label(open);
         assert_ne!(bare.piece_near(mm(3.0, 5.0), CELL), bare.piece_near(mm(8.0, 5.0), CELL));
+    }
+
+    /// The necks [`refilled`] names: under the width asked, not above.
+    #[test]
+    fn necks_are_named_where_they_are() {
+        for (way, found) in [(0.3, 1), (0.36, 1), (0.5, 0), (0.1, 0)] {
+            let (mut b, _, s) = board(None);
+            let half = (way + 0.45) / 2.0;
+            track(&mut b, s, (10.0, 1.0), (10.0, 10.0 - half));
+            track(&mut b, s, (10.0, 10.0 + half), (10.0, 19.0));
+            let z = &refilled(&b, 400 * UM, None)[0];
+            assert_eq!(z.thin.len(), found, "{way}");
+            for t in &z.thin {
+                assert_eq!((t.parts, t.necks.len()), (2, 1));
+                let near = |p: &Point| p.dist(mm(10.0, 10.0)) < 0.6e6;
+                assert!(t.necks[0].across.iter().all(near), "{:?}", t.necks[0].across);
+            }
+        }
+    }
+
+    /// A zone that fills first takes the room its copper has, not what its outline claims; one
+    /// that keeps pours out takes its area, though tracks may cross it.
+    #[test]
+    fn first_filled_zones_and_pour_areas_cut_the_refill() {
+        let (mut b, ..) = board(None);
+        let total = |b: &Board| -> f64 { refilled(b, 400 * UM, None)[0].total };
+        let bare = total(&b);
+        let v = b.add_net("V", None).unwrap();
+        let first = Zone { net: v, priority: 1, ..b.zones().next().unwrap().1.clone() };
+        let square = |a, c| Polygon::from_rect(&Rect::new(a, c));
+        let id = b.add_zone(Zone { outline: square(mm(8.0, 8.0), mm(12.0, 12.0)), ..first }).unwrap();
+        // Nothing of its net is there: the tool drops it, and ground takes the room.
+        let of = |b: &Board| refilled(b, 400 * UM, None).into_iter().find(|z| z.zone != id).unwrap().total;
+        assert!((of(&b) - bare).abs() < 0.1);
+        track(&mut b, v, (9.0, 10.0), (11.0, 10.0));
+        assert!((15.0..20.0).contains(&(bare - of(&b))), "{}", bare - of(&b));
+        b.remove_zone(id);
+
+        let (mut b, _, s) = board(None);
+        b.add_pour_area("A", square(mm(8.0, 8.0), mm(12.0, 12.0)), crate::layer::LayerSet::single(TOP)).unwrap();
+        assert!((15.0..20.0).contains(&(bare - total(&b))));
+        assert_eq!(b.heed_pour_areas(), 0, "it is heeded already");
+        let t = Shape::track(mm(7.0, 10.0), mm(13.0, 10.0), 150 * UM);
+        assert!(b.clearance_conflicts(&t, TOP, Some(s), crate::board::ProbeKind::Track).is_empty());
+        // The design's own are only heeded when asked to.
+        let mut own = board(None).0;
+        own.pour_keepouts = b.pour_keepouts.clone();
+        assert!((total(&own) - bare).abs() < 0.01);
+        assert_eq!(own.heed_pour_areas(), 1);
+        assert!((total(&own) - total(&b)).abs() < 0.01);
     }
 }

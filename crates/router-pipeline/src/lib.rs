@@ -129,6 +129,10 @@ pub enum StageReport {
     /// Changes to existing copper of power and plain signal nets kept, and tracks inside
     /// their own pour removed.
     CleanHeld(usize),
+    /// Ground vias cleared off supply pours' edges.
+    ClearPourEdges(router_engine::EdgeVias),
+    /// Thin places of the pours widened or covered.
+    CoverSlivers(router_engine::Slivers),
     /// A custom stage's own report.
     Custom(Box<dyn Any + Send>),
 }
@@ -299,6 +303,16 @@ impl Pipeline {
     /// Appends the removal of tracks lying inside their own net's pour ([`OwnPour`]).
     pub fn own_pour(self, o: OwnPour) -> Self {
         self.stage(o)
+    }
+
+    /// Appends the clearing of ground vias off supply pours' edges ([`ClearPourEdges`]).
+    pub fn clear_pour_edges(self) -> Self {
+        self.stage(ClearPourEdges)
+    }
+
+    /// Appends the covering of pours' thin places ([`CoverSlivers`]).
+    pub fn cover_slivers(self) -> Self {
+        self.stage(CoverSlivers)
     }
 
     /// Appends the clean-up of existing power and plain signal copper ([`CleanHeld`]).
@@ -631,6 +645,50 @@ impl Stage for CleanHeld {
 
     fn run(&mut self, board: &mut Board, ctx: &Context) -> Result<StageReport, StageError> {
         Ok(StageReport::CleanHeld(router_engine::clean_held(board, ctx.snap, self.own_pour)))
+    }
+
+    fn reshapes_plain(&self) -> bool {
+        true
+    }
+}
+
+/// Ground vias that supply pours' edges bend round (`PourEdgeWrap`), taken off where nothing
+/// needs them or slid clear (`router_engine::clear_pour_edges`, transactional: ground stays as
+/// joined and as densely stitched, no pour loses copper, no DRC kind grows). Opt-in, since most
+/// are the design's own: like [`CleanHeld`] it never touches what the design locks, nor vias
+/// that serve a high-speed net, a capacitor, a thermal pad or the board edge's fence.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ClearPourEdges;
+
+impl Stage for ClearPourEdges {
+    fn name(&self) -> &str {
+        "clear_pour_edges"
+    }
+
+    fn run(&mut self, board: &mut Board, ctx: &Context) -> Result<StageReport, StageError> {
+        Ok(StageReport::ClearPourEdges(router_engine::clear_pour_edges(board, ctx.snap)))
+    }
+
+    fn reshapes_plain(&self) -> bool {
+        true
+    }
+}
+
+/// Slivers and necks of the pours as the EDA tool refills them (`PourSliver`): a plain track
+/// beside one is shoved off, else a rule area that keeps pours out is laid over the thin copper
+/// (`router_engine::cover_slivers`, transactional: no island, no starved thermal, no DRC kind
+/// up, never on a reference plane). Opt-in, as it draws areas into the design. After every
+/// stage that moves copper.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CoverSlivers;
+
+impl Stage for CoverSlivers {
+    fn name(&self) -> &str {
+        "cover_slivers"
+    }
+
+    fn run(&mut self, board: &mut Board, ctx: &Context) -> Result<StageReport, StageError> {
+        Ok(StageReport::CoverSlivers(router_engine::cover_slivers(board, ctx.snap)))
     }
 
     fn reshapes_plain(&self) -> bool {

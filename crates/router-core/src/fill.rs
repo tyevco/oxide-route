@@ -28,6 +28,8 @@ pub const CELL: Coord = 100_000;
 /// The pieces of a zone's pour.
 #[derive(Debug)]
 pub struct Fill {
+    /// Side of a cell.
+    cell: Coord,
     origin: Point,
     nx: i64,
     ny: i64,
@@ -50,6 +52,8 @@ type PartGroup = (Vec<usize>, Vec<u32>, Option<Rect>);
 /// route's new tracks) without testing the outline and the fixed copper each time.
 #[derive(Clone, Debug)]
 pub struct FillMask {
+    /// Side of a cell: [`CELL`], or finer ([`FillMask::finer`]).
+    cell: Coord,
     origin: Point,
     nx: i64,
     ny: i64,
@@ -133,10 +137,14 @@ impl FillMask {
     fn repour_box(&mut self, after: &Board, area: &CopperArea, region: Rect) {
         let out = self;
         let (nx, ny) = (out.nx, out.ny);
-        let (i0, i1) =
-            (((region.min.x - out.origin.x) / CELL - 1).max(0), ((region.max.x - out.origin.x) / CELL + 1).min(nx - 1));
-        let (j0, j1) =
-            (((region.min.y - out.origin.y) / CELL - 1).max(0), ((region.max.y - out.origin.y) / CELL + 1).min(ny - 1));
+        let (i0, i1) = (
+            ((region.min.x - out.origin.x) / out.cell - 1).max(0),
+            ((region.max.x - out.origin.x) / out.cell + 1).min(nx - 1),
+        );
+        let (j0, j1) = (
+            ((region.min.y - out.origin.y) / out.cell - 1).max(0),
+            ((region.max.y - out.origin.y) / out.cell + 1).min(ny - 1),
+        );
         if i0 > i1 || j0 > j1 {
             return;
         }
@@ -156,7 +164,8 @@ impl FillMask {
         let Some(q) = Rect::new(lo, hi).inflate(out.widest).intersection(&out.items) else { return };
         // The cells on a raster of their own (same cell centres), so cutting stays inside.
         let mut local = FillMask {
-            origin: Point::new(out.origin.x + i0 * CELL, out.origin.y + j0 * CELL),
+            cell: out.cell,
+            origin: Point::new(out.origin.x + i0 * out.cell, out.origin.y + j0 * out.cell),
             nx: i1 - i0 + 1,
             ny: j1 - j0 + 1,
             cells: cells.iter().map(|&k| out.cells[k]).collect(),
@@ -181,7 +190,12 @@ impl FillMask {
     /// The raster of `area` with the items `skip` selects left out (as if they were not
     /// on the board).
     pub fn without(board: &Board, area: &CopperArea, skip: &dyn Fn(ItemRef) -> bool) -> FillMask {
-        FillMask::without_in(board, area, skip, area.outline.bbox())
+        FillMask::finer(board, area, skip, CELL)
+    }
+
+    /// [`FillMask::without`] on cells of side `cell`.
+    pub(crate) fn finer(board: &Board, area: &CopperArea, skip: &dyn Fn(ItemRef) -> bool, cell: Coord) -> FillMask {
+        FillMask::without_in(board, area, skip, area.outline.bbox(), cell)
     }
 
     /// The raster [`Fill::of_window`] labels (`None`: the window misses the zone's box),
@@ -191,27 +205,28 @@ impl FillMask {
         let w = bb.intersection(&window)?;
         let snap = |v: Coord, o: Coord| o + (v - o).div_euclid(CELL) * CELL;
         let min = Point::new(snap(w.min.x, bb.min.x), snap(w.min.y, bb.min.y));
-        let mut mask = FillMask::without_in(board, area, &|_| false, Rect::new(min, w.max));
+        let mut mask = FillMask::without_in(board, area, &|_| false, Rect::new(min, w.max), CELL);
         mask.whole = true;
         Some(mask)
     }
 
     /// [`FillMask::without`] over the box `bb` only (its cells on the raster from `bb.min`).
-    fn without_in(board: &Board, area: &CopperArea, skip: &dyn Fn(ItemRef) -> bool, bb: Rect) -> FillMask {
+    fn without_in(board: &Board, area: &CopperArea, skip: &dyn Fn(ItemRef) -> bool, bb: Rect, cell: Coord) -> FillMask {
         let origin = bb.min;
-        let nx = (bb.width() / CELL + 1).max(1);
-        let ny = (bb.height() / CELL + 1).max(1);
+        let nx = (bb.width() / cell + 1).max(1);
+        let ny = (bb.height() / cell + 1).max(1);
         let mut cells = vec![false; (nx * ny) as usize];
         let half = board.rules.limits.min_trace_width / 2;
         let reach = bb.inflate(board.rules.max_clearance().max(board.area_clearance(area)) + half);
-        let mut mask = FillMask { origin, nx, ny, cells: Vec::new(), half, items: reach, widest: 0, whole: false };
+        let mut mask =
+            FillMask { cell, origin, nx, ny, cells: Vec::new(), half, items: reach, widest: 0, whole: false };
         let mut cut = vec![false; nx as usize];
         for (j, row) in cells.chunks_mut(nx as usize).enumerate() {
             let c = mask.centre(0, j as i64);
-            area.outline.contains_row(c.x, CELL, c.y, row);
+            area.outline.contains_row(c.x, cell, c.y, row);
             if !area.holes.is_empty() {
                 cut.fill(false);
-                area.holes.iter().for_each(|h| h.contains_row(c.x, CELL, c.y, &mut cut));
+                area.holes.iter().for_each(|h| h.contains_row(c.x, cell, c.y, &mut cut));
                 row.iter_mut().zip(&cut).for_each(|(r, &h)| *r &= !h);
             }
         }
@@ -237,7 +252,7 @@ impl FillMask {
     }
 
     fn centre(&self, i: i64, j: i64) -> Point {
-        Point::new(self.origin.x + i * CELL + CELL / 2, self.origin.y + j * CELL + CELL / 2)
+        Point::new(self.origin.x + i * self.cell + self.cell / 2, self.origin.y + j * self.cell + self.cell / 2)
     }
 
     /// How far around its copper `item` keeps the pour of `area` away (its void plus half
@@ -254,7 +269,7 @@ impl FillMask {
             ItemRef::Keepout(k) if board.keepout(k).exempts(Some(area.net)) => return None,
             ItemRef::Keepout(k) => match board.keepout(k).kind {
                 // Holes and board cut-outs (their clearance is in the shape already).
-                KeepoutKind::All if board.keepout(k).holes.is_empty() => self.half,
+                KeepoutKind::All | KeepoutKind::Pour if board.keepout(k).holes.is_empty() => self.half,
                 _ => return None,
             },
             _ => {
@@ -406,10 +421,14 @@ impl FillMask {
         let mut one = |part: &Shape| {
             let b = part.bbox().inflate(d);
             let (nx, ny) = (self.nx, self.ny);
-            let (i0, i1) =
-                (((b.min.x - self.origin.x) / CELL - 1).max(0), ((b.max.x - self.origin.x) / CELL + 1).min(nx - 1));
-            let (j0, j1) =
-                (((b.min.y - self.origin.y) / CELL - 1).max(0), ((b.max.y - self.origin.y) / CELL + 1).min(ny - 1));
+            let (i0, i1) = (
+                ((b.min.x - self.origin.x) / self.cell - 1).max(0),
+                ((b.max.x - self.origin.x) / self.cell + 1).min(nx - 1),
+            );
+            let (j0, j1) = (
+                ((b.min.y - self.origin.y) / self.cell - 1).max(0),
+                ((b.max.y - self.origin.y) / self.cell + 1).min(ny - 1),
+            );
             for j in j0..=j1 {
                 for i in i0..=i1 {
                     let k = (j * nx + i) as usize;
@@ -423,7 +442,7 @@ impl FillMask {
         match &shape.core {
             crate::geom::Core::Segment(s) => {
                 let len = s.a.dist(s.b);
-                let n = ((len / (10 * CELL) as f64).ceil() as i64).max(1);
+                let n = ((len / (10 * self.cell) as f64).ceil() as i64).max(1);
                 let at = |t: i64| Point::new(s.a.x + (s.b.x - s.a.x) * t / n, s.a.y + (s.b.y - s.a.y) * t / n);
                 for t in 0..n {
                     one(&Shape {
@@ -466,6 +485,7 @@ impl Poured {
     pub fn patched(&self, after: &Board, area: &CopperArea, removed: &[Rect], added: &[ItemRef]) -> Poured {
         let f = &self.fill;
         let mask = FillMask {
+            cell: f.cell,
             origin: f.origin,
             nx: f.nx,
             ny: f.ny,
@@ -510,7 +530,7 @@ impl Fill {
             Some(mask) => Fill::label(mask),
             None => {
                 let bb = area.outline.bbox();
-                Fill { origin: bb.min, nx: 1, ny: 1, piece: vec![0], sizes: vec![0] }
+                Fill { cell: CELL, origin: bb.min, nx: 1, ny: 1, piece: vec![0], sizes: vec![0] }
             }
         }
     }
@@ -524,7 +544,7 @@ impl Fill {
     pub fn label_of(mask: &FillMask) -> Fill {
         let (origin, nx, ny, cells) = (mask.origin, mask.nx, mask.ny, &mask.cells);
         let (piece, sizes) = connected(cells, nx as usize);
-        Fill { origin, nx, ny, piece, sizes }
+        Fill { cell: mask.cell, origin, nx, ny, piece, sizes }
     }
 
     /// The piece of each cell (row-major, 0: no copper), as [`FillMask::raster`] gives cells.
@@ -553,7 +573,7 @@ impl Fill {
             .filter(|&k| self.piece[k] == id)
             .map(|k| {
                 let (i, j) = (k as i64 % self.nx, k as i64 / self.nx);
-                Point::new(self.origin.x + i * CELL + CELL / 2, self.origin.y + j * CELL + CELL / 2)
+                Point::new(self.origin.x + i * self.cell + self.cell / 2, self.origin.y + j * self.cell + self.cell / 2)
             })
             .collect()
     }
@@ -610,7 +630,10 @@ impl Fill {
         ids.iter()
             .map(|&id| {
                 let (_, (i, j)) = (*best.get(id as usize)?)?;
-                Some(Point::new(self.origin.x + i * CELL + CELL / 2, self.origin.y + j * CELL + CELL / 2))
+                Some(Point::new(
+                    self.origin.x + i * self.cell + self.cell / 2,
+                    self.origin.y + j * self.cell + self.cell / 2,
+                ))
             })
             .collect()
     }
@@ -624,7 +647,7 @@ impl Fill {
 
     /// The erosion [`Fill::slivers`] measures by.
     fn eroded(&self, erode: Coord) -> Eroded {
-        let r = erode as f64 / CELL as f64 + 0.5;
+        let r = erode as f64 / self.cell as f64 + 0.5;
         let ri = r.ceil() as i64;
         let offs: Vec<(i64, i64)> = (-ri..=ri)
             .flat_map(|dj| (-ri..=ri).map(move |di| (di, dj)))
@@ -686,7 +709,7 @@ impl Fill {
         let (nx, ny) = (self.nx, self.ny);
         let centre = |k: usize| {
             let (i, j) = (k as i64 % nx, k as i64 / nx);
-            Point::new(self.origin.x + i * CELL + CELL / 2, self.origin.y + j * CELL + CELL / 2)
+            Point::new(self.origin.x + i * self.cell + self.cell / 2, self.origin.y + j * self.cell + self.cell / 2)
         };
         // The cells the erosion took, per piece with a neck (ascending).
         let mut taken: Vec<Vec<usize>> = vec![Vec::new(); parts.len()];
@@ -746,7 +769,7 @@ impl Fill {
 
     /// The piece under `p`, if there is copper there.
     pub fn piece_at(&self, p: Point) -> Option<u32> {
-        let (i, j) = ((p.x - self.origin.x).div_euclid(CELL), (p.y - self.origin.y).div_euclid(CELL));
+        let (i, j) = ((p.x - self.origin.x).div_euclid(self.cell), (p.y - self.origin.y).div_euclid(self.cell));
         if i < 0 || j < 0 || i >= self.nx || j >= self.ny {
             return None;
         }
@@ -761,8 +784,8 @@ impl Fill {
         if let Some(k) = self.piece_at(p) {
             return Some(k);
         }
-        let reach = r / CELL + 1;
-        let (ci, cj) = ((p.x - self.origin.x).div_euclid(CELL), (p.y - self.origin.y).div_euclid(CELL));
+        let reach = r / self.cell + 1;
+        let (ci, cj) = ((p.x - self.origin.x).div_euclid(self.cell), (p.y - self.origin.y).div_euclid(self.cell));
         let mut best: Option<(i128, u32)> = None;
         for j in (cj - reach).max(0)..=(cj + reach).min(self.ny - 1) {
             for i in (ci - reach).max(0)..=(ci + reach).min(self.nx - 1) {
@@ -770,7 +793,10 @@ impl Fill {
                 if k == 0 {
                     continue;
                 }
-                let c = Point::new(self.origin.x + i * CELL + CELL / 2, self.origin.y + j * CELL + CELL / 2);
+                let c = Point::new(
+                    self.origin.x + i * self.cell + self.cell / 2,
+                    self.origin.y + j * self.cell + self.cell / 2,
+                );
                 let d = ((c.x - p.x) as i128).pow(2) + ((c.y - p.y) as i128).pow(2);
                 if d <= (r as i128).pow(2) && best.is_none_or(|(bd, _)| d < bd) {
                     best = Some((d, k));
@@ -782,15 +808,18 @@ impl Fill {
 
     /// `true` if a copper cell of a piece `keep` accepts has its centre within `r` of `p`.
     pub fn any_near(&self, p: Point, r: Coord, keep: &dyn Fn(u32) -> bool) -> bool {
-        let reach = r / CELL + 1;
-        let (ci, cj) = ((p.x - self.origin.x).div_euclid(CELL), (p.y - self.origin.y).div_euclid(CELL));
+        let reach = r / self.cell + 1;
+        let (ci, cj) = ((p.x - self.origin.x).div_euclid(self.cell), (p.y - self.origin.y).div_euclid(self.cell));
         for j in (cj - reach).max(0)..=(cj + reach).min(self.ny - 1) {
             for i in (ci - reach).max(0)..=(ci + reach).min(self.nx - 1) {
                 let k = self.piece[(j * self.nx + i) as usize];
                 if k == 0 || !keep(k) {
                     continue;
                 }
-                let c = Point::new(self.origin.x + i * CELL + CELL / 2, self.origin.y + j * CELL + CELL / 2);
+                let c = Point::new(
+                    self.origin.x + i * self.cell + self.cell / 2,
+                    self.origin.y + j * self.cell + self.cell / 2,
+                );
                 if ((c.x - p.x) as i128).pow(2) + ((c.y - p.y) as i128).pow(2) <= (r as i128).pow(2) {
                     return true;
                 }
@@ -803,12 +832,16 @@ impl Fill {
     pub fn pieces_touching(&self, shape: &Shape) -> Vec<u32> {
         // A cell counts when its centre is within three quarters of a cell of the shape,
         // so that a track thinner than a cell still meets the cells it runs through.
-        let d = CELL * 3 / 4;
+        let d = self.cell * 3 / 4;
         let b = shape.bbox().inflate(d);
-        let (i0, i1) =
-            (((b.min.x - self.origin.x) / CELL - 1).max(0), ((b.max.x - self.origin.x) / CELL + 1).min(self.nx - 1));
-        let (j0, j1) =
-            (((b.min.y - self.origin.y) / CELL - 1).max(0), ((b.max.y - self.origin.y) / CELL + 1).min(self.ny - 1));
+        let (i0, i1) = (
+            ((b.min.x - self.origin.x) / self.cell - 1).max(0),
+            ((b.max.x - self.origin.x) / self.cell + 1).min(self.nx - 1),
+        );
+        let (j0, j1) = (
+            ((b.min.y - self.origin.y) / self.cell - 1).max(0),
+            ((b.max.y - self.origin.y) / self.cell + 1).min(self.ny - 1),
+        );
         let mut out: Vec<u32> = Vec::new();
         for j in j0..=j1 {
             for i in i0..=i1 {
@@ -816,7 +849,10 @@ impl Fill {
                 if k == 0 || out.contains(&k) {
                     continue;
                 }
-                let c = Point::new(self.origin.x + i * CELL + CELL / 2, self.origin.y + j * CELL + CELL / 2);
+                let c = Point::new(
+                    self.origin.x + i * self.cell + self.cell / 2,
+                    self.origin.y + j * self.cell + self.cell / 2,
+                );
                 if !shape.clearance_ok(&Shape::circle(c, 0), d + 1) {
                     out.push(k);
                 }
@@ -825,12 +861,45 @@ impl Fill {
         out
     }
 
+    /// The ground the pour takes with every hole it surrounds: what the raster's rim cannot
+    /// reach (8-connected) without crossing copper.
+    pub fn enclosed(&self) -> Enclosed {
+        let (nx, ny) = (self.nx, self.ny);
+        let mut inside = vec![true; self.piece.len()];
+        let rim = (0..nx).flat_map(|i| [(i, 0), (i, ny - 1)]).chain((0..ny).flat_map(|j| [(0, j), (nx - 1, j)]));
+        let mut stack: Vec<(i64, i64)> = Vec::new();
+        let mut open = |i: i64, j: i64, stack: &mut Vec<(i64, i64)>| {
+            let k = (j * nx + i) as usize;
+            if inside[k] && self.piece[k] == 0 {
+                inside[k] = false;
+                stack.push((i, j));
+            }
+        };
+        rim.for_each(|(i, j)| open(i, j, &mut stack));
+        while let Some((i, j)) = stack.pop() {
+            for (a, b) in (-1..=1).flat_map(|b| (-1..=1).map(move |a| (i + a, j + b))) {
+                if (0..nx).contains(&a) && (0..ny).contains(&b) {
+                    open(a, b, &mut stack);
+                }
+            }
+        }
+        Enclosed { cell: self.cell, origin: self.origin, nx, ny, inside }
+    }
+
     /// For each point `(p, r)` of `points`, the pieces `keep` accepts whose outer outline
     /// passes within `r` of `p` or encloses it (the piece's copper and every hole it
     /// surrounds, as a closed outline's distance is 0 inside it): pairs of (piece, index
     /// into `points`), by piece then index. A piece's enclosed region is the cells of its
-    /// box that the outside cannot reach (8-connected) without crossing the piece.
-    pub fn outer_near(&self, points: &[(Point, Coord)], keep: &dyn Fn(u32) -> bool) -> Vec<(u32, usize)> {
+    /// box that the outside cannot reach (8-connected) without crossing the piece. With each
+    /// pair, whether the point is at the piece's outer edge: outside it, or inside with that
+    /// edge within `r` less `rim` (twice how far copper reaches past its cells); if not, it
+    /// stands in mid-pour, clear of the edge all round.
+    pub fn outer_near(
+        &self,
+        points: &[(Point, Coord)],
+        rim: Coord,
+        keep: &dyn Fn(u32) -> bool,
+    ) -> Vec<(u32, usize, bool)> {
         let pieces = self.sizes.len();
         // Cell box per piece: (i0, j0, i1, j1).
         let mut boxes = vec![(i64::MAX, i64::MAX, i64::MIN, i64::MIN); pieces];
@@ -842,7 +911,8 @@ impl Fill {
             let b = &mut boxes[id as usize];
             *b = (b.0.min(i), b.1.min(j), b.2.max(i), b.3.max(j));
         }
-        let cell = |p: Point| ((p.x - self.origin.x).div_euclid(CELL), (p.y - self.origin.y).div_euclid(CELL));
+        let cell =
+            |p: Point| ((p.x - self.origin.x).div_euclid(self.cell), (p.y - self.origin.y).div_euclid(self.cell));
         let mut out = Vec::new();
         for (id, &(i0, j0, i1, j1)) in boxes.iter().enumerate().skip(1) {
             let id = id as u32;
@@ -852,7 +922,7 @@ impl Fill {
             let near: Vec<usize> = (0..points.len())
                 .filter(|&n| {
                     let (p, r) = points[n];
-                    let reach = r / CELL + 1;
+                    let reach = r / self.cell + 1;
                     let (ci, cj) = cell(p);
                     ci + reach >= i0 && ci - reach <= i1 && cj + reach >= j0 && cj - reach <= j1
                 })
@@ -893,7 +963,7 @@ impl Fill {
             }
             for n in near {
                 let (p, r) = points[n];
-                let reach = r / CELL + 1;
+                let reach = r / self.cell + 1;
                 let (ci, cj) = cell(p);
                 let r2 = (r as i128).pow(2);
                 let hit = (cj - reach).max(j0)..=(cj + reach).min(j1);
@@ -902,13 +972,55 @@ impl Fill {
                         if outside[at(i, j)] {
                             return false;
                         }
-                        let c = Point::new(self.origin.x + i * CELL + CELL / 2, self.origin.y + j * CELL + CELL / 2);
+                        let c = Point::new(
+                            self.origin.x + i * self.cell + self.cell / 2,
+                            self.origin.y + j * self.cell + self.cell / 2,
+                        );
                         ((c.x - p.x) as i128).pow(2) + ((c.y - p.y) as i128).pow(2) <= r2
                     })
                 });
                 if hit {
-                    out.push((id, n));
+                    let in_box = |i: i64, j: i64| (i0..=i1).contains(&i) && (j0..=j1).contains(&j);
+                    let out_at = |i: i64, j: i64| !in_box(i, j) || outside[at(i, j)];
+                    let r2 = ((r - rim + self.cell).max(0) as i128).pow(2);
+                    let edge = out_at(ci, cj)
+                        || (cj - reach..=cj + reach).any(|j| {
+                            (ci - reach..=ci + reach).any(|i| {
+                                let c = self.origin
+                                    + Point::new(i * self.cell + self.cell / 2, j * self.cell + self.cell / 2);
+                                out_at(i, j) && ((c.x - p.x) as i128).pow(2) + ((c.y - p.y) as i128).pow(2) <= r2
+                            })
+                        });
+                    out.push((id, n, edge));
                 }
+            }
+        }
+        out
+    }
+}
+
+/// The ground a pour takes, holes included ([`Fill::enclosed`]).
+#[derive(Clone, Debug)]
+pub struct Enclosed {
+    cell: Coord,
+    origin: Point,
+    nx: i64,
+    ny: i64,
+    inside: Vec<bool>,
+}
+
+impl Enclosed {
+    /// Whether some of it, and whether some of what is outside it, is within `r` of `p`.
+    pub fn near(&self, p: Point, r: Coord) -> (bool, bool) {
+        let reach = r / self.cell + 1;
+        let (ci, cj) = ((p.x - self.origin.x).div_euclid(self.cell), (p.y - self.origin.y).div_euclid(self.cell));
+        let mut out = (false, false);
+        for (i, j) in (cj - reach..=cj + reach).flat_map(|j| (ci - reach..=ci + reach).map(move |i| (i, j))) {
+            let c = self.origin + Point::new(i * self.cell + self.cell / 2, j * self.cell + self.cell / 2);
+            if (c - p).norm2() <= (r as i128).pow(2) {
+                let on =
+                    (0..self.nx).contains(&i) && (0..self.ny).contains(&j) && self.inside[(j * self.nx + i) as usize];
+                out = (out.0 | on, out.1 | !on);
             }
         }
         out

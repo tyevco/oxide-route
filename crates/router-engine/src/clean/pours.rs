@@ -110,7 +110,7 @@ impl Thin {
     }
 
     /// The board is another now.
-    pub(super) fn moved(&mut self) {
+    pub(crate) fn moved(&mut self) {
         for at in &mut self.0 {
             at.had = Default::default();
         }
@@ -139,13 +139,13 @@ const CUT_SIDE: f64 = 0.5;
 /// piece or its copper as a whole get materially smaller. Islands (`pours_whole`) do not see
 /// that: the parts of an outer ground pour stay joined through the planes by their vias,
 /// however a trace cuts it up.
-pub(super) struct Whole {
+pub(crate) struct Whole {
     start: PourPieces,
-    pub(super) now: PourPieces,
+    pub(crate) now: PourPieces,
 }
 
 impl Whole {
-    pub(super) fn of(board: &Board) -> Whole {
+    pub(crate) fn of(board: &Board) -> Whole {
         let start = PourPieces::new(board);
         Whole { now: start.clone(), start }
     }
@@ -154,6 +154,11 @@ impl Whole {
     /// [`Whole::moved`]), is as whole as when the pass began.
     pub(super) fn kept(&self, board: &Board, trial: &Board) -> bool {
         self.broken(&self.now.moved(board, trial)).is_empty()
+    }
+
+    /// The pours of `trial`, a changed copy of `board`, if they are as whole ([`Whole::kept`]).
+    pub(crate) fn after(&self, board: &Board, trial: &Board) -> Option<PourPieces> {
+        Some(self.now.moved(board, trial)).filter(|p| self.broken(p).is_empty())
     }
 
     /// The zones (by their place in `PourPieces::zones`) that `pours` leaves less whole.
@@ -184,7 +189,7 @@ impl Whole {
     }
 
     /// Takes `trial` for `board`.
-    pub(super) fn moved(&mut self, board: &Board, trial: &Board) {
+    pub(crate) fn moved(&mut self, board: &Board, trial: &Board) {
         self.now = self.now.moved(board, trial);
     }
 }
